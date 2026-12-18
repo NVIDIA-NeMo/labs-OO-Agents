@@ -37,6 +37,16 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   ``context_window``, ``replay_reasoning``, ``media_inputs``, ``sampling``: the model seam.
   ``sampling`` holds the request fields sent on every policy call (``temperature``, ``top_p``,
   ``max_output_tokens``, ``reasoning``).
+* ``model_call``: how the worker's own client treats one model request, ``{"read_timeout_seconds":
+  ..., "retries": ...}``, both optional. ``read_timeout_seconds`` is the longest the client waits
+  for the next bytes of a reply; without it, 600 s. The request is not streamed, so in practice
+  this is how long a generation may take, but it is not a limit on the request's whole duration:
+  the worker sets none, and the caller's supervisor owns the elapsed time. ``retries`` is how
+  often the client sends a request again after a failure that is not a rate limit (a timeout, a
+  lost connection, a 5xx); without it NOOA's default applies. A caller whose model server
+  already sends requests again sets it to 0, so a request is not repeated on both sides. The
+  result's ``runtime`` names the settings the worker applied (``model_call``), so a caller can
+  tell a worker that honoured them from an earlier one that ignores the field.
 
 When the sandbox supervisor stops the worker at the agent's time budget it sends
 SIGTERM and waits a short grace period before SIGKILL. The worker uses that window
@@ -71,10 +81,12 @@ import signal
 import socket
 import sys
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from nooa.unifiedllm import HttpConfig, RetryConfig
 from nooa_bench.gym import (
     GymEpisode,
     accepts_attachments,
@@ -294,6 +306,27 @@ def _enable_artifacts(payload: dict[str, Any]) -> dict[str, str]:
 PAYLOAD_VERSION = 1
 
 
+def _model_call_settings(payload: dict[str, Any]) -> tuple[HttpConfig | None, RetryConfig | None]:
+    """The client settings the payload's ``model_call`` asks for; ``None`` leaves the default."""
+    settings = payload.get("model_call")
+    if settings is None:
+        return None, None
+    if not isinstance(settings, dict) or set(settings) - {"read_timeout_seconds", "retries"}:
+        raise ValueError("model_call takes 'read_timeout_seconds' and 'retries' only")
+    http_config = retry_config = None
+    timeout = settings.get("read_timeout_seconds")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
+            raise ValueError("model_call.read_timeout_seconds must be a positive number")
+        http_config = HttpConfig(read_timeout=float(timeout), request_timeout=None)
+    retries = settings.get("retries")
+    if retries is not None:
+        if type(retries) is not int or retries < 0:
+            raise ValueError("model_call.retries must be a whole number, 0 or more")
+        retry_config = RetryConfig(max_retries=retries)
+    return http_config, retry_config
+
+
 async def run_payload(
     payload: dict[str, Any],
     output_path: Path,
@@ -379,6 +412,8 @@ async def run_payload(
 
     # Gym Resources tools, granted over direct HTTP for this episode only.
     resource_cookies: dict[str, str] = dict((payload.get("tool_access") or {}).get("cookies") or {})
+    # Calls to them that failed on the Resources server's side or never reached it.
+    tool_failures: list[str] = []
     tools = []
     if payload.get("tools") and payload.get("tool_access"):
         access = payload["tool_access"]
@@ -387,6 +422,7 @@ async def run_payload(
             base_url=access["base_url"],
             headers=access.get("headers") or {},
             cookies=resource_cookies,
+            failures=tool_failures,
         )
     supplied = payload.get("agent_kwargs") or {}
     # MCP servers granted to the rollout, known to the agent by the server's own name.
@@ -432,6 +468,10 @@ async def run_payload(
     # Only the supervisor's SIGTERM (sent at the agent's time budget) makes a cancelled run a
     # `timeout_exceeded` episode. Any other cancellation, and SIGINT, propagate and leave no result,
     # so they stay failures on the Gym side instead of becoming a gradable timeout.
+    http_config, retry_config = _model_call_settings(payload)
+    model_call_applied = ",".join(
+        f"{key}={value}" for key, value in sorted((payload.get("model_call") or {}).items())
+    )
     stop: dict[str, str | None] = {"signal": None}
     render: list = []  # filled by run_gym_episode once the run starts
     run = asyncio.current_task()
@@ -445,7 +485,28 @@ async def run_payload(
             episode.stop_reason, episode.return_value = "error", None
             codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"
             episode.error = f"benchmark policy verdict missing, failed, or incomplete ({codes})"
-        if stop["signal"] and episode.stop_reason != "timeout_exceeded" and not policy_failed:
+        # A Gym tool that failed on the server's side: the task's state is not what the agent's
+        # calls should have made it, so the run is not one to grade, however it went on. An agent
+        # that calls the tool from its own code can catch the failure and finish.
+        tool_failed = bool(tool_failures)
+        if tool_failed:
+            # Each distinct failure once, with how often it happened: nothing is left out.
+            episode.runtime["tool_failures"] = "; ".join(
+                f"{failure} (x{count})" if count > 1 else failure
+                for failure, count in Counter(tool_failures).items()
+            )
+            if not policy_failed:
+                episode.stop_reason, episode.return_value = "error", None
+                episode.error = (
+                    f"{len(tool_failures)} call(s) to the task's tools failed on the server's "
+                    f"side: {episode.runtime['tool_failures']}"
+                )
+        if (
+            stop["signal"]
+            and episode.stop_reason != "timeout_exceeded"
+            and not policy_failed
+            and not tool_failed
+        ):
             # The run wound down after the stop as something else (the agent swallowed the
             # cancellation, or its teardown raised). The stop still classifies the episode; what
             # the teardown reported is kept as a diagnostic.
@@ -460,6 +521,7 @@ async def run_payload(
             hostname=socket.gethostname(),
             trace_env=trace_env,
             payload_version=str(PAYLOAD_VERSION),
+            **({"model_call": model_call_applied} if model_call_applied else {}),
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
@@ -554,6 +616,8 @@ async def run_payload(
             model_url=payload["model_url"],
             model_name=payload.get("model_name", "gym-policy"),
             max_policy_calls=payload.get("max_policy_calls"),
+            http_config=http_config,
+            retry_config=retry_config,
             extra_headers=payload.get("headers") or {},
             # A copy: the episode writes the model server's cookies back into its mapping, and
             # a caller that reuses one payload for several episodes must not carry them over.
