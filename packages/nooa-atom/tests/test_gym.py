@@ -375,10 +375,10 @@ async def test_a_server_the_agent_leaves_in_the_background_outlives_the_episode(
             os.kill(pid, signal.SIGKILL)  # the benchmark harness's cleanup, after grading
 
 
-async def test_an_answer_refused_for_a_running_job_says_how_to_keep_a_server_up(
+async def test_an_answer_refused_for_a_running_job_says_how_to_leave_it_running(
     tmp_path, monkeypatch
 ):
-    """Closing the episode cancels jobs, so the refusal points to a Shell's background instead."""
+    """Closing the episode cancels jobs, so the refusal names the field that keeps one."""
     monkeypatch.chdir(tmp_path)
     llm = CellLLM(
         [
@@ -387,4 +387,87 @@ async def test_an_answer_refused_for_a_running_job_says_how_to_keep_a_server_up(
         ]
     )
     await _solve(_harness(llm, workdir=tmp_path), "Start a server, then finish.")
-    assert "background processes stay up" in str(llm.calls[1].messages)
+    # The model sees the refusal as quoted text, so the names are escaped there.
+    assert "To finish and leave a job running" in str(llm.calls[1].messages)
+    assert "leave_running=[" in str(llm.calls[1].messages)
+
+
+def _finish(leave_running):
+    return (
+        "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', "
+        f"report='done', leave_running={leave_running!r}))"
+    )
+
+
+# A job whose command is a child of bash, and one that replaced bash with `exec`. Both keep
+# writing to their output, which nobody in this process reads once the episode has closed.
+_TICK = "while :; do echo tick; sleep 0.2; done"
+_SERVERS = {
+    "child": f"sh -c 'echo $$ > server.pid; {_TICK}'",
+    "exec": f"echo $$ > server.pid; exec sh -c '{_TICK}'",
+}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc to tell a zombie from a process")
+@pytest.mark.parametrize("server", list(_SERVERS))
+async def test_a_job_named_in_leave_running_outlives_the_episode(tmp_path, monkeypatch, server):
+    """The agent starts a server as a job, which is its natural tool, and finishes with
+    `leave_running=['server']`. The job's command is still running when solve() returns, and
+    still after it has written more output."""
+    import asyncio
+
+    monkeypatch.chdir(tmp_path)
+    start = (
+        f"self.jobs.launch(Shell().run({_SERVERS[server]!r}, timeout=3600), name='server')\n"
+        "await Shell().run('while [ ! -s server.pid ]; do sleep 0.05; done')\n"
+    )
+    llm = CellLLM([python_cell(start + _finish(["server"]), "call-1")])
+    harness = _harness(llm, workdir=tmp_path)
+    result = await _solve(harness, "Start a server, then finish.")
+    assert result.leave_running == ["server"] and len(llm.calls) == 1
+    pid = int((tmp_path / "server.pid").read_text())
+    try:
+        await asyncio.sleep(1.5)  # several more writes into pipes this process no longer reads
+        os.kill(pid, 0)  # gone: ProcessLookupError
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        assert stat.rsplit(")", 1)[1].split()[0] != "Z"  # nor a zombie
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(os.getpgid(pid), signal.SIGKILL) if server == "child" else os.kill(
+                pid, signal.SIGKILL
+            )
+
+
+@pytest.mark.parametrize(
+    ("launch", "leave", "refusal"),
+    [
+        # A name that is not a running job: a typo must not stop the server silently.
+        ("Shell().run('sleep 30')", ["sever"], "leave_running names no running job"),
+        # A job that is not a Shell command has nothing a host could keep.
+        ("asyncio.sleep(30)", ["server"], "Only a job that runs a Shell command"),
+        # A job that is not named is refused as before.
+        ("Shell().run('sleep 30')", [], "TaskResult while work still runs"),
+    ],
+)
+async def test_leave_running_is_refused_when_it_cannot_be_honoured(
+    tmp_path, monkeypatch, launch, leave, refusal
+):
+    monkeypatch.chdir(tmp_path)
+    start = f"self.jobs.launch({launch}, name='server')\nawait asyncio.sleep(0.5)\n"
+    llm = CellLLM(
+        [
+            python_cell(start + _finish(leave), "1"),
+            python_cell("await self.jobs.get('server').cancel()\n" + FINISH, "2"),
+        ]
+    )
+    await _solve(_harness(llm, workdir=tmp_path), "Start a server, then finish.")
+    assert refusal in str(llm.calls[1].messages)
+
+
+def test_leave_running_is_refused_where_nothing_keeps_a_job():
+    from nooa_atom.agent.agent import _check_leave_running
+
+    from nooa.strategy_validation import InvariantError
+
+    with pytest.raises(InvariantError, match="nothing keeps a job running"):
+        _check_leave_running(None, ["server"], ["server"], False)

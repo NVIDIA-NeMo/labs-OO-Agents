@@ -24,9 +24,14 @@ without context propagation do not inherit it. Code that starts in a fresh
 `shell_service_scope.get()` outside and `set()` it inside. Atom's Gym harness
 (`nooa_atom.gym.AtomHarness`) does this where each agent is built and in each
 session loop.
-Under it, an unattended Atom turn that answers while a job still runs is told
-to start a server in a Shell's background instead: closing the session
-cancels jobs, which stops their commands.
+Under it, an unattended Atom turn can finish and leave a job running by naming
+it: `TaskResult(..., leave_running=["server"])`. The job must run a Shell
+command (`self.jobs.launch(sh.run("cmd"), name="server")`). Its command is
+then not stopped when the session closes: a detached process keeps reading
+its output, and it is left to the host like a Shell's background process. A
+job that is not named is refused as before, and the refusal names the field.
+A name that is not a running job is refused too. Outside such a scope
+`leave_running` is refused, because jobs stop when the session closes.
 
 Scope exit closes all owned Bash sessions through the existing preservation
 path, including after an exception or cancellation. The shell exits and a

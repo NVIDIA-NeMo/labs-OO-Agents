@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import weakref
+from collections.abc import Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -146,15 +147,14 @@ class _BashProcess:
             await asyncio.wait_for(process.wait(), timeout=_CLOSE_GRACE)
 
 
-def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> None:
-    """Keep reading bash's stdout/stderr pipes in a detached process.
+def spawn_fd_drainer(fds: Iterable[int]) -> None:
+    """Keep reading these pipe read ends in a detached process until their writers have exited.
 
-    Background jobs inherit these pipes; once this process exits they would get
-    EPIPE/SIGPIPE on their next write. Best-effort: failures are only logged.
+    For output pipes whose writers outlive this process: without a reader their next write
+    gets EPIPE/SIGPIPE. Best-effort: failures are only logged.
     """
+    fds = list(fds)
     try:
-        transport = proc._transport  # type: ignore[attr-defined]
-        fds = [transport.get_pipe_transport(fd).get_extra_info("pipe").fileno() for fd in (1, 2)]
         subprocess.Popen(
             [sys.executable, "-c", _DRAIN_SCRIPT, *map(str, fds)],
             pass_fds=fds,
@@ -165,3 +165,18 @@ def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> None:
         )
     except Exception:
         logger.warning("Could not start the background-output drainer", exc_info=True)
+
+
+def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> None:
+    """Keep reading bash's stdout/stderr pipes in a detached process.
+
+    Background jobs inherit these pipes; once this process exits they would get
+    EPIPE/SIGPIPE on their next write. Best-effort: failures are only logged.
+    """
+    try:
+        transport = proc._transport  # type: ignore[attr-defined]
+        fds = [transport.get_pipe_transport(fd).get_extra_info("pipe").fileno() for fd in (1, 2)]
+    except Exception:
+        logger.warning("Could not start the background-output drainer", exc_info=True)
+        return
+    spawn_fd_drainer(fds)

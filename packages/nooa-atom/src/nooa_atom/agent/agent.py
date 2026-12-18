@@ -494,27 +494,65 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
 
     Idle resources (an open shell or kept subagent with nothing in flight)
     may stay; the session closes them. Under a host's
-    ``preserve_background_services()`` scope the refusal also says how to
-    leave a server running for after the turn.
+    ``preserve_background_services()`` scope a ``TaskResult`` may name jobs in
+    ``leave_running``: those are accepted and left running when the session
+    closes, and the refusal of any other running job names that field.
     """
     if not isinstance(result, (Done, TaskResult)):
         return
-    live = [job.name for job in agent.jobs.running() if _active(job)]
+    running = [job.name for job in agent.jobs.running() if _active(job)]
+    keeps = shell_service_scope.get() is not None  # a host that keeps a Shell's processes
+    leave = list(dict.fromkeys(getattr(result, "leave_running", None) or ()))
+    if leave:
+        _check_leave_running(agent, leave, running, keeps)
+    live = [name for name in running if name not in leave]
     if live:
         names = ", ".join(repr(name) for name in live)
         finished = type(result).__name__
-        # Refused under a service scope too: closing the session cancels a job, which stops
-        # its command; only a Shell's background processes are left for the host.
+        # Closing the session cancels a job, which stops its command. Under a service scope
+        # the agent can name the jobs to keep: their commands are left to the host.
         services = (
-            " Jobs stop when you finish; a Shell's background processes stay up. Run a server "
-            "that must still answer after you finish with `await sh.run('cmd > cmd.log 2>&1 &')`."
-            if shell_service_scope.get() is not None
+            " To finish and leave a job running, for a server that must still answer after "
+            f"you finish, name it: TaskResult(..., leave_running=[{names}])."
+            if keeps
             else ""
         )
         raise InvariantError(
             f"{finished} while work still runs: {names}. Await it, cancel it "
             "(await self.jobs.get(name).cancel()), or return Waiting(on=[...]) until it "
             "delivers. Idle shells and subagents may stay open." + services
+        )
+    # What the session's close leaves running; the check above has just accepted these names.
+    agent._leave_running = tuple(leave)
+
+
+@hidden
+def _check_leave_running(agent: Any, leave: list[str], running: list[str], keeps: bool) -> None:
+    """``TaskResult.leave_running`` names running jobs whose Shell command a host can keep."""
+    shown = ", ".join(repr(name) for name in leave)
+    if not keeps:
+        raise InvariantError(
+            f"leave_running names {shown}, but nothing keeps a job running after this task "
+            "ends here: jobs stop when you finish. Cancel them or wait for them, and return "
+            "the TaskResult without leave_running."
+        )
+    unknown = [name for name in leave if name not in running]
+    if unknown:
+        raise InvariantError(
+            "leave_running names no running job: "
+            + ", ".join(repr(name) for name in unknown)
+            + ". Running jobs: "
+            + (", ".join(repr(name) for name in running) or "none")
+            + "."
+        )
+    in_shell = agent._shells.running_jobs()
+    other = [name for name in leave if name not in in_shell]
+    if other:
+        raise InvariantError(
+            "Only a job that runs a Shell command can be left running, as in "
+            "self.jobs.launch(sh.run('cmd'), name=...): "
+            + ", ".join(repr(name) for name in other)
+            + " is not one. Cancel it or wait for it."
         )
 
 
@@ -1126,6 +1164,9 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
             raise RuntimeError("an executing turn cannot close its own agent")
         try:
             try:
+                # The commands of the jobs the last TaskResult named in ``leave_running`` are
+                # handed to the host first: cancelling such a job then ends only its await.
+                self._shells.leave_running(getattr(self, "_leave_running", ()))
                 await self.jobs.aclose()
             finally:
                 await self._shells.aclose()

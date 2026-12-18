@@ -29,6 +29,7 @@ from pydantic import (
     ValidationError,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -240,6 +241,23 @@ class TaskResult(BaseModel):
             "Leave empty when the task only asks for actions."
         ),
     )
+    leave_running: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Names of your running jobs (self.jobs.launch) that must keep running after you "
+            "finish, such as a server the task asks you to leave up. Every other job must have "
+            "ended. Leave empty when nothing has to keep running."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _without_an_empty_leave_running(self, handler: Any) -> dict[str, Any]:
+        # A result that leaves nothing running is written as it was before the field existed,
+        # so stored results and their readers do not change.
+        data = handler(self)
+        if not data.get("leave_running"):
+            data.pop("leave_running", None)
+        return data
 
     def __getattr__(self, name: str) -> Any:
         try:

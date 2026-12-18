@@ -68,6 +68,7 @@ import signal
 import sys
 import tempfile
 import weakref
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -79,6 +80,7 @@ from nooa.overflow import OverflowDir
 from nooa.runtime.cell_deadline import deadline_cancel
 from nooa.snapshot import Text, TextStream, cut, render_output, render_python
 from nooa.tools import BashSession
+from nooa.tools.shell_lifecycle import keep_pipes_read
 from nooa_atom.agent.metrics import atom_metrics
 from nooa_atom.agent.work_manager import (
     _progress_sink,
@@ -463,6 +465,26 @@ class ShellOwner:
     def __len__(self) -> int:
         return sum(1 for shell in list(self._shells) if shell._session is not None)
 
+    def running_jobs(self) -> set[str]:
+        """The names of the launched jobs whose command runs in one of these Shells now."""
+        return {
+            shell._running_job for shell in list(self._shells) if shell._running_job is not None
+        }
+
+    def leave_running(self, names: Iterable[str]) -> set[str]:
+        """Let the commands of these jobs outlive their Shells; the names it found.
+
+        For a host that keeps a Shell's processes after it closes
+        (``nooa.tools.shell_lifecycle.preserve_background_services``): the job's
+        command is no longer stopped when its job is cancelled or its Shell closed.
+        """
+        wanted = set(names)
+        return {
+            shell._running_job
+            for shell in list(self._shells)
+            if shell._running_job in wanted and shell._leave_running()
+        }
+
     async def aclose(self) -> None:
         """Close every open Shell this owner adopted (also one still starting); final."""
         self._closed = True
@@ -527,6 +549,11 @@ class Shell:
         # Bumped by aclose: work from before it (queued, running, starting) is void.
         self._generation = 0
         self._start_job: asyncio.Task[int] | None = None  # bash starting; aclose cancels it
+        # The launched job whose command runs here now, and the read ends of that command's
+        # output FIFOs: what ``_leave_running`` needs to let the command outlive this Shell.
+        self._running_job: str | None = None
+        self._output_fds: tuple[int, ...] = ()
+        self._left = False  # the running command is not stopped by a cancel or a close
         self._closing: asyncio.Task[None] | None = None  # the cleanup every closer awaits
         self._bash: tuple[int, str | None] | None = None  # pid and start time of bash
         self._own_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -872,6 +899,10 @@ class Shell:
                 write_fds.add(opened[-1][2])
             for capture, (reader, transport, _) in zip((out, err), opened, strict=True):
                 pumps.append((asyncio.create_task(capture.pump(reader)), transport, capture))
+            self._running_job = current_name()
+            self._output_fds = tuple(
+                transport.get_extra_info("pipe").fileno() for _, transport, _ in opened[:2]
+            )
             statusfile = directory / f"{stem}.status"
             fifos.append(statusfile)  # removed with the FIFOs
             wrapped = self._wrap(command, pidfile, statusfile, source, fifos[0], fifos[1])
@@ -909,6 +940,13 @@ class Shell:
                     progress.close()
                 if (deadline := deadline_cancel()) is not None:
                     deadline.note(_deadline_note(command))
+                if self._left:
+                    # Left running on purpose: only this await ends. The command keeps bash's
+                    # foreground, and closing the Shell under a host that keeps its processes
+                    # ends bash without it.
+                    inner.cancel()
+                    await asyncio.gather(inner, return_exceptions=True)
+                    raise
                 if await self._interrupt(inner, before, session, generation):
                     raise asyncio.CancelledError(self._note) from None
                 raise
@@ -961,6 +999,7 @@ class Shell:
                 with contextlib.suppress(OSError):
                     fifo.unlink()  # an open reader keeps working; the name is not needed
             self._pidfile = None
+            self._running_job, self._output_fds = None, ()
         extra = "\n".join(text for text in (stray_out, stray_err, *notes) if text)
         if extra:
             result.stderr = f"{result.stderr}\n{extra}" if result.stderr else extra
@@ -1156,6 +1195,21 @@ class Shell:
         )
         if cwd_note:
             self._note += "\n" + cwd_note
+        return True
+
+    def _leave_running(self) -> bool:
+        """Let the running command outlive this Shell; False when none runs.
+
+        The command writes into FIFOs that this process reads. Once this process is gone a
+        write would fail (EPIPE), so a detached process takes over reading them until the
+        command ends. From then on a cancel of the call, or a close of this Shell, ends bash
+        only; the host that keeps the Shell's processes owns the command.
+        """
+        if not self._output_fds:
+            return False
+        if not self._left:
+            keep_pipes_read(self._output_fds)
+            self._left = True
         return True
 
     def _running_bash(self) -> int | None:
