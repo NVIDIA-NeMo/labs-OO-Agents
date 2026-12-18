@@ -1017,7 +1017,9 @@ Standard Python builtins and agent instance (`self`) are available."""
         """
         ## Strategy
 
-        Jupyter-like Python session. Parameters pre-loaded as locals; state persists across cells. Use `await` directly, `print`/`pprint` to debug, `print(doc(obj))` to inspect types. You MUST call a tool each turn — **plain-text responses do NOT end the session**. To finish, call `return_result(value)`. Repeated text-only responses will abort the run with an error.
+        Jupyter-like Python session. Parameters are pre-loaded.
+        In-process cells reject reassignment of parameter names; sandbox cells do not enforce this restriction.
+        Store results under new names. State persists across cells. Use `await` directly, `print`/`pprint` to debug, `print(doc(obj))` to inspect types. You MUST call a tool each turn — **plain-text responses do NOT end the session**. To finish, call `return_result(value)`. Repeated text-only responses will abort the run with an error.
 
         **Your two tools:**
         - `execute_python(code)` — run a code cell
