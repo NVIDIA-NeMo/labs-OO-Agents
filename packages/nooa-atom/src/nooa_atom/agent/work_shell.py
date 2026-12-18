@@ -59,6 +59,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import itertools
 import logging
 import math
@@ -66,6 +67,7 @@ import os
 import shlex
 import signal
 import sys
+import sysconfig
 import tempfile
 import weakref
 from dataclasses import dataclass
@@ -258,6 +260,23 @@ def _new_overflow_dir(per_file: int) -> OverflowDir | None:
                 "cannot create an overflow folder, keeping output in memory only: %s", error
             )
         return None
+
+
+@functools.cache
+def _rg_dir() -> tempfile.TemporaryDirectory[str] | None:
+    """A folder holding only the ``rg`` that ``ripgrep-bin`` installed; None without one.
+
+    Not the whole scripts folder: it also holds this runtime's ``python`` and ``pip``.
+    """
+    rg = Path(sysconfig.get_path("scripts"), "rg")
+    if not rg.is_file():
+        return None
+    try:
+        folder = tempfile.TemporaryDirectory(prefix="nooa-rg-")
+        Path(folder.name, "rg").symlink_to(rg)
+    except OSError:
+        return None
+    return folder
 
 
 def _captures(folder: OverflowDir | None, limit: int) -> tuple[_Capture, _Capture]:
@@ -684,8 +703,11 @@ class Shell:
             owner.adopt(self)
         self._owner = owner
         self._starting = True
+        rg = _rg_dir()
+        # Appended: the image's own rg, if any, comes first.
+        init = None if rg is None else f'export PATH="${{PATH:+$PATH:}}"{shlex.quote(rg.name)}'
         try:
-            session = BashSession(cwd=self._directory())
+            session = BashSession(cwd=self._directory(), init_command=init)
             pid = await self._start_session(session, generation, _CLOSED_STARTING)
         finally:
             self._starting = False

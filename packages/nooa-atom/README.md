@@ -353,6 +353,10 @@ Shell has its own folder, removed when the Shell closes (`aclose`, `async with`
 exit). Files are otherwise deleted only at interpreter exit, never by garbage
 collection. This does not provide a PTY or live-input API.
 
+A Shell's bash finds the `rg` that nooa-atom installs (`ripgrep-bin`) even in an
+image without ripgrep: a folder holding only `rg` goes at the end of its `PATH`,
+so the image's own `rg`, `python` and other tools still come first.
+
 ## Python session namespace and optional Done reflection
 
 Atom always retains coherent Python globals across its live session's `handle`

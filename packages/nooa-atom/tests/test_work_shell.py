@@ -5,6 +5,7 @@
 import asyncio
 import contextlib
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -541,6 +542,20 @@ async def test_exit_ends_the_bash_and_says_so(tmp_path):
         assert "this command ended the Shell's bash (exit 3)" in r.stderr
         r = await sh.run('echo "[$FOO] $PWD"')
         assert r.stdout == "[] /\n"  # a new bash: cwd kept, variables lost
+
+
+async def test_bundled_rg_runs_without_exposing_the_runtime_python(tmp_path, monkeypatch):
+    image_bin = tmp_path / "bin"  # an image with no rg and no python
+    image_bin.mkdir()
+    (image_bin / "base64").symlink_to(shutil.which("base64"))  # the Shell's wire protocol
+    monkeypatch.setenv("PATH", str(image_bin))
+    async with Shell(tmp_path) as sh:
+        r = await sh.run("rg --version")
+        assert (r.returncode, r.stdout[:8]) == (0, "ripgrep "), r.stderr
+        r = await sh.run("command -v python python3 pip || true")
+        assert r.stdout == ""
+        await sh.run("exit 3")
+        assert (await sh.run("rg --version")).returncode == 0  # a new bash has it too
 
 
 async def test_named_job_of_run_result_and_event(manager, tmp_path):
