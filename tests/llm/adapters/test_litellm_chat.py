@@ -1065,6 +1065,22 @@ async def test_gemini_error_classes(
     assert type(failure) is cls and failure.message.startswith("litellm-chat: HTTP ")
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_a_dropped_connection_on_gemini_is_transient(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """LiteLLM raises its APIConnectionError for a failure without a status code."""
+    wire = Wire(monkeypatch, GEMINI, [{"raise": "connection"}, {"raise": "connection"}])
+    with pytest.raises(ModelError) as caught:
+        if mode == "sync":
+            wire.adapter.send(request())
+        else:
+            await wire.adapter.asend(request())
+    assert type(caught.value) is Transient
+    assert isinstance(caught.value.__cause__, litellm.exceptions.APIConnectionError)
+    assert 1 <= len(wire.replay.requests) <= 2  # LiteLLM's own client may reconnect once
+
+
 async def test_missing_gateway_key_is_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """The openai SDK sends nothing without a key; a gateway needs api_key_env set."""
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -1182,8 +1198,8 @@ async def test_litellm_errors_without_http(monkeypatch: pytest.MonkeyPatch) -> N
     assert [type(f) for f in failures] == [ConfigError, ConfigError, ContextExceeded]
 
 
-async def test_failure_inside_litellm_is_bad_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    """LiteLLM wraps its own bugs into its connection error; those are not retried."""
+async def test_failure_inside_litellm_is_transient(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LiteLLM wraps its own bugs into its connection error, mapped by class: retried."""
 
     def broken(*args: Any, **kwargs: Any) -> Any:
         raise KeyError("choices")
@@ -1193,7 +1209,7 @@ async def test_failure_inside_litellm_is_bad_request(monkeypatch: pytest.MonkeyP
     wire = Wire(monkeypatch, ANTHROPIC, [message()])
     monkeypatch.setattr(AnthropicConfig, "transform_response", broken)
     failure = await fail(wire.adapter, request())
-    assert type(failure) is BadRequest
+    assert type(failure) is Transient
     assert "KeyError" in failure.message
 
 
@@ -1258,14 +1274,17 @@ async def test_extra_body_keeps_other_fields(monkeypatch: pytest.MonkeyPatch) ->
 async def test_a_reply_body_that_is_not_json_maps_as_litellm_classifies_it(
     monkeypatch: pytest.MonkeyPatch, model: str, mode: str
 ) -> None:
-    """LiteLLM wraps the decoding error: as a server error (openai SDK) or as unclassified."""
+    """LiteLLM wraps the decoding error: as a server error (openai SDK) or as unclassified.
+
+    Unclassified is LiteLLM's ``APIConnectionError``, which is ``Transient``.
+    """
     wire = Wire(monkeypatch, model, [{"status": 200, "content": b'{"id": "x", "choi'}])
     with pytest.raises(ModelError) as caught:
         if mode == "sync":
             wire.adapter.send(request())
         else:
             await wire.adapter.asend(request())
-    assert type(caught.value) is (Transient if model == OPENAI else BadRequest)
+    assert type(caught.value) is Transient
 
 
 def _answer_beside_a_call() -> dict[str, Any]:

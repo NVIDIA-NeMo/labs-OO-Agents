@@ -1200,20 +1200,22 @@ def _failure(exc: BaseException, request: LLMRequest) -> ModelError:
     ``x-should-retry`` read from the response headers it keeps
     (``litellm_response_headers``). Within a status, phrases of LiteLLM's
     message tell the context window, media and billing failures apart.
-    ``APIConnectionError`` is what LiteLLM raises for a failure it could not
-    classify (such as one inside LiteLLM itself), so it is ``BadRequest``,
-    which is not retried; LiteLLM reports a dropped connection as
-    ``InternalServerError``. An openai SDK or ``httpx`` exception that
-    LiteLLM let through maps by its own class.
+    ``APIConnectionError`` is ``Transient``: LiteLLM raises it for a failure
+    that has no status code, which on several routes (Gemini and Vertex
+    among them) is a refused or dropped connection, and for a 502 from
+    Vertex. A failure inside LiteLLM in that class gets the bounded retries
+    before it is raised. The openai SDK's ``APIConnectionError`` and
+    ``httpx``'s transport errors that LiteLLM let through are ``Transient``
+    too.
     """
     message = _message(exc)
     if isinstance(exc, litellm_errors.BudgetExceededError):
         return ConfigError(f"{ADAPTER_NAME}: the LiteLLM budget is spent: {message}")
     if isinstance(exc, (litellm_errors.Timeout, openai.APITimeoutError, httpx.TimeoutException)):
         return CallTimeout(f"{ADAPTER_NAME}: the request timed out")
-    if isinstance(exc, litellm_errors.APIConnectionError):
-        return BadRequest(f"{ADAPTER_NAME}: LiteLLM failed before or after the call: {message}")
-    if isinstance(exc, (openai.APIConnectionError, httpx.TransportError)):
+    if isinstance(
+        exc, (litellm_errors.APIConnectionError, openai.APIConnectionError, httpx.TransportError)
+    ):
         return Transient(f"{ADAPTER_NAME}: connection failed: {message}")
     if "missing credentials" in message.lower() or type(exc) is openai.OpenAIError:
         return ConfigError(f"{ADAPTER_NAME}: {message}")
