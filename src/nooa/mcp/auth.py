@@ -14,7 +14,8 @@ a sign-in nobody can answer). This module supplies the pieces the SDK asks for:
 
 - ``FileTokenStorage`` keeps tokens and client registrations in
   ``~/.config/nooa/mcp_oauth.json`` (readable by the user only), one entry
-  per server URL.
+  per server URL; a ``client_credentials`` (machine) entry is kept under its
+  own key (``machine_token_key``), which readers of sign-ins never look up.
 - ``PastedSignIn`` is the redirect and callback handler pair. It never opens
   a browser. It keeps the sign-in link for the host to show; the person
   opens it, signs in, and pastes the address the browser was sent to (it
@@ -115,6 +116,16 @@ def token_file() -> Path:
 # (configured client ID and secret, no person); an entry never switches from one to the other.
 OAuthGrant = Literal["authorization_code", "client_credentials"]
 GRANTS: tuple[str, ...] = ("authorization_code", "client_credentials")
+
+
+def machine_token_key(server_url: str) -> str:
+    """The cache key of ``server_url``'s ``client_credentials`` (machine) entry.
+
+    A person's sign-in is keyed by the bare URL. A machine token lives elsewhere so that
+    no reader keyed by the URL (an older Atom, which knows no grants) takes it for a
+    person's sign-in. A URL contains no space, so this key never equals one.
+    """
+    return f"client_credentials {server_url}"
 
 
 def _bound_issuer(value: Any) -> str | None:
@@ -229,6 +240,8 @@ class FileTokenStorage:
         self.server_url = server_url
         self.path = path or token_file()
         self.grant = grant
+        # The entry's key in the file: the URL for a sign-in, a separate key for a machine.
+        self._key = machine_token_key(server_url) if grant == "client_credentials" else server_url
         self._client_id = client_id
         self._client_secret = client_secret if client_id is not None else None
         # The issuer a configured secret belongs to: the pinned authorisation server, else
@@ -251,7 +264,7 @@ class FileTokenStorage:
         return data if isinstance(data, dict) else {}
 
     def _entry(self) -> dict[str, Any]:
-        entry = self._read().get(self.server_url)
+        entry = self._read().get(self._key)
         return entry if isinstance(entry, dict) else {}
 
     def _open_lock(self) -> int:
@@ -300,10 +313,10 @@ class FileTokenStorage:
 
     def _update_locked(self, **fields: Any) -> dict[str, Any]:
         data = self._read()
-        entry = data.get(self.server_url)
-        data[self.server_url] = {**(entry if isinstance(entry, dict) else {}), **fields}
+        entry = data.get(self._key)
+        data[self._key] = {**(entry if isinstance(entry, dict) else {}), **fields}
         self._write(data)
-        return data[self.server_url]
+        return data[self._key]
 
     def _update(self, **fields: Any) -> None:
         with self._transaction():
@@ -371,9 +384,9 @@ class FileTokenStorage:
 
     def _clear_tokens_locked(self) -> None:
         data = self._read()
-        entry = data.get(self.server_url)
+        entry = data.get(self._key)
         if isinstance(entry, dict):
-            data[self.server_url] = {
+            data[self._key] = {
                 key: value for key, value in entry.items() if key not in {"tokens", "expires_at"}
             }
             self._write(data)
@@ -396,15 +409,20 @@ class FileTokenStorage:
         """Forget this URL's local credentials and binding, not remotely revoke tokens.
 
         Callers must first drain all providers using this URL. Configuration,
-        including a configured client ID, is deliberately not changed.
+        including a configured client ID, is deliberately not changed. Both grants'
+        entries go: the person's sign-in and the machine token.
         """
         # An active same-URL provider in another process can still subsequently
         # publish *its own* credentials. The registry only drains local owners;
         # this transaction prevents unrelated URL writes resurrecting this one.
         with self._transaction():
             data = self._read()
-            if self.server_url in data:
-                del data[self.server_url]
+            keys = [
+                key for key in (self.server_url, machine_token_key(self.server_url)) if key in data
+            ]
+            for key in keys:
+                del data[key]
+            if keys:
                 self._write(data)
 
     async def get_tokens(self) -> OAuthToken | None:

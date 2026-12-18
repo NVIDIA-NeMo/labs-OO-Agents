@@ -35,6 +35,7 @@ from nooa.mcp.auth import (
     FileTokenStorage,
     PastedSignIn,
     SignInRequired,
+    machine_token_key,
     oauth_provider,
     strict_resource_check,
 )
@@ -1146,17 +1147,18 @@ async def test_a_grant_never_takes_over_another_grants_cached_sign_in(tmp_path):
     before = person._entry()
     world = World()
 
+    # The machine token has its own entry (``machine_token_key``): the sign-in is untouched.
     machine = _machine_storage(tmp_path, authorization_server=AS)
-    with pytest.raises(OAuthFlowError, match="grant"):
-        await _get(oauth_provider(AutoSignIn(), machine, authorization_server=AS), world)
-    assert world.posts == [] and person._entry() == before
-
-    machine.forget_auth()
     assert (
         await _get(oauth_provider(AutoSignIn(), machine, authorization_server=AS), world)
     ).status_code == 200
+    assert person._entry() == before
+    assert machine._entry()["tokens"] != before["tokens"]
+
+    # An entry under the URL that holds another grant's credentials (written before the
+    # separate key) is still refused, never used as a sign-in.
     world.posts.clear()
-    await person.update(expires_at=time.time() - 60)
+    await person.update(grant="client_credentials")
     with pytest.raises(OAuthFlowError, match="grant"):
         await _get(oauth_provider(AutoSignIn(), _storage(tmp_path), interactive=False), world)
     assert world.posts == []
@@ -1363,6 +1365,26 @@ async def test_a_manual_sign_in_keeps_a_configured_redirect_uri_without_a_port(t
     assert BrowserSignIn(redirect_uri="http://127.0.0.1:0/callback")._paste_redirect() == (
         DEFAULT_REDIRECT_URI
     )
+
+
+async def test_a_machine_token_is_never_under_the_key_a_sign_in_reader_uses(tmp_path):
+    """#797 review: an older Atom reads ``data[url]`` as a person's sign-in; a machine
+    token must not be there. A forget of the URL still drops both entries."""
+    machine = _machine_storage(tmp_path, authorization_server=AS)
+    provider = oauth_provider(AutoSignIn(), machine, authorization_server=AS, interactive=False)
+    assert (await _get(provider, World())).status_code == 200
+
+    data = json.loads((tmp_path / "tokens.json").read_text())
+    assert SERVER not in data  # what an older reader (or a sign-in) looks up
+    assert data[machine_token_key(SERVER)]["grant"] == "client_credentials"
+    person = _storage(tmp_path)
+    assert await person.get_tokens() is None and person.get_generation() is None
+    assert (await machine.get_tokens()).access_token
+
+    await person.set_tokens(OAuthToken(access_token="person", token_type="Bearer"))
+    assert (await machine.get_tokens()).access_token != "person"  # the two never mix
+    person.forget_auth()
+    assert json.loads((tmp_path / "tokens.json").read_text()) == {}
 
 
 async def test_a_machine_token_is_not_reused_by_another_configured_client(tmp_path):

@@ -871,9 +871,10 @@ class MCPServers:
             # The first connection signs in when the server asks for it.
             async with client.connect_to_server():
                 pass
-            tokens = await storage.get_tokens()
-            if tokens is not None and tokens.access_token:
-                headers["Authorization"] = f"Bearer {tokens.access_token}"
+            # The token the provider holds and just sent, never a fresh read of the
+            # file: the entry may meanwhile hold another grant's or generation's token.
+            if provider.context.is_token_valid():
+                headers["Authorization"] = f"Bearer {provider.context.current_tokens.access_token}"
             listed = await MCPManager.create_url_server(
                 name,
                 url,
