@@ -16,6 +16,7 @@ from nooa_atom.gym import AtomHarness, MCPGrantError
 from nooa_atom.skills.reflection import Reflection
 
 from nooa.runtime.hooks import hooks_scope
+from nooa.unifiedllm import LLMResponse, ToolCall
 
 FINISH = (
     "open('hello.txt', 'w').write('hello gym')\n"
@@ -67,6 +68,7 @@ async def test_plain_client_without_policy_hooks_solves_with_defaults(tmp_path):
     assert (tmp_path / "hello.txt").read_text() == "hello gym"
     assert harness.benchmark_policy_receipt() is None
     assert len(llm.calls) == 1
+    assert {t.name for t in llm.calls[0].tools} == {"python_cell"}
     # The outer hooks still see Atom's code executions in the session loop.
     assert any("hello.txt" in code for code in hooks.cells)
     assert not list(tmp_path.glob("*.atom-policy.json"))
@@ -78,6 +80,42 @@ async def test_plain_harness_runs_one_episode(tmp_path):
     await harness.solve("once")
     with pytest.raises(RuntimeError, match="one episode"):
         await harness.solve("twice")
+
+
+async def test_direct_task_execution_uses_task_shell_and_replays_the_tools(tmp_path):
+    def task_exec(language, script, **options):
+        return LLMResponse(
+            raw_response=None,
+            content="",
+            finish_reason="tool_calls",
+            tool_calls=[
+                ToolCall(
+                    id=f"direct_{language}",
+                    name="task_exec",
+                    arguments=json.dumps({"language": language, "script": script, **options}),
+                )
+            ],
+        )
+
+    llm = CellLLM(
+        [
+            task_exec("shell", "mkdir sub\nprintf '%s' \"O'Reilly\" > sub/input.txt"),
+            task_exec(
+                "python",
+                "from pathlib import Path\nprint(Path('input.txt').read_text())\n"
+                "Path('result.txt').write_text('success')",
+                cwd="sub",
+            ),
+            cell(
+                "return_result(TaskResult(solution_description='done', evidence='wrote file', how_to_verify='read file'))"
+            ),
+        ]
+    )
+    await AtomHarness(llm, workdir=tmp_path, task_execution_tool=True).solve("Use the input file.")
+    assert (tmp_path / "sub" / "result.txt").read_text() == "success"
+    assert {t.name for t in llm.calls[0].tools} == {"python_cell", "task_exec"}
+    assert any("O'Reilly" in str(message.get("content", "")) for message in llm.calls[-1].messages)
+    assert "task_exec" in repr(llm.calls[-1].messages)
 
 
 async def test_plain_harness_traces_the_root_session_under_the_harness_call(tmp_path):
