@@ -77,7 +77,11 @@ def _operation(span: dict[str, Any], config: TruncationConfig) -> dict[str, Any]
     if type(attrs.get(_PREFIX + "version")) is not int or attrs[_PREFIX + "version"] != 1:
         raise ValueError("Unsupported context diagnostic version")
     kind = attrs.get(_PREFIX + "operation")
-    if kind not in _OPERATIONS or attrs.get(_PREFIX + "status") not in ("ok", "error"):
+    if (
+        type(kind) is not str
+        or kind not in _OPERATIONS
+        or attrs.get(_PREFIX + "status") not in ("ok", "error")
+    ):
         raise ValueError("Invalid context diagnostic operation")
     tags, archived, summaries = (
         attrs.get(_PREFIX + key, []) for key in ("ref_tags", "ref_archived", "ref_summaries")
