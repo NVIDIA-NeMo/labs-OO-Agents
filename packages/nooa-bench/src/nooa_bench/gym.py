@@ -1356,8 +1356,13 @@ def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
     CodeAct acknowledges a cell at once (``status: accepted``) and reports its execution in a
     later user-side ``PythonOutput`` message. A reader that joins a tool call to its output by
     call id would keep only the acknowledgement, so the output item carries the reported text.
+
+    A call id is the model's and can come up again, in a later turn of the same agent or within
+    one. The reports of one id are kept in the order they were first shown, and the executions
+    with that id take them in the same order, so a later execution never gets an earlier one's
+    output.
     """
-    shown: dict[str, str] = {}
+    shown: dict[str, list[str]] = {}
     for item in seen:
         if not (isinstance(item, dict) and item.get("role") == "user"):
             continue
@@ -1368,17 +1373,28 @@ def _with_cell_outputs(history: list[dict], seen: list[dict]) -> list[dict]:
             else "".join(str(p.get("text", "")) for p in content or [] if isinstance(p, dict))
         )
         for call_id in _CELL_OUTPUT.findall(text):
-            shown.setdefault(call_id, text)
+            # Every later request repeats the message: the same text is one report, not two.
+            reports = shown.setdefault(call_id, [])
+            if text not in reports:
+                reports.append(text)
     if not shown:
         return history
-    return [
-        {**item, "output": shown[item["call_id"]]}
-        if isinstance(item, dict)
-        and item.get("type") == "function_call_output"
-        and item.get("call_id") in shown
-        else item
-        for item in history
-    ]
+    taken: dict[str, int] = {}
+    result: list[dict] = []
+    for item in history:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "function_call_output"
+            and item.get("call_id") in shown
+        ):
+            reports = shown[item["call_id"]]
+            # The n-th execution under this id takes the n-th report; one that has none of its own
+            # yet (its report was not shown before the run ended) keeps the last one there is.
+            position = taken.get(item["call_id"], 0)
+            taken[item["call_id"]] = position + 1
+            item = {**item, "output": reports[min(position, len(reports) - 1)]}
+        result.append(item)
+    return result
 
 
 def _missing_policy_receipt(path: str | Path | None) -> dict[str, Any]:

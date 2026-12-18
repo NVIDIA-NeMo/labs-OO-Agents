@@ -1305,10 +1305,13 @@ async def test_a_run_that_carried_on_after_a_failed_task_tool_is_an_error(
             "workdir": str(tmp_path),
             "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
             "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            "model_call": {"read_timeout_seconds": 900, "retries": 0},
         },
         result,
     )
     episode = GymEpisode.from_json(result.read_text())
+    # The result names the model call settings the worker applied; an earlier worker names none.
+    assert episode.runtime["model_call"] == "read_timeout_seconds=900,retries=0"
     if status == 200:
         assert episode.stop_reason == "completed" and episode.return_value == "finished anyway"
         assert "tool_failures" not in episode.runtime
@@ -1564,6 +1567,28 @@ async def test_an_exception_during_cleanup_keeps_the_timeout_classification(tmp_
     episode = await _sigterm_result(tmp_path, "test_gym:RaisingCleanupAgent")
     assert episode.stop_reason == "timeout_exceeded" and episode.runtime["stop_signal"] == "SIGTERM"
     assert episode.runtime["teardown"].startswith("error: RuntimeError: teardown failed")
+
+
+def test_a_reused_call_id_keeps_each_executions_own_output():
+    """A call id is the model's, and a later turn can use one again. Each execution's output item
+    carries the report of that execution, in order, and never an earlier one's."""
+    from nooa_bench.gym import _with_cell_outputs
+
+    def report(text):
+        return {"role": "user", "content": f"PythonOutput(tool_call_id='c1', stdout='{text}')"}
+
+    def output():
+        return {"type": "function_call_output", "call_id": "c1", "output": "accepted"}
+
+    first, second = report("first"), report("second")
+    # Every later request repeats the earlier messages.
+    seen = [first, first, second]
+    history = [output(), first, output(), second]
+    shown = [item["output"] for item in _with_cell_outputs(history, seen) if "output" in item]
+    assert shown == [first["content"], second["content"]]
+    # A second execution whose report was never shown keeps the only report there is.
+    late = [item["output"] for item in _with_cell_outputs([output(), output()], [first])]
+    assert late == [first["content"], first["content"]]
 
 
 def test_model_call_settings_come_from_the_payload():

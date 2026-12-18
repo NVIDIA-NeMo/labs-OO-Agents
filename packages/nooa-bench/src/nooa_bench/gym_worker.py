@@ -38,11 +38,15 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   ``sampling`` holds the request fields sent on every policy call (``temperature``, ``top_p``,
   ``max_output_tokens``, ``reasoning``).
 * ``model_call``: how the worker's own client treats one model request, ``{"read_timeout_seconds":
-  ..., "retries": ...}``, both optional. The request is not streamed, so the read timeout bounds
-  the whole generation; without it the worker gives up on a request after 600 s. ``retries`` is
-  how often the client sends a request again after a failure that is not a rate limit (a
-  timeout, a lost connection, a 5xx); without it NOOA's default applies. A caller whose model
-  server already sends requests again sets it to 0, so a request is not repeated on both sides.
+  ..., "retries": ...}``, both optional. ``read_timeout_seconds`` is the longest the client waits
+  for the next bytes of a reply; without it, 600 s. The request is not streamed, so in practice
+  this is how long a generation may take, but it is not a limit on the request's whole duration:
+  the worker sets none, and the caller's supervisor owns the elapsed time. ``retries`` is how
+  often the client sends a request again after a failure that is not a rate limit (a timeout, a
+  lost connection, a 5xx); without it NOOA's default applies. A caller whose model server
+  already sends requests again sets it to 0, so a request is not repeated on both sides. The
+  result's ``runtime`` names the settings the worker applied (``model_call``), so a caller can
+  tell a worker that honoured them from an earlier one that ignores the field.
 
 When the sandbox supervisor stops the worker at the agent's time budget it sends
 SIGTERM and waits a short grace period before SIGKILL. The worker uses that window
@@ -77,6 +81,7 @@ import signal
 import socket
 import sys
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -464,6 +469,9 @@ async def run_payload(
     # `timeout_exceeded` episode. Any other cancellation, and SIGINT, propagate and leave no result,
     # so they stay failures on the Gym side instead of becoming a gradable timeout.
     http_config, retry_config = _model_call_settings(payload)
+    model_call_applied = ",".join(
+        f"{key}={value}" for key, value in sorted((payload.get("model_call") or {}).items())
+    )
     stop: dict[str, str | None] = {"signal": None}
     render: list = []  # filled by run_gym_episode once the run starts
     run = asyncio.current_task()
@@ -482,7 +490,11 @@ async def run_payload(
         # that calls the tool from its own code can catch the failure and finish.
         tool_failed = bool(tool_failures)
         if tool_failed:
-            episode.runtime["tool_failures"] = "; ".join(tool_failures[:10])
+            # Each distinct failure once, with how often it happened: nothing is left out.
+            episode.runtime["tool_failures"] = "; ".join(
+                f"{failure} (x{count})" if count > 1 else failure
+                for failure, count in Counter(tool_failures).items()
+            )
             if not policy_failed:
                 episode.stop_reason, episode.return_value = "error", None
                 episode.error = (
@@ -509,6 +521,7 @@ async def run_payload(
             hostname=socket.gethostname(),
             trace_env=trace_env,
             payload_version=str(PAYLOAD_VERSION),
+            **({"model_call": model_call_applied} if model_call_applied else {}),
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
