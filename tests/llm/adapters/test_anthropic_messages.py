@@ -64,7 +64,7 @@ from tests.llm.adapters.anthropic_messages_test_helpers import (
     thinking,
     tool_use,
 )
-from tests.llm.contract.suite import PNG, Answer, LookupArgs
+from tests.llm.contract.llm_suite import PNG, Answer, LookupArgs
 
 KEY_ENV = "NOOA_TEST_ANTHROPIC_KEY"
 LEVELS = ("low", "medium", "high", "xhigh", "max")

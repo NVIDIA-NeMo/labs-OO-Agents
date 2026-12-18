@@ -25,12 +25,12 @@ from tests.llm.adapters.anthropic_messages_test_helpers import (
     RECORDINGS,
     Replay,
 )
-from tests.llm.contract.suite import HTTP_ERRORS, AdapterContract
+from tests.llm.contract.llm_suite import HTTP_ERRORS, LLMAdapterContract
 
 KEY_ENV = "NOOA_TEST_ANTHROPIC_KEY"
 
 
-class TestAnthropicMessagesContract(AdapterContract):
+class TestAnthropicMessagesContract(LLMAdapterContract):
     supports_reasoning_replay = True
     must_not_tool_choice = {"type": "none"}
     # a too-large reply ceiling is a ConfigError here; OutputLimit comes only

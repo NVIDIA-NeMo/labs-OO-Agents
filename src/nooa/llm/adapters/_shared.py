@@ -20,7 +20,11 @@ cache marks (``keep_last_breakpoints``, with the limit of the adapter's
 API) and what an HTTP error says (``retry_after`` with OpenAI's
 ``retry-after-ms``, ``should_not_retry`` with the OpenAI and Anthropic
 SDKs' ``x-should-retry``, ``has_media``, and ``stated_media_limit``, the
-image count an error message states).
+image count an error message states). For adapters that call an HTTP API
+with ``httpx`` directly: the error for a failed status
+(``raise_for_http_status``) or a failure without a response
+(``http_transport_failure``), the JSON body of a reply (``json_body``) and a
+number in a reply (``real_number``).
 """
 
 from __future__ import annotations
@@ -34,12 +38,24 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
+import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from nooa.llm.capabilities import Capabilities
-from nooa.llm.errors import BadRequest, ConfigError
+from nooa.llm.errors import (
+    AuthError,
+    BadRequest,
+    CallTimeout,
+    ConfigError,
+    MediaLimit,
+    MediaRejected,
+    ModelError,
+    RateLimited,
+    Transient,
+)
 from nooa.llm.types import Input, LLMRequest, Tool, ToolResult
 from nooa.media import Media
+from nooa.snapshot import cut, render_output
 
 __all__ = [
     "StandardSettings",
@@ -48,10 +64,14 @@ __all__ = [
     "check_tool_name",
     "effective_settings",
     "has_media",
+    "http_transport_failure",
+    "json_body",
     "json_instruction",
     "keep_last_breakpoints",
     "merge_fields",
+    "raise_for_http_status",
     "read_api_key",
+    "real_number",
     "request_fields",
     "retry_after",
     "should_not_retry",
@@ -412,3 +432,110 @@ def retry_after(headers: Mapping[str, str]) -> float | None:
             return None
         value = max(0.0, (date - datetime.now(UTC)).total_seconds())
     return value if math.isfinite(value) and value >= 0 else None
+
+
+# ---- HTTP replies (adapters that use httpx directly) ----
+
+_DETAIL_CHARS = 300
+
+
+def http_error_detail(response: httpx.Response) -> str:
+    """A short text of what an error body says, as ``": text"``, or ``""``."""
+    try:
+        data = response.json()
+    except ValueError:
+        text = response.text.strip()
+    else:
+        error = data.get("error") if isinstance(data, Mapping) else None
+        if isinstance(error, Mapping) and isinstance(error.get("message"), str):
+            text = error["message"]
+        elif isinstance(error, str):
+            text = error
+        elif isinstance(data, Mapping) and isinstance(data.get("message"), str):
+            text = data["message"]
+        else:
+            text = json.dumps(data, ensure_ascii=False)
+    text = " ".join(text.split())
+    # one line: the kept start, then the note on what was left out
+    text = render_output(cut(text, head=_DETAIL_CHARS, tail=0)).replace("\n", " ")
+    return f": {text}" if text else ""
+
+
+def raise_for_http_status(adapter: str, response: httpx.Response, *, has_media: bool) -> None:
+    """Raise the ``ModelError`` for a failed HTTP status; return on 2xx.
+
+    401 and 403 are ``AuthError``; 429 ``RateLimited`` and 408, 409 and 5xx
+    ``Transient`` (both with the Retry-After the server sent), unless the
+    server says ``x-should-retry: false``, which makes 408, 409 and 5xx
+    ``BadRequest``; 413 is ``MediaLimit`` when the request has media,
+    else ``BadRequest``; 415 is ``MediaRejected`` when the request has
+    media; any other status is ``BadRequest``. The message starts with
+    ``adapter``.
+    """
+    status = response.status_code
+    if 200 <= status < 300:
+        return
+    headers = response.headers
+    message = f"{adapter}: HTTP {status}{http_error_detail(response)}"
+    wait = retry_after(headers)
+    failure: ModelError
+    if status in (401, 403):
+        failure = AuthError(message)
+    elif status == 429:
+        failure = RateLimited(message, retry_after=wait)
+    elif (status in (408, 409) or status >= 500) and not should_not_retry(headers):
+        failure = Transient(message, retry_after=wait)
+    elif status == 413 and has_media:
+        failure = MediaLimit(message)
+    elif status == 415 and has_media:
+        failure = MediaRejected(message)
+    else:
+        failure = BadRequest(message)
+    raise failure
+
+
+def http_transport_failure(adapter: str, exc: httpx.HTTPError | httpx.InvalidURL) -> ModelError:
+    """The ``ModelError`` for an ``httpx`` failure without a response.
+
+    Timeouts are ``CallTimeout``; an address httpx can't use is
+    ``ConfigError``; other transport failures (a dropped or refused
+    connection) are ``Transient``; anything else is ``BadRequest``.
+    """
+    text = f"{adapter}: {type(exc).__name__}: {exc}"
+    if isinstance(exc, httpx.TimeoutException):
+        return CallTimeout(text)
+    if isinstance(exc, (httpx.UnsupportedProtocol, httpx.InvalidURL)):
+        return ConfigError(text)
+    if isinstance(exc, httpx.TransportError):
+        return Transient(text)
+    return BadRequest(text)
+
+
+def json_body(adapter: str, response: httpx.Response, *, what: str = "response") -> Any:
+    """The response's JSON body; a body that is not JSON is ``BadRequest``.
+
+    ``what`` names the reply in the message (``"the {what} (HTTP 200) is not JSON"``).
+    """
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise BadRequest(
+            f"{adapter}: the {what} (HTTP {response.status_code}) is not JSON: {exc}",
+        ) from exc
+
+
+def real_number(adapter: str, value: Any, field: str) -> float:
+    """``value`` as a float when it is a finite JSON number; else ``BadRequest``.
+
+    Booleans, strings (even ones that spell a number), ``None`` and
+    non-finite values are rejected; ``field`` names the value in the message.
+    """
+    number: float | None = None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except OverflowError:  # an int too large for a float
+            number = None
+    if number is None or not math.isfinite(number):
+        raise BadRequest(f"{adapter}: invalid reply: {field} must be a real number, got {value!r}")
+    return number

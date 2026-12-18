@@ -11,7 +11,6 @@ from pydantic import BaseModel
 
 from nooa.llm import (
     LLM,
-    Adapter,
     AuthError,
     BadRequest,
     CallTimeout,
@@ -20,6 +19,7 @@ from nooa.llm import (
     ConfigError,
     ContextExceeded,
     Input,
+    LLMAdapter,
     LLMRequest,
     LLMResponse,
     LLMUsage,
@@ -99,7 +99,7 @@ class Clock:
         self.waits.append(seconds)
 
 
-def make(adapter: Adapter, retry: RetrySettings = NO_JITTER) -> tuple[LLM, Clock]:
+def make(adapter: LLMAdapter, retry: RetrySettings = NO_JITTER) -> tuple[LLM, Clock]:
     clock = Clock()
     llm = LLM(
         adapter,
@@ -544,7 +544,7 @@ async def test_errors_while_preparing_the_request_are_wrapped(run, monkeypatch):
 
 
 async def test_outputs_are_tagged_with_the_scope_of_adapter_endpoint_and_model(run):
-    def scope(adapter: Adapter, **kwargs) -> str | None:
+    def scope(adapter: LLMAdapter, **kwargs) -> str | None:
         return LLM(adapter, **kwargs).call(request()).output.replay_scope
 
     class Other(Scripted):

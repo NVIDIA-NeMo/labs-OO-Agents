@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The contract suite run against the in-repo fake adapter.
+"""The LLM contract suite run against the in-repo fake adapter.
 
 This is the template for a real adapter's contract test module: recorded
 responses per case, ``make_adapter`` wiring the adapter to a replaying
@@ -28,7 +28,7 @@ from nooa.llm import (
     Transient,
 )
 from tests.llm.contract.fake_adapter import FakeChatAdapter, FakeTransport
-from tests.llm.contract.suite import AdapterContract, error_case
+from tests.llm.contract.llm_suite import LLMAdapterContract, error_case
 
 MODEL = "fake-model-1"
 RED_SQUARE = "https://example.com/red-square.png"
@@ -88,9 +88,9 @@ RECORDINGS: dict[str, list[dict[str, Any]]] = {
 }
 
 
-class TestFakeChatContract(AdapterContract):
+class TestFakeChatContract(LLMAdapterContract):
     recordings = RECORDINGS
-    media_output_capabilities = AdapterContract.capabilities.model_copy(
+    media_output_capabilities = LLMAdapterContract.capabilities.model_copy(
         update={"media_output": ("image/*",)}
     )
 

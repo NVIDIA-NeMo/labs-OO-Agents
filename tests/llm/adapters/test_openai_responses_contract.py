@@ -21,12 +21,12 @@ from tests.llm.adapters.openai_responses_test_helpers import (
     RECORDINGS,
     Replay,
 )
-from tests.llm.contract.suite import HTTP_ERRORS, AdapterContract
+from tests.llm.contract.llm_suite import HTTP_ERRORS, LLMAdapterContract
 
 KEY_ENV = "NOOA_TEST_OPENAI_RESPONSES_KEY"
 
 
-class TestOpenAIResponsesContract(AdapterContract):
+class TestOpenAIResponsesContract(LLMAdapterContract):
     supports_reasoning_replay = True  # reasoning items go back with their encrypted content
     # a too-large reply ceiling is a ConfigError here; OutputLimit comes only
     # from a reply cut off at the ceiling (the cut_off case)

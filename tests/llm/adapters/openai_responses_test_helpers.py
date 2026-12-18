@@ -28,7 +28,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.suite import PNG_BASE64, error_case
+from tests.llm.contract.llm_suite import PNG_BASE64, error_case
 
 MODEL = "gpt-5-mini-2025-08-07"
 ENCRYPTED = (

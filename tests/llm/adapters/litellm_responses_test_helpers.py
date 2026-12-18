@@ -45,7 +45,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.suite import error_case
+from tests.llm.contract.llm_suite import error_case
 
 # ---- replaying transport ----
 

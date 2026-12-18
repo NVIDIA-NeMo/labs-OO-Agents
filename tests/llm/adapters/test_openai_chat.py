@@ -57,7 +57,7 @@ from tests.llm.adapters.openai_chat_test_helpers import (
     error,
     lookup_call,
 )
-from tests.llm.contract.suite import PNG, Answer, LookupArgs
+from tests.llm.contract.llm_suite import PNG, Answer, LookupArgs
 
 KEY_ENV = "NOOA_TEST_OPENAI_CHAT_KEY"
 ALL_MEDIA = Capabilities(

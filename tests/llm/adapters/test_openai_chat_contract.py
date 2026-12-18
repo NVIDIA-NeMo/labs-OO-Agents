@@ -21,12 +21,12 @@ from tests.llm.adapters.openai_chat_test_helpers import (
     RECORDINGS,
     Replay,
 )
-from tests.llm.contract.suite import HTTP_ERRORS, AdapterContract
+from tests.llm.contract.llm_suite import HTTP_ERRORS, LLMAdapterContract
 
 KEY_ENV = "NOOA_TEST_OPENAI_CHAT_KEY"
 
 
-class TestOpenAIChatContract(AdapterContract):
+class TestOpenAIChatContract(LLMAdapterContract):
     # OpenAI returns no reasoning to send back, but compatible servers do (here
     # OpenRouter's reasoning_details), and the adapter sends their fields back
     supports_reasoning_replay = True
