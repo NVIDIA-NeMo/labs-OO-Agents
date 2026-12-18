@@ -290,14 +290,25 @@ def _replay_safe_cut(event_manager: Any, active_tags: list[str], n: int, limit: 
     """Return a cut near ``n`` (archive ``active_tags[:cut]``) that splits no replay unit.
 
     A replay unit is a tool-call ``LLMResponse`` plus the ``ToolCallEvent``s whose
-    ``llm_response_id`` names it. The cut moves forward past a unit it splits,
-    or back to before that unit when moving forward would pass ``limit``.
+    ``llm_response_id`` names it. Units can interleave (a nested generation on the
+    same history adds its own turns while the parent's call runs), so overlapping
+    unit spans are merged first. The cut moves forward past the merged span it
+    splits, or back to that span's start when moving forward would pass ``limit``.
+
+    A unit still being executed is never archived: the newest tool-call response
+    of a generation below the current one on the generation stack (that
+    generation is suspended in one of its calls and appends more executions
+    later). ``limit`` drops to that unit's start.
     """
+    ancestors = set(_get_generation_id_stack()[:-1])
     spans: dict[str, list[int]] = {}
+    open_units: dict[str, str] = {}  # suspended generation id -> its newest tool-call response
     for index, tag in enumerate(active_tags):
         event = event_manager[tag]
         if isinstance(event, LLMResponse) and event.replay_tool_calls:
             unit = event.id
+            if event.generation_id and event.generation_id in ancestors:
+                open_units[event.generation_id] = unit
         elif isinstance(event, ToolCallEvent) and event.llm_response_id is not None:
             unit = event.llm_response_id
         else:
@@ -305,14 +316,25 @@ def _replay_safe_cut(event_manager: Any, active_tags: list[str], n: int, limit: 
         span = spans.setdefault(unit, [index, index])
         span[0] = min(span[0], index)
         span[1] = max(span[1], index)
+    for unit in open_units.values():
+        limit = min(limit, spans[unit][0])
 
-    def split_by(cut: int) -> list[int] | None:
-        return next((s for s in spans.values() if s[0] < cut <= s[1]), None)
-
-    cut = n
-    while cut > 0 and (span := split_by(cut)) is not None:
-        cut = span[1] + 1 if span[1] + 1 <= limit else span[0]
+    cut = max(0, min(n, limit))
+    for start, end in _merge_spans(spans.values()):
+        if start < cut <= end:
+            return end + 1 if end + 1 <= limit else start
     return cut
+
+
+def _merge_spans(spans: Any) -> list[tuple[int, int]]:
+    """Return the inclusive ``[start, end]`` index spans merged into disjoint sorted intervals."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def _collapse_oldest(
@@ -334,7 +356,8 @@ def _collapse_oldest(
     the ``ToolCallEvent``s linked to it; see ``_replay_safe_cut``): it grows to
     the unit's end, or, when that would pass ``limit`` (most events the caller
     allows, default all), shrinks to before the unit. Otherwise ``replayable()``
-    would drop the kept half and the model would lose an executed action.
+    would drop the kept half and the model would lose an executed action. A
+    turn still executing in a suspended outer generation is never archived.
 
     Returns the number of events actually archived. A range that is a single
     existing ``Summary`` archives nothing (``EventManager.collapse`` would only

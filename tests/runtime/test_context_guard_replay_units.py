@@ -98,3 +98,67 @@ async def test_guard_never_archives_half_a_tool_turn():
     executions = [e for e in kept if isinstance(e, ToolCallEvent)]
     assert all(e.llm_response_id in responses for e in executions)
     assert not responses or len(executions) == 12
+
+
+def test_replay_safe_cut_terminates_on_interleaved_turns():
+    # Two turns whose executions interleave (a nested generation on the same history):
+    # [A, B, a1, b1, a2, b2, m]. The old retreat/advance loop alternated between the
+    # two spans forever; merged spans give a cut in one step.
+    from nooa.runtime.actor import _replay_safe_cut
+
+    agent, _ = make_agent(WINDOW, 0)
+    turn_a = tool_turn(agent, ["a1", "a2"], results=False)
+    turn_b = tool_turn(agent, ["b1", "b2"], results=False)
+    manager = agent.event_manager
+    a_resp, a1, a2 = turn_a
+    b_resp, b1, b2 = turn_b
+    tags = [a_resp, b_resp, a1, b1, a2, b2]
+    manager.add(Message(content="newest"))
+    tags.append(manager.keys()[-1])
+    # Inside the merged span [0, 5]: forward to 6 when allowed, else back to 0.
+    assert _replay_safe_cut(manager, tags, 3, 7) == 6
+    assert _replay_safe_cut(manager, tags, 3, 5) == 0
+    # The old loop hung here: A spans [0, 3], B [2, 5]; from 4, passing B would exceed
+    # limit 5, so it retreated to B's start 2, inside A, then advanced past A to 4 again.
+    layout = [a_resp, tags[-1], b_resp, a1, b1, b2]
+    assert _replay_safe_cut(manager, layout, 4, 5) == 0
+
+
+def test_replay_safe_cut_keeps_a_suspended_generation_turn():
+    # The parent generation's newest tool turn is still executing (a nested generation
+    # runs inside one of its calls): it and everything after it stay, even when the
+    # cut would otherwise grow past it.
+    from nooa.runtime.actor import _pop_generation_id, _push_generation_id, _replay_safe_cut
+
+    agent, _ = make_agent(WINDOW, 0)
+    manager = agent.event_manager
+    old_turn = tool_turn(agent, ["o1"])
+    open_turn = tool_turn(agent, ["p1"], results=False)
+    manager.add(Message(content="nested input"))
+    manager.add(Message(content="nested newest"))
+    for tag in old_turn + open_turn:
+        event = manager[tag]
+        if isinstance(event, LLMResponse):
+            event.generation_id = "parent"
+    tags = list(manager.keys())
+    _push_generation_id("parent")
+    _push_generation_id("child")
+    try:
+        # n=3 is inside the open turn [2, 3]: it may not grow past it, so the cut
+        # retreats to its start; a larger n is capped there too.
+        assert _replay_safe_cut(manager, tags, 3, len(tags)) == 2
+        assert _replay_safe_cut(manager, tags, 5, len(tags)) == 2
+        # The parent's older, finished turn can still be archived.
+        assert _collapse_oldest(manager, tags, 5, "s") == 2
+        assert list(manager.keys())[-4:] == tags[2:]
+    finally:
+        _pop_generation_id()
+        _pop_generation_id()
+    # Once the parent is no longer suspended below the current generation, its turn is
+    # an ordinary unit again.
+    _push_generation_id("parent")
+    try:
+        tags = list(manager.keys())
+        assert _replay_safe_cut(manager, tags, 2, len(tags)) == 3
+    finally:
+        _pop_generation_id()
