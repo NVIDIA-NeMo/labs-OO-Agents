@@ -80,6 +80,41 @@ async def test_plain_harness_runs_one_episode(tmp_path):
         await harness.solve("twice")
 
 
+async def test_completion_can_recover_after_cleanup_removes_a_checked_artifact(tmp_path):
+    outputs = tmp_path / "out"
+    outputs.mkdir()
+    path = str(outputs / "answer.txt")
+    finish = "return_result(TaskResult(solution_description='done', evidence='checked', how_to_verify='read'))"
+    llm = CellLLM(
+        [
+            cell(
+                f"from pathlib import Path\np = Path({path!r})\np.write_text('first')\n"
+                "print(self.completion_artifacts.check())\np.unlink()\n" + finish
+            ),
+            cell("p.write_text('final')\nprint(self.completion_artifacts.check())\n" + finish),
+        ]
+    )
+    await AtomHarness(llm, workdir=tmp_path, completion_artifacts_dir="out").solve(
+        "Write the answer."
+    )
+    assert (outputs / "answer.txt").read_text() == "final"
+    assert "Deliverables changed after the artifact check" in repr(llm.calls[-1].messages)
+
+
+async def test_completion_accepts_an_explicit_blocker_when_no_files_exist(tmp_path):
+    llm = CellLLM(
+        [
+            cell(
+                "return_result(self.completion_artifacts.blocked('The required input file is missing.'))"
+            ),
+        ]
+    )
+    result = await AtomHarness(llm, workdir=tmp_path, completion_artifacts_dir="out").solve(
+        "Use input.txt."
+    )
+    assert result.report == "Blocked: The required input file is missing."
+
+
 async def test_plain_harness_traces_the_root_session_under_the_harness_call(tmp_path):
     """The root's turn, generation and LLM-call spans join the harness's trace and session."""
     pytest.importorskip("opentelemetry.sdk.trace")

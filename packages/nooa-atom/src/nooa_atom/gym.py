@@ -35,6 +35,7 @@ from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
+from nooa_atom.agent.completion_artifacts import CompletionArtifacts
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
 from nooa_atom.session.loader import ATOM_AGENT
@@ -341,6 +342,7 @@ class AtomHarness(Agent):
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         trust_workspace: bool | None = None,
         task_tools_presentation: str = "prefix",
+        completion_artifacts_dir: str | Path | None = None,
         **extra: Any,
     ) -> None:
         if turn_method not in TURN_METHODS:
@@ -348,8 +350,20 @@ class AtomHarness(Agent):
         # Validated before any benchmark receipt work, so bad inputs fail construction.
         mcp_grants = _parse_mcp_grants(mcp_servers)
         workspace = Path(workdir or Path.cwd()).resolve()
+        artifact_directory = None
+        if completion_artifacts_dir is not None:
+            artifact_directory = workspace / completion_artifacts_dir
+            if (
+                not artifact_directory.is_relative_to(workspace)
+                or artifact_directory == workspace
+                or artifact_directory.resolve() != artifact_directory
+            ):
+                raise ValueError(
+                    "completion_artifacts_dir must be a real subdirectory of the workspace"
+                )
         parsed_skills_dirs = _parse_additional_skills_dirs(additional_skills_dirs, workspace)
         super().__init__(llm=llm)
+        self._artifact_directory = artifact_directory
         unknown = [key for key in extra if key.startswith(("experimental_", "benchmark_"))]
         # The benchmark policy guard is opt-in: any benchmark key (or a receipt path)
         # selects it, and then every key must be explicit and valid (fail closed).
@@ -397,6 +411,8 @@ class AtomHarness(Agent):
                 }
                 if parsed_skills_dirs:
                     inputs["additional_skills_dirs"] = [str(p) for p in parsed_skills_dirs]
+                if artifact_directory is not None:
+                    inputs["completion_artifacts_dir"] = str(artifact_directory)
                 self.benchmark_guard.record_inputs(**inputs)
             except BaseException:
                 self.benchmark_guard.violate("construction_configuration_invalid")
@@ -492,6 +508,18 @@ class AtomHarness(Agent):
     async def _prepare_root(self, session: Any) -> None:
         """The root's ``prepare`` step: trace under the harness, attach tools, connect MCP grants."""
         await _trace_root_under_harness(session)
+        if self._artifact_directory is not None:
+            agent = session._agent
+            artifacts = CompletionArtifacts(self._artifact_directory)
+            agent.skills.registry.activate({"completion_artifacts": artifacts})
+            agent._completion_artifacts = artifacts
+            agent.context["completion_artifacts"] = Context(
+                f"Deliverables go in {self._artifact_directory}. After verifying the content and completing "
+                "cleanup, call self.completion_artifacts.check() before returning your TaskResult. If you "
+                "change files afterward, run your checks again. If genuinely blocked with no deliverable, "
+                "call return_result(self.completion_artifacts.blocked(reason)).",
+                prefix=True,
+            )
         if self._gym_skill is not None:
             skill, attr = self._gym_skill
             agent = session._agent
