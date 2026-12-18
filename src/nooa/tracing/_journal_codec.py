@@ -133,7 +133,7 @@ def parse_journal_envelope(body: Any) -> dict[str, Any] | None:
         )
 
     record_type = record.get("type")
-    if record_type not in JOURNAL_RECORD_TYPES:
+    if not isinstance(record_type, str) or record_type not in JOURNAL_RECORD_TYPES:
         raise MalformedJournalRecordError(
             f"Unknown journal record type {record_type!r} "
             f"(expected one of: {', '.join(sorted(JOURNAL_RECORD_TYPES))})"
@@ -262,7 +262,8 @@ def resolve_message(
             if not isinstance(tc, dict):
                 continue
             new_tc = dict(tc)
-            fn = dict(new_tc.get("function") or {})
+            fn_raw = new_tc.get("function")
+            fn = dict(fn_raw) if isinstance(fn_raw, dict) else {}
             if "arguments" not in fn and "arguments_hash" in fn:
                 ah = fn.pop("arguments_hash")
                 resolved = blocks.get(ah) if isinstance(ah, str) else None
@@ -318,11 +319,14 @@ def flatten_message_to_attrs(msg: dict[str, Any], prefix: str) -> list[dict[str,
         attrs.append(_str(f"{prefix}.tool_call_id", tool_call_id))
 
     for j, tc in enumerate(msg.get("tool_calls") or []):
+        if not isinstance(tc, dict):
+            continue
         tcp = f"{prefix}.tool_calls.{j}.tool_call"
-        attrs.append(_str(f"{tcp}.id", tc.get("id", "")))
-        fn = tc.get("function") or {}
-        attrs.append(_str(f"{tcp}.function.name", fn.get("name", "")))
-        attrs.append(_str(f"{tcp}.function.arguments", fn.get("arguments", "")))
+        attrs.append(_str(f"{tcp}.id", str(tc.get("id") or "")))
+        fn_raw = tc.get("function")
+        fn = fn_raw if isinstance(fn_raw, dict) else {}
+        attrs.append(_str(f"{tcp}.function.name", str(fn.get("name") or "")))
+        attrs.append(_str(f"{tcp}.function.arguments", str(fn.get("arguments") or "")))
 
     return attrs
 

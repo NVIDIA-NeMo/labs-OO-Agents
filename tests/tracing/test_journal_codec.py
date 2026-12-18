@@ -127,6 +127,7 @@ class TestEnvelopeParsing:
         [
             "not-a-dict",
             {"format": JOURNAL_FORMAT, "version": JOURNAL_VERSION, "type": "unknown"},
+            {"format": JOURNAL_FORMAT, "version": JOURNAL_VERSION, "type": []},
             {
                 "format": JOURNAL_FORMAT,
                 "version": JOURNAL_VERSION,
@@ -199,6 +200,14 @@ class TestResolveMessageMissingBlocks:
             == "<missing block: sha256:miss-args>"
         )
         assert resolved["images"] == ["<missing block: sha256:miss-img>"]
+
+    def test_handles_non_dict_tool_call_function_without_crashing(self):
+        msg = {
+            "role": "assistant",
+            "tool_calls": [{"id": "tc1", "function": ["not-a-dict"]}],
+        }
+        resolved = resolve_message(msg, {})
+        assert resolved["tool_calls"][0]["function"] == {}
 
 
 class TestJournalAccumulator:

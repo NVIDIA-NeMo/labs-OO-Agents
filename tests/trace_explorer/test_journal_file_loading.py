@@ -481,6 +481,29 @@ class TestDirectJournalFileLoading:
         assert "Unsupported journal version 99" in capsys.readouterr().err
 
     @pytest.mark.asyncio
+    async def test_partial_utf8_trailing_line_preserves_earlier_spans(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ):
+        trace_file = tmp_path / "truncated-utf8.nooa.jsonl"
+        valid = (
+            json.dumps(build_manifest_envelope("utf8-sess"), separators=(",", ":"))
+            + "\n"
+            + json.dumps(
+                _otlp_envelope([_agent_span(session_id="utf8-sess")], session_id="utf8-sess"),
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+        # Append an incomplete 4-byte UTF-8 sequence (e.g. truncated emoji)
+        trace_file.write_bytes(valid + b'{"nooaJournal":{"text":"\xf0\x9f')
+
+        set_quiet_mode(False)
+        trace = await TraceExplorer.from_file(trace_file)
+        err = capsys.readouterr().err
+        assert len(trace.sessions) == 1
+        assert "UTF-8 decode error at line 3" in err
+
+    @pytest.mark.asyncio
     async def test_legacy_flat_span_and_eval_file_guard_remain_compatible(self, tmp_path: Path):
         # Legacy flat OTLP span (no resourceSpans wrapper)
         flat_file = _write_jsonl(tmp_path / "flat.jsonl", [_agent_span(session_id="flat-sess")])

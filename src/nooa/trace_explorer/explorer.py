@@ -525,8 +525,15 @@ def _load_spans(trace_path: str | Path) -> list[dict[str, Any]]:
     journal = JournalAccumulator()
     parse_errors = 0
 
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
         for line_num, line in enumerate(f, 1):
+            try:
+                line.encode("utf-8")
+            except UnicodeEncodeError as e:
+                parse_errors += 1
+                if not _quiet_mode.get() and parse_errors <= 3:
+                    print(f"Warning: UTF-8 decode error at line {line_num}: {e}", file=sys.stderr)
+                continue
             line = line.strip()
             if not line:
                 continue
