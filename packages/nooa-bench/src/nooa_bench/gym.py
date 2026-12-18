@@ -1536,7 +1536,18 @@ async def run_gym_episode(
                     sorted({str(v.get("code")) for v in receipt.get("violations") or []})
                 ),
             )
-            if receipt["phase"] != "final" or receipt["verdict"] != "pass":
+            # A run stopped at its time budget has no final receipt: the turn was cut before the
+            # coverage check could run. Every call up to the stop was checked as it was made, so
+            # a stop with no broken rule is still a stop at the budget, which Gym grades as it
+            # does for a harness without a policy. A broken rule fails it, as in any other run.
+            cut_at_the_budget = (
+                stop == "timeout_exceeded"
+                and receipt["verdict"] == "incomplete"
+                and not receipt.get("violations")
+            )
+            if not cut_at_the_budget and (
+                receipt["phase"] != "final" or receipt["verdict"] != "pass"
+            ):
                 episode.stop_reason, episode.return_value = "error", None
                 episode.error = "benchmark policy/coverage verdict failed or incomplete"
         return episode

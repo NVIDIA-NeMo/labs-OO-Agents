@@ -55,8 +55,12 @@ replaces it, and a worker that ends by its own code without a final result remov
 SIGINT, an internal cancellation or a crash still leave no result.
 
 A harness under a benchmark policy (Atom) has no verdict until its turn ends. A result
-without a passing verdict is reported as an error, including the one a stop writes before
-the turn has wound down: an incomplete receipt is never read as a pass. A ``checkpoint``
+without a passing verdict is reported as an error, with one exception: the result a stop
+at the time budget writes before the turn has wound down. Its receipt is incomplete, because
+the policy's final check has not run, but every call up to the stop was checked as it was
+made. With no broken rule it stays ``timeout_exceeded`` and records the verdict
+``incomplete``, so Gym grades the work so far as it does for a harness without a policy; it
+is never read as a pass, and with a broken rule it is an error. A ``checkpoint``
 is not a result and carries no verdict, so it stays a ``checkpoint``; Gym grades it as an
 unfinished run only when its supervisor stopped the worker at the budget, and its record
 shows that a policy applied and that no verdict was written. A checkpoint of a run that
@@ -447,10 +451,18 @@ async def run_payload(
         # A checkpoint is the work so far, not a result: it has no verdict yet, and Gym recognises
         # it by its stop reason when the worker was killed (at its time budget that is a gradable
         # stop). So it stays a checkpoint, unless a rule was already broken. Every other save is
-        # a result and needs the verdict.
+        # a result and needs the verdict, except the stop at the time budget (below).
         if episode.stop_reason == "checkpoint":
             policy_failed = policy_required and bool(
                 episode.runtime.get("benchmark_policy_violations")
+            )
+        elif episode.stop_reason == "timeout_exceeded" and stop["signal"]:
+            # The supervisor's stop at the time budget cut the turn before the policy's final
+            # check. The episode keeps the stop only when no rule was broken up to it; this
+            # repeats that test, so a result that names a broken rule is never graded.
+            policy_failed = policy_required and (
+                episode.runtime.get("benchmark_policy_verdict") not in ("pass", "incomplete")
+                or bool(episode.runtime.get("benchmark_policy_violations"))
             )
         else:
             policy_failed = (

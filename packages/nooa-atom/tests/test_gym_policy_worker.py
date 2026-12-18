@@ -322,7 +322,13 @@ async def test_worker_sigterm_checkpoint_is_incomplete_until_final_coverage_and_
                 await asyncio.sleep(0.01)
         callbacks[signal.SIGTERM]()
         checkpoint, interim = read(output)
-        assert checkpoint.stop_reason == "error" and interim["phase"] == "pending"
+        # The save at the stop is all a worker leaves when it is killed before the turn has
+        # wound down. With no broken rule it is a stop at the budget, which Gym grades.
+        assert interim["phase"] == "pending"
+        assert checkpoint.stop_reason == ("error" if violation else "timeout_exceeded")
+        assert checkpoint.runtime["benchmark_policy_verdict"] == (
+            "fail" if violation else "incomplete"
+        )
         await task
     finally:
         if not task.done():
