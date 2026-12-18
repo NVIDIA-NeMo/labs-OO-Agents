@@ -249,11 +249,6 @@ def _constructor_kwargs(
     return {**{k: v for k, v in supplied.items() if k in params}, **agent_kwargs}
 
 
-# How long the save at the stop waits for a violation that is being saved on another thread.
-# An internal bound inside the supervisor's grace period, not a limit on text a model reads.
-_DEADLINE_SAVE_WAIT_SECONDS = 2.0
-
-
 def _checkpoint_then_cancel(checkpoint: Callable[[], None], cancel: Callable[[], object]) -> None:
     """Write the deadline checkpoint, then cancel the run; the cancel happens even if the write fails.
 
@@ -578,16 +573,14 @@ async def run_payload(
             nonlocal deadline_saved
             if not render:
                 return
-            # Not while a broken rule is being recorded and saved on another thread: the
-            # result written here would not know of it. A wait that does not end leaves the
-            # file to that save, and the stop goes on.
-            if not saving.acquire(timeout=_DEADLINE_SAVE_WAIT_SECONDS):
-                return
-            try:
-                write(render[0]("timeout_exceeded"), lean=True)
+            # Rendered before the lock is taken: rendering asks the policy guard, and the lock
+            # is never held while another lock is taken.
+            episode = render[0]("timeout_exceeded")
+            with saving:
+                if rule_broken.is_set() and not _names_a_violation(episode):
+                    return  # the violation's own save owns the file
+                write(episode, lean=True)
                 deadline_saved = True
-            finally:
-                saving.release()
 
         _checkpoint_then_cancel(deadline_save, run.cancel)
 
@@ -638,29 +631,40 @@ async def run_payload(
 
     checkpointed = False
     deadline_saved = False  # the stop's own result reached the file
-    # Held while a result is written, and by the episode from before a broken rule is recorded
-    # until it is saved. Model code can break a rule on a thread of its own.
-    saving = threading.RLock()
+    # Model code can break a rule on a thread of its own, while this thread saves. `saving` is
+    # held only while the result file is written or removed, never while another lock is taken.
+    # `rule_broken` is set before the first rule is recorded; from then on no result is written
+    # that does not name a violation, so a clean result cannot follow the removal.
+    saving = threading.Lock()
+    rule_broken = threading.Event()
+
+    def _names_a_violation(episode) -> bool:
+        return policy_required and bool(episode.runtime.get("benchmark_policy_violations"))
+
+    def discard_checkpoint() -> None:
+        rule_broken.set()
+        with saving:
+            output_path.unlink(missing_ok=True)
 
     def checkpoint(episode) -> None:
-        with saving:
-            _checkpoint(episode)
-
-    def _checkpoint(episode) -> None:
         nonlocal checkpointed
-        violated = policy_required and bool(episode.runtime.get("benchmark_policy_violations"))
+        violated = _names_a_violation(episode)
         if stop["signal"] and not violated:
             # The stop already wrote the deadline result. A call that ends while the run winds
             # down must not replace it with a save that carries no verdict.
             return
-        if violated:
-            # What is on disk knows nothing of the broken rule: an earlier checkpoint, or the
-            # stop's own result when the rule was broken while the run wound down. It is removed
-            # before the new save, so a save that fails, or a kill before it lands, leaves no
-            # result at all and never one that reads as a run that only ran out of time.
-            output_path.unlink(missing_ok=True)
-        write(episode, lean=True)
-        checkpointed = True
+        with saving:
+            if rule_broken.is_set() and not violated:
+                return  # rendered before the rule was recorded; the violation's save follows
+            if violated:
+                # What is on disk knows nothing of the broken rule: an earlier checkpoint, or
+                # the stop's own result when the rule was broken while the run wound down. It
+                # is removed before the new save, so a save that fails, or a kill before it
+                # lands, leaves no result at all and never one that reads as a run that only
+                # ran out of time.
+                output_path.unlink(missing_ok=True)
+            write(episode, lean=True)
+            checkpointed = True
 
     loop = asyncio.get_running_loop()
     if handle_sigterm:
@@ -690,8 +694,7 @@ async def run_payload(
             # After every model call, without the request bodies: a worker that is killed
             # without warning still leaves the work so far in the result file.
             checkpoint=checkpoint,
-            discard_checkpoint=lambda: output_path.unlink(missing_ok=True),
-            checkpoint_lock=saving,
+            discard_checkpoint=discard_checkpoint,
             policy_required=policy_required,
             policy_path=policy_path,
         )

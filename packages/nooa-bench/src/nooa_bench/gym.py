@@ -33,7 +33,6 @@ import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -1492,7 +1491,6 @@ async def run_gym_episode(
     snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
     checkpoint: Callable[[GymEpisode], None] | None = None,
     discard_checkpoint: Callable[[], None] | None = None,
-    checkpoint_lock: Any = None,
     policy_required: bool = False,
     policy_path: str | Path | None = None,
 ) -> GymEpisode:
@@ -1688,32 +1686,28 @@ async def run_gym_episode(
                     record, save = guard.violate, client._after_call
 
                     def violate_then_checkpoint(*args: Any, **kwargs: Any) -> Any:
-                        # One unit under the caller's lock: model code may break a rule on a
-                        # thread of its own, and a save made by the caller in between (the one
-                        # at the stop) would put a clean result back.
-                        with checkpoint_lock if checkpoint_lock is not None else nullcontext():
-                            # What is saved so far knows nothing of this rule. It goes before
-                            # the rule is recorded: a worker killed between the record and the
-                            # save then leaves no result, and never one that reads as a clean
-                            # run.
-                            if discard_checkpoint is not None:
-                                try:
-                                    discard_checkpoint()
-                                except Exception:
-                                    logger.warning(
-                                        "The earlier episode checkpoint could not be removed",
-                                        exc_info=True,
-                                    )
+                        # What is saved so far knows nothing of this rule. It goes before the
+                        # rule is recorded: a worker killed between the record and the save then
+                        # leaves no result, and never one that reads as a clean run. From here
+                        # on the caller must save no result without the rule (model code may
+                        # break one on a thread of its own, while the caller saves).
+                        if discard_checkpoint is not None:
                             try:
-                                return record(*args, **kwargs)
-                            finally:
-                                try:
-                                    save()
-                                except Exception:  # a failed save must not replace the violation
-                                    logger.warning(
-                                        "The episode checkpoint could not be written",
-                                        exc_info=True,
-                                    )
+                                discard_checkpoint()
+                            except Exception:
+                                logger.warning(
+                                    "The earlier episode checkpoint could not be removed",
+                                    exc_info=True,
+                                )
+                        try:
+                            return record(*args, **kwargs)
+                        finally:
+                            try:
+                                save()
+                            except Exception:  # a failed save must not replace the violation
+                                logger.warning(
+                                    "The episode checkpoint could not be written", exc_info=True
+                                )
 
                     guard.violate = violate_then_checkpoint
             if tools:

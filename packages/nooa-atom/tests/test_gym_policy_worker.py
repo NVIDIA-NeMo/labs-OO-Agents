@@ -486,7 +486,6 @@ async def test_the_stop_does_not_save_a_clean_result_while_a_broken_rule_is_bein
     loop = asyncio.get_running_loop()
     monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.__setitem__(sig, fn))
     monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: callbacks.pop(sig, None))
-    monkeypatch.setattr(worker, "_DEADLINE_SAVE_WAIT_SECONDS", 0.05)
     # The stop arrives from another thread here; only its save is under test, not the cancel.
     monkeypatch.setattr(worker, "_checkpoint_then_cancel", lambda save, cancel: save())
     scripts.extend(
@@ -500,6 +499,7 @@ async def test_the_stop_does_not_save_a_clean_result_while_a_broken_rule_is_bein
     written: list[str] = []
     original_write, original_unlink = Path.write_text, Path.unlink
     stopped = threading.Event()
+    threads: list[threading.Thread] = []
 
     def write_text(self, data, *args, **kwargs):
         if self.parent == output.parent and self.name.startswith(f".{output.name}."):
@@ -514,7 +514,7 @@ async def test_the_stop_does_not_save_a_clean_result_while_a_broken_rule_is_bein
             stopped.set()
             thread = threading.Thread(target=callbacks[signal.SIGTERM])
             thread.start()
-            thread.join()
+            threads.append(thread)
         return result
 
     monkeypatch.setattr(Path, "write_text", write_text)
@@ -526,9 +526,69 @@ async def test_the_stop_does_not_save_a_clean_result_while_a_broken_rule_is_bein
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.05)
         assert stopped.is_set()
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
         assert "timeout_exceeded" not in written
         left = GymEpisode.from_json(output.read_text())
         assert left.stop_reason == "error" and left.runtime["benchmark_policy_violations"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_two_threads_that_break_rules_at_once_do_not_block_each_other(
+    tmp_path, wire, monkeypatch
+):
+    """The guard refuses some calls while it holds its own lock, and model code can run on
+    several threads. Saving a violation must therefore never hold the worker's file lock while
+    it waits for the guard's lock, or two threads could wait for each other for ever."""
+    import threading
+    from pathlib import Path
+
+    scripts, calls, clients = wire
+    scripts.extend(
+        [
+            "print('working')",
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\n"
+            "await asyncio.sleep(1000)",
+        ]
+    )
+    _, inputs, output = payload(tmp_path)
+    original_unlink = Path.unlink
+    threads: list[threading.Thread] = []
+    holds_guard_lock = threading.Event()
+
+    def refuse_under_the_guard_lock(guard):
+        with guard._lock:
+            holds_guard_lock.set()
+            guard.refuse("identity_or_title_bound_exceeded")
+
+    def unlink(self, *args, **kwargs):
+        result = original_unlink(self, *args, **kwargs)
+        guard = clients[0]._required_episode_policy if clients else None
+        if self == output and guard is not None and not threads:
+            # This thread is removing the earlier checkpoint for its own violation. A second
+            # thread now takes the guard's lock and breaks a rule under it.
+            thread = threading.Thread(target=refuse_under_the_guard_lock, args=(guard,))
+            threads.append(thread)
+            thread.start()
+            assert holds_guard_lock.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        assert threads
+        threads[0].join(timeout=10)
+        assert not threads[0].is_alive()
+        left = GymEpisode.from_json(output.read_text())
+        assert left.stop_reason == "error"
+        assert "identity_or_title_bound_exceeded" in left.runtime["benchmark_policy_violations"]
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
