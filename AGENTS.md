@@ -304,6 +304,19 @@ async def task(self, data: str):
 
 For deeper authoring guidance, see `skills/nooa-agent-authoring/SKILL.md`.
 
+## Model layer (`nooa.llm`)
+
+The model layer has agreed design boundaries; keep changes inside them:
+
+1. The interface stays stable. A change to what code outside `nooa.llm` uses (names, signatures, fields, behavior) is an API change: say so in the PR description and get a careful review.
+2. Adapters stay small and simple. Each adapter covers one API. Don't make an adapter cope with several kinds of endpoint (special cases, alternative ways to read the same value, extra logic for how different servers behave); add a separate adapter or a plain setting that Connect detects. Code shared between adapters stays plain and knows no provider.
+3. The interface is generic. Code outside the adapters never depends on a provider, an API or an SDK.
+4. Requirements are checked once, when an LLM is loaded, never where it is called.
+5. Configuration belongs to the loader, not to the request or the call.
+6. Connect uses the same adapters and does not reimplement what they do.
+7. No backward compatibility: no compatibility code for old keys, names or loading paths.
+8. The stored history never changes for a model; turns a model can't take are masked only in the request.
+
 ## Python & Dependencies
 
 - **Use `uv` exclusively** for package management — never pip, pip-tools, poetry, or conda.
