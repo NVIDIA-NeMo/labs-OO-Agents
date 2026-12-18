@@ -495,22 +495,20 @@ async def run_payload(
         # it by its stop reason when the worker was killed (at its time budget that is a gradable
         # stop). So it stays a checkpoint, unless a rule was already broken. Every other save is
         # a result and needs the verdict, except the stop at the time budget (below).
-        if episode.stop_reason == "checkpoint":
-            policy_failed = policy_required and bool(
-                episode.runtime.get("benchmark_policy_violations")
-            )
+        # A result that names a broken rule is an error whatever else it says, so it is never
+        # graded: not as a checkpoint, not as a stop at the budget, not with a passing verdict
+        # that was written before the rule was broken.
+        verdict = episode.runtime.get("benchmark_policy_verdict")
+        if _names_a_violation(episode):
+            policy_failed = True
+        elif episode.stop_reason == "checkpoint":
+            policy_failed = False
         elif episode.stop_reason == "timeout_exceeded" and stop["signal"]:
             # The supervisor's stop at the time budget cut the turn before the policy's final
-            # check. The episode keeps the stop only when no rule was broken up to it; this
-            # repeats that test, so a result that names a broken rule is never graded.
-            policy_failed = policy_required and (
-                episode.runtime.get("benchmark_policy_verdict") not in ("pass", "incomplete")
-                or bool(episode.runtime.get("benchmark_policy_violations"))
-            )
+            # check. The episode keeps the stop only when no rule was broken up to it.
+            policy_failed = policy_required and verdict not in ("pass", "incomplete")
         else:
-            policy_failed = (
-                policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
-            )
+            policy_failed = policy_required and verdict != "pass"
         if policy_failed:
             episode.stop_reason, episode.return_value = "error", None
             codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"

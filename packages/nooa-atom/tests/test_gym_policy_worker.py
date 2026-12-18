@@ -574,6 +574,48 @@ async def test_a_rule_broken_after_the_final_result_was_built_is_not_saved_as_a_
     assert left.runtime["benchmark_policy_violations"]
 
 
+async def test_a_rule_broken_after_a_stopped_run_wound_down_is_not_saved_as_a_stop(
+    tmp_path, wire, monkeypatch
+):
+    """The same late violation, after a stop at the time budget whose turn wound down with a
+    passing verdict. The stop must not turn the error back into a gradable `timeout_exceeded`."""
+    import signal
+
+    scripts, calls, clients = wire
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.__setitem__(sig, fn))
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: callbacks.pop(sig, None))
+    scripts.append(asyncio.Event())
+    _, inputs, output = payload(tmp_path)
+    original = GymEpisode.to_json
+    late: list[str] = []
+
+    def to_json(self, *args, **kwargs):
+        final = self.runtime.get("benchmark_policy_verdict") == "pass"
+        if self.stop_reason == "timeout_exceeded" and final and not late:
+            late.append("broken")
+            clients[0]._required_episode_policy.violate("title_mutation")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(GymEpisode, "to_json", to_json)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while not calls:
+                await asyncio.sleep(0.01)
+        callbacks[signal.SIGTERM]()
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert late
+    left = GymEpisode.from_json(output.read_text())
+    assert left.stop_reason == "error" and left.runtime["stop_signal"] == "SIGTERM"
+    assert left.runtime["benchmark_policy_violations"]
+
+
 async def test_two_threads_that_break_rules_at_once_do_not_block_each_other(
     tmp_path, wire, monkeypatch
 ):
