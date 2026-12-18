@@ -13,6 +13,10 @@ Every model call, the root's and the children's, goes through the injected clien
 model server records all of them; alias lookups are refused so no other model can be reached.
 The instrumentation hooks active when ``solve`` is called are carried into each session loop,
 so a harness observer sees Atom's code executions and tool calls as it would any agent's.
+
+The episode runs in a ``preserve_background_services()`` scope (``nooa.tools.shell_lifecycle``),
+also carried into each session loop: closing a Shell ends its bash only, so a server the agent
+left running in the background is still up when the benchmark's tests run after ``solve``.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from nooa.agentdoc import doc, hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
+from nooa.tools.shell_lifecycle import preserve_background_services, shell_service_scope
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
@@ -573,7 +578,8 @@ class AtomHarness(Agent):
                 self.discard()
                 raise
         with trusted:
-            return await self._solve(task)
+            async with preserve_background_services():
+                return await self._solve(task)
 
     @hidden
     async def _solve(self, task: str) -> TaskResult:
@@ -584,8 +590,10 @@ class AtomHarness(Agent):
             guard.refuse("harness_episode_reused")
         self._used = True
         outer_hooks = get_hooks()
-        # Each session loop starts in a fresh Context: carry the workspace trust into it.
+        # Each session loop starts in a fresh Context: carry the workspace trust and the
+        # shell service scope into it.
         outer_trust = host_trusted_folders()
+        services = shell_service_scope.get()
 
         harness = self
 
@@ -611,6 +619,7 @@ class AtomHarness(Agent):
                     def ready():
                         set_hooks(compose_hooks(get_hooks(), outer_hooks, guard))
                         adopt_host_trust(outer_trust)
+                        shell_service_scope.set(services)
                         guard.ready(session)
 
                     session.add_loop_context_hook(ready)
@@ -703,8 +712,10 @@ class AtomHarness(Agent):
             raise RuntimeError("an AtomHarness runs one episode; construct another")
         self._used = True
         outer_hooks = get_hooks()
-        # Each session loop starts in a fresh Context: carry the workspace trust into it.
+        # Each session loop starts in a fresh Context: carry the workspace trust and the
+        # shell service scope into it.
         outer_trust = host_trusted_folders()
+        services = shell_service_scope.get()
 
         harness = self
 
@@ -718,6 +729,7 @@ class AtomHarness(Agent):
                 def ready():
                     set_hooks(compose_hooks(get_hooks(), outer_hooks))
                     adopt_host_trust(outer_trust)
+                    shell_service_scope.set(services)
 
                 session.add_loop_context_hook(ready)
                 return session

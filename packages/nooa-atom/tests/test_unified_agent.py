@@ -425,6 +425,7 @@ async def test_unattended_done_waits_for_running_work(registry, options, models)
     assert outcome.result.report == "R"
     feedback = _prompt(models, None, 1)
     assert "TaskResult while work still runs: \\'nap\\'." in feedback  # the idle shell may stay
+    assert "stay up" not in feedback  # no host keeps services: no hint to start one
 
 
 async def test_interactive_done_may_leave_background_work(registry, options, models):

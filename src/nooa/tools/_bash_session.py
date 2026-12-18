@@ -176,9 +176,9 @@ class BashSession:
         # Processes a timeout sent SIGTERM and has yet to SIGKILL. A cancel in between must not
         # lose them: a child may have outlived its parent, out of reach of a later snapshot.
         self._unkilled: dict[int, str | None] = {}
-        from nooa.tools.shell_lifecycle import _current_scope
+        from nooa.tools.shell_lifecycle import shell_service_scope
 
-        if scope := _current_scope.get():
+        if scope := shell_service_scope.get():
             scope.adopt(self)
 
     @property
