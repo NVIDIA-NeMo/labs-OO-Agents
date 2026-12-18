@@ -10,6 +10,25 @@ from dataclasses import dataclass, field
 from time import monotonic_ns
 from typing import Any
 
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+
+def _stopped_and_drained_batch(processor: Any) -> bool:
+    """A terminal SDK batch cannot flush again; require its worker and queue to be empty."""
+    inner = getattr(processor, "inner", processor)
+    if not isinstance(inner, BatchSpanProcessor):
+        return False
+    batch = getattr(inner, "_batch_processor", None)
+    worker = getattr(batch, "_worker_thread", None)
+    queue = getattr(batch, "_queue", None)
+    return (
+        getattr(batch, "_shutdown", False) is True
+        and worker is not None
+        and not worker.is_alive()
+        and queue is not None
+        and not queue
+    )
+
 
 @dataclass
 class _PendingFlush:
@@ -94,7 +113,9 @@ class DispatchGate:
 
                 def flush() -> None:
                     try:
-                        if not processor.force_flush(timeout_millis):
+                        if not processor.force_flush(
+                            timeout_millis
+                        ) and not _stopped_and_drained_batch(processor):
                             raise TimeoutError(
                                 "File span processor could not flush before reconfiguration"
                             )
@@ -140,7 +161,12 @@ class DispatchGate:
             try:
                 # SDK BatchSpanProcessor.shutdown returns immediately after
                 # its first attempt, even if the exporter shutdown raised.
-                (exporter if retry and exporter is not None else processor).shutdown()
+                cleanup = (
+                    exporter
+                    if exporter is not None and (retry or _stopped_and_drained_batch(processor))
+                    else processor
+                )
+                cleanup.shutdown()
                 if exporter is not None and getattr(exporter, "is_shutdown", None) is False:
                     # Also handle an adopted processor that was already
                     # terminal before NOOA first observed its failed drain.
