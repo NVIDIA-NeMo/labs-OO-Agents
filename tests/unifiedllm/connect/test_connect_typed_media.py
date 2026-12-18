@@ -10,6 +10,7 @@ import httpx
 import pytest
 from litellm import ContextWindowExceededError
 
+from nooa.llm import ContextExceeded
 from nooa.unifiedllm import connect, registry
 from nooa.unifiedllm.connect._media import pdf_fixture, png_fixture, video_fixture, wav_fixture
 from nooa.unifiedllm.connect._typed_media import typed_media
@@ -266,7 +267,7 @@ async def test_no_fake_acceptance_or_retry_on_provider_transport_errors(monkeypa
 
 
 @pytest.mark.parametrize("kind", ["image", "audio", "video", "pdf"])
-async def test_context_recovery_blocked_before_second_runtime_call(monkeypatch, kind):
+async def test_context_overflow_without_summarizer_sends_one_call(monkeypatch, kind):
     entry = plan().entry
     entry.update(context_window=8000, max_tokens=5000, media_inputs=[kind])
     # Explicit credentials replace the alias's credential scope. This fixture
@@ -280,7 +281,7 @@ async def test_context_recovery_blocked_before_second_runtime_call(monkeypatch, 
         )
     )
     try:
-        with pytest.raises(RuntimeError, match="only one outbound call"):
+        with pytest.raises(ContextExceeded):
             await typed_media(client, kind)
         assert client.acall.await_count == 1
     finally:

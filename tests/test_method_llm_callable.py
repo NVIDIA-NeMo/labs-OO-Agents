@@ -12,28 +12,22 @@ import json
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm import LLM, ConfigError
+from nooa.llm.testing import fake_llm
 from nooa.method_llm import resolve_method_llm, validate_method_llm_spec
 from nooa.strategies.predict import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
+from nooa.unifiedllm import FakeLLMClient
+
+# Model aliases load through nooa.llm.loader.load_llm; tests replace it.
+LOAD_LLM = "nooa.llm.loader.load_llm"
 
 
-def _response(answer: str) -> LLMResponse:
-    """One scripted PredictStrategy response wrapping ``{"value": answer}``."""
-    content = json.dumps({"value": answer})
-    return LLMResponse(
-        raw_response=None,
-        content=content,
-        tool_calls=[],
-        finish_reason="stop",
-    )
-
-
-def _fake(answer: str = "", *, times: int = 1) -> FakeLLMClient:
-    """A FakeLLMClient answering *answer* to the first *times* calls.
+def _fake(answer: str = "", *, times: int = 1) -> LLM:
+    """A scripted ``LLM`` answering *answer* to the first *times* calls.
 
     PredictStrategy wraps a plain ``-> str`` return in ``{"value": ...}``.
     """
-    return FakeLLMClient(scripted_responses=[_response(answer) for _ in range(times)])
+    return fake_llm(*[json.dumps({"value": answer}) for _ in range(times)])
 
 
 class TestValidation:
@@ -171,7 +165,7 @@ class TestResolution:
         assert isinstance(exc_info.value.__cause__, ValueError)
 
     def test_callable_returning_non_client_rejected(self) -> None:
-        with pytest.raises(TypeError, match="must return a UnifiedLLM instance, got str"):
+        with pytest.raises(TypeError, match="must return an LLM, got str"):
             resolve_method_llm(lambda agent: "not-a-client", object(), "analyze")
 
     def test_client_passed_through_untouched(self) -> None:
@@ -373,9 +367,9 @@ class TestEndToEnd:
 
 
 class TestAliasResolution:
-    """String aliases resolve lazily through get_llm_client, cached per instance."""
+    """Model aliases load lazily through nooa.llm.load_llm, cached per instance."""
 
-    def test_alias_resolves_via_get_llm_client(self, monkeypatch) -> None:
+    def test_alias_loads_via_load_llm(self, monkeypatch) -> None:
         client = _fake("ok")
         calls = []
 
@@ -383,7 +377,7 @@ class TestAliasResolution:
             calls.append(name)
             return client
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
         class Stub:
             pass
@@ -400,7 +394,7 @@ class TestAliasResolution:
             calls.append(name)
             return client
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
         class Stub:
             pass
@@ -409,7 +403,7 @@ class TestAliasResolution:
         first = resolve_method_llm("alias", agent, "method")
         second = resolve_method_llm("alias", agent, "method")
         assert first is second is client
-        assert calls == ["alias"], "get_llm_client must run once per (instance, alias)"
+        assert calls == ["alias"], "load_llm must run once per (instance, alias)"
 
         other = Stub()
         third = resolve_method_llm("alias", other, "method")
@@ -418,17 +412,17 @@ class TestAliasResolution:
 
     def test_alias_resolution_failure_wrapped_with_method_name(self, monkeypatch) -> None:
         def fake_get(name, **kw):  # noqa: ANN001, ANN003
-            raise ValueError("unknown model")
+            raise ConfigError("unknown model")
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
-        with pytest.raises(RuntimeError, match=r"alias 'no-such-model' for 'analyze'"):
+        with pytest.raises(ConfigError, match=r"alias 'no-such-model' for 'analyze'"):
             resolve_method_llm("no-such-model", object(), "analyze")
 
     def test_alias_cache_survives_uncacheable_agent(self, monkeypatch) -> None:
         """A stub that refuses new attributes still resolves (without caching)."""
         client = _fake("ok")
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda name, **kw: client)
+        monkeypatch.setattr(LOAD_LLM, lambda name, **kw: client)
 
         class Slotted:
             __slots__ = ()
@@ -437,13 +431,13 @@ class TestAliasResolution:
 
     def test_alias_resolution_error_chains_original(self, monkeypatch) -> None:
         def fake_get(name, **kw):  # noqa: ANN001, ANN003
-            raise KeyError("registry")
+            raise ConfigError("registry")
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
-        with pytest.raises(RuntimeError) as exc_info:
+        with pytest.raises(ConfigError) as exc_info:
             resolve_method_llm("alias", object(), "method")
-        assert isinstance(exc_info.value.__cause__, KeyError)
+        assert isinstance(exc_info.value.__cause__, ConfigError)
 
 
 class TestAliasEndToEnd:
@@ -453,7 +447,7 @@ class TestAliasEndToEnd:
     async def test_method_runs_on_aliased_model(self, monkeypatch) -> None:
         aliased = _fake("aliased-answer")
         default = _fake("default-answer")
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda name, **kw: aliased)
+        monkeypatch.setattr(LOAD_LLM, lambda name, **kw: aliased)
 
         class SupportAgent(Agent, llm=default):
             """A support agent."""
@@ -477,7 +471,7 @@ class TestAliasEndToEnd:
             calls.append(name)
             return aliased
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
         class LazyAgent(Agent, llm=default):
             """A lazy agent."""
@@ -502,7 +496,7 @@ class TestAliasEndToEnd:
         aliased = _fake("aliased-answer")
         override = _fake("override-answer")
         default = _fake("default-answer")
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda name, **kw: aliased)
+        monkeypatch.setattr(LOAD_LLM, lambda name, **kw: aliased)
 
         class SupportAgent(Agent, llm=default):
             """A support agent."""
@@ -526,7 +520,7 @@ class TestAliasEndToEnd:
             calls.append(name)
             return aliased
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
         class SupportAgent(Agent, llm=default):
             """A support agent."""
@@ -551,7 +545,7 @@ class TestAliasEndToEnd:
             calls.append(name)
             return aliased
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
         @strategy(PredictStrategy(), llm="my-alias")
         async def standalone_summarize(text: str) -> str:
@@ -582,7 +576,7 @@ class TestAliasReviewHardening:
             clients.append(client)
             return client
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
         class Pair(Agent, llm=default):
             """A pair."""
@@ -607,7 +601,7 @@ class TestAliasReviewHardening:
             calls.append(name)
             return _fake("aliased", times=2)
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
         class Twin(Agent, llm=default):
             """A twin."""
@@ -627,13 +621,6 @@ class TestAliasReviewHardening:
         assert await agent.two() == "aliased"
         assert calls == ["cheap"], "methods sharing an alias share one client"
 
-    def test_alias_resolving_to_non_client_raises_typeerror(self, monkeypatch) -> None:
-        """get_llm_client returning garbage is caught, not passed to generation."""
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda name, **kw: 42)
-
-        with pytest.raises(TypeError, match="resolved to int, not a UnifiedLLM instance"):
-            resolve_method_llm("bad-alias", object(), "method")
-
     @pytest.mark.asyncio
     async def test_e2e_alias_failure_names_method_and_leaves_no_poison(self, monkeypatch) -> None:
         """A failed resolution surfaces at call time naming the method, and a
@@ -645,10 +632,10 @@ class TestAliasReviewHardening:
         def fake_get(name, **kw):  # noqa: ANN001, ANN003
             calls.append(name)
             if state["fail"]:
-                raise ValueError("unknown model")
+                raise ConfigError("unknown model")
             return _fake("fixed")
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
         class Flaky(Agent, llm=default):
             """A flaky agent."""
@@ -659,7 +646,7 @@ class TestAliasReviewHardening:
                 ...
 
         agent = Flaky()
-        with pytest.raises(RuntimeError, match=r"alias 'flaky-alias' for 'run'"):
+        with pytest.raises(ConfigError, match=r"alias 'flaky-alias' for 'run'"):
             await agent.run()
 
         state["fail"] = False
@@ -673,7 +660,7 @@ class TestAliasReviewHardening:
         default = _fake("default")
         resolver_calls = []
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda name, **kw: aliased)
+        monkeypatch.setattr(LOAD_LLM, lambda name, **kw: aliased)
 
         class Guarded(Agent, llm=default):
             """A guarded agent."""
@@ -701,7 +688,7 @@ class TestAliasReviewHardening:
             clients.append(client)
             return client
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
         @strategy(PredictStrategy(), llm="shared")
         async def first_fn(text: str) -> str:
@@ -720,9 +707,9 @@ class TestAliasReviewHardening:
     @pytest.mark.asyncio
     async def test_standalone_alias_failure_names_function(self, monkeypatch) -> None:
         def fake_get(name, **kw):  # noqa: ANN001, ANN003
-            raise ValueError("unknown model")
+            raise ConfigError("unknown model")
 
-        monkeypatch.setattr("nooa.unifiedllm.get_llm_client", fake_get)
+        monkeypatch.setattr(LOAD_LLM, fake_get)
 
         @strategy(PredictStrategy(), llm="no-such-alias")
         async def named_fn(text: str) -> str:
@@ -730,8 +717,9 @@ class TestAliasReviewHardening:
             ...
 
         with pytest.raises(
-            RuntimeError,
-            match=r"standalone @strategy\(llm=\.\.\.\) alias 'no-such-alias' for 'named_fn'",
+            ConfigError,
+            match=r"standalone @strategy\(llm=\.\.\.\) alias 'no-such-alias' for "
+            r"standalone function 'named_fn'",
         ):
             await named_fn("x")
 

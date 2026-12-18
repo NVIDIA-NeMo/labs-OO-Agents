@@ -16,7 +16,9 @@ from opentelemetry.trace import INVALID_SPAN, use_span
 from nooa import Agent, no_trace
 from nooa.config.strategy_config import PredictConfig
 from nooa.decorators import strategy
-from nooa.llm_types import LLMResponse
+from nooa.llm import LLMResponse as CallResponse
+from nooa.llm import Output
+from nooa.runtime._legacy_llm import stored_turn
 from nooa.runtime.hooks import hooks_scope
 from nooa.strategies.predict import PredictStrategy
 
@@ -67,7 +69,7 @@ async def _typed_call(agent, method, *args, observe_output_model=None):
             raise RuntimeError("Configured typed check permits only one outbound call")
         called = True
         if observe_output_model is not None:
-            observe_output_model(ctx.params.get("output_model"))
+            observe_output_model(ctx.request.output_type)
         try:
             ctx = await nxt(ctx)
         except (ValueError, TypeError):
@@ -77,11 +79,15 @@ async def _typed_call(agent, method, *args, observe_output_model=None):
             # feedback events or span attributes.
             raise RuntimeError("Typed check did not return a validated result") from None
         response = ctx.response
-        captured.append(response)
+        # TODO(remove-unifiedllm): stored_turn gives back the old client's own response.
+        captured.append(stored_turn(response) or response)
         if response.parsed is None:
             raise RuntimeError("Typed check did not return a validated result")
-        ctx.response = LLMResponse(
-            parsed=response.parsed, usage=response.usage, finish_reason=response.finish_reason
+        ctx.response = CallResponse(
+            output=Output(parts=()),
+            parsed=response.parsed,
+            usage=response.usage,
+            model_name=response.model_name,
         )
         return ctx
 

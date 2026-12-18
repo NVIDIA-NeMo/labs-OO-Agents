@@ -147,6 +147,22 @@ reasoning level, commands, usage, children, close, and each of the agent's
 own events (`AgentEventUpdate`). The ACP adapter uses only these; a test
 checks that the `nooa_atom.acp` package reads no `agent` attribute.
 
+A saved session resumes on the model it saved. When that model no longer
+loads (its alias was removed from the model configuration, or the agent no
+longer accepts it), the session still opens with its history, but it waits
+for the user to choose a model: every prompt, injected or steered message
+and command for the agent is refused with `ModelSelectionRequiredError`,
+whose message names the saved alias, and nothing is recorded or queued.
+Queued and replayed input stays queued. No other model is loaded in its
+place: a default the user did not choose could cost money they did not
+expect. `set_model()` (the client's model picker) ends the wait; a host
+pause and a recording failure still hold the turns. A model configuration
+file that can't be read is a different error, `ModelConfigurationError`:
+the load fails, and works again once the file is repaired. Over ACP both are
+application error `-32000` with `data.reason` `model_selection_required` or
+`model_configuration_error`. New sessions use the host's default model as
+before (`NOOA_MODEL`, else `atom.default_model`, else the first alias).
+
 Over ACP, a `session/prompt` sent during a turn is queued, not steered.
 `_nooa/session/inject` queues or steers a message without a prompt request,
 and `_nooa/session/revoke_inject` takes one back; see `docs/acp-router.md`
@@ -663,14 +679,13 @@ item has already reached the consumer at that point, so resume cannot magically
 replay it in memory. Close/reopen can replay its never-recorded consumption; external
 side effects may already have occurred. This is not exactly-once execution.
 
-Model selections are persisted immediately; effective model info/options change
-only on successful activation. Pending activation is attempted once, not implicitly
-retried every turn. A failed activation restores the old client and retains the new
-client for cleanup. Old/pending/failed clients remain owned across cancelled disposal
-or metadata failure; clients shared with children are retired until children close.
-A hung old-client close is cancellable preparation with input still queued and old
-cleanup ownership retained. Final resource close requires cooperative clients; there
-is no timeout/forced-disposal policy in this change.
+Model selections are saved at once; the session switches to the new model right
+before its next turn, and a running turn keeps its model. The switch is attempted
+once, not retried every turn: if it fails, the session keeps its previous model.
+Switching does not close the previous model (a child may still share it); models
+are not closed per session, and the host closes the shared connections once at
+shutdown (`nooa.llm.close_llm_connections`). Input stays queued when preparing a
+turn fails.
 
 ### Compatibility and scope
 

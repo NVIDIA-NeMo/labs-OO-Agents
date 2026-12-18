@@ -124,7 +124,7 @@ class TestMaxTokensExhaustedError:
 
     @pytest.mark.asyncio
     async def test_truncation_diagnostics_do_not_persist_provider_output(self):
-        """Debug metadata records output shape without opaque provider payloads."""
+        """Debug metadata records the output's parts, never the provider's raw payload."""
 
         class TestAgent(Agent, llm=_TEST_LLM):
             @strategy(CodeActStrategy())
@@ -153,7 +153,7 @@ class TestMaxTokensExhaustedError:
             if isinstance(event, DebugTrace)
         )
         assert "must-never-enter-debug-events" not in debug
-        assert "raw_response.output_count=2; output_types=['reasoning', 'message']" in debug
+        assert "output_parts=['Text']" in debug
 
     @pytest.mark.asyncio
     async def test_empty_response_without_length_retries_normally(self):

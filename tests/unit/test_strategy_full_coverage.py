@@ -532,43 +532,6 @@ class TestCodeActPydanticValidationErrorFormat:
 
 
 # ===========================================================================
-# CODEACT: Line 1494 — stub return for execute_python (never called)
-# CODEACT: Line 1601 — stub return for return_result (never called)
-# ===========================================================================
-
-
-class TestCodeActStubReturns:
-    """Cover lines 1494, 1601: stub callables inside tool definitions.
-
-    These stubs exist as callable bodies for the Tool definitions but are
-    never actually called (tool calls are handled in the execute loop).
-    We call them directly to cover the lines.
-    """
-
-    def test_execute_python_stub(self):
-        """execute_python stub returns empty string (line 1494)."""
-        strat = CodeActStrategy(config=CodeActConfig())
-        tool = strat._build_execute_python_tool()
-        # The callable is the inner function
-        result = tool.callable("print('hello')")
-        assert result == ""
-
-    def test_return_result_stub(self):
-        """return_result stub returns the passed result (line 1601)."""
-        strat = CodeActStrategy(config=CodeActConfig())
-        tool = strat._build_return_result_tool(int, "test_method")
-        result = tool.callable(result=42)
-        assert result == 42
-
-    def test_return_result_stub_none(self):
-        """return_result stub with None return type (line 1601)."""
-        strat = CodeActStrategy(config=CodeActConfig())
-        tool = strat._build_return_result_tool(None, "test_method")
-        result = tool.callable()
-        assert result is None
-
-
-# ===========================================================================
 # CODEACT: Lines 1851-1852 — ImportError for PredictStrategy in _execute_code
 # ===========================================================================
 

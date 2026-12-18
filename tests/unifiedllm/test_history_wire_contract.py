@@ -20,7 +20,6 @@ from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockForma
 from nooa.context_blocks.models import BlockMetadata, Role
 from nooa.context_blocks.renderer import render_context
 from nooa.context_view import Block, ContextItem
-from nooa.nemo_relay_middleware import _reconcile_messages
 from nooa.storage import SQLiteStorageManager
 from nooa.unifiedllm import CompletionClient, ResponsesClient, Tool
 from nooa.unifiedllm.retry_config import RetryConfig
@@ -199,14 +198,6 @@ def _resume(turn, path):
     return restored
 
 
-def _relay(messages):
-    # Exercise the production reconcile seam; the real Rust relay round trip
-    # itself is already covered by test_nemo_relay_middleware.py.
-    public = json.loads(json.dumps([dict(message) for message in messages]))
-    assert SECRET not in json.dumps(public)
-    return _reconcile_messages(messages, public)
-
-
 async def _send(client, messages, asynchronous=True):
     if asynchronous:
         return await client.acall(messages, tools=[TOOL])
@@ -284,7 +275,8 @@ def _assert_replay(body, family):
 
 
 @pytest.mark.parametrize("family", MODELS)
-@pytest.mark.parametrize("roundtrip", ["render", "sqlite", "relay", "sqlite-relay"])
+# The Relay seam works on request turns now (tests/test_nemo_relay_middleware.py).
+@pytest.mark.parametrize("roundtrip", ["render", "sqlite"])
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 async def test_history_roundtrip_preserves_actual_http_prefix(
     family, roundtrip, asynchronous, wire, tmp_path
@@ -298,8 +290,6 @@ async def test_history_roundtrip_preserves_actual_http_prefix(
         await _send(client, _render(turn, "before"), asynchronous)
     restored = _resume(turn, tmp_path / "session.db") if "sqlite" in roundtrip else turn
     messages = _render(restored, "after")
-    if "relay" in roundtrip:
-        messages = _relay(messages)
     assert any(message is restored for message in messages)
     # A fresh client also guards against accidentally relying on transient SDK state.
     async with _client(family) as client:

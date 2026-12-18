@@ -13,12 +13,20 @@ Usage — reference this file via ``import_path`` in your Harbor config
 
     PYTHONPATH=examples/benchmarks harbor run --config examples/benchmarks/harbor_minimal.yaml
 
+Model: Harbor's ``model_name`` is a model alias from the NOOA model config
+(``nemo-harbor --model``). The trial container has no model config of its
+own, so give the alias's entry as the ``llm_entry`` kwarg (``adapter``,
+``model``, ``base_url``, ``api_key_env``, ``capabilities``, ...; the keys of
+a ``model_config.yaml`` entry): the adapter writes it into the container as
+a one-model config file and points ``NOOA_MODEL_CONFIG`` at it. Without
+``llm_entry`` the alias must already be configured in the container.
+
 Credentials: set ``NVIDIA_INFERENCE_API_KEY`` (inference.nvidia.com gateway)
 or ``NVIDIA_API_KEY`` (public NIM endpoint) on the host — it is forwarded
-into the agent process. The NVIDIA endpoints are OpenAI-compatible, so the
-key is also exposed as ``OPENAI_API_KEY`` for litellm when you point
-``api_base`` at them. To use another provider directly, add its key to
-``FORWARDED_ENV_VARS`` below.
+into the agent process; the entry's ``api_key_env`` names the one it uses.
+The key is also exposed as ``OPENAI_API_KEY``, the default ``api_key_env``
+of the OpenAI-compatible adapters. To use another provider directly, add
+its key to ``FORWARDED_ENV_VARS`` below.
 
 Note: the container needs network access during :meth:`install` (git clone +
 dependency download). For air-gapped task containers, pre-stage the repo and
@@ -37,6 +45,9 @@ from harbor.models.agent.context import AgentContext
 
 REPO_DIR = "/installed-agent/nooa"
 VENV = "/opt/nooa-venv"
+# The one-model config file written from the ``llm_entry`` kwarg (by the agent
+# user, so in a directory it can write).
+MODEL_CONFIG = "/tmp/nooa_model_config.yaml"
 
 # Credentials forwarded from the host into the agent process. The NVIDIA
 # inference endpoints are public; add other provider keys here if needed.
@@ -46,6 +57,15 @@ FORWARDED_ENV_VARS = (
 )
 
 
+def model_config_text(alias: str | None, entry: dict) -> str:
+    """A one-model config file (``models: {alias: entry}``) as text; JSON is valid YAML."""
+    if not alias:
+        raise ValueError("llm_entry needs Harbor's model_name: the alias the entry configures")
+    if not isinstance(entry, dict) or "adapter" not in entry:
+        raise ValueError("llm_entry must be a model config entry with an adapter: key")
+    return json.dumps({"models": {alias: entry}})
+
+
 class NooaBenchAgent(BaseInstalledAgent):
     """Runs the NOOA BenchAgent (``packages/nooa-bench``) under Harbor.
 
@@ -53,7 +73,9 @@ class NooaBenchAgent(BaseInstalledAgent):
         git_url:    clone URL of the NOOA repo (or env ``NOOA_GIT_URL``)
         git_ref:    optional branch/tag/full commit SHA (or env ``NOOA_GIT_REF``)
         agent_type: registry key passed to ``nemo-harbor`` (default ``bench``)
-        api_base:   optional OpenAI-compatible endpoint override
+        llm_entry:  optional model config entry for the ``model_name`` alias,
+                    written into the container (see the module docstring)
+        api_base:   optional endpoint override for the alias's entry
     """
 
     def __init__(
@@ -62,6 +84,7 @@ class NooaBenchAgent(BaseInstalledAgent):
         git_url: str | None = None,
         git_ref: str | None = None,
         agent_type: str = "bench",
+        llm_entry: dict | None = None,
         api_base: str | None = None,
         enable_atif: bool = False,
         *args,
@@ -76,6 +99,7 @@ class NooaBenchAgent(BaseInstalledAgent):
             )
         self._git_ref = git_ref or os.environ.get("NOOA_GIT_REF")
         self._agent_type = agent_type
+        self._llm_entry = llm_entry
         self._api_base = api_base
         self._enable_atif = enable_atif
 
@@ -124,12 +148,19 @@ class NooaBenchAgent(BaseInstalledAgent):
     ) -> None:
         api_base = f"--api-base {shlex.quote(self._api_base)} " if self._api_base else ""
         enable_atif = "--enable-atif " if self._enable_atif else ""
+        # JSON is YAML: the entry becomes the container's model config.
+        write_config = (
+            f"printf '%s' {shlex.quote(model_config_text(self.model_name, self._llm_entry))} "
+            f"> {MODEL_CONFIG} || exit 2; "
+            if self._llm_entry
+            else ""
+        )
         # Exit code 1 means the agent reported task failure: map it to exit 0 so
         # the verifier scores reward=0 instead of raising a harness error.
         # ripgrep-bin puts rg in the venv's bin; RepoTools and the model's
         # shell commands find it only if that directory is on PATH.
         command = (
-            f'(export PATH="{VENV}/bin:$PATH"; {VENV}/bin/nemo-harbor '
+            f'({write_config}export PATH="{VENV}/bin:$PATH"; {VENV}/bin/nemo-harbor '
             f"--instruction {shlex.quote(instruction)} "
             f"--model {shlex.quote(self.model_name or '')} "
             f"--agent-type {shlex.quote(self._agent_type)} "
@@ -139,13 +170,15 @@ class NooaBenchAgent(BaseInstalledAgent):
             f"2>&1 | tee /logs/agent/nooa_bench.log"
         )
         env = {k: v for k in FORWARDED_ENV_VARS if (v := os.environ.get(k))}
-        # The NVIDIA endpoints are OpenAI-compatible; litellm reads the key
-        # from OPENAI_API_KEY when the model is routed via api_base.
+        # The NVIDIA endpoints are OpenAI-compatible; OPENAI_API_KEY is the
+        # default api_key_env of the OpenAI-compatible adapters.
         nvidia_key = env.get("NVIDIA_INFERENCE_API_KEY") or env.get("NVIDIA_API_KEY")
         if nvidia_key:
             env.setdefault("OPENAI_API_KEY", nvidia_key)
         # The atom agent type stores its session; only /logs/agent outlives the container.
         env["NOOA_SESSIONS_DIR"] = "/logs/agent/sessions"
+        if self._llm_entry:
+            env["NOOA_MODEL_CONFIG"] = MODEL_CONFIG
         await self.exec_as_agent(environment, command=command, env=env, cwd=REPO_DIR)
 
     def populate_context_post_run(self, context: AgentContext) -> None:

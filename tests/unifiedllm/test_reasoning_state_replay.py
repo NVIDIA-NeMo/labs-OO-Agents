@@ -20,7 +20,7 @@ from nooa.context_blocks.formatter import (
 )
 from nooa.context_blocks.models import ResolvedBlock, Role
 from nooa.context_view import replayable
-from nooa.llm_types import AssistantText, ToolCall
+from nooa.llm_types import AssistantText, lenient_tool_call
 from nooa.storage.sqlite import SQLiteEventBackend, _ensure_schema
 from nooa.unifiedllm import CompletionClient, LLMResponse, ResponsesClient, Tool
 from nooa.unifiedllm.replay_state import (
@@ -143,7 +143,8 @@ def _render(response: LLMResponse) -> list[dict]:
 @pytest.mark.parametrize("call_id", ["same", ""])
 @pytest.mark.parametrize("archive", ["current", "legacy"])
 def test_duplicate_ids_cannot_reuse_one_execution(call_id, archive, caplog):
-    calls = [ToolCall(id=call_id, name="run", arguments="{}") for _ in range(2)]
+    # Stored calls may lack an id; nooa.llm.ToolCall needs one, so build them leniently.
+    calls = [lenient_tool_call({"id": call_id, "name": "run", "arguments": "{}"}) for _ in range(2)]
     if archive == "legacy":
         turn = LLMResponse.model_validate(
             {

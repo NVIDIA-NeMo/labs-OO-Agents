@@ -111,5 +111,5 @@ def test_malformed_cost_warns_without_losing_usage(bad_cost, caplog):
     )
     usage = _extract_usage(raw)
     assert usage.input_tokens == 10
-    assert usage.cost_usd == 0.0
+    assert usage.cost_usd is None  # unknown, not free
     assert "Ignoring malformed LiteLLM response_cost" in caplog.text

@@ -59,7 +59,16 @@ from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.skill import Skill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
+from nooa.unifiedllm import (  # TODO(remove-unifiedllm): see below
+    HttpConfig,
+    ResponsesClient,
+    RetryConfig,
+    Tool,
+)
+
+# TODO(remove-unifiedllm): the gym policy client still subclasses the old ResponsesClient
+# (its httpx hooks, input preparation and reasoning replay); it moves to
+# nooa.llm together with the removal of the old stack.
 
 __all__ = [
     "GymEpisode",
@@ -956,7 +965,7 @@ class ToolLoopStrategy(GenerationStrategy):
                 ),
                 record=False,
             )
-            response, _event_id = await runtime.generate(tools=tools, tool_choice="auto")
+            response, _event_id = await runtime.generate(tools=tools)
             if not response.tool_calls:
                 return response.content
             for tool_call in response.tool_calls:

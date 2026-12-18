@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from nooa.config.truncation_config import TruncationConfig
     from nooa.context_view import ContextView
     from nooa.decisions import DecisionRequest, DecisionResponse, UnifiedDecisionModel
+    from nooa.llm.requirements import Need, Requirements
     from nooa.runtime.execution_namespace import ExecutionNamespace
     from nooa.runtime.restrictions import RestrictionsConfig
     from nooa.strategies.current_call import CurrentCall
@@ -61,20 +62,20 @@ class RuntimeServices(Protocol):
         *,
         tools: list[Any] | None = None,
         output_model: type | None = None,
-        **kwargs: Any,
     ) -> tuple[Any, str]:
-        """Build messages from context + events, call LLM.
+        """Build the request from context + events, call the LLM.
 
-        Runtime builds messages automatically from:
-        - System message: context blocks + strategy.strategy_prompt
-        - Events: conversation events
+        Runtime builds the ``nooa.llm`` request automatically from:
+        - Instructions: context blocks + strategy.strategy_prompt
+        - Turns: conversation events
 
-        Creates an LLMResponse event and adds it to event manager.
+        Model settings (reply ceiling, sampling, reasoning level) belong to
+        the loaded LLM, not to the call. Creates an LLMResponse event and adds
+        it to event manager.
 
         Args:
-            tools: Optional list of tool definitions.
+            tools: Optional list of ``nooa.llm.Tool``.
             output_model: Optional Pydantic model for structured output.
-            **kwargs: Additional LLM options (temperature, etc.).
 
         Returns:
             Tuple of (LLMResponse, event_id) where:
@@ -257,6 +258,16 @@ class GenerationStrategy(ABC, metaclass=AgentMeta):
         return False
 
     @property
+    def llm_requirements(self) -> "Requirements | Need | None":
+        """What this strategy needs from the model it calls, or None.
+
+        Combined with the agent's and the method's ``require=``, so loading
+        or setting a model that lacks it fails before the first call. A
+        strategy that always passes tools returns ``Need.TOOLS``.
+        """
+        return None
+
+    @property
     def name(self) -> str:
         """Strategy name (e.g., 'PURE_PYTHON', 'STRUCTURED_OUTPUT').
 
@@ -377,19 +388,3 @@ class GenerationStrategy(ABC, metaclass=AgentMeta):
                 exception=exception,
                 invocation_id=invocation_id,
             )
-
-
-def build_sampling_kwargs(config: "Any") -> dict[str, "Any"]:
-    """Build sampling kwargs for LLM calls, excluding None values.
-
-    Shared by PredictStrategy, CodeActStrategy, and ReflexionStrategy.
-    """
-    return {
-        k: v
-        for k, v in {
-            "max_tokens": config.max_tokens,
-            "temperature": config.temperature,
-            "top_p": config.top_p,
-        }.items()
-        if v is not None
-    }

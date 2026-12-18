@@ -16,7 +16,7 @@ class ContextWindowExceededError(Exception):
 
 
 @pytest.mark.parametrize("middleware", [False, True])
-async def test_rebuild_after_archival_sends_one_consistent_request(middleware):
+async def test_rebuild_after_compaction_sends_one_consistent_request(middleware):
     llm = FakeLLMClient()
     llm.config["max_tokens"] = 4000
 
@@ -31,6 +31,15 @@ async def test_rebuild_after_archival_sends_one_consistent_request(middleware):
     agent.context["build"] = Context(expr="self.bump()")
     for i in range(12):
         agent.event_manager.add(Message(content=f"m{i} " + "x" * 200))
+    old = [key for key, _event in agent.event_manager.items()][:-2]
+
+    class Summarizer:
+        async def compact_now(self):
+            agent.event_manager.collapse(old[0], old[-1], "summary of the older messages")
+            return True
+
+    # The overflow recovery asks the installed summarizers to compact.
+    agent._summarizers = [Summarizer()]
 
     middleware_event_ids = []
 
@@ -68,7 +77,43 @@ async def test_rebuild_after_archival_sends_one_consistent_request(middleware):
     assert second_build in sent[1]
     assert response.dynamic_context.endswith(second_build.replace("\\n", "\n"))
     if middleware:
-        # Archival replaced events with a summary; the middleware saw the new selection.
+        # Compaction replaced events with a summary; the middleware saw the new selection.
         first, retry = middleware_event_ids
         assert retry != first
         assert retry == agent.runtime._included_event_ids()
+
+
+async def test_the_recorded_system_prompt_is_the_one_middleware_sends():
+    from nooa.llm import Instructions, Output, Text
+    from nooa.llm.testing import fake_llm
+
+    llm = fake_llm(Output(parts=(Text(text="ok"),)))
+
+    class Prompted(Agent, llm=llm):
+        pass
+
+    agent = Prompted()
+    recorded = []
+    agent.event_manager.on("SystemPrompt", lambda event: recorded.append(event.content))
+
+    async def rewrite(ctx, nxt):
+        first, *rest = ctx.request.turns
+        assert isinstance(first, Instructions)
+        turns = (Instructions(text="rewritten by middleware"), *rest)
+        ctx.request = ctx.request.model_copy(update={"turns": turns})
+        return await nxt(ctx)
+
+    agent.event_manager.intercept("llm_call", rewrite)
+
+    async def answer():
+        pass
+
+    lt = _current_llm_var.set(llm)
+    mt = _current_method_var.set(answer)
+    try:
+        await agent.runtime.generate()
+    finally:
+        _current_llm_var.reset(lt)
+        _current_method_var.reset(mt)
+    assert recorded == ["rewritten by middleware"]
+    assert llm.requests[-1].turns[0].text == "rewritten by middleware"

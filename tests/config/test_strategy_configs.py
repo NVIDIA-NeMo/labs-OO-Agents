@@ -17,9 +17,7 @@ class TestCodeActConfig:
         assert c.max_iterations is None
         assert c.max_retries == 3
         assert c.cell_timeout is None
-        assert c.max_tokens is None
-        assert c.temperature is None
-        assert c.top_p is None
+        assert "max_tokens" not in type(c).model_fields
         assert c.max_tool_calls is None
 
     def test_frozen(self):
@@ -29,10 +27,10 @@ class TestCodeActConfig:
 
     def test_merge_with(self):
         base = CodeActConfig()
-        override = CodeActConfig(max_iterations=5, temperature=0.7)
+        override = CodeActConfig(max_iterations=5, max_tool_calls=2)
         merged = base.merge_with(override)
         assert merged.max_iterations == 5
-        assert merged.temperature == 0.7
+        assert merged.max_tool_calls == 2
         assert merged.max_retries == 3  # not overridden
 
     @pytest.mark.parametrize(
@@ -48,15 +46,20 @@ class TestCodeActConfig:
             CodeActConfig(**{field: value})
 
 
+@pytest.mark.parametrize("config_cls", [CodeActConfig, PredictConfig, ReflexionConfig])
+@pytest.mark.parametrize("field", ["max_tokens", "temperature", "top_p"])
+def test_removed_sampling_keys_fail_with_migration_help(config_cls, field):
+    with pytest.raises(ValidationError, match=rf"{field}.*load_llm"):
+        config_cls(**{field: 0.5})
+
+
 class TestPredictConfig:
     """Tests for PredictConfig defaults and merging."""
 
     def test_defaults(self):
         c = PredictConfig()
         assert c.max_retries == 10
-        assert c.max_tokens is None
-        assert c.temperature is None
-        assert c.top_p is None
+        assert "max_tokens" not in type(c).model_fields
         assert c.max_error_chars == 1000
 
     def test_merge_with(self):
@@ -73,9 +76,7 @@ class TestReflexionConfig:
     def test_defaults(self):
         c = ReflexionConfig()
         assert c.max_iterations == 3
-        assert c.max_tokens is None
-        assert c.temperature is None
-        assert c.top_p is None
+        assert "max_tokens" not in type(c).model_fields
 
     def test_merge_with(self):
         base = ReflexionConfig()
