@@ -114,10 +114,15 @@ def create_agent_method_wrapper(
     #   @strategy @no_trace  (no_trace inner — @strategy sees _no_trace at creation)
     #   @no_trace @strategy  (no_trace outer — updates _tracing_enabled after creation)
     _tracing_enabled = [needs_tracing]
+    from nooa.semantic import accept_method_result
+    from nooa.semantic import check_method as check_semantic_method
+
+    check_semantic_method(original_func)
 
     @wraps(original_func)
     async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         """Unified wrapper for agent methods."""
+        check_semantic_method(original_func)  # forward references resolve by now
         # Generation-specific runtime checks and setup
         resolved_strategy = strategy
         if needs_generation:
@@ -273,7 +278,8 @@ def create_agent_method_wrapper(
                         finally:
                             _generation_call_var.reset(call_token)
                     else:
-                        return await original_func(self, *a, **kw)
+                        value = await original_func(self, *a, **kw)
+                        return await accept_method_result(self, original_func, a, kw, value)
 
                 if has_agent_mw:
                     from nooa.runtime.middleware import (
@@ -397,7 +403,8 @@ def create_agent_method_wrapper(
         elif not needs_generation:
             # === Direct execution path (non-generation methods without runtime) ===
             # This handles regular methods called before runtime is set
-            return await original_func(self, *args, **kwargs)
+            value = await original_func(self, *args, **kwargs)
+            return await accept_method_result(self, original_func, args, kwargs, value)
 
         else:
             # Check if this is an Agent instance missing initialization
@@ -676,6 +683,9 @@ def create_sync_agent_method_wrapper(
     # Mirrors the async wrapper: a mutable list lets `@no_trace` applied AFTER
     # this wrapper (outer decorator) flip the flag retroactively.
     _tracing_enabled = [needs_tracing]
+    from nooa.semantic import check_method as check_semantic_method
+
+    check_semantic_method(original_func, is_async=False)
 
     @wraps(original_func)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:

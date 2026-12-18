@@ -75,6 +75,7 @@ from nooa.runtime.execution_namespace import (
 )
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.runtime.hooks import call_after_hook, call_before_hook
+from nooa.semantic import SemanticCheckError, SemanticFeedback
 from nooa.strategies._completion_guard import completion_binding_errors
 from nooa.strategies.base import RuntimeServices, build_sampling_kwargs
 from nooa.strategies.codeact_errors import (
@@ -93,7 +94,6 @@ from nooa.strategies.loop_guard import LoopGuard, action_fingerprint, mentions_r
 from nooa.strategies.template import TemplateStrategy
 from nooa.strategy_validation import (
     InvariantError,
-    run_postconditions,
     run_preconditions,
 )
 from nooa.unifiedllm import (
@@ -1412,7 +1412,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         # telemetry or passed to its string-only API.
                         result_preview = action.value if isinstance(action.value, str) else None
                         get_harness_metrics().stop_to_return_result(result_preview)
-                        validated, validation_error = self._handle_return_result(
+                        validated, validation_error = await self._handle_return_result(
                             runtime,
                             {"result": action.value},
                             return_type,
@@ -2101,7 +2101,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 args = alias
                 get_harness_metrics().return_result_tool_alias()
             try:
-                validated, error_msg = self._handle_return_result(
+                validated, error_msg = await self._handle_return_result(
                     runtime,
                     args,
                     return_type,
@@ -2329,7 +2329,7 @@ Standard Python builtins and agent instance (`self`) are available."""
 
             # Validate the return_result (called inline within execute_python, not as separate tool)
             try:
-                validated, validation_error = self._handle_return_result(
+                validated, validation_error = await self._handle_return_result(
                     runtime,
                     result.signal.result,  # Extract the result dict from the signal
                     return_type,
@@ -2413,6 +2413,32 @@ Standard Python builtins and agent instance (`self`) are available."""
                     return_type,
                     method_name,
                 )
+                rejection = None
+                if success:
+                    # Semantic check and postconditions, as for return_result.
+                    try:
+                        validated = await self.accept_result(runtime, validated, call)
+                    except InvariantError as e:
+                        rejection = str(e)
+                        if not isinstance(e, SemanticFeedback):
+                            msg = format_validation_error(
+                                e, return_type, validated, runtime.truncation_config
+                            )
+                            attempts, budget = self._spend_result_retry(session, e, msg)
+                            rejection = f"{msg}\nThe turn goes on (retry {attempts} of {budget})."
+                if rejection is not None:
+                    runtime.event_manager.add(
+                        PythonOutput(
+                            tool_call_id=tool_call.id,
+                            execution_count=execution_count,
+                            stdout=result.stdout,
+                            stderr=result.stderr,
+                            error=rejection,
+                            execution_status=ResultStatus.ERROR,
+                            images=result.images,
+                        )
+                    )
+                    return None
                 if success:
                     # Add execution output event
                     runtime.event_manager.add(
@@ -2437,6 +2463,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                 logger.debug(
                     "[CODEACT] Auto-completion validation failed (type mismatch), continuing loop"
                 )
+            except (GenerationError, SemanticCheckError):
+                raise  # budget spent, or a bug in a semantic check
             except Exception as e:
                 logger.debug(f"[CODEACT] Auto-completion validation error: {e}, continuing loop")
 
@@ -2521,7 +2549,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
-    def _handle_return_result(
+    async def _handle_return_result(
         self,
         runtime: RuntimeServices,
         args: dict[str, Any],
@@ -2581,7 +2609,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         f"Call return_result() with no arguments."
                     )
                     return (None, error_msg)
-                run_postconditions(runtime.agent, None, call, self.config.postconditions)
+                await self.accept_result(runtime, None, call)
                 return (None, None)  # Success - return None
 
             # Normalize args to always have "result" key
@@ -2672,7 +2700,9 @@ Standard Python builtins and agent instance (`self`) are available."""
             # express (e.g. live agent state). An ``InvariantError`` is caught by
             # the handler below and routed as model-correctable retry feedback;
             # any other exception surfaces as an infrastructure error.
-            run_postconditions(runtime.agent, validated, call, self.config.postconditions)
+            # Semantic return types are checked here too (``accept_result``);
+            # a rejection is a ``SemanticFeedback`` with its own retry budget.
+            validated = await self.accept_result(runtime, validated, call)
 
             return (validated, None)
 
@@ -2684,6 +2714,9 @@ Standard Python builtins and agent instance (`self`) are available."""
             json.JSONDecodeError,
         ) as e:
             exception = e
+            if isinstance(e, SemanticFeedback):
+                # Semantic retries are counted by its own budget, not result_error_count.
+                return (None, str(e))
             metrics = get_harness_metrics()
             metrics.validation_error(type(e).__name__, str(e)[:500])
             # Pass actual value for better "Got: {...}" error messages
@@ -2704,18 +2737,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             # errors, so they do not count toward the session's error_count.
             # The budget counts retries after the first invalid value: 0 ends
             # the run on the first one, N allows N more tries.
-            session.result_error_count += 1
-            attempts = session.result_error_count
-            budget = self.config.max_result_retries
-            if budget is None:
-                # max_retries counts errors (N of them end the run): N-1 retries.
-                budget = max(session.max_retries - 1, 0)
-            if attempts > budget:
-                raise ResultValidationLimitExceeded(
-                    f"return_result validation failed after {attempts} attempts "
-                    f"({budget} retries allowed).\n"
-                    f"Last error:\n{error_msg}"
-                ) from e
+            attempts, budget = self._spend_result_retry(session, e, error_msg)
 
             # Offered back to the model as a cell error it can retry on.
             metrics.return_result_invalid(type(e).__name__)
@@ -2739,6 +2761,24 @@ Standard Python builtins and agent instance (`self`) are available."""
                 exception=exception,
                 execution_id=execution_id,
             )
+
+    def _spend_result_retry(
+        self, session: CodeActSession, error: Exception, error_msg: str
+    ) -> tuple[int, int]:
+        """Count one invalid result; return (attempts, budget) or raise when spent."""
+        session.result_error_count += 1
+        attempts = session.result_error_count
+        budget = self.config.max_result_retries
+        if budget is None:
+            # max_retries counts errors (N of them end the run): N-1 retries.
+            budget = max(session.max_retries - 1, 0)
+        if attempts > budget:
+            raise ResultValidationLimitExceeded(
+                f"return_result validation failed after {attempts} attempts "
+                f"({budget} retries allowed).\n"
+                f"Last error:\n{error_msg}"
+            ) from error
+        return attempts, budget
 
     def _emit_synthetic_inline_return(self, runtime: RuntimeServices, value: Any) -> None:
         """Emit a synthetic ``return_result`` :class:`ToolCallEvent` for the

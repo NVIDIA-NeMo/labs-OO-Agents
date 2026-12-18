@@ -76,6 +76,8 @@ class CodeActConfig(BaseModel):
     # their own, not as session errors. Each invalid value goes back to the
     # model as a cell error it can retry on, with its retry number.
     max_result_retries: int | None = None
+    # Retries after a semantic rejection (nooa.semantic), counted on their own.
+    semantic_retries: int = 2
     # Maximum consecutive turns where the LLM returns plain text instead of a
     # tool call before the run is aborted. A real tool call resets the counter.
     # Set to 0 to disable the guard.
@@ -198,8 +200,8 @@ class PredictConfig(BaseModel):
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     # Method-local deterministic validators (see nooa.strategy_validation);
-    # currently consumed by the CodeAct strategy (Predict wiring lands with the
-    # full validator MR, !444).
+    # postconditions run after each structurally valid response (an
+    # InvariantError counts against max_retries).
     preconditions: Sequence[MethodPrecondition] = ()
     postconditions: Sequence[MethodPostcondition] = ()
 
@@ -209,6 +211,8 @@ class PredictConfig(BaseModel):
         return normalize_conditions(info.field_name, value)
 
     max_retries: int = 10
+    # Retries after a semantic rejection (nooa.semantic), counted on their own.
+    semantic_retries: int = 2
     max_tokens: int | None = None
     temperature: float | None = None
     top_p: float | None = None

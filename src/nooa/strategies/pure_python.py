@@ -43,6 +43,7 @@ from nooa.runtime.execution_namespace import (
     write_back_session_locals,
 )
 from nooa.runtime.harness_metrics import get_harness_metrics
+from nooa.semantic import SemanticFeedback
 from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import format_validation_error
 from nooa.strategies.composite import CompositeStrategy
@@ -169,6 +170,7 @@ class PurePythonStrategy(CompositeStrategy):
         *,
         max_iterations: int = 10,
         max_retries: int = 3,
+        semantic_retries: int = 2,
         prefill: "Prefill | None" = None,
     ):
         if prefill is None:
@@ -179,7 +181,13 @@ class PurePythonStrategy(CompositeStrategy):
             raise ValueError("Prefill plugin must implement get_code(call) -> str | None")
         self.max_iterations = max_iterations
         self.max_retries = max_retries
+        self._semantic_retries = semantic_retries
         self.prefill = prefill
+
+    @property
+    def semantic_retries(self) -> int:
+        """Retries a semantic rejection allows, separate from ``max_retries``."""
+        return self._semantic_retries
 
     @property
     def name(self) -> str:
@@ -816,8 +824,13 @@ class PurePythonStrategy(CompositeStrategy):
             validated_result = return_validator.validate(
                 result_to_validate, runtime, call.method_name
             )
+            validated_result = await self.accept_result(runtime, validated_result, call)
             logger.info("[PURE_PYTHON] Method executed successfully")
             return (True, validated_result)
+        except SemanticFeedback as e:
+            # Semantic retries have their own budget, not session errors.
+            runtime.event_manager.add(Error(content=str(e)))
+            return (False, None)
         except (PydanticValidationError, ValueError, TypeError) as e:
             session.record_error()
             error_msg = format_validation_error(
