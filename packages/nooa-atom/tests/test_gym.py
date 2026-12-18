@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import signal
+import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -353,18 +354,22 @@ def test_a_guarded_harness_trusts_its_workspace_by_default_and_records_it(tmp_pa
     assert "mcp.example.com" not in path.read_text() and '"k"' not in path.read_text()
 
 
+# A Shell the cell makes, and the shell made with the agent, before its session loop starts.
+@pytest.mark.parametrize("shell", ["Shell()", "self._workspace_shell"])
 async def test_a_server_the_agent_leaves_in_the_background_outlives_the_episode(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, shell
 ):
     """The benchmark's tests run after solve() returns and connect to what the agent left running."""
     monkeypatch.chdir(tmp_path)
-    start = "await Shell().run('nohup sleep 300 >/dev/null 2>&1 & echo $! > server.pid')\n"
+    start = f"await {shell}.run('nohup sleep 300 >/dev/null 2>&1 & echo $! > server.pid')\n"
     harness = _harness(CellLLM([python_cell(start + FINISH, "call-1")]), workdir=tmp_path)
     await _solve(harness, "Start a server, then finish.")
     pid = int((tmp_path / "server.pid").read_text())
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")  # gone: FileNotFoundError
-        assert stat.rsplit(")", 1)[1].split()[0] != "Z"  # nor a zombie
+        os.kill(pid, 0)  # gone: ProcessLookupError
+        if sys.platform == "linux":
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            assert stat.rsplit(")", 1)[1].split()[0] != "Z"  # nor a zombie
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGKILL)  # the benchmark harness's cleanup, after grading

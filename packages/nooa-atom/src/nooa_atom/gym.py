@@ -285,16 +285,18 @@ async def _connect_mcp_grants(
             )
 
 
-def _with_host_trust(factory: Any, folders: frozenset[Path]) -> Any:
-    """``factory`` that first adopts the harness's workspace trust.
+def _with_harness_context(factory: Any, folders: frozenset[Path], services: Any) -> Any:
+    """``factory`` that first adopts the harness's workspace trust and shell service scope.
 
     The registry builds each agent in a fresh ``contextvars.Context``, so the
     trust ``solve`` holds would not reach the skills and settings the agent
-    loads while it is built.
+    loads while it is built, nor the scope the shells it builds (its workspace
+    shell, its text skills' shells).
     """
 
     def build(*args: Any, **kwargs: Any) -> Any:
         adopt_host_trust(folders)
+        shell_service_scope.set(services)
         return factory(*args, **kwargs)
 
     return build
@@ -634,7 +636,7 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=_with_host_trust(create_session_agent, outer_trust),
+            agent_factory=_with_harness_context(create_session_agent, outer_trust, services),
             llm_factory=refuse_alias,
         )
         outcome, error = None, None
@@ -739,7 +741,7 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=_with_host_trust(create_session_agent, outer_trust),
+            agent_factory=_with_harness_context(create_session_agent, outer_trust, services),
             llm_factory=refuse_alias,
         )
         try:
