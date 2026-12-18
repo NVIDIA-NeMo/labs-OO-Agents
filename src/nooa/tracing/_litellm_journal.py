@@ -419,6 +419,7 @@ class MessageJournalCallback(CustomLogger):
         # litellm_call_id -> (input_skeleton, span_id | None). Entries
         # are removed in log_success_event / log_failure_event.
         self._call_inputs: dict[str, tuple[list[dict], str | None]] = {}
+        self._call_input_blocks: dict[str, dict[str, str]] = {}
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
@@ -550,6 +551,7 @@ class MessageJournalCallback(CustomLogger):
         call_id = kwargs.get("litellm_call_id", "")
 
         payload = get_journal_payload()
+        input_blocks = dict(payload.blocks) if payload is not None else {}
         if payload is not None:
             set_journal_payload(None)  # consume
             self._send_new_blocks(session_id, payload.blocks)
@@ -563,6 +565,7 @@ class MessageJournalCallback(CustomLogger):
         span_id = self._current_span_id()
         with self._lock:
             self._call_inputs[call_id] = (input_skeleton, span_id)
+            self._call_input_blocks[call_id] = input_blocks
 
     def log_success_event(
         self, kwargs: dict, response_obj: Any, start_time: Any, end_time: Any
@@ -571,6 +574,7 @@ class MessageJournalCallback(CustomLogger):
         call_id = kwargs.get("litellm_call_id", "")
         with self._lock:
             stored = self._call_inputs.pop(call_id, None)
+            input_blocks = self._call_input_blocks.pop(call_id, {})
         if stored is None:
             log.warning(
                 "[MessageJournal] log_success_event fired for call_id=%r with no prior "
@@ -621,6 +625,9 @@ class MessageJournalCallback(CustomLogger):
         }
         if span_id:
             record["span_id"] = span_id
+        # A file writer may have joined after the pre-call hook. Replay input
+        # blocks through per-destination deduplication before their references.
+        self._send_new_blocks(session_id, input_blocks)
         self._send_call(session_id, record)
 
     def _send_call(self, session_id: str, record: dict) -> None:
@@ -638,6 +645,7 @@ class MessageJournalCallback(CustomLogger):
         call_id = kwargs.get("litellm_call_id", "")
         with self._lock:
             stored = self._call_inputs.pop(call_id, None)
+            input_blocks = self._call_input_blocks.pop(call_id, {})
         if stored is None:
             log.warning(
                 "[MessageJournal] log_failure_event fired for call_id=%r with no prior "
@@ -663,6 +671,7 @@ class MessageJournalCallback(CustomLogger):
         }
         if span_id:
             record["span_id"] = span_id
+        self._send_new_blocks(session_id, input_blocks)
         self._send_call(session_id, record)
 
     # ------------------------------------------------------------------
@@ -694,6 +703,7 @@ class FileMessageJournalCallback(MessageJournalCallback):
     def __init__(self, writer: Any) -> None:
         CustomLogger.__init__(self)
         self._call_inputs: dict[str, tuple[list[dict], str | None]] = {}
+        self._call_input_blocks: dict[str, dict[str, str]] = {}
         self._lock = threading.Lock()
         self._writers: dict[Any, int] = {writer: 1}
         self._sent_hashes: dict[Any, dict[str, set[str]]] = {writer: {}}

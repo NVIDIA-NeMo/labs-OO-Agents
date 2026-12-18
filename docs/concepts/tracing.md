@@ -86,6 +86,29 @@ in separate files, `nooa import-traces` imports `<session>.jsonl` and then
 skips `<session>.nooa.jsonl` because the session already exists, so the
 journal is lost.
 
+## Reconfigure exporters
+
+An explicit `enable_tracing(exporters=[...])` call on an enabled provider prepares
+the complete processor set before changing the destinations. Preparation failure
+leaves the previous destinations active and attempts to release rejected
+candidates. Pass distinct fresh exporter instances; reusing an active instance
+is rejected before cleanup. A concurrent processor-list change during preparation
+also rejects the switch, preserving that registration.
+
+After successful preparation, the replacement processor tuple is published before
+retiring the old processors. SDK dispatch and shutdown behavior still applies;
+this is not a new guarantee of live-reconfiguration drain or file durability.
+Finish or join trace-producing work before flushing or inspecting files. The SDK
+can acknowledge a flush while another thread is still in a synchronous export.
+
+Portable-journal completion hooks replay each call's input blocks through the
+existing per-writer deduplication before writing its completion record. A writer
+that joins during the call can therefore resolve that record's input references
+in its own file. Construction of a journal-file exporter already registers its
+message writer; it can receive records before a later tracing configuration call.
+Cleanup unregisters a rejected candidate but does not retract records already
+written.
+
 ## What appears in a trace
 
 All agent methods are traced by default, including regular Python methods and
