@@ -40,6 +40,7 @@ from nooa.llm import (
 from nooa.llm.adapters.openai_responses import OpenAIResponsesAdapter, OpenAIResponsesSettings
 from nooa.media import Audio, Image
 
+_KEY = "nooa-" + "0" * 32
 _PNG = b"\x89PNG\r\n\x1a\n"
 
 
@@ -50,7 +51,6 @@ def _reshaped(
     body, _ = OpenAIResponsesAdapter(settings, caps)._body(request)
     body.pop("store", None)
     body.pop("include", None)
-    body.pop("prompt_cache_key", None)
     # Headers omitted from the request (openai.omit) are not part of the body.
     headers = {k: v for k, v in (body.pop("extra_headers", None) or {}).items() if v is not omit}
     if set(headers) - {"Authorization"}:
@@ -174,16 +174,18 @@ def test_the_body_is_the_one_gym_servers_were_sent(name, settings, replay):
         model="gym-policy",
         base_url="http://127.0.0.1:1/v1",
         api_key_env=None,
-        default_headers={"Authorization": "Bearer nemo-gym"},
+        default_headers={"Authorization": "Bearer nemo-gym", "x-session-affinity": _KEY},
         instruction_role="system",
         store=True,
         parallel_tool_calls=False,
         text_format="json_schema",
+        prompt_cache_key=_KEY,
         **fields,
     )
     new = GymResponsesSettings(
         model="gym-policy",
         base_url="http://127.0.0.1:1/v1",
+        prompt_cache_key=_KEY,
         replay_reasoning=replay,
         **fields,
     )
@@ -198,7 +200,9 @@ def test_the_body_is_the_one_gym_servers_were_sent(name, settings, replay):
 
 def test_leading_instructions_are_one_leading_developer_message():
     """The system prompt goes first in ``input``, never in the top-level ``instructions``."""
-    settings = GymResponsesSettings(model="m", base_url="http://127.0.0.1:1/v1")
+    settings = GymResponsesSettings(
+        model="m", base_url="http://127.0.0.1:1/v1", prompt_cache_key=_KEY
+    )
     adapter = GymResponsesAdapter(settings, Capabilities())
     body = adapter._body(
         LLMRequest(
@@ -221,14 +225,33 @@ def test_leading_instructions_are_one_leading_developer_message():
     assert [item["role"] for item in plain["input"]] == ["user"]
 
 
-def test_a_placeholder_authorization_unless_gym_sends_one():
+def test_the_cache_key_goes_in_the_affinity_header_unless_gym_sets_it():
     def headers(**fields):
-        settings = GymResponsesSettings(model="m", base_url="http://127.0.0.1:1/v1", **fields)
+        settings = GymResponsesSettings(
+            model="m", base_url="http://127.0.0.1:1/v1", prompt_cache_key=_KEY, **fields
+        )
         adapter = GymResponsesAdapter(settings, Capabilities())
         return {k.lower(): v for k, v in adapter._client.default_headers.items()}
 
-    assert headers()["authorization"] == "Bearer nemo-gym"
-    assert headers(default_headers={"Authorization": "Bearer g"})["authorization"] == "Bearer g"
+    default = headers()
+    assert default["x-session-affinity"] == _KEY
+    assert default["authorization"] == "Bearer nemo-gym"
+    gym = headers(default_headers={"X-Session-Affinity": "route", "Authorization": "Bearer g"})
+    assert gym["x-session-affinity"] == "route" and gym["authorization"] == "Bearer g"
+    assert "x-session-affinity" not in headers(cache_key_header=None)
+    assert headers(cache_key_header="x-route")["x-route"] == _KEY
+
+
+def test_each_adapter_makes_its_own_cache_key():
+    def key():
+        settings = GymResponsesSettings(model="m", base_url="http://127.0.0.1:1/v1")
+        body = GymResponsesAdapter(settings, Capabilities())._body(
+            LLMRequest(turns=[Input(parts=["hi"])])
+        )
+        return body["prompt_cache_key"]
+
+    first, second = key(), key()
+    assert first != second and first.startswith("nooa-") and len(first) == 37
 
 
 def test_the_adapter_loads_from_a_config_entry_with_registered_clients():

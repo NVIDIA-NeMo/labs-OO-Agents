@@ -297,6 +297,8 @@ _MEDIA_KINDS = frozenset(_MEDIA_TYPES)
 # `reasoning_level`, the others go to its `reasoning` request field as they are.
 _REASONING_KEYS = frozenset({"effort", "summary", "context", "mode"})
 
+_SESSION_AFFINITY_HEADER = "x-session-affinity"
+
 
 class _RecordingClient(LLM):
     """The Gym policy model: an ``LLM`` on the gym-responses adapter, with wire capture.
@@ -315,6 +317,12 @@ class _RecordingClient(LLM):
     Retries are the ``LLM`` class's (``max_retries`` replaces its count of retries after a
     timeout, a lost connection or a server error; rate limits are still waited out); each
     attempt is one request and one record.
+
+    The client has one prompt cache key, ``nooa-`` and 32 hex digits, made when it is built:
+    one key per LLM object, so every request of the rollout (root agent and child sessions
+    alike) carries it as ``prompt_cache_key``, and the adapter sends it as the
+    ``x-session-affinity`` header too (a routing hint that keeps the rollout on the worker
+    holding its prefix) unless Gym's own headers set that header.
     """
 
     def __init__(
@@ -356,6 +364,10 @@ class _RecordingClient(LLM):
             fields["reasoning_level"] = effort
         if reasoning:
             fields["reasoning"] = reasoning
+        # One prompt cache key for the client (one per rollout), sent by the adapter in the body
+        # and in the x-session-affinity header; Gym's own headers win, including its
+        # Authorization header if it sends one (else the adapter sends a placeholder).
+        cache_key = f"nooa-{uuid4().hex}"
         # Media the policy takes reach it; everything else is replaced by a short note in the
         # request (the LLM class's history rule). Gym's request schema requires `detail` on
         # input_image, which the adapter always sets ("auto" unless the image names one).
@@ -382,9 +394,9 @@ class _RecordingClient(LLM):
             "model": model_name,
             "base_url": base_url,
             "timeout": timeout,
-            # Gym's own headers win, including its Authorization header if it sends one
-            # (else the adapter sends a placeholder).
             "default_headers": dict(headers or {}),
+            "cache_key_header": _SESSION_AFFINITY_HEADER,
+            "prompt_cache_key": cache_key,
             "replay_reasoning": replay_reasoning,
             "http_clients": register_http_clients(self),
             "capabilities": capabilities,
