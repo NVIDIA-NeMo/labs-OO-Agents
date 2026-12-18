@@ -3,7 +3,7 @@
 """Configuration merging obeys the same validation rules as construction."""
 
 import pytest
-from nooa_memory.config import EmbeddingConfig, MemoryConfig
+from nooa_memory.config import EmbeddingConfig, MemoryConfig, SpontaneousConfig
 from pydantic import ValidationError
 
 
@@ -34,3 +34,19 @@ def test_merge_rejects_invalid_configuration(overrides):
     """Invalid owner and embedding settings fail during the merge, not at later use."""
     with pytest.raises(ValidationError):
         MemoryConfig().merge_with(**overrides)
+
+
+@pytest.mark.parametrize("budget", [0, -1])
+def test_working_state_query_budget_must_be_positive(budget):
+    with pytest.raises(ValidationError):
+        SpontaneousConfig(working_state_query_char_budget=budget)
+    with pytest.raises(ValidationError):
+        MemoryConfig().merge_with(spontaneous={"working_state_query_char_budget": budget})
+
+
+def test_working_state_query_budget_round_trips_in_nested_config():
+    original = MemoryConfig()
+    merged = original.merge_with(spontaneous={"working_state_query_char_budget": 120})
+    assert merged.spontaneous.working_state_query_char_budget == 120
+    assert original.spontaneous.working_state_query_char_budget == 4000
+    assert MemoryConfig.model_validate_json(merged.model_dump_json()) == merged
