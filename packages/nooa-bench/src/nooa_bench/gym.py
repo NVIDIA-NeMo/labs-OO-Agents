@@ -728,6 +728,10 @@ class BenchAgentHarness:
 
         async with preserve_background_services() as shells:
             shells.adopt(self.agent.shell.session)
+            # A skill's shell is the agent's too: a service started from it stays up for the
+            # verifier like one started from the agent's own shell.
+            for skill in self._task_skills.values():
+                shells.adopt(skill.shell.session)
             try:
                 if attachments:
                     return await self.agent._solve_task(task, supplied_context=list(attachments))
@@ -737,11 +741,18 @@ class BenchAgentHarness:
                 try:
                     await self.agent.aclose()
                 finally:
-                    # Each of the task's skills has a shell of its own in its folder.
+                    # Each of the task's skills has a shell of its own in its folder. Every one
+                    # is closed, also when closing another failed; the first failure is raised.
+                    failures: list[BaseException] = []
                     for skill in self._task_skills.values():
-                        closing = skill.detach()
-                        if inspect.isawaitable(closing):
-                            await closing
+                        try:
+                            closing = skill.detach()
+                            if inspect.isawaitable(closing):
+                                await closing
+                        except Exception as error:
+                            failures.append(error)
+                    if failures:
+                        raise failures[0]
 
 
 # A safety bound on one file a task brings in, not a limit on text a model reads. The same bound

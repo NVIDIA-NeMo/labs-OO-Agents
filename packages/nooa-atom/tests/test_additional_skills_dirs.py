@@ -360,3 +360,20 @@ async def test_a_tasks_skills_dir_is_loaded_like_an_additional_skills_dir(tmp_pa
 def test_a_tasks_skills_dir_that_cannot_be_used_is_refused(workspace, bad):
     with pytest.raises(ValueError, match="skills_dir"):
         AtomHarness(FakeLLMClient([]), workdir=workspace, skills_dir=bad)
+
+
+async def test_a_task_skill_that_atom_did_not_load_stops_the_rollout(tmp_path, workspace):
+    """The skill manager skips a skill whose name is already taken. For the task's own folder
+    that would be a run without one of the task's skills, reported as a normal episode."""
+    run_dir = tmp_path / "run_skills"
+    _write_text_skill(run_dir)  # the run's folder already holds a skill of this name
+    task_dir = tmp_path / "task_skills"
+    _write_text_skill(task_dir)
+    harness = AtomHarness(
+        CellLLM([]),
+        workdir=workspace,
+        additional_skills_dirs=[run_dir],
+        skills_dir=str(task_dir),
+    )
+    with pytest.raises(ValueError, match="the task's skills were not loaded"):
+        await harness.solve("Use the task's skill.")

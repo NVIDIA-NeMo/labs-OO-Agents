@@ -3316,6 +3316,9 @@ async def test_an_agent_that_names_none_of_it_runs_as_before(tmp_path):
         ({"task_context": {"skills_dir": "relative"}}, "skills_dir must be an absolute path"),
         ({"task_context": ["not", "an", "object"]}, "task_context must be an object"),
         ({"task_metadata": "text"}, "task_metadata must be an object"),
+        ({"task_context": []}, "task_context must be an object"),
+        ({"task_metadata": 0}, "task_metadata must be an object"),
+        ({"task_context": ""}, "task_context must be an object"),
         ({"agent_kwargs": {"task_metadata": {}}}, "task_metadata is given by the task"),
         ({"agent_kwargs": {"skills_dir": "/x"}}, "skills_dir is given by the task"),
     ],
@@ -3390,3 +3393,28 @@ def test_bench_agent_harness_refuses_a_skills_dir_it_cannot_load(tmp_path, make)
         BenchAgentHarness(
             FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path), skills_dir=str(skills)
         )
+
+
+async def test_every_task_skill_is_closed_when_closing_one_fails(tmp_path):
+    from nooa_bench.gym import BenchAgentHarness
+
+    skills = tmp_path / "skills"
+    _skill_folder(skills, "alpha", "First.")
+    _skill_folder(skills, "beta", "Second.")
+    harness = BenchAgentHarness(
+        FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path), skills_dir=str(skills)
+    )
+    closed: list[str] = []
+
+    def failing_detach():
+        closed.append("alpha")
+        raise RuntimeError("alpha did not close")
+
+    async def recording_detach():
+        closed.append("beta")
+
+    harness._task_skills["alpha"].detach = failing_detach
+    harness._task_skills["beta"].detach = recording_detach
+    with pytest.raises(RuntimeError, match="alpha did not close"):
+        await harness.solve("anything")
+    assert closed == ["alpha", "beta"]

@@ -277,11 +277,17 @@ def _task_information(
     for name in _TASK_ARGUMENTS:
         if name in agent_kwargs:
             raise ValueError(f"{name} is given by the task, not by agent_kwargs")
-    context = payload.get("task_context") or {}
-    metadata = payload.get("task_metadata") or {}
-    for name, value in (("task_context", context), ("task_metadata", metadata)):
+    given_objects: dict[str, dict[str, Any]] = {}
+    for name in ("task_context", "task_metadata"):
+        # Only an absent key or null stands for "none": an empty list, 0 or "" is a malformed
+        # payload and is refused like any other value that is not an object.
+        value = payload.get(name)
+        if value is None:
+            value = {}
         if not isinstance(value, dict):
             raise ValueError(f"{name} must be an object, got {type(value).__name__}")
+        given_objects[name] = value
+    context, metadata = given_objects["task_context"], given_objects["task_metadata"]
     params = inspect.signature(agent_cls).parameters
     given: dict[str, Any] = {}
     skills_dir = context.get("skills_dir")
