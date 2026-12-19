@@ -43,6 +43,7 @@ _DRAIN_TIMEOUT = 0.05  # Seconds to wait for remaining output after sentinel
 _DRAIN_BUDGET = 0.5  # Seconds in all to read one stream's remaining output after sentinel
 _SIGTERM_GRACE = 5.0  # Seconds to wait for sentinel after SIGTERM
 _SIGKILL_GRACE = 2.0  # Seconds to wait for sentinel after SIGKILL
+_EXIT_CHECK = 0.1  # Seconds between checks that bash still runs, while reading the control fd
 
 
 async def _drain_remaining(
@@ -67,6 +68,26 @@ async def _drain_remaining(
             if not chunk:
                 break
             yield index, chunk
+
+
+async def _read_control_line(
+    ctrl: asyncio.StreamReader, proc: asyncio.subprocess.Process | None, timeout: float
+) -> bytes:
+    """``ctrl.readline()`` within ``timeout``, but ``b""`` as at EOF once bash has exited.
+
+    A job bash started holds a copy of the control fd, so EOF comes only when that job ends.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        remaining = deadline - loop.time()
+        try:
+            return await asyncio.wait_for(ctrl.readline(), timeout=min(_EXIT_CHECK, remaining))
+        except TimeoutError:
+            if proc is not None and proc.returncode is not None:
+                return b""
+            if remaining <= _EXIT_CHECK:
+                raise
 
 
 def _signal_processes(targets: dict[int, str | None], sig: int) -> bool:
@@ -368,9 +389,11 @@ class BashSession:
             # from the protocol lines, </dev/null keeps a stdin-reading init
             # from consuming them.
             init_script = self._build_script(self._init_command, init_sentinel)
-            ctrl_lines, _out, _err, _timed = await self._send_and_wait(
+            ctrl_lines, _out, _err, timed_out = await self._send_and_wait(
                 init_script, init_sentinel, timeout=60.0
             )
+            if not ctrl_lines and not timed_out:
+                await self.reset()  # bash exited during init: raises (see there)
             if ctrl_lines:
                 ec = ctrl_lines[0].strip()
                 if ec.isdigit() and ec != "0":
@@ -788,7 +811,7 @@ class BashSession:
         timed_out = False
         while True:
             try:
-                raw = await asyncio.wait_for(ctrl.readline(), timeout=timeout)
+                raw = await _read_control_line(ctrl, self._process, timeout)
             except TimeoutError:
                 timed_out = True
                 break
@@ -843,7 +866,7 @@ class BashSession:
         async def try_drain(grace: float) -> bool:
             while True:
                 try:
-                    raw = await asyncio.wait_for(ctrl.readline(), timeout=grace)
+                    raw = await _read_control_line(ctrl, proc, grace)
                 except TimeoutError:
                     return False
                 if not raw:

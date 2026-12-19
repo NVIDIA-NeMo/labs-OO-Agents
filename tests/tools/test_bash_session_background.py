@@ -3,6 +3,7 @@
 """Background-job lifecycle: timeouts spare earlier jobs; close() may keep them."""
 
 import asyncio
+import contextlib
 import gc
 import os
 import shlex
@@ -112,6 +113,26 @@ async def test_timeout_spares_earlier_background_jobs(tmp_path, reap):
         assert (stdout, code) == ("still-usable", 0)
     finally:
         await session.close()
+
+
+@pytest.mark.parametrize("job", ["sleep 60", "(sleep 60; :)"])
+async def test_bash_exiting_while_a_job_runs_returns_at_once(tmp_path, job):
+    """A job holding the control fd kept its EOF away: the call waited out its timeout."""
+    session = BashSession(cwd=tmp_path)
+    await session.run(f"{job} &")
+    group = session._process.pid  # the job's process group: bash's own
+    try:
+        started = time.monotonic()
+        _, _, code, timed_out = await session.run_with_timeout_flag("exit 3", timeout=10)
+
+        assert time.monotonic() - started < 5
+        assert (code, timed_out) == (-1, False)
+        stdout, _, code = await session.run("echo still-usable")
+        assert (stdout, code) == ("still-usable", 0)
+    finally:
+        await session.close()
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
 
 
 @pytest.mark.parametrize("pipeline", [False, True])
