@@ -3319,8 +3319,14 @@ async def test_an_agent_that_names_none_of_it_runs_as_before(tmp_path):
         ({"task_context": []}, "task_context must be an object"),
         ({"task_metadata": 0}, "task_metadata must be an object"),
         ({"task_context": ""}, "task_context must be an object"),
-        ({"agent_kwargs": {"task_metadata": {}}}, "task_metadata is given by the task"),
-        ({"agent_kwargs": {"skills_dir": "/x"}}, "skills_dir is given by the task"),
+        (
+            {"agent_kwargs": {"task_metadata": {}}, "task_metadata": {"category": "hard"}},
+            "task_metadata is given by the task",
+        ),
+        (
+            {"agent_kwargs": {"skills_dir": "/x"}, "task_context": {"skills_dir": "/task/skills"}},
+            "skills_dir is given by the task",
+        ),
     ],
 )
 async def test_task_information_the_worker_cannot_honour_is_refused_before_anything_runs(
@@ -3418,3 +3424,17 @@ async def test_every_task_skill_is_closed_when_closing_one_fails(tmp_path):
     with pytest.raises(RuntimeError, match="alpha did not close"):
         await harness.solve("anything")
     assert closed == ["alpha", "beta"]
+
+
+async def test_a_runs_own_setting_of_such_a_name_is_kept_when_the_task_says_nothing(tmp_path):
+    """A run configured before the worker knew these names may use one for a setting of its
+    own. It keeps working as long as no task says anything under that name."""
+    episode, _ = await _completed_worker(
+        tmp_path,
+        "test_gym:TaskInformationReporter",
+        turn_method="report",
+        agent_kwargs={"skills_dir": "/opt/run-skills", "task_metadata": {"mine": 1}},
+    )
+    given = json.loads(episode.return_value)
+    assert given["skills_dir"] == "/opt/run-skills" and given["task_metadata"] == {"mine": 1}
+    assert episode.runtime["task_information"] == "task_context"

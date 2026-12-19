@@ -32,8 +32,10 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   * ``task_metadata``: the row's metadata, an empty mapping when the task has none.
   * ``task_context``: the whole object, an empty mapping when there is none.
 
-  They come from the task and never from ``agent_kwargs``. The result's ``runtime`` names
-  what the agent was given (``task_information``), so a reader sees which rollouts used it.
+  What the task says is never overridden: ``agent_kwargs`` that name one of the three are
+  refused when the task says something under that name, and are left as they are when it
+  does not. The result's ``runtime`` names what the agent was given (``task_information``),
+  so a reader sees which rollouts used it.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to the turn method as ``attachments`` and shown
   to the model with the task; an agent whose turn method has no such parameter is refused.
@@ -274,9 +276,6 @@ def _task_information(
     needs an agent that takes it. ``task_metadata`` and ``task_context`` are handed over
     whenever the constructor names them, empty when the task has none.
     """
-    for name in _TASK_ARGUMENTS:
-        if name in agent_kwargs:
-            raise ValueError(f"{name} is given by the task, not by agent_kwargs")
     given_objects: dict[str, dict[str, Any]] = {}
     for name in ("task_context", "task_metadata"):
         # Only an absent key or null stands for "none": an empty list, 0 or "" is a malformed
@@ -291,6 +290,16 @@ def _task_information(
     params = inspect.signature(agent_cls).parameters
     given: dict[str, Any] = {}
     skills_dir = context.get("skills_dir")
+    # What the task says is never overridden by the run's settings. A run that used one of these
+    # names for a setting of its own keeps it as long as the task says nothing under that name.
+    from_task = {
+        "skills_dir": skills_dir is not None,
+        "task_metadata": bool(metadata),
+        "task_context": bool(context),
+    }
+    for name in _TASK_ARGUMENTS:
+        if name in agent_kwargs and from_task[name]:
+            raise ValueError(f"{name} is given by the task, not by agent_kwargs")
     if skills_dir is not None:
         if not isinstance(skills_dir, str) or not skills_dir.startswith("/"):
             raise ValueError("the task's skills_dir must be an absolute path")
@@ -300,9 +309,9 @@ def _task_information(
                 "`skills_dir`; running it without them would be a different task"
             )
         given["skills_dir"] = skills_dir
-    if "task_metadata" in params:
+    if "task_metadata" in params and "task_metadata" not in agent_kwargs:
         given["task_metadata"] = dict(metadata)
-    if "task_context" in params:
+    if "task_context" in params and "task_context" not in agent_kwargs:
         given["task_context"] = dict(context)
     return given
 
