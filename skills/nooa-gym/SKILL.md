@@ -40,7 +40,7 @@ Check the class against this list:
 |---|---|
 | Constructor takes `llm` | The worker passes the model client. Do not build a model inside the agent: Gym records and budgets the calls of this client only |
 | Shell access | Name `run_command` in the constructor to receive `async (command: str) -> str` for the task workspace; name `workdir` or `working_dir` for its path |
-| Turn method | `async def solve(self, task: str)`; another name through `turn_method` in `agent_kwargs` |
+| Turn method | Gym calls `async def solve(self, task: str)`; wrap another method in `solve` if needed. Only a hand-written worker payload can select another name with its top-level `turn_method` |
 | Images | Declare `solve(self, task, attachments=None)` to take a task's images. Without it such a task is refused |
 | Result | Return the answer: a `TaskResult` (its `value`, or `report` when `value` is empty, becomes the final text) or a string |
 | Other constructor arguments | Each entry of `agent_kwargs` is passed by name |
@@ -109,9 +109,9 @@ print(episode.stop_reason, episode.error, len(episode.model_calls), "model calls
 
 - The agent's commands run on this machine, in `workdir`, with your
   permissions. Never point `workdir` at a folder with work in it.
-- Expect `completed`. `error` with an import or constructor message means
-  step 1 is not done. The worker exits with 0 when it wrote a result; read the
-  result, not the exit code.
+- Expect `completed`. If a result exists, read its `stop_reason` and `error`;
+  exit code 0 alone does not mean the task succeeded. If none exists, read
+  the worker exit status and stderr: startup may have failed before an episode existed.
 - The module text of `nooa_bench.gym_worker` lists every payload key
   (`uv run python -m pydoc nooa_bench.gym_worker`).
 
@@ -145,8 +145,8 @@ Run two or three tasks once before a full run, and read the results (step 4).
 
 ## Atom
 
-`nooa_atom.gym:AtomHarness` needs all four entries, or the worker refuses to
-start and every rollout fails:
+`nooa_atom.gym:AtomHarness` requires the three policy settings below. Its internal session
+`turn_method` defaults to `handle_batch`:
 
 ```yaml
 agent: nooa_atom.gym:AtomHarness
@@ -175,7 +175,8 @@ failed task.
 
 ## Debug a failed rollout
 
-1. Read `stop_reason` and `error` of the rollout in Gym's results.
+1. If Gym has an episode, read its `stop_reason` and `error`. Otherwise check
+   the worker exit status and the worker log tail in Gym.
 2. A failure at the start (import error, missing argument, payload version)
    is a configuration problem: fix step 1 or the commits in step 3.
 3. Read NOOA's trace of the rollout. Gym copies it to

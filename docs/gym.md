@@ -59,8 +59,9 @@ class Solver(Agent):
   function that runs a shell command in the task workspace. One that names
   `workdir` or `working_dir` receives the workspace path. Nothing else is
   passed unless the constructor names it.
-- **Turn method.** `async def solve(self, task: str)` by default. Set
-  `turn_method` in `agent_kwargs` to use another name.
+- **Turn method.** Gym calls `async def solve(self, task: str)`. If your agent uses a
+  different method internally, have `solve` call it. For a hand-written worker
+  payload, `turn_method` is a top-level key, not a constructor argument.
 - **Images.** A task may carry images. To receive them, declare
   `solve(self, task: str, attachments=None)`. An agent without that parameter
   is refused for such a task, because it would be solving a different task.
@@ -197,8 +198,8 @@ Other fields worth knowing:
 
 `nooa_atom.gym:AtomHarness` runs only under Atom's benchmark policy, which
 switches off features that would make runs incomparable (the reflection step
-at the end of a turn, session titles). It needs these `agent_kwargs`; without
-them the worker refuses to start:
+at the end of a turn, session titles). The three policy settings below are required. `turn_method` selects
+Atom’s internal session method and defaults to `handle_batch`:
 
 ```yaml
 agent: nooa_atom.gym:AtomHarness
@@ -221,10 +222,10 @@ agent_kwargs:
 
 ## When a rollout fails
 
-1. **Read the error.** Gym's result for the rollout carries the worker's
-   `stop_reason` and `error`. An agent class that does not import, a missing
-   constructor argument or a payload the worker does not read fail here, at
-   the start, with the reason.
+1. **Read the error.** If an episode was written, inspect its `stop_reason` and
+   `error`. If no result exists, check the worker exit status and stderr (the
+   worker log tail in Gym). Import and payload-version failures can occur
+   before an episode exists.
 2. **Read NOOA's trace.** Gym copies the worker's trace files to
    `<artifacts_dir>/<rollout_id>/traces/` on the agent server's host
    (`nooa-artifacts` by default). Open them with the
