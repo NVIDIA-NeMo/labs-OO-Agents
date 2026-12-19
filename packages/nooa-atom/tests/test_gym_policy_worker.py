@@ -559,8 +559,9 @@ def read_late_policy_error(output):
     return episode
 
 
+@pytest.mark.parametrize("fail_final_save", [False, True])
 async def test_a_rule_broken_after_the_final_result_was_built_is_not_saved_as_a_clean_run(
-    tmp_path, wire, monkeypatch
+    tmp_path, wire, monkeypatch, fail_final_save
 ):
     """Model code can leave a thread behind that breaks a rule after the turn has ended. If
     that happens between building the final result and saving it, the result is out of date:
@@ -575,12 +576,22 @@ async def test_a_rule_broken_after_the_final_result_was_built_is_not_saved_as_a_
         if self.stop_reason == "completed" and not late:
             late.append("broken")
             clients[0]._required_episode_policy.violate("title_mutation")
+        if fail_final_save and late and self.stop_reason == "error" and kwargs.get("requests"):
+            raise OSError("cannot save final policy error")
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(GymEpisode, "to_json", to_json)
-    await main(inputs, output)
+    if fail_final_save:
+        with pytest.raises(OSError, match="cannot save final policy error"):
+            await main(inputs, output)
+        if output.exists():  # An earlier error checkpoint is safe; a gradable result is not.
+            left = GymEpisode.from_json(output.read_text())
+            assert left.stop_reason == "error" and left.return_value is None
+            assert left.runtime["benchmark_policy_violations"] == "title_mutation"
+    else:
+        await main(inputs, output)
+        read_late_policy_error(output)
     assert late
-    read_late_policy_error(output)
 
 
 async def test_a_rule_broken_after_a_stopped_run_wound_down_is_not_saved_as_a_stop(
