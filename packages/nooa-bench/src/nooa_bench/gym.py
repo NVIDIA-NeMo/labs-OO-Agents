@@ -26,6 +26,7 @@ import ast as _ast
 import asyncio
 import functools
 import inspect
+import itertools
 import json
 import keyword
 import logging
@@ -713,22 +714,25 @@ class BenchAgentHarness:
         if task_skills:
             bind_task_skills(self.agent, task_skills)
 
-    def _make_room(self, attr: str) -> None:
-        """Move a task skill that holds ``attr`` to ``skill_<attr>``.
+    def _make_room(self, attr: str, reserved: Iterable[str] = ()) -> None:
+        """Move a task skill that holds ``attr`` to a free ``skill_<attr>`` name.
 
         The task's skills are bound first, at construction. A tool or MCP server that Gym
         grants under the same name keeps that name, as it has without a skills folder, and
         the skill stays usable under the other one: neither input makes the other unusable.
+        ``reserved`` are the names of the grants being bound together; the skill takes none
+        of them, so the result does not depend on the order of the grants.
         """
         skill = self._task_skills.get(attr)
         if skill is None:
             return
-        renamed = f"skill_{attr}"
-        if hasattr(self.agent, renamed):
-            raise ValueError(
-                f"the task's skill {attr!r} and a granted tool share a name, and "
-                f"agent.{renamed} is taken too"
-            )
+        taken = set(reserved)
+        candidates = itertools.chain(
+            [f"skill_{attr}"], (f"skill_{attr}_{n}" for n in itertools.count(2))
+        )
+        renamed = next(
+            name for name in candidates if name not in taken and not hasattr(self.agent, name)
+        )
         delattr(self.agent, attr)
         setattr(self.agent, renamed, skill)
         self._task_skills = {
@@ -749,7 +753,7 @@ class BenchAgentHarness:
     def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
         """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
         for attr in servers:
-            self._make_room(attr)
+            self._make_room(attr, reserved=servers)
         bind_mcp_servers(self.agent, servers)
 
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:

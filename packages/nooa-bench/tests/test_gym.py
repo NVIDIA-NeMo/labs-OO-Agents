@@ -3463,3 +3463,23 @@ def test_a_task_skill_gives_its_name_to_a_tool_gym_grants_under_the_same_name(tm
     text = block.value if hasattr(block, "value") else str(block)
     assert "- self.skill_task_tools:" in text and "- self.skill_docs:" in text
     assert "- self.task_tools:" not in text and "- self.docs:" not in text
+
+
+@pytest.mark.parametrize("order", [("skill_docs", "docs"), ("docs", "skill_docs")])
+def test_a_task_skill_moves_to_a_name_no_grant_holds_whatever_the_order(tmp_path, order):
+    """A grant may be called like the name a skill would move to. The skill takes a name that
+    none of the grants holds, so every server is bound in either order."""
+    from nooa_bench.gym import BenchAgentHarness
+
+    skills = tmp_path / "skills"
+    _skill_folder(skills, "docs", "A skill called docs.")
+    harness = BenchAgentHarness(
+        FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path), skills_dir=str(skills)
+    )
+    skill = harness.agent.docs
+    servers = {name: object() for name in order}
+    harness.bind_mcp_servers(servers)
+    assert harness.agent.docs is servers["docs"]
+    assert harness.agent.skill_docs is servers["skill_docs"]
+    assert harness.agent.skill_docs_2 is skill
+    assert list(harness._task_skills) == ["skill_docs_2"]
