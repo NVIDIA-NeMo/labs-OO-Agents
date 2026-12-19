@@ -610,13 +610,15 @@ def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) 
     retired_ids = {id(proc) for proc in old if not isinstance(proc, SessionSpanProcessor)}
     with getattr(multi, "_lock", contextlib.nullcontext()):
         # Preserve processors registered concurrently or by a provider hook.
+        retiring = tuple(proc for proc in multi._span_processors if id(proc) in retired_ids)
         multi._span_processors = tuple(
             proc for proc in multi._span_processors if id(proc) not in retired_ids
         )
-    for processor in old:
-        if not isinstance(processor, SessionSpanProcessor):
-            with contextlib.suppress(Exception):
-                processor.shutdown()
+    # Detachment confers cleanup ownership. A nested replacement may already
+    # have removed and retired an original processor before our hooks return.
+    for processor in retiring:
+        with contextlib.suppress(Exception):
+            processor.shutdown()
 
 
 def _default_exporters() -> list[SpanExporter] | None:

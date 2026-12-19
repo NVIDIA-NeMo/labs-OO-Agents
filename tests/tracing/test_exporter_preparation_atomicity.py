@@ -332,3 +332,61 @@ def test_processor_added_by_a_registration_hook_survives_replacement():
         assert [s.name for s in replacement.get_finished_spans()] == ["hook-registration-preserved"]
     finally:
         provider.shutdown()
+
+
+def test_nested_replacement_retires_each_detached_http_exporter_once(monkeypatch):
+    from datetime import UTC, datetime
+
+    import litellm
+
+    import nooa.tracing._litellm_journal as journal
+    from nooa.tracing._context_sideband import set_journal_payload
+    from nooa.tracing._journal_exporter import JournalExporter
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    posted, inner, shutdowns = [], [], []
+    url = "http://nested-retirement.invalid"
+
+    def post(destination, payload, **kwargs):
+        posted.append(destination)
+        if kwargs.get("on_success"):
+            kwargs["on_success"]()
+
+    monkeypatch.setattr(journal, "_post_json", post)
+
+    class Provider(TracerProvider):
+        nested = False
+
+        def add_span_processor(self, processor):
+            if self.nested:
+                self.nested = False
+                destination = JournalExporter(url)
+                destination.synchronous = True
+                inner.append(destination)
+                tracing._replace_exporters(self, [destination])
+            super().add_span_processor(processor)
+
+    provider = Provider(shutdown_on_exit=False)
+    old, outer = JournalExporter(url), JournalExporter("http://outer-retirement.invalid")
+    old.synchronous = outer.synchronous = True
+    original_shutdown = old.shutdown
+
+    def shutdown():
+        shutdowns.append(True)
+        original_shutdown()
+
+    monkeypatch.setattr(old, "shutdown", shutdown)
+    tracing._add_exporters(provider, [old])
+    provider.nested = True
+    try:
+        tracing._replace_exporters(provider, [outer])
+        callback = inner[0]._callback
+        set_journal_payload(None)
+        kwargs = {"litellm_call_id": "nested-retirement", "model": "local-test"}
+        callback.log_pre_api_call("local-test", [], kwargs)
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        callback.log_failure_event(kwargs, RuntimeError("local failure"), now, now)
+        assert any(destination.startswith(url + "/") for destination in posted)
+        assert shutdowns == [True]
+    finally:
+        provider.shutdown()

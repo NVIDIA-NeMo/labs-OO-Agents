@@ -97,8 +97,10 @@ also rejects the switch, preserving that registration.
 
 After successful preparation, public provider hooks register the new processors
 one at a time while the old destinations remain active. Only after registration
-finishes are the old processors removed and retired. A registration error rolls
-back the new processors, keeping the old destinations. Other processor
+finishes are the old processors removed and retired. A registration error detaches
+this call's new processors; other changes made by provider hooks retain their
+normal semantics. Each replacement retires only the processors it actually
+detaches, so nested replacements cannot share cleanup ownership. Other processor
 registrations are preserved. This retains normal SDK registration-hook behavior;
 it is not an atomic live cutover or a new drain or durability guarantee. Finish
 or join trace-producing work before reconfiguring, flushing or inspecting files. The SDK
