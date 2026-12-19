@@ -21,6 +21,23 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   required}``. An agent whose constructor names ``mcp_servers`` receives them and connects them
   its own way (Atom: ``self.<server>``). Any other agent gets each connected server as
   ``agent.<server>`` and, for a tool-calling loop, its tools as ``mcp__<server>__<tool>``.
+* ``task_context`` and ``task_metadata``: what the task says about itself. ``task_context`` is
+  the object the environment left for the agent (for a Harbor task: ``mcp_servers`` and
+  ``skills_dir``); ``task_metadata`` is the task row's own ``metadata``. Both are handed over
+  whole and by name, to a constructor that asks for them:
+
+  * ``skills_dir``: the task's folder of skills (``task_context["skills_dir"]``, an absolute
+    path in this sandbox). A task that brings one is refused for an agent whose constructor
+    does not name ``skills_dir``: without its skills it would be a different task. What the
+    folder holds is Agent Skills, one folder per skill with a ``SKILL.md``; those are the
+    entries an agent must load. Anything else in it is not part of the contract.
+  * ``task_metadata``: the row's metadata, an empty mapping when the task has none.
+  * ``task_context``: the whole object, an empty mapping when there is none.
+
+  What the task says is never overridden: ``agent_kwargs`` that name one of the three are
+  refused when the task says something under that name, and are left as they are when it
+  does not. The result's ``runtime`` names what the agent was given (``task_information``),
+  so a reader sees which rollouts used it.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to the turn method as ``attachments`` and shown
   to the model with the task; an agent whose turn method has no such parameter is refused.
@@ -248,6 +265,59 @@ def _constructor_kwargs(
     return {**{k: v for k, v in supplied.items() if k in params}, **agent_kwargs}
 
 
+# What a task says about itself, by the constructor argument that receives it.
+_TASK_ARGUMENTS = ("skills_dir", "task_metadata", "task_context")
+
+
+def _task_information(
+    payload: dict[str, Any], agent_cls: type, agent_kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """The task's own information, for the constructor arguments ``agent_cls`` names.
+
+    ``skills_dir`` is handed over only when the task brings one, and a task that brings one
+    needs an agent that takes it. ``task_metadata`` and ``task_context`` are handed over
+    whenever the constructor names them, empty when the task has none.
+    """
+    given_objects: dict[str, dict[str, Any]] = {}
+    for name in ("task_context", "task_metadata"):
+        # Only an absent key or null stands for "none": an empty list, 0 or "" is a malformed
+        # payload and is refused like any other value that is not an object.
+        value = payload.get(name)
+        if value is None:
+            value = {}
+        if not isinstance(value, dict):
+            raise ValueError(f"{name} must be an object, got {type(value).__name__}")
+        given_objects[name] = value
+    context, metadata = given_objects["task_context"], given_objects["task_metadata"]
+    params = inspect.signature(agent_cls).parameters
+    given: dict[str, Any] = {}
+    skills_dir = context.get("skills_dir")
+    # What the task says is never overridden by the run's settings. A run that used one of these
+    # names for a setting of its own keeps it as long as the task says nothing under that name.
+    from_task = {
+        "skills_dir": skills_dir is not None,
+        "task_metadata": bool(metadata),
+        "task_context": bool(context),
+    }
+    for name in _TASK_ARGUMENTS:
+        if name in agent_kwargs and from_task[name]:
+            raise ValueError(f"{name} is given by the task, not by agent_kwargs")
+    if skills_dir is not None:
+        if not isinstance(skills_dir, str) or not skills_dir.startswith("/"):
+            raise ValueError("the task's skills_dir must be an absolute path")
+        if "skills_dir" not in params:
+            raise ValueError(
+                f"the task brings skills ({skills_dir}), but {agent_cls.__name__} takes no "
+                "`skills_dir`; running it without them would be a different task"
+            )
+        given["skills_dir"] = skills_dir
+    if "task_metadata" in params and "task_metadata" not in agent_kwargs:
+        given["task_metadata"] = dict(metadata)
+    if "task_context" in params and "task_context" not in agent_kwargs:
+        given["task_context"] = dict(context)
+    return given
+
+
 def _checkpoint_then_cancel(checkpoint: Callable[[], None], cancel: Callable[[], object]) -> None:
     """Write the deadline checkpoint, then cancel the run; the cancel happens even if the write fails.
 
@@ -448,6 +518,8 @@ async def run_payload(
             supplied = {**supplied, "mcp_servers": mcp_grants}  # the agent's own way
         else:
             worker_grants = dict(mcp_grants)
+    task_information = _task_information(payload, agent_cls, supplied)
+    supplied = {**supplied, **task_information}
     policy_required = (
         getattr(agent_cls, "benchmark_policy_required", False) is True
         or "benchmark_policy" in supplied
@@ -549,6 +621,9 @@ async def run_payload(
             trace_env=trace_env,
             payload_version=str(PAYLOAD_VERSION),
             **({"model_call": model_call_applied} if model_call_applied else {}),
+            **(
+                {"task_information": ",".join(sorted(task_information))} if task_information else {}
+            ),
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )

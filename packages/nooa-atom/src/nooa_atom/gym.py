@@ -338,6 +338,7 @@ class AtomHarness(Agent):
         render_config: RenderConfig | Mapping[str, Any] | None = None,
         preload: list[str] | dict[str, str] | None = None,
         additional_skills_dirs: Sequence[str | Path] | None = None,
+        skills_dir: str | Path | None = None,
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         trust_workspace: bool | None = None,
         task_tools_presentation: str = "prefix",
@@ -349,6 +350,16 @@ class AtomHarness(Agent):
         mcp_grants = _parse_mcp_grants(mcp_servers)
         workspace = Path(workdir or Path.cwd()).resolve()
         parsed_skills_dirs = _parse_additional_skills_dirs(additional_skills_dirs, workspace)
+        task_skills_dir: Path | None = None
+        if skills_dir is not None:
+            # The folder of skills the task itself brings (Gym's worker passes it by this
+            # name). It joins the run's own folders; Atom's skill manager loads them all.
+            if not isinstance(skills_dir, (str, Path)) or not Path(skills_dir).is_absolute():
+                raise ValueError("skills_dir must be an absolute path")
+            if not Path(skills_dir).is_dir():
+                raise ValueError(f"the task's skills_dir {str(skills_dir)!r} is not a directory")
+            task_skills_dir = Path(skills_dir).resolve()
+            parsed_skills_dirs = tuple(dict.fromkeys((*parsed_skills_dirs, task_skills_dir)))
         super().__init__(llm=llm)
         unknown = [key for key in extra if key.startswith(("experimental_", "benchmark_"))]
         # The benchmark policy guard is opt-in: any benchmark key (or a receipt path)
@@ -421,6 +432,8 @@ class AtomHarness(Agent):
         self.turn_method = turn_method
         self.workspace = workspace
         self.additional_skills_dirs: tuple[Path, ...] = parsed_skills_dirs
+        # The folder of skills the task itself brings; each must be loaded (see _prepare_root).
+        self.task_skills_dir: Path | None = task_skills_dir
         # Session records (<id>.db) live under sessions_dir. A directory the harness created for
         # one rollout is removed after solve(); a caller-supplied one is left alone.
         self._owned_root: Path | None = None
@@ -492,6 +505,28 @@ class AtomHarness(Agent):
     async def _prepare_root(self, session: Any) -> None:
         """The root's ``prepare`` step: trace under the harness, attach tools, connect MCP grants."""
         await _trace_root_under_harness(session)
+        if self.task_skills_dir is not None:
+            # The skill manager skips a skill whose name is taken or that fails to load. For a
+            # folder the run adds that is tolerable; a task without one of its own skills is a
+            # different task, so the rollout does not start.
+            loaded = {
+                Path(entry.source).resolve()
+                for entry in session._agent.skills.entries()
+                if entry.source and entry.source != "client"
+            }
+            missing = sorted(
+                folder.name
+                for folder in self.task_skills_dir.iterdir()
+                if folder.is_dir()
+                and any((folder / name).is_file() for name in ("SKILL.md", "skill.md"))
+                and folder.resolve() not in loaded
+            )
+            if missing:
+                raise ValueError(
+                    f"the task's skills were not loaded from {self.task_skills_dir}: "
+                    f"{', '.join(missing)} (a name that is already taken, or a SKILL.md that "
+                    "does not load)"
+                )
         if self._gym_skill is not None:
             skill, attr = self._gym_skill
             agent = session._agent

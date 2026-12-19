@@ -330,3 +330,50 @@ def test_guarded_harness_records_additional_skills_dirs_in_receipt_when_present(
         "mcp_servers": [],
         "additional_skills_dirs": expected,
     }
+
+
+async def test_a_tasks_skills_dir_is_loaded_like_an_additional_skills_dir(tmp_path, workspace):
+    """Gym's worker hands a task's own folder of skills to the constructor as ``skills_dir``.
+    Atom loads it through its skill manager, next to the folders the run itself names."""
+    task_dir = tmp_path / "task_skills"
+    _write_text_skill(task_dir)
+    run_dir = tmp_path / "run_skills"
+    code = (
+        "activated = await self.skills.activate(['external-review'])\n"
+        "assert 'external-review' in activated, activated\n"
+        "return_result(TaskResult("
+        "solution_description='used the task skill', evidence=activated, "
+        "how_to_verify='check catalog', report='ok'))"
+    )
+    harness = AtomHarness(
+        CellLLM([cell(code)]),
+        workdir=workspace,
+        additional_skills_dirs=[run_dir],
+        skills_dir=str(task_dir),
+    )
+    assert harness.additional_skills_dirs == (run_dir.resolve(), task_dir.resolve())
+    result = await harness.solve("Activate the task's skill.")
+    assert result.report == "ok"
+
+
+@pytest.mark.parametrize("bad", ["relative/skills", "/no/such/folder/for/skills", 7])
+def test_a_tasks_skills_dir_that_cannot_be_used_is_refused(workspace, bad):
+    with pytest.raises(ValueError, match="skills_dir"):
+        AtomHarness(FakeLLMClient([]), workdir=workspace, skills_dir=bad)
+
+
+async def test_a_task_skill_that_atom_did_not_load_stops_the_rollout(tmp_path, workspace):
+    """The skill manager skips a skill whose name is already taken. For the task's own folder
+    that would be a run without one of the task's skills, reported as a normal episode."""
+    run_dir = tmp_path / "run_skills"
+    _write_text_skill(run_dir)  # the run's folder already holds a skill of this name
+    task_dir = tmp_path / "task_skills"
+    _write_text_skill(task_dir)
+    harness = AtomHarness(
+        CellLLM([]),
+        workdir=workspace,
+        additional_skills_dirs=[run_dir],
+        skills_dir=str(task_dir),
+    )
+    with pytest.raises(ValueError, match="the task's skills were not loaded"):
+        await harness.solve("Use the task's skill.")
