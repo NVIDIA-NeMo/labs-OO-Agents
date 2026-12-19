@@ -30,7 +30,7 @@ from nooa.events import (
 from nooa.runtime._context_observation import (
     _archive_token,
     _new_compaction_proof,
-    _watch_status_write,
+    _watch_event_write,
     defer_context_exports,
     observe_context,
 )
@@ -732,6 +732,7 @@ class EventManager:
         if tags_to_collapse == [summary_tag]:
             existing = self._backend.get(summary_tag)
             changed = False
+            write_confirmed = True
             if (start_num, end_num) != (actual_start, actual_end):
                 raise ValueError(
                     f"Events '{start_tag}'..'{end_tag}' are already collapsed into "
@@ -743,7 +744,16 @@ class EventManager:
                 and isinstance(existing, Summary)
                 and summary_text != existing.summary_text
             ):
-                if not self._backend.update(summary_tag, summary_text=summary_text):
+                backend = self._backend
+                if archive_token is None:
+                    updated = backend.update(summary_tag, summary_text=summary_text)
+                else:
+                    with _watch_event_write(
+                        backend, summary_tag, existing.id, expected_status=None
+                    ) as receipt:
+                        updated = backend.update(summary_tag, summary_text=summary_text)
+                    write_confirmed = receipt is not None and receipt.confirmed
+                if not updated:
                     # Preserve collapse's return contract, but do not claim a
                     # successful rewrite when storage refused the update.
                     return summary_tag
@@ -755,6 +765,7 @@ class EventManager:
                     summary=existing,
                     action="rewrite" if changed else "noop",
                     archive_token=archive_token,
+                    write_confirmed=write_confirmed,
                 )
             return summary_tag
         if self._backend.get(summary_tag) is not None:
@@ -799,7 +810,7 @@ class EventManager:
             backend = self._backend
             expected_id = confirmation.expected.get(tag) if confirmation is not None else None
             if confirmation is not None and expected_id is not None:
-                with _watch_status_write(backend, tag, expected_id) as receipt:
+                with _watch_event_write(backend, tag, expected_id) as receipt:
                     confirmed = backend.set_status(tag, EventStatus.ARCHIVED)
                 if confirmed is True and receipt is not None and receipt.confirmed:
                     confirmation.confirmed.add(expected_id)

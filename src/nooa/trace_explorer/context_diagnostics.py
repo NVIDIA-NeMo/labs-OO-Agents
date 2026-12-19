@@ -26,9 +26,9 @@ def _identity(value: Any, *, hex_length: int | None = None) -> str:
     """Reject missing, cut or unbounded identities rather than guessing joins."""
     if not isinstance(value, str) or not 0 < len(value) <= 128:
         raise ValueError("Invalid context diagnostic identity")
-    if hex_length is not None and re.fullmatch(rf"[0-9a-f]{{{hex_length}}}", value) is None:
+    if hex_length is not None and re.fullmatch(rf"[0-9a-fA-F]{{{hex_length}}}", value) is None:
         raise ValueError("Invalid or truncated context diagnostic identity")
-    return value
+    return value.lower() if hex_length is not None else value
 
 
 def _count(value: Any) -> int:
@@ -115,7 +115,7 @@ def _operation(span: dict[str, Any], config: TruncationConfig) -> dict[str, Any]
         "refs": refs,
         "returned_or_child_count": count,
         "omitted_refs": count - len(refs),
-        "span_id": span["span_id"],
+        "span_id": _identity(span.get("span_id"), hex_length=16),
     }
     if row["sequence"] == 0:
         raise ValueError("Invalid context diagnostic sequence")
@@ -317,8 +317,12 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
             or type(attrs.get("nooa.llm.turn_index")) is not int
         ):
             continue
+        try:
+            call_trace_id = _identity(span.get("trace_id"), hex_length=32)
+        except ValueError:
+            continue
         key = (
-            str(span["trace_id"]),
+            call_trace_id,
             str(attrs["generation.id"]),
             int(attrs["nooa.llm.turn_index"]),
         )
@@ -333,7 +337,7 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
             damaged_calls.add(key)
             continue
         call = {
-            "trace_id": span["trace_id"],
+            "trace_id": call_trace_id,
             "span_id": call_span_id,
             "generation_id": key[1],
             "turn_number": key[2],
@@ -363,8 +367,12 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
     # Check all bounded input calls, including keys without a request row. A
     # physical span cannot safely identify two different logical calls.
     for span in islice(spans, _MAX_INPUT_SPANS):
-        identity = (span.get("trace_id"), span.get("span_id"))
-        if not all(isinstance(v, str) for v in identity):
+        try:
+            identity = (
+                _identity(span.get("trace_id"), hex_length=32),
+                _identity(span.get("span_id"), hex_length=16),
+            )
+        except ValueError:
             continue
         if identity in owners:
             attrs = span.get("attributes", {})

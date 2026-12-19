@@ -2925,3 +2925,184 @@ def test_sqlite_receipt_unavailable_preserves_the_original_write(
     finally:
         monkeypatch.setattr(backend, "_conn", original)
         store.close()
+
+
+def test_rewrite_requires_the_identity_confirmed_by_its_write(
+    traced, notification_seed, monkeypatch
+):
+    from nooa.events import Summary
+
+    exporter = traced()
+    agent = notification_seed()
+    manager = agent.event_manager
+    manager.collapse("1", "2", "initial")
+    backend = manager._backend
+    original = backend.update
+    replacement = []
+
+    def update(tag, **fields):
+        if tag == "1..2" and not replacement:
+            assert backend.remove(tag)
+            event = Summary(
+                source_call_ids=[],
+                summary_tag=tag,
+                replaced_range=(1, 2),
+                children_tags=[],
+                summary_text="successor",
+            )
+            event.tag = tag
+            backend.store(tag, event)
+            replacement.append(event)
+        return original(tag, **fields)
+
+    monkeypatch.setattr(backend, "update", update)
+    with context_diagnostics():
+        assert manager.collapse("1", "2", "updated") == "1..2"
+    assert backend.get("1..2").summary_text == "updated"
+    capture = _capture(exporter)
+    assert capture["operations"] == []
+    assert capture["expected_operations"] == capture["omitted_operations"] == 1
+
+
+def test_nested_scope_after_handoff_uses_ambient_parent_over_cached_cell(traced):
+    from opentelemetry import context as otel_context
+
+    from nooa.tracing import attach_trace_context
+    from nooa.tracing._hooks_impl import _current_code_execution
+
+    exporter = traced()
+    agent = _seed()
+    other = trace.get_tracer(__name__).start_span("other-root", context=otel_context.Context())
+    restore_token = otel_context.attach(otel_context.get_current())
+    try:
+        with context_diagnostics():
+            token = _current_code_execution.set((trace.get_current_span(), None))
+            try:
+                attach_trace_context(trace.set_span_in_context(other, otel_context.get_current()))
+                assert agent.events.get("1")
+                with context_diagnostics():
+                    assert agent.events.get("1")
+            finally:
+                _current_code_execution.reset(token)
+        captures = build_context_diagnostics(_normalized(exporter))["captures"]
+        assert len(captures) == 2
+        outer = next(
+            c
+            for c in captures
+            if c["trace_id"] != format(other.get_span_context().trace_id, "032x")
+        )
+        inner = next(c for c in captures if c is not outer)
+        assert outer["expected_operations"] == outer["omitted_operations"] == 1
+        assert len(inner["operations"]) == 1 and inner["metadata_complete"]
+    finally:
+        other.end()
+        otel_context.detach(restore_token)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("field", ["trace_id", "span_id", "both"])
+def test_call_physical_identity_is_case_insensitive(traced, conflict, field):
+    spans = _with_request(traced)
+    for span in spans:
+        span["trace_id"] = "a" * 32
+    call = next(s for s in spans if s["name"] == "llm_call")
+    call["span_id"] = "abcdef0123456789"
+    target = copy.deepcopy(call) if conflict else call
+    if field in ("trace_id", "both"):
+        target["trace_id"] = target["trace_id"].upper()
+    if field in ("span_id", "both"):
+        target["span_id"] = target["span_id"].upper()
+    if conflict:
+        target["name"] = "code_execution"
+        spans.append(target)
+    report = build_context_diagnostics(spans)
+    assert bool(report["calls"]) is not conflict
+
+
+@pytest.mark.parametrize("mode", ["off", "old-sqlite", "syntax"])
+def test_plain_sqlite_status_write_closes_count_changes_cursor(tmp_path, monkeypatch, mode):
+    import sqlite3
+
+    from nooa.context_blocks import EventStatus
+    from nooa.runtime._context_observation import _watch_event_write
+    from nooa.storage.sqlite import SQLiteStorageManager
+
+    store = SQLiteStorageManager(tmp_path / "count-changes.sqlite3")
+    try:
+        backend = store.event_backend
+        agent = _seed(backend=backend)
+        original = backend._conn
+        backend._conn.execute("PRAGMA count_changes=ON").close()
+        if mode == "old-sqlite":
+            monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 34, 0))
+        if mode == "syntax":
+            if sqlite3.sqlite_version_info < (3, 35, 0):
+                pytest.skip("Native SQLite has no RETURNING support")
+
+            class Connection:
+                def execute(self, sql, *args):
+                    if " RETURNING " in sql:
+                        error = sqlite3.OperationalError('near "RETURNING": syntax error')
+                        error.sqlite_errorcode = sqlite3.SQLITE_ERROR
+                        raise error
+                    return original.execute(sql, *args)
+
+                def __enter__(self):
+                    original.__enter__()
+                    return self
+
+                def __exit__(self, kind, value, tb):
+                    return original.__exit__(kind, value, tb)
+
+            monkeypatch.setattr(backend, "_conn", Connection())
+        if mode == "off":
+            assert backend.set_status("1", EventStatus.ARCHIVED)
+        else:
+            with _watch_event_write(backend, "1", agent.event_manager.get("1").id) as receipt:
+                assert backend.set_status("1", EventStatus.ARCHIVED)
+            assert receipt is not None and not receipt.confirmed
+        assert agent.event_manager.get("1").status == EventStatus.ARCHIVED
+    finally:
+        if "original" in locals():
+            monkeypatch.setattr(backend, "_conn", original)
+        store.close()
+
+
+@pytest.mark.parametrize("backend_kind", ["custom", "old-sqlite"])
+def test_unconfirmed_rewrite_keeps_core_update_and_counts_omission(
+    traced, tmp_path, monkeypatch, backend_kind
+):
+    import sqlite3
+
+    from nooa.storage.sqlite import SQLiteStorageManager
+
+    exporter = traced()
+    store = (
+        SQLiteStorageManager(tmp_path / "old-update.sqlite3")
+        if backend_kind == "old-sqlite"
+        else None
+    )
+    try:
+        agent = _seed(backend=store.event_backend if store is not None else None)
+        manager = agent.event_manager
+        manager.collapse("1", "2", "initial")
+        if store is not None:
+            monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 34, 0))
+        else:
+
+            def update(tag, **fields):
+                event = manager._backend.get(tag)
+                for name, value in fields.items():
+                    setattr(event, name, value)
+                return True
+
+            monkeypatch.setattr(manager._backend, "update", update)
+        with context_diagnostics():
+            assert manager.collapse("1", "2", "updated") == "1..2"
+        assert manager.get("1..2").summary_text == "updated"
+        capture = _capture(exporter)
+        assert capture["operations"] == []
+        assert capture["expected_operations"] == capture["omitted_operations"] == 1
+    finally:
+        if store is not None:
+            store.close()

@@ -219,6 +219,10 @@ still perform compaction normally but report those child references as omitted.
 SQLite only falls back from a refused `RETURNING` syntax clause. Busy,
 integrity, disk-I/O and commit failures keep the ordinary propagation or
 reconnect policy; diagnostics does not replay them as receipt failures.
+Rewrite observations also require the update's confirmed Summary identity.
+Unconfirmed custom-backend or old-SQLite rewrites count as omitted operations,
+while their ordinary text update still completes. Both update paths close their
+SQL cursors before committing, including when `count_changes` is enabled.
 Same-range rewrites are observed after the stored text is updated; a no-op is
 observed after resolving the existing range. Neither same-range path emits a
 new Summary notification. If creation fails after reservation, that unexported
@@ -266,6 +270,8 @@ changes or cleared context. Constructing additional
 Within the same session, attaching a parent from another trace counts subsequent
 operations as omissions in the original capture. Open a nested diagnostic scope
 under the new parent to observe that trace; no cross-trace call link is inferred.
+If an active cell still points to the old trace, that new scope uses its ambient
+OTel parent rather than the cached cell parent.
 
 The harness `time_llm_call` timer excludes observed diagnostic intervals,
 including compaction recovery and awaited workers with copied Python contexts.

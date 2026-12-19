@@ -327,6 +327,10 @@ class InMemoryBackend:
             elif hasattr(event, key):
                 setattr(event, key, value)
 
+        from nooa.runtime._context_observation import _event_receipt_requested, _record_event_write
+
+        if _event_receipt_requested(self, tag, None) and self._tag_to_event.get(tag) is event:
+            _record_event_write(self, tag, event.id, None)
         return True
 
     def remove(self, tag: str) -> bool:
@@ -351,15 +355,15 @@ class InMemoryBackend:
         if event is None:
             return False
         from nooa.runtime._context_observation import (
-            _record_status_write,
-            _status_receipt_requested,
+            _event_receipt_requested,
+            _record_event_write,
         )
 
-        recording = _status_receipt_requested(self, tag)
+        recording = _event_receipt_requested(self, tag)
         identity = event.id if recording else None
         event.status = status
         if recording and identity is not None and self._tag_to_event.get(tag) is event:
-            _record_status_write(self, tag, identity, status)
+            _record_event_write(self, tag, identity, status)
         return True
 
     def active_tags(self) -> list[str]:

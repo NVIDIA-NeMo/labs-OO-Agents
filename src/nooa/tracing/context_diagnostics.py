@@ -60,6 +60,7 @@ class _Capture:
         defer_export: bool = False,
         archive_token: object | None = None,
         confirmation: _CompactionProof | None = None,
+        write_confirmed: bool = True,
         **operation: Any,
     ) -> Callable[[], None] | None:
         """Record metadata only; isolate every observation failure from execution."""
@@ -72,6 +73,8 @@ class _Capture:
                 return
             self.total += 1
             try:
+                if not write_confirmed:
+                    return  # A tag-based rewrite cannot name an unconfirmed object.
                 if trace.get_current_span().get_span_context().trace_id != self.trace_id:
                     return  # Same-session trace handoffs are counted omissions.
                 manager = operation["manager"]
@@ -198,7 +201,9 @@ class _Capture:
         attrs["openinference.span.kind"] = "CHAIN"
         parent_context = capture_trace_context()
         if trace.get_current_span(parent_context).get_span_context().trace_id != self.trace_id:
-            return None
+            parent_context = otel_context.get_current()
+            if trace.get_current_span(parent_context).get_span_context().trace_id != self.trace_id:
+                return None
         started = False
 
         def emit() -> None:

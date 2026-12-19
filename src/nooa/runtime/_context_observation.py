@@ -42,21 +42,24 @@ def _new_compaction_proof() -> _CompactionProof | None:
         return None
 
 
-class _StatusWriteReceipt:
-    def __init__(self, backend: Any, tag: str, expected_id: str) -> None:
+class _EventWriteReceipt:
+    def __init__(
+        self, backend: Any, tag: str, expected_id: str, expected_status: EventStatus | None
+    ) -> None:
         self.backend: Any = backend
         self.tag = tag
         self.expected_id = expected_id
+        self.expected_status = expected_status
         self.active = True
         self.seen = False
         self.confirmed = False
         self.lock = threading.Lock()
 
-    def record(self, backend: Any, tag: str, event_id: str, status: EventStatus) -> None:
+    def record(self, backend: Any, tag: str, event_id: str, status: EventStatus | None) -> None:
         with self.lock:
             if not self.active or self.backend is not backend or self.tag != tag:
                 return
-            matches = event_id == self.expected_id and status == EventStatus.ARCHIVED
+            matches = event_id == self.expected_id and status == self.expected_status
             self.confirmed = matches and (not self.seen or self.confirmed)
             self.seen = True
 
@@ -66,20 +69,24 @@ class _StatusWriteReceipt:
             self.backend = None  # Inherited closed contexts must not retain storage.
 
 
-_status_receipt: ContextVar[_StatusWriteReceipt | None] = ContextVar(
-    "nooa_context_status_receipt", default=None
+_event_receipt: ContextVar[_EventWriteReceipt | None] = ContextVar(
+    "nooa_context_event_receipt", default=None
 )
 
 
 @contextmanager
-def _watch_status_write(
-    backend: Any, tag: str, expected_id: str
-) -> Iterator[_StatusWriteReceipt | None]:
+def _watch_event_write(
+    backend: Any,
+    tag: str,
+    expected_id: str,
+    *,
+    expected_status: EventStatus | None = EventStatus.ARCHIVED,
+) -> Iterator[_EventWriteReceipt | None]:
     receipt, token = None, None
     try:
         try:
-            receipt = _StatusWriteReceipt(backend, tag, expected_id)
-            token = _status_receipt.set(receipt)
+            receipt = _EventWriteReceipt(backend, tag, expected_id, expected_status)
+            token = _event_receipt.set(receipt)
         except (Exception, asyncio.CancelledError) as exc:
             _warn_failure(exc)
         yield receipt
@@ -88,20 +95,26 @@ def _watch_status_write(
             if receipt is not None:
                 receipt.close()
             if token is not None:
-                _status_receipt.reset(token)
+                _event_receipt.reset(token)
         except (Exception, asyncio.CancelledError) as exc:
             _warn_failure(exc)
 
 
-def _status_receipt_requested(backend: Any, tag: str) -> bool:
-    receipt = _status_receipt.get()
+def _event_receipt_requested(
+    backend: Any, tag: str, expected_status: EventStatus | None = EventStatus.ARCHIVED
+) -> bool:
+    receipt = _event_receipt.get()
     return bool(
-        receipt is not None and receipt.active and receipt.backend is backend and receipt.tag == tag
+        receipt is not None
+        and receipt.active
+        and receipt.backend is backend
+        and receipt.tag == tag
+        and receipt.expected_status == expected_status
     )
 
 
-def _record_status_write(backend: Any, tag: str, event_id: str, status: EventStatus) -> None:
-    receipt = _status_receipt.get()
+def _record_event_write(backend: Any, tag: str, event_id: str, status: EventStatus | None) -> None:
+    receipt = _event_receipt.get()
     if receipt is not None:
         try:
             receipt.record(backend, tag, event_id, status)
@@ -332,6 +345,7 @@ def observe_context(
     defer_export: bool = False,
     archive_token: object | None = None,
     confirmation: _CompactionProof | None = None,
+    write_confirmed: bool = True,
 ) -> Callable[[], None] | None:
     """Notify an explicit observer; never change the operation or expose its text.
 
@@ -351,6 +365,8 @@ def observe_context(
             archive = {"archive_token": archive_token} if archive_token is not None else {}
             if confirmation is not None:
                 archive["confirmation"] = confirmation
+            if not write_confirmed:
+                archive["write_confirmed"] = False
             finish = observer(
                 manager=manager,
                 operation=operation,
