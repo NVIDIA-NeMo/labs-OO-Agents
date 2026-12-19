@@ -14,6 +14,10 @@ bytes. Routing, client to worker:
 
 - ``initialize``: answered by the router (``initialize_response``); the
   raw params are kept and replayed as each new worker's first request.
+- ``authenticate``: to the worker of the session the client used last
+  (it takes the terminal method's result and switches its sessions to the
+  saved model); with no live session, answered by the router, and a
+  worker takes the result on the next prompt, load or new session.
 - ``session/list``: answered from the stores, read-only. Sessions are
   stored per workspace (``sessions_root``): with a ``cwd``, that
   workspace's store; without one, the stores of every workspace the
@@ -72,6 +76,7 @@ from nooa._platform import require_posix
 from nooa_atom.acp.framing import FRAME_LIMIT, Frame, encode, read_frame
 from nooa_atom.acp.listing import list_sessions
 from nooa_atom.acp.protocol import initialize_response
+from nooa_atom.acp.terminal_auth import auth_method_ids, is_auth_method
 from nooa_atom.session.store import (
     InvalidSessionIdError,
     SessionNotFoundError,
@@ -229,6 +234,8 @@ class Router:
         self._sessions: dict[str, _Worker] = {}
         self._pending: dict[str, _Pending] = {}
         self._init_params: Any = None
+        self._last_session: str | None = None
+        """The session of the client's latest routed request (``authenticate`` goes there)."""
         self._next_k = 1
         self._stdout: asyncio.Queue[tuple[bytes, dict[str, Any]] | None] = asyncio.Queue(
             STDOUT_QUEUE_SIZE
@@ -420,6 +427,8 @@ class Router:
             self._initialize(frame)
         elif method == "session/list":
             self._task(self._list_sessions(frame), name="nooa-router-list")
+        elif method == "authenticate":
+            self._authenticate(frame)
         elif method == "session/new":
             self._forward(self._new_worker(), frame)
         elif method in _ROUTED_BY_STORE and session_id is not None:
@@ -433,9 +442,41 @@ class Router:
             if worker is None:
                 self._fail(frame.id, RequestError.resource_not_found(session_id))
             else:
+                self._last_session = session_id
                 self._forward(worker, frame)
         else:
             self._fail(frame.id, RequestError.method_not_found(method))
+
+    def _authenticate(self, frame: Frame) -> None:
+        """``authenticate`` after the client ran a terminal auth method.
+
+        That is ``nooa atom --connect`` or a model source's ``--sign-in``; it
+        left a one-shot result in the user's directory. With a live session,
+        the request goes to the worker of the session the client used last:
+        that worker takes the result, switches its sessions to the saved
+        model and resends their config options before it answers. With none,
+        the router answers and the result stays for the worker that serves
+        the next prompt, load or new session.
+        """
+        method_id = frame.params.get("methodId")
+        if not is_auth_method(method_id):
+            self._fail(
+                frame.id,
+                RequestError.invalid_params(
+                    {"methodId": method_id, "reason": f"Use one of {auth_method_ids()!r}"}
+                ),
+            )
+            return
+        worker = self._sessions.get(self._last_session) if self._last_session else None
+        if worker is None:
+            worker = next(
+                (w for w in self._workers.values() if w.sessions and w.live and not w.stopping),
+                None,
+            )
+        if worker is not None and worker.live and not worker.stopping:
+            self._forward(worker, frame)
+        else:
+            self._answer(frame, {})
 
     def _on_client_notification(self, frame: Frame, method: str) -> None:
         if method == "$/cancel_request":
@@ -468,7 +509,9 @@ class Router:
             self._fail(frame.id, RequestError.invalid_params({"errors": exc.errors()}))
             return
         self._init_params = frame.message.get("params")
-        response = initialize_response(request.protocol_version, request.client_info)
+        response = initialize_response(
+            request.protocol_version, request.client_info, request.client_capabilities
+        )
         self._answer(
             frame,
             response.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_unset=True),

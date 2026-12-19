@@ -25,6 +25,17 @@ from nooa_atom.acp.router import INIT_REQUEST_ID, Router, WorkerProcess
 from nooa_atom.acp.server import initialize_response
 from nooa_atom.session.store import SessionStore, sessions_root
 
+
+@pytest.fixture(autouse=True)
+def _no_installed_model_sources(monkeypatch):
+    """Ignore model sources installed in the test environment (an installed ``nooa-atom`` registers OpenRouter)."""
+    from nooa_atom.workspace import model_sources
+
+    monkeypatch.setattr(model_sources, "_sources", [])
+    yield
+    model_sources.reset_model_sources()
+
+
 TIMEOUT = 10
 BASE = 1 << 32
 
@@ -278,8 +289,24 @@ async def test_initialize_advertises_pool_2_steer_to_pool_2(harness):
     assert harness.spawned == []
 
 
-async def test_authenticate_and_unknown_methods_are_method_not_found(harness):
-    for method in ("authenticate", "logout", "_nooa/other"):
+async def test_initialize_offers_terminal_auth_to_clients_that_run_it(harness):
+    frame = await harness.initialize(
+        {"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {"auth": {"terminal": True}}}
+    )
+    assert frame.message["result"]["authMethods"] == [
+        {
+            "id": "nooa-connect",
+            "name": "Connect a model",
+            "description": "Set up a model provider in a terminal",
+            "type": "terminal",
+            "args": ["--connect"],
+        }
+    ]
+    assert harness.spawned == []
+
+
+async def test_unknown_methods_are_method_not_found(harness):
+    for method in ("logout", "_nooa/other"):
         frame = await harness.call(method, {})
         assert frame.message["error"] == {
             "code": -32601,
@@ -287,6 +314,50 @@ async def test_authenticate_and_unknown_methods_are_method_not_found(harness):
             "data": {"method": method},
         }
     assert harness.spawned == []
+
+
+async def test_authenticate_with_the_connect_method_is_answered_by_the_router(harness):
+    # The client ran `nooa atom --connect`; the next worker request takes its result.
+    frame = await harness.call("authenticate", {"methodId": "nooa-connect"})
+    assert frame.message["result"] == {}
+    frame = await harness.call("authenticate", {"methodId": "other"})
+    assert frame.message["error"]["code"] == -32602
+    assert harness.spawned == []
+
+
+async def test_authenticate_with_a_model_source_method_is_answered_by_the_router(
+    harness, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from nooa_atom.workspace import model_sources
+
+    source = SimpleNamespace(
+        id="hub", name="Hub", description="d", models=lambda workspace: {}, sign_in=lambda: None
+    )
+    monkeypatch.setattr(model_sources, "_sources", [source])
+    try:
+        frame = await harness.call("authenticate", {"methodId": "nooa-source-hub"})
+        assert frame.message["result"] == {}
+        frame = await harness.call("authenticate", {"methodId": "nooa-source-lab"})
+        assert frame.message["error"]["code"] == -32602
+        assert "nooa-source-hub" in str(frame.message["error"]["data"])
+    finally:
+        model_sources.reset_model_sources()
+    assert harness.spawned == []
+
+
+async def test_authenticate_goes_to_the_worker_of_the_last_used_session(harness):
+    # The worker takes the terminal method's result and switches its sessions.
+    await harness.initialize()
+    first = await harness.new_session()
+    second = await harness.new_session()
+    await harness.call("session/prompt", {"sessionId": second, "prompt": []})
+    await harness.call("session/prompt", {"sessionId": first, "prompt": []})
+    frame = await harness.call("authenticate", {"methodId": "nooa-connect"})
+    assert frame.message["result"] == {}
+    assert "authenticate" in harness.workers[1].methods()
+    assert "authenticate" not in harness.workers[2].methods()
 
 
 async def test_session_list_is_answered_from_the_store_without_a_worker(harness):
