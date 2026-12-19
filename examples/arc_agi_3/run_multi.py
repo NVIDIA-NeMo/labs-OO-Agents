@@ -36,6 +36,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(EXAMPLE_DIR))  # sibling modules, also under `python -m`
 RESULTS_ROOT = REPO_ROOT / "results" / "arc_agi_3" / "nemo_solver"
 # Progressive-learning checkout (optional): provides the interactive multi-game
 # TUI (tui_multi_game_viewer.py reuses its reference panels). When absent, the
@@ -299,6 +300,8 @@ class MultiRunner:
 
     def _sync_once(self) -> None:
         """One pass: refresh each run's live status from its result/states files."""
+        from llm_usage import read_llm_usage
+
         with self._lock:
             for _key, info in self.status.items():
                 rd = info.get("_run_dir")
@@ -316,6 +319,7 @@ class MultiRunner:
                             wall_time=r.get("wall_time_seconds"),
                             outcome=r["termination_reason"],
                             rhae=r.get("rhae_game_score"),
+                            turns=r.get("turns"),
                         )
                     except (OSError, json.JSONDecodeError, KeyError):
                         pass
@@ -326,9 +330,27 @@ class MultiRunner:
                             ln for ln in sf.read_text(encoding="utf-8").splitlines() if ln.strip()
                         ][-1]
                         s = json.loads(last)
-                        info.update(levels=s.get("levels_completed"), steps=s.get("step"))
+                        info.update(
+                            levels=s.get("levels_completed"),
+                            steps=s.get("step"),
+                            turns=s.get("turn"),
+                        )
                     except (OSError, IndexError, json.JSONDecodeError):
                         pass
+                # LLM calls and tokens so far (also for a game stopped early).
+                # A read error, or a file that is gone (run_solver removes the live
+                # agent_logs link before it copies the folder back), keeps the last
+                # good totals; a malformed file drops them.
+                try:
+                    usage = read_llm_usage(rd)
+                    if usage is not None or "llm_usage" not in info:
+                        info["llm_usage"] = usage
+                    info.pop("llm_usage_error", None)
+                except OSError as e:
+                    info["llm_usage_error"] = str(e)
+                except ValueError as e:
+                    info["llm_usage"] = None
+                    info["llm_usage_error"] = str(e)
         self._write_status()
 
     def _refresh_live(self, stop: threading.Event) -> None:
@@ -700,21 +722,24 @@ class MultiRunner:
         print(f"[multi] done. container: {self.container}")
 
     def _write_summary(self) -> None:
+        from llm_usage import COUNT_FIELDS, RATIOS, game_metrics, ratio
+
         results = []
         for _key, info in self.status.items():
             rhae = info.get("rhae")
-            results.append(
-                {
-                    "game_id": info.get("game"),
-                    "variant": info.get("variant"),
-                    "levels": info.get("levels"),
-                    "steps": info.get("steps"),
-                    "outcome": info.get("outcome"),
-                    "wall_time": info.get("wall_time"),
-                    # RHAE % — the viewer's dashboard + summary read this.
-                    "rhae_game_pct": round(rhae * 100, 2) if rhae is not None else None,
-                }
-            )
+            row = {
+                "game_id": info.get("game"),
+                "variant": info.get("variant"),
+                "levels": info.get("levels"),
+                "steps": info.get("steps"),
+                "outcome": info.get("outcome"),
+                "wall_time": info.get("wall_time"),
+                # RHAE % — the viewer's dashboard + summary read this.
+                "rhae_game_pct": round(rhae * 100, 2) if rhae is not None else None,
+                # Decisions (harness turns) and LLM cost per turn / game action.
+                **game_metrics(info.get("turns"), info.get("steps"), info.get("llm_usage")),
+            }
+            results.append(row)
         # Aggregate block the viewer's summary line reads (avg over completed runs).
         done = [r for r in results if r.get("steps") is not None]
         n = len(done) or 1
@@ -728,6 +753,16 @@ class MultiRunner:
         scores = [r["rhae_game_pct"] for r in done if r.get("rhae_game_pct") is not None]
         if scores:
             aggregate["avg_rhae_pct"] = round(sum(scores) / len(scores), 2)
+        # Totals over every game that reports the field (None when none does),
+        # also a game stopped before its first step; ratios pool the games
+        # that report both of their numbers.
+        for field in ("turns", "steps", *COUNT_FIELDS):
+            aggregate[f"total_{field}"] = _total(results, field)
+        with_turns = [r for r in results if r["turns"] is not None]
+        aggregate["avg_turns_per_game"] = ratio(aggregate["total_turns"], len(with_turns))
+        for name, num, den in RATIOS:
+            pairs = [r for r in results if r[num] is not None and r[den] is not None]
+            aggregate[name] = ratio(_total(pairs, num), _total(pairs, den))
         payload: dict = {
             "container": self.container.name,
             "aggregate": aggregate,
@@ -738,6 +773,12 @@ class MultiRunner:
         (self.container / "summary.json").write_text(
             json.dumps(payload, indent=2), encoding="utf-8"
         )
+
+
+def _total(rows: list[dict], field: str) -> int | None:
+    """Sum of ``field`` over the rows that have it; None when no row has it."""
+    values = [r[field] for r in rows if r.get(field) is not None]
+    return sum(values) if values else None
 
 
 def main() -> None:
