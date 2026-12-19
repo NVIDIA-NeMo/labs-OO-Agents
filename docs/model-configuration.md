@@ -88,11 +88,19 @@ separate quotas share one limiter.
 
 Two things to know for prompt caching:
 
-- The adapter leaves `systemInstruction` empty and sends the system prompt
-  as the first `user` content, in order. On Vertex AI a long
-  `systemInstruction` gets no implicit cache hits
-  ([python-genai#1880](https://github.com/googleapis/python-genai/issues/1880));
-  as user content it is cached.
+- `instructions_placement` says where the system prompt goes.
+  `user_message` (the default) leaves `systemInstruction` empty and sends
+  the system prompt as the first `user` content, in order: on some Vertex AI
+  setups a long `systemInstruction` gets no implicit cache hits
+  ([python-genai#1880](https://github.com/googleapis/python-genai/issues/1880)),
+  while as user content it is cached. `system_instruction` sends it as
+  `systemInstruction`. Later instructions always go in the contents at
+  their place. `nooa connect` picks the placement by testing the endpoint:
+  it sends a fixed system prompt of about 17,000 tokens (above Gemini's
+  4,096-token implicit-cache minimum) as `systemInstruction` twice, and
+  writes `instructions_placement: system_instruction` when the second reply
+  reports cached input tokens; otherwise the entry keeps `user_message`.
+  The check costs about 35,000 tokens.
 - `thinking_config` (so the reasoning level) is part of Gemini's cache key
   ([python-genai#3412](https://github.com/googleapis/python-genai/issues/3412)):
   keep the reasoning level fixed for a session to keep cache hits.
@@ -116,6 +124,7 @@ gemini-4-neon:
   api_version: v1
   api_key_env: null
   access_token_env: NVIDIA_INFERENCE_API_KEY
+  instructions_placement: system_instruction  # what Connect found here
   capabilities:
     tools: true
     reasoning_levels: [minimal, low, medium, high]

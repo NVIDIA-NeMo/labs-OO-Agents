@@ -10,7 +10,7 @@ both.
 
 1. **Find the adapter.** Connect sends one short request per adapter until it
    knows which API the endpoint speaks. The native adapters come first
-   (`openai-chat`, `openai-responses`, `anthropic-messages`; a provider
+   (`openai-chat`, `openai-responses`, `anthropic-messages`, `google-genai`; a provider
    preset's adapter goes to the front, and for a custom address
    `openai-chat` comes before `openai-responses`). The LiteLLM adapters
    (`litellm-chat`, `litellm-responses`) are a fallback: they are tried
