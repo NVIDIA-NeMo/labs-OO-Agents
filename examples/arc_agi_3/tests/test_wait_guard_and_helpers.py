@@ -176,4 +176,6 @@ def test_build_llm_sets_hard_request_timeout(monkeypatch):
     monkeypatch.setenv("ARC_LLM_API_KEY", "test-key")
     monkeypatch.setenv("ARC_LLM_USE_RESPONSES", "0")
     client = arc_llm.build_llm()
-    assert client.config.get("timeout") == 180.0
+    # 180 s is the default; the run config's request_timeout can change it.
+    assert arc_llm.DEFAULT_REQUEST_TIMEOUT == 180.0
+    assert client.config.get("timeout") == arc_llm.DEFAULT_REQUEST_TIMEOUT
