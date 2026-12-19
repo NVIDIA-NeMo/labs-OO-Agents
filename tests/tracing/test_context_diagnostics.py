@@ -3163,3 +3163,72 @@ def test_capture_uses_the_effective_file_routing_session(
         assert capture["capture_id"] not in other_path.read_text()
     else:
         assert not other_path.exists()
+
+
+@pytest.mark.parametrize("kind", ["jsonl", "journal_file"])
+@pytest.mark.parametrize("preset_override", [False, True])
+@pytest.mark.parametrize("max_attributes", [0, 1, 6, 7, 16])
+def test_sdk_attribute_limits_keep_diagnostic_artifact_routing(
+    traced, tmp_path, kind, preset_override, max_attributes
+):
+    from nooa.tracing import attach_trace_context, capture_trace_context, exporters
+    from nooa.tracing._session import session_scope
+    from nooa.tracing._session_processor import SessionSpanProcessor
+
+    destination = getattr(exporters, kind)(tmp_path)
+    exporter = traced(
+        limits=SpanLimits(max_attributes=max_attributes),
+        processors=[SessionSpanProcessor(), SimpleSpanProcessor(destination)],
+    )
+    agent = _seed()
+    expected = "override" if preset_override else "logical"
+    with session_scope("logical"):
+        if preset_override:
+            attach_trace_context(capture_trace_context(), attributes={"session.id": expected})
+        with context_diagnostics():
+            assert agent.events.get("1")
+    spans = [
+        span
+        for span in exporter.get_finished_spans()
+        if span.name in ("context_diagnostics", "context_operation")
+    ]
+    assert len(spans) == 2
+    files = list(tmp_path.glob("*.jsonl"))
+    if max_attributes == 0:
+        assert all(not any(key.startswith(P) for key in (span.attributes or {})) for span in spans)
+    else:
+        assert all(span.attributes.get("session.id") == expected for span in spans)
+        suffix = ".nooa.jsonl" if kind == "journal_file" else ".jsonl"
+        assert {path.name for path in files} == {expected + suffix}
+
+
+@pytest.mark.parametrize("kind", ["jsonl", "journal_file"])
+@pytest.mark.parametrize(
+    "value,expected", [(True, "True"), (1, "1"), (1.25, "1.25"), ("lengthy", "len")]
+)
+def test_sdk_routing_stamp_preserves_types_under_value_limits(
+    traced, tmp_path, kind, value, expected
+):
+    from nooa.tracing import attach_trace_context, capture_trace_context, exporters
+    from nooa.tracing._session import session_scope
+    from nooa.tracing._session_processor import SessionSpanProcessor
+
+    destination = getattr(exporters, kind)(tmp_path)
+    exporter = traced(
+        limits=SpanLimits(max_attributes=6, max_attribute_length=3),
+        processors=[SessionSpanProcessor(), SimpleSpanProcessor(destination)],
+    )
+    agent = _seed()
+    with session_scope("logical"):
+        attach_trace_context(capture_trace_context(), attributes={"session.id": value})
+        with context_diagnostics():
+            assert agent.events.get("1")
+    spans = [
+        span
+        for span in exporter.get_finished_spans()
+        if span.name in ("context_diagnostics", "context_operation")
+    ]
+    assert len(spans) == 2
+    assert all(str(span.attributes["session.id"]) == expected for span in spans)
+    suffix = ".nooa.jsonl" if kind == "journal_file" else ".jsonl"
+    assert {path.name for path in tmp_path.glob("*.jsonl")} == {expected + suffix}

@@ -277,6 +277,13 @@ extra span attributes that override `session.id`. Changing that route counts
 operations as omissions in the original capture and emits no diagnostic row
 into the other artifact. A nested scope under the new route observes it
 independently. An override already present when a scope starts is supported.
+Diagnostic spans stamp that routing value after their other attributes so SDK
+attribute-count limits cannot evict it while retaining diagnostic metadata.
+The capture identity is refreshed immediately before the route, keeping SDK
+metadata loss detectable whenever at least those two attributes can survive.
+A zero attribute capacity retains no diagnostic metadata. SDK truncation of
+other fields remains detectable where records survive. Routing values retain
+their SDK types; a type change is conservatively treated as a route handoff.
 
 The harness `time_llm_call` timer excludes observed diagnostic intervals,
 including compaction recovery and awaited workers with copied Python contexts.

@@ -37,10 +37,12 @@ _PREFIX = "nooa.context."
 _MAX_IDENTITY_CHARS = 128
 
 
-def _routing_identity(context: Any = None) -> str | None:
+def _routing_identity(context: Any = None) -> tuple[type[Any], Any] | None:
     """Match SessionSpanProcessor's override and both file exporters' routing."""
     value = get_span_attributes(context).get("session.id", get_session(context))
-    return str(value) if value else None
+    # Preserve the SDK type: a string length limit treats True and "True"
+    # differently even though an unrestricted exporter gives them the same name.
+    return (type(value), value) if value else None
 
 
 class _Capture:
@@ -250,6 +252,13 @@ class _Capture:
                     set_status_on_exception=False,
                 ) as span:
                     recording = span.is_recording()
+                    if recording:
+                        # Stamp last, after SDK processors and diagnostic fields,
+                        # so attribute-count eviction cannot change the route.
+                        span.set_attribute(_PREFIX + "capture_id", self.id)
+                        span.set_attribute(
+                            "session.id", self.routing_id[1] if self.routing_id is not None else ""
+                        )
             except (Exception, asyncio.CancelledError):
                 with self.lock:
                     if not self.closed:
@@ -281,7 +290,13 @@ class _Capture:
                 _PREFIX + "omitted_operations": self.total - self.recorded,
                 _PREFIX + "observer_errors": self.errors,
             }
-        self.span.set_attributes(attrs)
+        try:
+            self.span.set_attributes(attrs)
+        finally:
+            self.span.set_attribute(_PREFIX + "capture_id", self.id)
+            self.span.set_attribute(
+                "session.id", self.routing_id[1] if self.routing_id is not None else ""
+            )
 
 
 @contextmanager
