@@ -32,8 +32,10 @@ Scope exit closes all owned Bash sessions through the existing preservation
 path, including after an exception or cancellation. The shell exits and a
 detached reader drains inherited stdout and stderr, including Atom's per-command
 output pipes. Services do not have to redirect their output to stay alive.
-This preservation applies to normal close, not to a foreground command whose
-timeout forces the shell to restart. The services remain
+On Linux with readable `/proc`, normal close also keeps a service that replaced
+bash with `exec`, even another bash running a service script. Resetting the shell
+(explicitly, after a timeout, or on an event-loop change) stops the outgoing
+foreground instead; earlier background jobs are still spared. The services remain
 owned by the external harness, which must clean them up after verification or
 on an aborted episode. Scope exit does not itself kill services.
 
