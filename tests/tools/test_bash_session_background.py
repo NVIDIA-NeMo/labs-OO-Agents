@@ -179,6 +179,71 @@ async def test_failed_timeout_recovery_stops_exec_but_keeps_earlier_job(
     assert _alive(earlier)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="uses /proc for process identity")
+async def test_cancelled_init_stops_exec_service_and_child(tmp_path, reap):
+    # The shell is not ready yet: cancelling start() is not a service handoff.
+    (tmp_path / "init.sh").write_text("sleep 60 & echo $$ $! > init.pids; wait\n")
+    s = BashSession(cwd=tmp_path, init_command="exec bash init.sh", keep_background_on_close=True)
+    start = asyncio.create_task(s.start())
+    try:
+        pidfile = tmp_path / "init.pids"
+        async with asyncio.timeout(5):
+            while not pidfile.exists() or not pidfile.read_text().strip():
+                await asyncio.sleep(0.02)
+        host, child = map(int, pidfile.read_text().split())
+        reap.extend([host, child])
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+        assert await _wait_dead(host, 1)
+        assert await _wait_dead(child, 1)
+    finally:
+        start.cancel()
+        await asyncio.gather(start, return_exceptions=True)
+        await s.close()
+
+
+async def test_ps_reset_does_not_signal_old_pids_after_close(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from nooa.tools import _bash_session
+
+    s = BashSession(keep_background_on_close=True)
+    s._process_owner.process = Mock(pid=101, returncode=None)
+    s._outstanding_sentinel = "pending"
+    monkeypatch.setattr(_bash_session, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(s, "_command_descendants", AsyncMock(return_value={102: None}))
+    close = AsyncMock()
+    monkeypatch.setattr(s, "close", close)
+
+    # ps only told us 102 belonged to the command *before* close.
+    kill = Mock(side_effect=lambda *_: close.assert_not_awaited())
+    monkeypatch.setattr(os, "kill", kill)
+    await s._close_for_reset()
+    kill.assert_called_once_with(102, signal.SIGKILL)
+    close.assert_awaited_once_with(interrupt=True)
+
+
+async def test_ps_timeout_escalates_only_fresh_descendants(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock, call
+
+    from nooa.tools import _bash_session
+
+    s = BashSession()
+    monkeypatch.setattr(_bash_session, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(
+        s, "_command_descendants", AsyncMock(side_effect=[{102: None}, {103: None}])
+    )
+    s._control_reader = AsyncMock()
+    s._control_reader.readline.return_value = b"done\n"
+    kill = Mock()
+    monkeypatch.setattr(os, "kill", kill)
+    assert await s._interrupt_and_recover(Mock(pid=101), "done", 1.0)
+    assert kill.call_args_list == [call(102, signal.SIGTERM), call(103, signal.SIGKILL)]
+
+
 async def _abandon_service(session, tmp_path, reap):
     """Leave a bash service running at the host PID after cancelling run()."""
     earlier = await _start_job(session, "sleep 60 >/dev/null 2>&1")

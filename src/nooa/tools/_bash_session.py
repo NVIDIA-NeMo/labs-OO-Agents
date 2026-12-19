@@ -299,7 +299,7 @@ class BashSession:
         except BaseException:
             # A failed or cancelled start must not leave a half-started bash
             # behind: the next start() would replace self._process and orphan it.
-            await asyncio.shield(self.close())
+            await asyncio.shield(self._close_for_reset())
             raise
         finally:
             self._start_task = None
@@ -919,10 +919,9 @@ class BashSession:
             except (ProcessLookupError, OSError):
                 pass
         recovered = await try_drain(_SIGTERM_GRACE)
-        # Refresh reachable descendants, but retain orphaned original targets.
-        for pid, identity in (await self._command_descendants(proc.pid)).items():
-            targets.setdefault(pid, identity)
-        _signal_processes(targets, signal.SIGKILL)
+        # Only retain orphaned targets whose identities can be checked after the grace.
+        fresh = await self._command_descendants(proc.pid)
+        _signal_processes(self._unkilled | fresh, signal.SIGKILL)
         self._unkilled = {}
         if recovered:
             return True
@@ -1044,6 +1043,11 @@ class BashSession:
             and proc.returncode is None
         ):
             targets = await self._command_descendants(proc.pid)
+            if sys.platform != "linux":
+                # ps has no start times. Signal only the fresh snapshot, never its PIDs
+                # after awaiting close(): they may have been reused in the meantime.
+                _signal_processes(targets, signal.SIGKILL)
+                targets = {}
         try:
             await self.close(interrupt=True)
         finally:
@@ -1056,8 +1060,7 @@ class BashSession:
             # Bash was lost while starting (startup drain or the init command).
             # This task already holds _start_lock, and a restart here would skip
             # the init, so fail this start(); the next call starts afresh.
-            await self._close_for_reset()
-            self._cwd = cwd
+            # _start_unlocked() cleans up the failed start.
             raise RuntimeError(
                 "bash stopped while starting (startup or the shell init command); "
                 "the session was not started"
