@@ -29,7 +29,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.suite import error_case
+from tests.llm.contract.llm_suite import error_case
 
 MODEL = "gemini-4-neon"
 SIGNATURE = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9g"
