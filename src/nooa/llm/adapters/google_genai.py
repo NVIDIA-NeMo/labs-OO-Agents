@@ -12,13 +12,13 @@ How the request maps onto ``generateContent``:
 - Where the leading ``Instructions`` go is the ``instructions_placement``
   setting. ``user_message`` (the default) leaves ``systemInstruction``
   empty and sends them as ``user`` text, the first user content, in order.
-  The reason is prompt caching: on Vertex AI a long ``systemInstruction``
-  gets no implicit cache hits (https://github.com/googleapis/python-genai/issues/1880;
-  0 of 9 repeated calls hit on Vertex, measured again through the NVIDIA
-  inference hub), while the same text as the first user content is cached.
-  ``system_instruction`` sends them as ``systemInstruction``, one text part
-  each, for endpoints that cache it; Connect picks the placement by testing
-  the endpoint. With either placement, later instructions become
+  The reason is prompt caching: on some Vertex AI setups a long
+  ``systemInstruction`` gets no implicit cache hits
+  (https://github.com/googleapis/python-genai/issues/1880; 0 of 9 repeated
+  calls hit in one measurement), while the same text as the first user
+  content is cached. ``system_instruction`` sends them as
+  ``systemInstruction``, one text part each, for endpoints that cache it;
+  Connect picks the placement by testing the endpoint. With either placement, later instructions become
   ``<instructions>...</instructions>`` user text at their place, so the
   prefix before them stays the same.
 - Turns keep their order: an ``Input`` and instructions become ``user``
