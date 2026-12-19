@@ -90,6 +90,7 @@ import shlex
 import signal
 import socket
 import sys
+import threading
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -487,27 +488,27 @@ async def run_payload(
     run = asyncio.current_task()
     assert run is not None
 
-    def write(episode, *, lean: bool = False) -> None:
+    def write(episode, *, lean: bool = False) -> bool:
+        """Save ``episode`` as the result. False when it was not saved because it is out of date:
+        a rule was broken after it was built, and it does not name one."""
         # A checkpoint is the work so far, not a result: it has no verdict yet, and Gym recognises
         # it by its stop reason when the worker was killed (at its time budget that is a gradable
         # stop). So it stays a checkpoint, unless a rule was already broken. Every other save is
         # a result and needs the verdict, except the stop at the time budget (below).
-        if episode.stop_reason == "checkpoint":
-            policy_failed = policy_required and bool(
-                episode.runtime.get("benchmark_policy_violations")
-            )
+        # A result that names a broken rule is an error whatever else it says, so it is never
+        # graded: not as a checkpoint, not as a stop at the budget, not with a passing verdict
+        # that was written before the rule was broken.
+        verdict = episode.runtime.get("benchmark_policy_verdict")
+        if _names_a_violation(episode):
+            policy_failed = True
+        elif episode.stop_reason == "checkpoint":
+            policy_failed = False
         elif episode.stop_reason == "timeout_exceeded" and stop["signal"]:
             # The supervisor's stop at the time budget cut the turn before the policy's final
-            # check. The episode keeps the stop only when no rule was broken up to it; this
-            # repeats that test, so a result that names a broken rule is never graded.
-            policy_failed = policy_required and (
-                episode.runtime.get("benchmark_policy_verdict") not in ("pass", "incomplete")
-                or bool(episode.runtime.get("benchmark_policy_violations"))
-            )
+            # check. The episode keeps the stop only when no rule was broken up to it.
+            policy_failed = policy_required and verdict not in ("pass", "incomplete")
         else:
-            policy_failed = (
-                policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
-            )
+            policy_failed = policy_required and verdict != "pass"
         if policy_failed:
             episode.stop_reason, episode.return_value = "error", None
             codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"
@@ -557,8 +558,14 @@ async def run_payload(
         tmp = output_path.with_name(f".{output_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
         keep_requests = not lean and not payload.get("omit_requests", False)
         try:
+            # Built and written before the lock is taken: a large result takes time, and a
+            # broken rule must not wait for it to remove what is on disk.
             tmp.write_text(episode.to_json(requests=keep_requests), encoding="utf-8")
-            tmp.replace(output_path)
+            with saving:
+                if rule_broken.is_set() and not _names_a_violation(episode):
+                    return False
+                tmp.replace(output_path)
+            return True
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -570,8 +577,7 @@ async def run_payload(
         # write refreshes it in full when the run winds down in time.
         def deadline_save() -> None:
             nonlocal deadline_saved
-            if render:
-                write(render[0]("timeout_exceeded"), lean=True)
+            if render and write(render[0]("timeout_exceeded"), lean=True):
                 deadline_saved = True
 
         _checkpoint_then_cancel(deadline_save, run.cancel)
@@ -623,20 +629,38 @@ async def run_payload(
 
     checkpointed = False
     deadline_saved = False  # the stop's own result reached the file
+    # Model code can break a rule on a thread of its own, while this thread saves. `saving` is
+    # held only while the result file is renamed into place or removed: never while another lock
+    # is taken, and never while a result is built or written to its staging file.
+    # `rule_broken` is set before the first rule is recorded; from then on `write` saves no
+    # result that does not name a violation, so a clean result cannot follow the removal.
+    saving = threading.Lock()
+    rule_broken = threading.Event()
+
+    def _names_a_violation(episode) -> bool:
+        return policy_required and bool(episode.runtime.get("benchmark_policy_violations"))
+
+    def discard_checkpoint() -> None:
+        rule_broken.set()
+        with saving:
+            output_path.unlink(missing_ok=True)
 
     def checkpoint(episode) -> None:
         nonlocal checkpointed
-        if stop["signal"]:
-            # The stop already wrote the deadline result, with the policy's verdict. A call that
-            # ends while the run winds down must not replace it with a save that carries none.
+        violated = _names_a_violation(episode)
+        if stop["signal"] and not violated:
+            # The stop already wrote the deadline result. A call that ends while the run winds
+            # down must not replace it with a save that carries no verdict.
             return
-        if policy_required and episode.runtime.get("benchmark_policy_violations"):
-            # An earlier checkpoint knows nothing of the broken rule. It is removed before the
-            # new one is written, so a save that fails, or a kill before it lands, leaves no
+        if violated:
+            # What is on disk knows nothing of the broken rule: an earlier checkpoint, or the
+            # stop's own result when the rule was broken while the run wound down. It is removed
+            # before the new save, so a save that fails, or a kill before it lands, leaves no
             # result at all and never one that reads as a run that only ran out of time.
-            output_path.unlink(missing_ok=True)
-        write(episode, lean=True)
-        checkpointed = True
+            with saving:
+                output_path.unlink(missing_ok=True)
+        if write(episode, lean=True):
+            checkpointed = True
 
     loop = asyncio.get_running_loop()
     if handle_sigterm:
@@ -666,6 +690,7 @@ async def run_payload(
             # After every model call, without the request bodies: a worker that is killed
             # without warning still leaves the work so far in the result file.
             checkpoint=checkpoint,
+            discard_checkpoint=discard_checkpoint,
             policy_required=policy_required,
             policy_path=policy_path,
         )
@@ -689,7 +714,13 @@ async def run_payload(
             for server in connected.values():
                 release_tool(server)
     try:
-        write(episode)
+        if not write(episode):
+            # A rule was broken after the final render. Refresh the policy evidence from the
+            # guard's receipt, just as for the original result; keep the finished turn's data.
+            episode.runtime.update(render[0]("error").runtime)
+            if not write(episode):
+                # The other thread invalidated the result but has not recorded the rule yet.
+                raise RuntimeError("final policy receipt does not yet name the broken rule")
     except BaseException:
         if checkpointed and not deadline_saved:
             output_path.unlink(missing_ok=True)

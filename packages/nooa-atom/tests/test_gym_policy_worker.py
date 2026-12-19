@@ -10,7 +10,7 @@ import traceback
 
 import httpx
 import pytest
-from nooa_atom.benchmark_policy import POLICY
+from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyViolation
 from nooa_bench.gym import GymEpisode, _RecordingClient
 from nooa_bench.gym_worker import main
 
@@ -420,6 +420,275 @@ async def test_a_failed_save_of_a_broken_rule_does_not_leave_the_earlier_checkpo
             await asyncio.sleep(0.05)
         assert clean and set(clean) == {"checkpoint"}  # a clean checkpoint was on disk before
         assert not output.exists()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_rule_broken_after_the_stop_takes_back_the_result_the_stop_saved(
+    tmp_path, wire, monkeypatch
+):
+    """The stop at the time budget saves a result Gym may grade. A rule the agent breaks while it
+    winds down comes after that save. If the worker is then killed before its final write, the
+    stop's clean result must not be what Gym reads."""
+    import signal
+
+    scripts, calls, clients = wire
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.__setitem__(sig, fn))
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: callbacks.pop(sig, None))
+    scripts.append(
+        "try:\n await asyncio.sleep(1000)\nexcept asyncio.CancelledError:\n pass\n"
+        "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\n"
+        "await asyncio.sleep(2)"  # the run is still winding down while the test looks
+    )
+    _, inputs, output = payload(tmp_path)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while not calls:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)  # the cell is asleep
+            callbacks[signal.SIGTERM]()
+            saved, _ = read(output)
+            assert saved.stop_reason == "timeout_exceeded"  # gradable, as no rule was broken
+            while clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+        # The worker has not ended: the cell sleeps on. This is what a kill would leave.
+        assert not task.done()
+        left = GymEpisode.from_json(output.read_text())
+        assert left.stop_reason == "error"
+        assert left.runtime["benchmark_policy_violations"]
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    episode, receipt = read(output)
+    assert episode.stop_reason == "error" and receipt["verdict"] == "fail"
+
+
+async def test_the_stop_does_not_save_a_clean_result_while_a_broken_rule_is_being_saved(
+    tmp_path, wire, monkeypatch
+):
+    """Model code can break a rule on a thread of its own, so the stop's save can run between
+    the removal of the earlier checkpoint and the save of the violation. It must not write a
+    result then: that result would know nothing of the rule."""
+    import signal
+    import threading
+    from pathlib import Path
+
+    import nooa_bench.gym_worker as worker
+
+    scripts, calls, clients = wire
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.__setitem__(sig, fn))
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: callbacks.pop(sig, None))
+    # The stop arrives from another thread here; only its save is under test, not the cancel.
+    monkeypatch.setattr(worker, "_checkpoint_then_cancel", lambda save, cancel: save())
+    scripts.extend(
+        [
+            "print('working')",
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\n"
+            "await asyncio.sleep(1000)",
+        ]
+    )
+    _, inputs, output = payload(tmp_path)
+    published: list[str] = []
+    original_write, original_unlink = Path.write_text, Path.unlink
+    original_replace = Path.replace
+    stopped, built = threading.Event(), threading.Event()
+    threads: list[threading.Thread] = []
+
+    def write_text(self, data, *args, **kwargs):
+        result = original_write(self, data, *args, **kwargs)
+        staged = self.parent == output.parent and self.name.startswith(f".{output.name}.")
+        if staged and threads and threading.current_thread() is threads[0]:
+            built.set()  # the stop's result is built, from a state without the rule
+        return result
+
+    def replace(self, target, *args, **kwargs):
+        if Path(target) == output:
+            published.append(GymEpisode.from_json(self.read_text()).stop_reason)
+        return original_replace(self, target, *args, **kwargs)
+
+    def unlink(self, *args, **kwargs):
+        result = original_unlink(self, *args, **kwargs)
+        guard = clients[0]._required_episode_policy if clients else None
+        if self == output and guard is not None and not guard.failed and not stopped.is_set():
+            # The earlier checkpoint is gone and the rule is not recorded yet: the stop lands,
+            # and its result is built in full before the rule is recorded.
+            stopped.set()
+            thread = threading.Thread(target=callbacks[signal.SIGTERM])
+            threads.append(thread)
+            thread.start()
+            assert built.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    monkeypatch.setattr(Path, "replace", replace)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        assert stopped.is_set()
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+        assert published and "timeout_exceeded" not in published
+        left = GymEpisode.from_json(output.read_text())
+        assert left.stop_reason == "error" and left.runtime["benchmark_policy_violations"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def read_late_policy_error(output):
+    episode, receipt = read(output)
+    assert episode.stop_reason == "error" and episode.return_value is None
+    assert episode.runtime["benchmark_policy_phase"] == receipt["phase"] == "final"
+    assert episode.runtime["benchmark_policy_verdict"] == receipt["verdict"] == "fail"
+    codes = [row["code"] for row in receipt["violations"]]
+    assert codes == ["title_mutation"]
+    assert episode.runtime["benchmark_policy_violations"] == ",".join(codes)
+    return episode
+
+
+@pytest.mark.parametrize("fail_final_save", [False, True])
+async def test_a_rule_broken_after_the_final_result_was_built_is_not_saved_as_a_clean_run(
+    tmp_path, wire, monkeypatch, fail_final_save
+):
+    """Model code can leave a thread behind that breaks a rule after the turn has ended. If
+    that happens between building the final result and saving it, the result is out of date:
+    it must not be saved as the clean, finished run it describes."""
+    scripts, calls, clients = wire
+    scripts.append(DONE)
+    _, inputs, output = payload(tmp_path)
+    original = GymEpisode.to_json
+    late: list[str] = []
+
+    def to_json(self, *args, **kwargs):
+        if self.stop_reason == "completed" and not late:
+            late.append("broken")
+            clients[0]._required_episode_policy.violate("title_mutation")
+        if fail_final_save and late and self.stop_reason == "error" and kwargs.get("requests"):
+            raise OSError("cannot save final policy error")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(GymEpisode, "to_json", to_json)
+    if fail_final_save:
+        with pytest.raises(OSError, match="cannot save final policy error"):
+            await main(inputs, output)
+        if output.exists():  # An earlier error checkpoint is safe; a gradable result is not.
+            left = GymEpisode.from_json(output.read_text())
+            assert left.stop_reason == "error" and left.return_value is None
+            assert left.runtime["benchmark_policy_violations"] == "title_mutation"
+    else:
+        await main(inputs, output)
+        read_late_policy_error(output)
+    assert late
+
+
+async def test_a_rule_broken_after_a_stopped_run_wound_down_is_not_saved_as_a_stop(
+    tmp_path, wire, monkeypatch
+):
+    """The same late violation, after a stop at the time budget whose turn wound down with a
+    passing verdict. The stop must not turn the error back into a gradable `timeout_exceeded`."""
+    import signal
+
+    scripts, calls, clients = wire
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.__setitem__(sig, fn))
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: callbacks.pop(sig, None))
+    scripts.append(asyncio.Event())
+    _, inputs, output = payload(tmp_path)
+    original = GymEpisode.to_json
+    late: list[str] = []
+
+    def to_json(self, *args, **kwargs):
+        final = self.runtime.get("benchmark_policy_verdict") == "pass"
+        if self.stop_reason == "timeout_exceeded" and final and not late:
+            late.append("broken")
+            clients[0]._required_episode_policy.violate("title_mutation")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(GymEpisode, "to_json", to_json)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while not calls:
+                await asyncio.sleep(0.01)
+        callbacks[signal.SIGTERM]()
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert late
+    assert read_late_policy_error(output).runtime["stop_signal"] == "SIGTERM"
+
+
+async def test_two_threads_that_break_rules_at_once_do_not_block_each_other(
+    tmp_path, wire, monkeypatch
+):
+    """The guard refuses some calls while it holds its own lock, and model code can run on
+    several threads. Saving a violation must therefore never hold the worker's file lock while
+    it waits for the guard's lock, or two threads could wait for each other for ever."""
+    import threading
+    from pathlib import Path
+
+    scripts, calls, clients = wire
+    scripts.extend(
+        [
+            "print('working')",
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\n"
+            "await asyncio.sleep(1000)",
+        ]
+    )
+    _, inputs, output = payload(tmp_path)
+    original_unlink = Path.unlink
+    threads: list[threading.Thread] = []
+    holds_guard_lock = threading.Event()
+
+    def refuse_under_the_guard_lock(guard):
+        with guard._lock:
+            holds_guard_lock.set()
+            try:
+                guard.refuse("identity_or_title_bound_exceeded")
+            except BenchmarkPolicyViolation:
+                pass  # The refusal is expected; its recorded code is asserted below.
+
+    def unlink(self, *args, **kwargs):
+        result = original_unlink(self, *args, **kwargs)
+        guard = clients[0]._required_episode_policy if clients else None
+        if self == output and guard is not None and not threads:
+            # This thread is removing the earlier checkpoint for its own violation. A second
+            # thread now takes the guard's lock and breaks a rule under it.
+            thread = threading.Thread(target=refuse_under_the_guard_lock, args=(guard,))
+            threads.append(thread)
+            thread.start()
+            assert holds_guard_lock.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        assert threads
+        threads[0].join(timeout=10)
+        assert not threads[0].is_alive()
+        left = GymEpisode.from_json(output.read_text())
+        assert left.stop_reason == "error"
+        assert "identity_or_title_bound_exceeded" in left.runtime["benchmark_policy_violations"]
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

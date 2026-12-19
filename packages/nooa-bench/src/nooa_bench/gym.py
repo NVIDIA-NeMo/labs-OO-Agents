@@ -1490,6 +1490,7 @@ async def run_gym_episode(
     interrupt: Callable[[], str | None] | None = None,
     snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
     checkpoint: Callable[[GymEpisode], None] | None = None,
+    discard_checkpoint: Callable[[], None] | None = None,
     policy_required: bool = False,
     policy_path: str | Path | None = None,
 ) -> GymEpisode:
@@ -1685,6 +1686,19 @@ async def run_gym_episode(
                     record, save = guard.violate, client._after_call
 
                     def violate_then_checkpoint(*args: Any, **kwargs: Any) -> Any:
+                        # What is saved so far knows nothing of this rule. It goes before the
+                        # rule is recorded: a worker killed between the record and the save then
+                        # leaves no result, and never one that reads as a clean run. From here
+                        # on the caller must save no result without the rule (model code may
+                        # break one on a thread of its own, while the caller saves).
+                        if discard_checkpoint is not None:
+                            try:
+                                discard_checkpoint()
+                            except Exception:
+                                logger.warning(
+                                    "The earlier episode checkpoint could not be removed",
+                                    exc_info=True,
+                                )
                         try:
                             return record(*args, **kwargs)
                         finally:
