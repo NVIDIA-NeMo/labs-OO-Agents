@@ -150,7 +150,7 @@ class BenchAgent(
     Agent,
     llm=FakeLLMClient(),
     context={
-        "context_usage": Context(expr="self.context_stats.format() if self.context_stats else ''"),
+        "context_usage": Context(expr="self._context_usage()"),
     },
 ):
     """You are an autonomous software engineering agent.
@@ -193,6 +193,19 @@ class BenchAgent(
             expr="self._working_directory_context()"
         )
         install_summarizer(self._summarization, self)
+
+    @no_trace
+    def _context_usage(self) -> str:
+        """Context window usage, with the pointers to the history and context APIs.
+
+        The first snapshot is taken before any model response, so no usage is measured yet.
+        It says so and still carries the pointers; under the append policy that snapshot stays
+        in the history, and an empty block there told the model nothing.
+        """
+        from nooa.context_blocks.models import ContextWindowStats
+
+        stats = self.context_stats or ContextWindowStats(context_blocks_count=0, events_count=0)
+        return stats.format()
 
     @no_trace
     def _working_directory_context(self) -> str:
