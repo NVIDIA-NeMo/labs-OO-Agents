@@ -100,19 +100,20 @@ of any server that implements the OpenAI Responses API.
 
 ```sh
 mkdir -p /tmp/gym-try &&
-  rm -f result.json &&
-  uv run python -m nooa_bench.gym_worker payload.json result.json &&
-  uv run python read_result.py
+  result_dir=$(mktemp -d) &&
+  uv run python -m nooa_bench.gym_worker payload.json "$result_dir/result.json" &&
+  uv run python read_result.py "$result_dir/result.json"
 ```
 
 `read_result.py`:
 
 ```python
+import sys
 from pathlib import Path
 
 from nooa_bench.gym import GymEpisode
 
-episode = GymEpisode.from_json(Path("result.json").read_text())
+episode = GymEpisode.from_json(Path(sys.argv[1]).read_text())
 print(episode.stop_reason, episode.error, len(episode.model_calls), "model calls")
 ```
 
