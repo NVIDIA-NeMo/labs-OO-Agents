@@ -37,6 +37,16 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   ``context_window``, ``replay_reasoning``, ``media_inputs``, ``sampling``: the model seam.
   ``sampling`` holds the request fields sent on every policy call (``temperature``, ``top_p``,
   ``max_output_tokens``, ``reasoning``).
+* ``model_call``: how the worker's own client treats one model request, ``{"read_timeout_seconds":
+  ..., "retries": ...}``, both optional. ``read_timeout_seconds`` is the longest the client waits
+  for the next bytes of a reply; without it, 600 s. The request is not streamed, so in practice
+  this is how long a generation may take, but it is not a limit on the request's whole duration:
+  the worker sets none, and the caller's supervisor owns the elapsed time. ``retries`` is how
+  often the client sends a request again after a failure that is not a rate limit (a timeout, a
+  lost connection, a 5xx); without it NOOA's default applies. A caller whose model server
+  already sends requests again sets it to 0, so a request is not repeated on both sides. The
+  result's ``runtime`` names the settings the worker applied (``model_call``), so a caller can
+  tell a worker that honoured them from an earlier one that ignores the field.
 
 When the sandbox supervisor stops the worker at the agent's time budget it sends
 SIGTERM and waits a short grace period before SIGKILL. The worker uses that window
@@ -54,9 +64,19 @@ the process ended from its supervisor and decides what the result means. The fin
 replaces it, and a worker that ends by its own code without a final result removes it, so
 SIGINT, an internal cancellation or a crash still leave no result.
 
-A harness under a benchmark policy (Atom) has no verdict until its turn ends, so its
-``checkpoint`` result, and a stop that lands before its turn starts, are reported as an
-error: an incomplete receipt is never read as a pass.
+A harness under a benchmark policy (Atom) has no verdict until its turn ends. A result
+without a passing verdict is reported as an error, with one exception: the result a stop
+at the time budget writes before the turn has wound down. Its receipt is incomplete, because
+the policy's final check has not run, but every call up to the stop was checked as it was
+made. With no broken rule it stays ``timeout_exceeded`` and records the verdict
+``incomplete``, so Gym grades the work so far as it does for a harness without a policy; it
+is never read as a pass, and with a broken rule it is an error. A ``checkpoint``
+is not a result and carries no verdict, so it stays a ``checkpoint``; Gym grades it as an
+unfinished run only when its supervisor stopped the worker at the budget, and its record
+shows that a policy applied and that no verdict was written. A checkpoint of a run that
+already broke a rule names the rules and is an error. It is saved when the rule is broken,
+and the checkpoint before it is removed first, so a worker killed meanwhile leaves no
+result that reads as a clean run.
 """
 
 from __future__ import annotations
@@ -71,10 +91,12 @@ import signal
 import socket
 import sys
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from nooa.unifiedllm import HttpConfig, RetryConfig
 from nooa_bench.gym import (
     GymEpisode,
     accepts_attachments,
@@ -294,6 +316,27 @@ def _enable_artifacts(payload: dict[str, Any]) -> dict[str, str]:
 PAYLOAD_VERSION = 1
 
 
+def _model_call_settings(payload: dict[str, Any]) -> tuple[HttpConfig | None, RetryConfig | None]:
+    """The client settings the payload's ``model_call`` asks for; ``None`` leaves the default."""
+    settings = payload.get("model_call")
+    if settings is None:
+        return None, None
+    if not isinstance(settings, dict) or set(settings) - {"read_timeout_seconds", "retries"}:
+        raise ValueError("model_call takes 'read_timeout_seconds' and 'retries' only")
+    http_config = retry_config = None
+    timeout = settings.get("read_timeout_seconds")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
+            raise ValueError("model_call.read_timeout_seconds must be a positive number")
+        http_config = HttpConfig(read_timeout=float(timeout), request_timeout=None)
+    retries = settings.get("retries")
+    if retries is not None:
+        if type(retries) is not int or retries < 0:
+            raise ValueError("model_call.retries must be a whole number, 0 or more")
+        retry_config = RetryConfig(max_retries=retries)
+    return http_config, retry_config
+
+
 async def run_payload(
     payload: dict[str, Any],
     output_path: Path,
@@ -379,6 +422,8 @@ async def run_payload(
 
     # Gym Resources tools, granted over direct HTTP for this episode only.
     resource_cookies: dict[str, str] = dict((payload.get("tool_access") or {}).get("cookies") or {})
+    # Calls to them that failed on the Resources server's side or never reached it.
+    tool_failures: list[str] = []
     tools = []
     if payload.get("tools") and payload.get("tool_access"):
         access = payload["tool_access"]
@@ -387,6 +432,7 @@ async def run_payload(
             base_url=access["base_url"],
             headers=access.get("headers") or {},
             cookies=resource_cookies,
+            failures=tool_failures,
         )
     supplied = payload.get("agent_kwargs") or {}
     # MCP servers granted to the rollout, known to the agent by the server's own name.
@@ -432,20 +478,62 @@ async def run_payload(
     # Only the supervisor's SIGTERM (sent at the agent's time budget) makes a cancelled run a
     # `timeout_exceeded` episode. Any other cancellation, and SIGINT, propagate and leave no result,
     # so they stay failures on the Gym side instead of becoming a gradable timeout.
+    http_config, retry_config = _model_call_settings(payload)
+    model_call_applied = ",".join(
+        f"{key}={value}" for key, value in sorted((payload.get("model_call") or {}).items())
+    )
     stop: dict[str, str | None] = {"signal": None}
     render: list = []  # filled by run_gym_episode once the run starts
     run = asyncio.current_task()
     assert run is not None
 
     def write(episode, *, lean: bool = False) -> None:
-        policy_failed = (
-            policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
-        )
+        # A checkpoint is the work so far, not a result: it has no verdict yet, and Gym recognises
+        # it by its stop reason when the worker was killed (at its time budget that is a gradable
+        # stop). So it stays a checkpoint, unless a rule was already broken. Every other save is
+        # a result and needs the verdict, except the stop at the time budget (below).
+        if episode.stop_reason == "checkpoint":
+            policy_failed = policy_required and bool(
+                episode.runtime.get("benchmark_policy_violations")
+            )
+        elif episode.stop_reason == "timeout_exceeded" and stop["signal"]:
+            # The supervisor's stop at the time budget cut the turn before the policy's final
+            # check. The episode keeps the stop only when no rule was broken up to it; this
+            # repeats that test, so a result that names a broken rule is never graded.
+            policy_failed = policy_required and (
+                episode.runtime.get("benchmark_policy_verdict") not in ("pass", "incomplete")
+                or bool(episode.runtime.get("benchmark_policy_violations"))
+            )
+        else:
+            policy_failed = (
+                policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
+            )
         if policy_failed:
             episode.stop_reason, episode.return_value = "error", None
             codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"
             episode.error = f"benchmark policy verdict missing, failed, or incomplete ({codes})"
-        if stop["signal"] and episode.stop_reason != "timeout_exceeded" and not policy_failed:
+        # A Gym tool that failed on the server's side: the task's state is not what the agent's
+        # calls should have made it, so the run is not one to grade, however it went on. An agent
+        # that calls the tool from its own code can catch the failure and finish.
+        tool_failed = bool(tool_failures)
+        if tool_failed:
+            # Each distinct failure once, with how often it happened: nothing is left out.
+            episode.runtime["tool_failures"] = "; ".join(
+                f"{failure} (x{count})" if count > 1 else failure
+                for failure, count in Counter(tool_failures).items()
+            )
+            if not policy_failed:
+                episode.stop_reason, episode.return_value = "error", None
+                episode.error = (
+                    f"{len(tool_failures)} call(s) to the task's tools failed on the server's "
+                    f"side: {episode.runtime['tool_failures']}"
+                )
+        if (
+            stop["signal"]
+            and episode.stop_reason != "timeout_exceeded"
+            and not policy_failed
+            and not tool_failed
+        ):
             # The run wound down after the stop as something else (the agent swallowed the
             # cancellation, or its teardown raised). The stop still classifies the episode; what
             # the teardown reported is kept as a diagnostic.
@@ -460,6 +548,7 @@ async def run_payload(
             hostname=socket.gethostname(),
             trace_env=trace_env,
             payload_version=str(PAYLOAD_VERSION),
+            **({"model_call": model_call_applied} if model_call_applied else {}),
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
@@ -541,6 +630,11 @@ async def run_payload(
             # The stop already wrote the deadline result, with the policy's verdict. A call that
             # ends while the run winds down must not replace it with a save that carries none.
             return
+        if policy_required and episode.runtime.get("benchmark_policy_violations"):
+            # An earlier checkpoint knows nothing of the broken rule. It is removed before the
+            # new one is written, so a save that fails, or a kill before it lands, leaves no
+            # result at all and never one that reads as a run that only ran out of time.
+            output_path.unlink(missing_ok=True)
         write(episode, lean=True)
         checkpointed = True
 
@@ -554,6 +648,8 @@ async def run_payload(
             model_url=payload["model_url"],
             model_name=payload.get("model_name", "gym-policy"),
             max_policy_calls=payload.get("max_policy_calls"),
+            http_config=http_config,
+            retry_config=retry_config,
             extra_headers=payload.get("headers") or {},
             # A copy: the episode writes the model server's cookies back into its mapping, and
             # a caller that reuses one payload for several episodes must not carry them over.
