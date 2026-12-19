@@ -272,6 +272,11 @@ operations as omissions in the original capture. Open a nested diagnostic scope
 under the new parent to observe that trace; no cross-trace call link is inferred.
 If an active cell still points to the old trace, that new scope uses its ambient
 OTel parent rather than the cached cell parent.
+Capture admission also follows the effective file-routing session, including
+extra span attributes that override `session.id`. Changing that route counts
+operations as omissions in the original capture and emits no diagnostic row
+into the other artifact. A nested scope under the new route observes it
+independently. An override already present when a scope starts is supported.
 
 The harness `time_llm_call` timer excludes observed diagnostic intervals,
 including compaction recovery and awaited workers with copied Python contexts.

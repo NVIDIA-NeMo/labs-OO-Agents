@@ -55,12 +55,14 @@ def traced(monkeypatch):
     """Use isolated OTel providers without replacing any runtime event API."""
     providers = []
 
-    def create(*, limits=None, sampler=None):
+    def create(*, limits=None, sampler=None, processors=()):
         """Install one isolated provider with optional SDK limits/sampling."""
         kwargs = {"span_limits": limits} if limits is not None else {}
         if sampler is not None:
             kwargs["sampler"] = sampler
         provider = TracerProvider(shutdown_on_exit=False, **kwargs)
+        for processor in processors:
+            provider.add_span_processor(processor)
         exporter = InMemorySpanExporter()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
         tracer = provider.get_tracer("context-diagnostics-test")
@@ -3106,3 +3108,58 @@ def test_unconfirmed_rewrite_keeps_core_update_and_counts_omission(
     finally:
         if store is not None:
             store.close()
+
+
+@pytest.mark.parametrize("kind", ["jsonl", "journal_file"])
+@pytest.mark.parametrize("preset_override", [False, True])
+@pytest.mark.parametrize("mode", ["unchanged", "switched", "nested"])
+def test_capture_uses_the_effective_file_routing_session(
+    traced, tmp_path, kind, preset_override, mode
+):
+    from nooa.tracing import attach_trace_context, capture_trace_context, exporters
+    from nooa.tracing._session import session_scope
+    from nooa.tracing._session_processor import SessionSpanProcessor
+
+    destination = getattr(exporters, kind)(tmp_path)
+    traced(processors=[SessionSpanProcessor(), SimpleSpanProcessor(destination)])
+    agent = _seed()
+    initial = "preset" if preset_override else "logical"
+    with session_scope("logical"):
+        if preset_override:
+            attach_trace_context(capture_trace_context(), attributes={"session.id": initial})
+        with context_diagnostics():
+            if mode != "unchanged":
+                attach_trace_context(capture_trace_context(), attributes={"session.id": "other"})
+            assert agent.events.get("1")
+            if mode == "nested":
+                with context_diagnostics():
+                    assert agent.events.get("1")
+
+    suffix = ".nooa.jsonl" if kind == "journal_file" else ".jsonl"
+
+    def from_file(path):
+        return build_context_diagnostics(
+            [
+                _normalize_otlp_span(span)
+                for line in path.read_text().splitlines()
+                for resource in json.loads(line).get("resourceSpans", [])
+                for scope in resource["scopeSpans"]
+                for span in scope["spans"]
+            ]
+        )
+
+    [capture] = from_file(tmp_path / (initial + suffix))["captures"]
+    assert capture["expected_operations"] == 1
+    if mode == "unchanged":
+        assert len(capture["operations"]) == 1 and capture["metadata_complete"]
+    else:
+        assert capture["operations"] == []
+        assert capture["omitted_operations"] == 1
+    other_path = tmp_path / ("other" + suffix)
+    if mode == "nested":
+        [nested] = from_file(other_path)["captures"]
+        assert nested["capture_id"] != capture["capture_id"]
+        assert len(nested["operations"]) == 1 and nested["metadata_complete"]
+        assert capture["capture_id"] not in other_path.read_text()
+    else:
+        assert not other_path.exists()

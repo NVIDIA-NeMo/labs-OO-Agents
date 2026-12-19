@@ -29,12 +29,18 @@ from nooa.runtime._context_observation import (
     metadata_digest,
     reserve_context_scope,
 )
-from nooa.tracing._session import get_session
+from nooa.tracing._session import get_session, get_span_attributes
 
 _PREFIX = "nooa.context."
 # Protocol work/identity bounds, not previews of user values. Oversize identities
 # are omitted and counted rather than cut into possibly ambiguous identifiers.
 _MAX_IDENTITY_CHARS = 128
+
+
+def _routing_identity(context: Any = None) -> str | None:
+    """Match SessionSpanProcessor's override and both file exporters' routing."""
+    value = get_span_attributes(context).get("session.id", get_session(context))
+    return str(value) if value else None
 
 
 class _Capture:
@@ -47,6 +53,7 @@ class _Capture:
         self.id = uuid4().hex
         self.managers: WeakKeyDictionary[Any, tuple[Any, str]] = WeakKeyDictionary()
         self.session_id = get_session()
+        self.routing_id = _routing_identity()
         self.trace_id = span.get_span_context().trace_id
         self.total = 0
         self.recorded = 0
@@ -73,6 +80,8 @@ class _Capture:
                 return
             self.total += 1
             try:
+                if _routing_identity() != self.routing_id:
+                    return  # An extra-attribute routing change is a counted omission.
                 if not write_confirmed:
                     return  # A tag-based rewrite cannot name an unconfirmed object.
                 if trace.get_current_span().get_span_context().trace_id != self.trace_id:
@@ -204,6 +213,8 @@ class _Capture:
             parent_context = otel_context.get_current()
             if trace.get_current_span(parent_context).get_span_context().trace_id != self.trace_id:
                 return None
+        if _routing_identity(parent_context) != self.routing_id:
+            return None
         started = False
 
         def emit() -> None:
