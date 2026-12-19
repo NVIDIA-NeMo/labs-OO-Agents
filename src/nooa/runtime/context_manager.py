@@ -133,7 +133,7 @@ class ContextManager:
         elif _SENTINEL is not value:
             if isinstance(value, DynamicContext):
                 raise TypeError(
-                    f"Use self.context.set_static({key!r}, expr={value.expr!r}) "
+                    f"Use self.context.set({key!r}, expr={value.expr!r}, prefix=True) "
                     f"instead of passing a DynamicContext as value"
                 )
             self._blocks[key] = value

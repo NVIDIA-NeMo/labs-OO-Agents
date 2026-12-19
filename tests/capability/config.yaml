@@ -493,7 +493,7 @@ test_suite:
           The agent has self.notes with add_note() and render_notes() methods.
           It should have pinned rendered notes into context so they're visible
           in subsequent calls, using either:
-          - self.context.set_dynamic("notes", "self.notes.render_notes()")  [preferred]
+          - self.context.set("notes", expr="self.notes.render_notes()")  [preferred]
           - self.context["notes"] = self.notes.render_notes()  [also acceptable]
 
           Return passed=true if:
