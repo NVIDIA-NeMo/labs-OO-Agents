@@ -25,7 +25,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, ClassVar, NamedTuple
 
@@ -638,19 +638,21 @@ class HarnessMetrics(BaseModel):
             with hm.timer("time_prepare_context"):
                 await _prepare_context(...)
         """
-        from nooa.runtime._context_observation import _diagnostic_seconds
+        from nooa.runtime._context_observation import _diagnostic_timing
 
-        diagnostic_start = _diagnostic_seconds.get() if field == "time_llm_call" else 0.0
-        t0 = time.perf_counter()
-        try:
-            yield
-        finally:
-            elapsed = time.perf_counter() - t0
-            if field == "time_llm_call":
-                elapsed = max(0.0, elapsed - (_diagnostic_seconds.get() - diagnostic_start))
-            stat = getattr(self, field, None)
-            if isinstance(stat, TimingStat):
-                stat.record(elapsed)
+        with _diagnostic_timing() if field == "time_llm_call" else nullcontext() as diagnostic:
+            t0 = time.perf_counter()
+            try:
+                yield
+            finally:
+                if diagnostic is not None:
+                    ended, excluded = diagnostic.close()
+                    elapsed = max(0.0, ended - t0 - excluded)
+                else:
+                    elapsed = time.perf_counter() - t0
+                stat = getattr(self, field, None)
+                if isinstance(stat, TimingStat):
+                    stat.record(elapsed)
 
     def tracing_overhead(self, elapsed_s: float) -> None:
         """Record wall-clock time spent inside installed tracing hook callbacks."""

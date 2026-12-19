@@ -27,7 +27,7 @@ from nooa.runtime._context_observation import (
     metadata_digest,
     reserve_context_scope,
 )
-from nooa.tracing._session import get_session
+from nooa.tracing._session import get_session, set_session
 
 _PREFIX = "nooa.context."
 # Protocol work/identity bounds, not previews of user values. Oversize identities
@@ -52,7 +52,7 @@ class _Capture:
         self.lock = threading.RLock()
 
     def __call__(
-        self, *, defer_export: bool = False, **operation: Any
+        self, *, defer_export: bool = False, archive_token: object | None = None, **operation: Any
     ) -> Callable[[], None] | None:
         """Record metadata only; isolate every observation failure from execution."""
         # asyncio.to_thread and explicit copy_context also propagate observers.
@@ -65,13 +65,21 @@ class _Capture:
             self.total += 1
             try:
                 manager = operation["manager"]
+                if archive_token is not None and archive_token is not getattr(
+                    manager, "_diagnostic_archive", None
+                ):
+                    return  # Backend changed during the read; leave a counted omission.
                 owner_ref = getattr(manager, "_diagnostic_owner", None)
                 owner = owner_ref() if owner_ref is not None else None
                 config = effective(TruncationConfig, owner)
                 if self.total > config.trace_context_max_operations:
                     return
                 sequence = self.total
-                archive = getattr(manager, "_diagnostic_archive", None)
+                archive = (
+                    archive_token
+                    if archive_token is not None
+                    else getattr(manager, "_diagnostic_archive", None)
+                )
                 previous = self.managers.get(manager)
                 if previous is None or previous[0] is not archive:
                     previous = self.managers[manager] = (archive, uuid4().hex)
@@ -158,7 +166,8 @@ class _Capture:
         # Creation metadata is prepared before mutation and emitted only after
         # success. Those children are archived by the committed compaction.
         attrs[_PREFIX + "ref_archived"] = [
-            summary is not None or event.status == EventStatus.ARCHIVED for event in refs
+            (summary is not None and action == "create") or event.status == EventStatus.ARCHIVED
+            for event in refs
         ]
         attrs[_PREFIX + "ref_summaries"] = [isinstance(event, Summary) for event in refs]
         attrs[_PREFIX + "ref_count"] = total
@@ -280,7 +289,14 @@ def context_diagnostics() -> Iterator[None]:
                     capture.managers.clear()
         try:
             # Do not pass application exceptions to diagnostic span processors.
-            scope.close()
+            session_at_exit = get_session()
+            try:
+                scope.close()
+            finally:
+                # Detach our span without undoing an application-owned persistent
+                # session assignment made inside the diagnostic scope.
+                if get_session() != session_at_exit:
+                    set_session(session_at_exit)
         except (Exception, asyncio.CancelledError):
             pass
         if span is not None:

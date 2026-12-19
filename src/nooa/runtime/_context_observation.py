@@ -21,37 +21,73 @@ _observer: ContextVar[Callable[..., Callable[[], None] | None] | None] = Context
 _log = logging.getLogger(__name__)
 # Internal notification-work cap, not a user-content preview or display limit.
 _MAX_DEFERRED_SCOPES = 128
-_diagnostic_seconds: ContextVar[float] = ContextVar("nooa_context_observation_seconds", default=0.0)
 
 
-class _ObservationClock:
+class _DiagnosticTiming:
+    """One timer's union of diagnostic intervals, shared by copied contexts."""
+
     def __init__(self) -> None:
-        self.thread = threading.get_ident()
-        self.active = True
+        self.lock = threading.Lock()
+        self.active = 0
+        self.started = 0.0
+        self.elapsed = 0.0
+        self.ended = 0.0
+        self.closed = False
+
+    def begin(self) -> bool:
+        with self.lock:
+            if self.closed:
+                return False
+            if self.active == 0:
+                self.started = time.perf_counter()
+            self.active += 1
+            return True
+
+    def finish(self) -> None:
+        with self.lock:
+            self.active -= 1
+            if self.closed:
+                return
+            if self.active == 0:
+                self.elapsed += max(0.0, time.perf_counter() - self.started)
+
+    def close(self) -> tuple[float, float]:
+        with self.lock:
+            if not self.closed:
+                self.ended = time.perf_counter()
+                if self.active:
+                    self.elapsed += max(0.0, self.ended - self.started)
+                self.closed = True
+            return self.ended, self.elapsed
 
 
-_observation_clock: ContextVar[_ObservationClock | None] = ContextVar(
-    "nooa_context_observation_clock", default=None
+_diagnostic_windows: ContextVar[tuple[_DiagnosticTiming, ...]] = ContextVar(
+    "nooa_context_diagnostic_timers", default=()
 )
 
 
 @contextmanager
+def _diagnostic_timing() -> Iterator[_DiagnosticTiming]:
+    """Close accounting before inherited workers can charge later work."""
+    window = _DiagnosticTiming()
+    parents = tuple(parent for parent in _diagnostic_windows.get() if not parent.closed)
+    token = _diagnostic_windows.set((*parents, window))
+    try:
+        yield window
+    finally:
+        window.close()
+        _diagnostic_windows.reset(token)
+
+
+@contextmanager
 def _measure_context_observation() -> Iterator[None]:
-    """Measure optional work once, including deferred synchronous exports."""
-    parent = _observation_clock.get()
-    if parent is not None and parent.active and parent.thread == threading.get_ident():
-        yield
-        return
-    clock = _ObservationClock()
-    token = _observation_clock.set(clock)
-    started = time.perf_counter()
+    """Count nested and concurrent observations once per active timer."""
+    admitted = [window for window in _diagnostic_windows.get() if window.begin()]
     try:
         yield
     finally:
-        elapsed = max(0.0, time.perf_counter() - started)
-        _diagnostic_seconds.set(_diagnostic_seconds.get() + elapsed)
-        clock.active = False
-        _observation_clock.reset(token)
+        for window in reversed(admitted):
+            window.finish()
 
 
 class _DeferredExports:
@@ -185,6 +221,17 @@ def metadata_digest(attributes: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+def _archive_token(manager: Any) -> object | None:
+    """Snapshot an observed archive without adding failures to public reads."""
+    if _observer.get() is None:
+        return None
+    try:
+        return getattr(manager, "_diagnostic_archive", None)
+    except (Exception, asyncio.CancelledError) as exc:
+        _warn_failure(exc)
+        return None
+
+
 def observe_context(
     manager: Any,
     operation: str,
@@ -197,6 +244,7 @@ def observe_context(
     generation_id: str | None = None,
     turn_number: int | None = None,
     defer_export: bool = False,
+    archive_token: object | None = None,
 ) -> Callable[[], None] | None:
     """Notify an explicit observer; never change the operation or expose its text.
 
@@ -213,6 +261,7 @@ def observe_context(
     try:
         window = _deferred_exports.get()
         with _measure_context_observation():
+            archive = {"archive_token": archive_token} if archive_token is not None else {}
             finish = observer(
                 manager=manager,
                 operation=operation,
@@ -224,6 +273,7 @@ def observe_context(
                 generation_id=generation_id,
                 turn_number=turn_number,
                 defer_export=defer_export or window is not None,
+                **archive,
             )
         if finish is not None and (defer_export or window is not None):
 

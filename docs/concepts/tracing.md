@@ -246,13 +246,18 @@ A capture observes only the trace session in which it starts. Work under another
 `session_scope(...)` is outside that capture and does not change its counters;
 open a nested diagnostic scope in that session to observe it separately. Swapping
 an event manager's backend starts a new archive identity, so earlier reads are
-not linked to requests against the replacement archive. Constructing additional
+not linked to requests against the replacement archive. A read or initial request
+build overlapping a replacement is omitted and counted as incomplete. Persistent
+`set_session(...)` assignments made within a scope survive its exit. Constructing additional
 `EventsApi` adapters does not change the agent's diagnostic owner or limits.
 
-The harness `time_llm_call` timer excludes synchronous diagnostic collection and
-export work, including compaction diagnostics during context-window recovery.
-Archive mutation, request rebuilding and model work remain in that timer. This
-does not redefine the existing logical-call span's wall-clock round-trip latency.
+The harness `time_llm_call` timer excludes observed diagnostic intervals,
+including compaction recovery and awaited workers with copied Python contexts.
+Nested and overlapping diagnostic intervals count once for each active timer;
+late work cannot change a closed timer. Other periods of archive mutation,
+request rebuilding, middleware and model work remain timed. This is wall time
+with diagnostic intervals excluded, not a provider-attempt latency measurement.
+The existing logical-call span's wall-clock round-trip latency is unchanged.
 
 Threads participate only when the Python context is propagated (for example,
 `asyncio.to_thread`); those observations

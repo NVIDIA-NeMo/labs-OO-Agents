@@ -14,7 +14,7 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING, Protocol
 
 from nooa.events import EventBase
-from nooa.runtime._context_observation import observe_context
+from nooa.runtime._context_observation import _archive_token, observe_context
 from nooa.skill import Skill
 
 if TYPE_CHECKING:
@@ -136,6 +136,7 @@ class EventsApi(Skill):
             events.query(query="error.*db", regex=True) # Regex search
             events.query(type="Task", call_id="abc")    # Combined (ANDed)
         """
+        archive_token = _archive_token(self._manager)
         result = self._manager.filter(
             type=type,
             call_id=call_id,
@@ -145,7 +146,7 @@ class EventsApi(Skill):
             regex=regex,
             limit=limit,
         )
-        observe_context(self._manager, "query", events=result)
+        observe_context(self._manager, "query", archive_token=archive_token, events=result)
         return result
 
     def get(self, key: str | list[str]) -> EventBase | list[EventBase] | None:
@@ -173,6 +174,7 @@ class EventsApi(Skill):
             events.get(["2", "3", "4"])        # Multiple events
             events.get(summary.children_tags)  # Child events of a summary
         """
+        archive_token = _archive_token(self._manager)
         if isinstance(key, list):
             result = []
             for k in key:
@@ -182,13 +184,18 @@ class EventsApi(Skill):
             observe_context(
                 self._manager,
                 "get",
+                archive_token=archive_token,
                 events=result,
                 requested_count=len(key) if type(key) is list else None,
             )
             return result
         event = self._manager.get(key)
         observe_context(
-            self._manager, "get", events=() if event is None else (event,), requested_count=1
+            self._manager,
+            "get",
+            archive_token=archive_token,
+            events=() if event is None else (event,),
+            requested_count=1,
         )
         return event
 
@@ -210,6 +217,7 @@ class EventsApi(Skill):
             events[["2", "3", "4"]]            # Multiple tags
             events[summary.children_tags]      # Child events
         """
+        archive_token = _archive_token(self._manager)
         if isinstance(key, list):
             result = []
             for k in key:
@@ -218,6 +226,7 @@ class EventsApi(Skill):
                     observe_context(
                         self._manager,
                         "getitem",
+                        archive_token=archive_token,
                         status="error",
                         requested_count=len(key) if type(key) is list else None,
                     )
@@ -226,15 +235,28 @@ class EventsApi(Skill):
             observe_context(
                 self._manager,
                 "getitem",
+                archive_token=archive_token,
                 events=result,
                 requested_count=len(key) if type(key) is list else None,
             )
             return result
         event = self._manager.get(key)
         if event is None:
-            observe_context(self._manager, "getitem", status="error", requested_count=1)
+            observe_context(
+                self._manager,
+                "getitem",
+                archive_token=archive_token,
+                status="error",
+                requested_count=1,
+            )
             raise KeyError(f"No event with tag or uuid '{key}'")
-        observe_context(self._manager, "getitem", events=(event,), requested_count=1)
+        observe_context(
+            self._manager,
+            "getitem",
+            archive_token=archive_token,
+            events=(event,),
+            requested_count=1,
+        )
         return event
 
     def __contains__(self, key: str) -> bool:

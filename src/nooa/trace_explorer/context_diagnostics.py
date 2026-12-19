@@ -308,6 +308,7 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
         and not input_scan_limited
     }
     calls: dict[tuple[str, str, int], dict[str, dict[str, Any]]] = defaultdict(dict)
+    damaged_calls: set[tuple[str, str, int]] = set()
     for span in islice(spans, _MAX_INPUT_SPANS):
         attrs = span.get("attributes", {})
         if (
@@ -324,9 +325,14 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
         if span.get("name") != "llm_call" or key not in wanted:
             continue
 
+        try:
+            call_span_id = _identity(span.get("span_id"), hex_length=16)
+        except ValueError:
+            damaged_calls.add(key)
+            continue
         call = {
             "trace_id": span["trace_id"],
-            "span_id": _identity(span.get("span_id"), hex_length=16),
+            "span_id": call_span_id,
             "generation_id": key[1],
             "turn_number": key[2],
             "success": attrs.get("nooa.llm.success")
@@ -352,7 +358,10 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
         if input_scan_limited or request["generation_id"] is None or request["turn_number"] is None:
             continue
         candidates = calls[(trace_id, request["generation_id"], request["turn_number"])]
-        if len(candidates) == 1:
+        if (
+            len(candidates) == 1
+            and (trace_id, request["generation_id"], request["turn_number"]) not in damaged_calls
+        ):
             call = next(iter(candidates.values()))
             if type(call["success"]) is bool:
                 request["logical_call_span_id"] = call["span_id"]

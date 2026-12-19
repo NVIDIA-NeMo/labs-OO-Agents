@@ -2252,3 +2252,314 @@ async def test_recovery_diagnostic_cost_is_excluded_but_archive_work_is_timed(
     )
     assert collections == ["request", "collapse"] and len(exports) == 2
     assert durations == pytest.approx([5.0], abs=1e-10)
+
+
+@pytest.mark.parametrize("span_id", [None, "", "short", [], 123, "g" * 16])
+@pytest.mark.parametrize("valid_sibling", [False, True])
+def test_invalid_call_identity_keeps_the_report_and_join_unknown(traced, span_id, valid_sibling):
+    spans = _with_request(traced)
+    damaged = copy.deepcopy(next(s for s in spans if s["name"] == "llm_call"))
+    damaged["span_id"] = span_id
+    if not valid_sibling:
+        spans = [s for s in spans if s["name"] != "llm_call"]
+    report = build_context_diagnostics([*spans, damaged])
+    assert report["calls"] == []
+    assert all(r["next_call_span_id"] is None for r in report["captures"][0]["operations"])
+
+
+@pytest.mark.parametrize("initial, assigned", [("A", "B"), ("A", None), (None, "B")])
+@pytest.mark.parametrize("recording", [False, True])
+@pytest.mark.parametrize("body_error", [False, True])
+def test_persistent_session_assignment_survives_scope_exit(
+    traced, initial, assigned, recording, body_error
+):
+    from nooa.tracing import get_session, set_session
+    from nooa.tracing._session import session_scope
+
+    traced(sampler=None if recording else ALWAYS_OFF)
+    with session_scope(initial):
+        with (
+            pytest.raises(RuntimeError, match="application failure")
+            if body_error
+            else nullcontext()
+        ):
+            with context_diagnostics():
+                set_session(assigned)
+                if body_error:
+                    raise RuntimeError("application failure")
+        assert get_session() == assigned
+
+
+@pytest.mark.parametrize("operation", ["get", "get-list", "index", "index-list", "query"])
+def test_read_overlapping_backend_replacement_is_omitted(traced, monkeypatch, operation):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    from nooa.runtime._context_observation import observe_context
+    from nooa.storage import InMemoryStorageManager
+
+    exporter = traced()
+    agent = _seed()
+    backend = agent.event_manager._backend
+    started, release = threading.Event(), threading.Event()
+    method = "all_events" if operation == "query" else "get"
+    original = getattr(backend, method)
+
+    def blocked(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if method == "all_events":
+            result = list(result)
+        started.set()
+        assert release.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(backend, method, blocked)
+
+    def read():
+        if operation == "get":
+            return agent.events.get("1")
+        if operation == "get-list":
+            return agent.events.get(["1"])
+        if operation == "index":
+            return agent.events["1"]
+        if operation == "index-list":
+            return agent.events[["1"]]
+        return agent.events.query(limit=1)
+
+    with context_diagnostics(), ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(copy_context().run, read)
+        try:
+            assert started.wait(timeout=5)
+            replacement = InMemoryStorageManager()
+            agent.event_manager.set_backend(replacement.event_backend)
+            agent.event_manager.add(Task(prompt="new archive"))
+        finally:
+            release.set()
+        returned = future.result(timeout=5)
+        event = returned[0] if isinstance(returned, list) else returned
+        assert event.prompt == SECRET
+        observe_context(agent.event_manager, "request", generation_id="new-backend", turn_number=1)
+    capture = _capture(exporter)
+    assert [r["operation"] for r in capture["operations"]] == ["request"]
+    assert capture["expected_operations"] == 2 and capture["omitted_operations"] == 1
+    assert not capture["metadata_complete"]
+
+
+@pytest.mark.parametrize("dispatch", ["inline", "thread", "task"])
+async def test_awaited_worker_observation_is_excluded_from_call_timer(
+    traced, monkeypatch, dispatch
+):
+    import time
+
+    from nooa.llm_types import LLMResponse
+    from nooa.runtime.harness_metrics import HarnessMetrics
+    from nooa.strategies.predict import PredictStrategy
+
+    clock, durations = [0.0], []
+    real_record, real_timer = _Capture._record, HarnessMetrics.timer
+    exporter = traced()
+    real_export = exporter.export
+
+    def record(self, **kwargs):
+        clock[0] += 11.0
+        return real_record(self, **kwargs)
+
+    def export(spans):
+        if any(s.name == "context_operation" for s in spans):
+            clock[0] += 23.0
+        return real_export(spans)
+
+    @contextmanager
+    def timer(metrics, name):
+        before = metrics.time_llm_call.total_s
+        with real_timer(metrics, name):
+            yield
+        if name == "time_llm_call":
+            durations.append(metrics.time_llm_call.total_s - before)
+
+    class Prediction(Agent):
+        @strategy(PredictStrategy())
+        async def predict(self) -> int: ...
+
+    agent = Prediction(llm=FakeLLMClient([LLMResponse(content="7")], strict_exhaustion=True))
+    agent.event_manager.add(Task(prompt=SECRET))
+
+    async def middleware(ctx, nxt):
+        if dispatch == "thread":
+            await asyncio.to_thread(agent.events.get, "1")
+        elif dispatch == "task":
+
+            async def read():
+                agent.events.get("1")
+
+            await asyncio.create_task(read())
+        else:
+            agent.events.get("1")
+        clock[0] += 5.0
+        return await nxt(ctx)
+
+    agent.event_manager.intercept("llm_call", middleware)
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(_Capture, "_record", record)
+    monkeypatch.setattr(exporter, "export", export)
+    monkeypatch.setattr(HarnessMetrics, "timer", timer)
+    try:
+        with context_diagnostics():
+            assert await agent.predict() == 7
+        assert durations == pytest.approx([5.0], abs=1e-10)
+    finally:
+        await agent.aclose()
+
+
+def test_overlapping_worker_diagnostics_are_excluded_once(traced, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    from nooa.runtime._context_observation import _measure_context_observation
+    from nooa.runtime.harness_metrics import HarnessMetrics
+
+    clock = [0.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    metrics = HarnessMetrics()
+    ready = [threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event()]
+    done = [threading.Event(), threading.Event()]
+
+    def worker(index):
+        try:
+            with _measure_context_observation():
+                ready[index].set()
+                assert release[index].wait(timeout=5)
+        finally:
+            done[index].set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with metrics.timer("time_llm_call"):
+            first = pool.submit(copy_context().run, worker, 0)
+            second = None
+            try:
+                assert ready[0].wait(timeout=5)
+                clock[0] = 1.0
+                second = pool.submit(copy_context().run, worker, 1)
+                assert ready[1].wait(timeout=5)
+                clock[0] = 3.0
+                release[0].set()
+                assert done[0].wait(timeout=5)
+                clock[0] = 5.0
+                release[1].set()
+                assert done[1].wait(timeout=5)
+                clock[0] = 8.0
+            finally:
+                for event in release:
+                    event.set()
+                first.result(timeout=5)
+                if second is not None:
+                    second.result(timeout=5)
+    assert metrics.time_llm_call.samples == [3.0]
+
+
+def test_nested_call_timers_exclude_the_same_observation_once_each(monkeypatch):
+    import time
+
+    from nooa.runtime._context_observation import _measure_context_observation
+    from nooa.runtime.harness_metrics import HarnessMetrics
+
+    clock = [0.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    outer, inner = HarnessMetrics(), HarnessMetrics()
+    with outer.timer("time_llm_call"):
+        clock[0] += 1.0
+        with inner.timer("time_llm_call"):
+            with _measure_context_observation():
+                with _measure_context_observation():
+                    clock[0] += 2.0
+            clock[0] += 5.0
+        clock[0] += 7.0
+    assert inner.time_llm_call.samples == [5.0]
+    assert outer.time_llm_call.samples == [13.0]
+
+
+def test_worker_finishing_after_call_close_cannot_change_its_timing(monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    from nooa.runtime._context_observation import _measure_context_observation
+    from nooa.runtime.harness_metrics import HarnessMetrics
+
+    clock = [0.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    metrics = HarnessMetrics()
+    ready, release = threading.Event(), threading.Event()
+
+    def worker():
+        with _measure_context_observation():
+            ready.set()
+            assert release.wait(timeout=5)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with metrics.timer("time_llm_call"):
+                future = pool.submit(copy_context().run, worker)
+                assert ready.wait(timeout=5)
+                clock[0] = 3.0
+            assert metrics.time_llm_call.samples == [0.0]
+            clock[0] = 8.0
+        finally:
+            release.set()
+        future.result(timeout=5)
+    with metrics.timer("time_llm_call"):
+        clock[0] += 4.0
+    assert metrics.time_llm_call.samples == [0.0, 4.0]
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_existing_summary_reports_current_child_archival_status(traced, rewrite):
+    from nooa.context_blocks import EventStatus
+
+    exporter = traced()
+    agent = _seed()
+    agent.event_manager.collapse("1", "2", "initial")
+    assert agent.event_manager._backend.set_status("1", EventStatus.ACTIVE)
+    with context_diagnostics():
+        agent.event_manager.collapse("1", "2", "updated" if rewrite else None)
+    [row] = _capture(exporter)["operations"]
+    assert row["action"] == ("rewrite" if rewrite else "noop")
+    assert {ref["tag"]: ref["archived"] for ref in row["refs"]} == {"1": False, "2": True}
+
+
+def test_archive_identity_uses_the_checked_read_epoch(traced, monkeypatch):
+    from nooa.runtime._context_observation import observe_context
+    from nooa.runtime.event_manager import EventManager
+    from nooa.storage import InMemoryStorageManager
+
+    exporter = traced()
+    agent = _seed()
+    manager = agent.event_manager
+    replacement = InMemoryStorageManager()
+    original = EventManager.__getattribute__
+    state = {"armed": False, "reads": 0}
+
+    def getattribute(self, name):
+        value = original(self, name)
+        if self is manager and name == "_diagnostic_archive" and state["armed"]:
+            state["reads"] += 1
+            if state["reads"] == 2:
+                state["armed"] = False
+                self.set_backend(replacement.event_backend)
+        return value
+
+    monkeypatch.setattr(EventManager, "__getattribute__", getattribute)
+    with context_diagnostics():
+        agent.events.get("1")
+        state["armed"] = True
+        agent.events.get("1")
+        assert state["reads"] == 2
+        observe_context(manager, "request", generation_id="after-epoch-check", turn_number=1)
+    first, second, request = _capture(exporter)["operations"]
+    assert first["manager_id"] == second["manager_id"] != request["manager_id"]
+    assert first["next_request_sequence"] is second["next_request_sequence"] is None

@@ -57,7 +57,7 @@ from nooa.events import (
     SystemPrompt,
 )
 from nooa.llm_types import CacheBoundary, LLMResponse, LLMUsage
-from nooa.runtime._context_observation import observe_context
+from nooa.runtime._context_observation import _archive_token, observe_context
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
     _current_event_format_var,
@@ -1128,6 +1128,7 @@ class ActorRuntime:
                 llm_client=client,
             )
 
+        request_archive = _archive_token(self.event_manager)
         request = await build()
         # A limit a recovery learned earlier in this session (e.g. images): keep
         # this request under it. Recoveries see the events the view selected.
@@ -1199,6 +1200,7 @@ class ActorRuntime:
         observe_context(
             em,
             "request",
+            archive_token=request_archive,
             generation_id=current_generation_id or "",
             turn_number=_llm_event_meta["turn_number"],
         )

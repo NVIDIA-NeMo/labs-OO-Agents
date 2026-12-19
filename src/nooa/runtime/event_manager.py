@@ -27,7 +27,7 @@ from nooa.events import (
     EventBase,
     Summary,
 )
-from nooa.runtime._context_observation import defer_context_exports, observe_context
+from nooa.runtime._context_observation import _archive_token, defer_context_exports, observe_context
 from nooa.runtime.context_vars import _current_event_format_var, _generation_call_var
 from nooa.runtime.event_backend import EventBackend, InMemoryBackend
 
@@ -131,9 +131,11 @@ class EventManager:
         Args:
             backend: Storage backend. Defaults to InMemoryBackend.
         """
-        self._backend: EventBackend = backend if backend is not None else InMemoryBackend()
+        self._archive_state: tuple[EventBackend, object] = (
+            backend if backend is not None else InMemoryBackend(),
+            object(),
+        )
         self._diagnostic_owner: ReferenceType[Any] | None = None
-        self._diagnostic_archive = object()
         self._handlers: dict[str, list[EventHandler]] = defaultdict(list)
         self._close_callbacks: list[Callable[[], Awaitable[None]]] = []
         self._close_task: asyncio.Task[None] | None = None
@@ -332,10 +334,22 @@ class EventManager:
         finally:
             _close_drains.reset(token)
 
+    @property
+    def _backend(self) -> EventBackend:
+        return self._archive_state[0]
+
+    @_backend.setter
+    def _backend(self, backend: EventBackend) -> None:
+        if backend is not self._archive_state[0]:
+            # One assignment keeps the backend and its diagnostic epoch coherent.
+            self._archive_state = (backend, object())
+
+    @property
+    def _diagnostic_archive(self) -> object:
+        return self._archive_state[1]
+
     def set_backend(self, backend: EventBackend) -> None:
         """Swap the persistence backend; handlers and middleware are preserved."""
-        if backend is not self._backend:
-            self._diagnostic_archive = object()
         self._backend = backend
 
     def _emit(self, event: EventBase) -> None:
@@ -674,6 +688,7 @@ class EventManager:
         Returns:
             The tag of the created or reused Summary (e.g., "2..40").
         """
+        archive_token = _archive_token(self)
         # Parse tag numbers for range calculation
         start_num = self._parse_tag_start(start_tag)
         end_num = self._parse_tag_end(end_tag)
@@ -729,7 +744,11 @@ class EventManager:
                 changed = True
             if isinstance(existing, Summary):
                 observe_context(
-                    self, "collapse", summary=existing, action="rewrite" if changed else "noop"
+                    self,
+                    "collapse",
+                    summary=existing,
+                    action="rewrite" if changed else "noop",
+                    archive_token=archive_token,
                 )
             return summary_tag
         if self._backend.get(summary_tag) is not None:
@@ -758,7 +777,12 @@ class EventManager:
         )
         summary.tag = summary_tag
         finish = observe_context(
-            self, "collapse", summary=summary, action="create", defer_export=True
+            self,
+            "collapse",
+            summary=summary,
+            action="create",
+            defer_export=True,
+            archive_token=archive_token,
         )
 
         # Archive the events and remove from active list
@@ -796,6 +820,8 @@ class EventManager:
         # see collapses. Historically collapse() was silent.
         # This also defers diagnostic reads' exports through all nested type
         # and wildcard handlers, without changing their order or error policy.
+        if archive_token is not None and archive_token is not self._diagnostic_archive:
+            finish = None
         with defer_context_exports(finish):
             self._emit(summary)
 
