@@ -85,7 +85,7 @@ uv run nooa connect --stage save --input check.json --as work
 ```
 
 `find` tries the native adapters first (`openai-chat`, `openai-responses`,
-`anthropic-messages`; for a custom address `openai-chat` comes first). The
+`anthropic-messages`, `google-genai`; for a custom address `openai-chat` comes first). The
 LiteLLM adapters are tried only when none of them works; then
 `data.fallback` is true: tell the user. On a custom address LiteLLM sends
 the same OpenAI-compatible request `openai-chat` already tried, so the
