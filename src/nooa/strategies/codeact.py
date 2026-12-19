@@ -2259,7 +2259,9 @@ Standard Python builtins and agent instance (`self`) are available."""
                     result_status=ResultStatus.ERROR,
                 ),
             )
-            runtime.event_manager.add(
+            self._add_cell_output(
+                runtime,
+                tool_call_event_id,
                 PythonOutput(
                     tool_call_id=tool_call.id,
                     execution_count=execution_count,
@@ -2269,7 +2271,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                     value=None,
                     explicit_return=False,
                     execution_status=ResultStatus.ERROR,
-                )
+                ),
             )
             return None
 
@@ -2291,7 +2293,13 @@ Standard Python builtins and agent instance (`self`) are available."""
             token = _current_cell.set((runtime.agent, tool_call_event_id))
             try:
                 result = await self._execute_code(
-                    runtime, code, builtins, session, method_name, tool_call_id=tool_call.id
+                    runtime,
+                    code,
+                    builtins,
+                    session,
+                    method_name,
+                    tool_call_id=tool_call.id,
+                    call_tag=tool_call_event_id,
                 )
             finally:
                 _current_cell.reset(token)
@@ -2371,7 +2379,9 @@ Standard Python builtins and agent instance (`self`) are available."""
                     else f"return_result validation error: {validation_error}"
                 )
 
-            runtime.event_manager.add(
+            self._add_cell_output(
+                runtime,
+                tool_call_event_id,
                 PythonOutput(
                     tool_call_id=tool_call.id,
                     execution_count=execution_count,
@@ -2384,7 +2394,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                     explicit_return=result.explicit_return,
                     execution_status=ResultStatus.ERROR if validation_error else final_status,
                     images=result.images,
-                )
+                ),
             )
 
             if validation_error is None:
@@ -2415,7 +2425,9 @@ Standard Python builtins and agent instance (`self`) are available."""
                 )
                 if success:
                     # Add execution output event
-                    runtime.event_manager.add(
+                    self._add_cell_output(
+                        runtime,
+                        tool_call_event_id,
                         PythonOutput(
                             tool_call_id=tool_call.id,
                             execution_count=execution_count,
@@ -2425,7 +2437,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                             explicit_return=result.explicit_return,
                             execution_status=ResultStatus.COMPLETE,
                             images=result.images,
-                        )
+                        ),
                     )
                     get_harness_metrics().explicit_return_completed()
                     # Record a trace-only completion marker. Both CodeAct variants
@@ -2452,7 +2464,9 @@ Standard Python builtins and agent instance (`self`) are available."""
         )
 
         # Add PythonOutput with actual output and value
-        runtime.event_manager.add(
+        self._add_cell_output(
+            runtime,
+            tool_call_event_id,
             PythonOutput(
                 tool_call_id=tool_call.id,
                 execution_count=execution_count,
@@ -2463,7 +2477,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 explicit_return=result.explicit_return if result.has_return else False,
                 execution_status=final_status,
                 images=result.images,
-            )
+            ),
         )
 
         # Nested generation can return a policy error inside ExecutionResult.
@@ -2479,13 +2493,54 @@ Standard Python builtins and agent instance (`self`) are available."""
 
         return result
 
-    @staticmethod
+    def _add_cell_output(
+        self, runtime: RuntimeServices, call_tag: str | None, output: PythonOutput
+    ) -> None:
+        """Record a cell's output, marked as its call's result if the config asks for it.
+
+        The mark (``result_of``) makes the formatter show the output as the
+        tool result of the call recorded under ``call_tag``, in place of the
+        receipt. The results of one turn are shown together right after the
+        turn, so the mark is set only if the output can move there without
+        changing the order of what the model sees: every event recorded since
+        the turn (since the call, for a call without a turn) is hidden from the
+        model or is part of that turn's results (its calls, and outputs already
+        shown as results). A generation method of the same agent that ran in a
+        cell of the turn records its task there, and its receipt was seen; an
+        earlier output of the turn that stayed a message must stay first. An
+        output with images is not marked: many chat APIs take only text in a
+        tool message. ``call_tag`` is None for a prefill cell.
+        """
+        manager = runtime.event_manager
+        call = manager.get(call_tag) if call_tag is not None else None
+        if self.config.cell_output_as_tool_result and call is not None and not output.images:
+            from nooa.context_view import is_model_visible
+
+            turn_id = getattr(call, "llm_response_id", None)
+            for tag in reversed(manager.keys()):
+                event = manager.get(tag)
+                if event is None:
+                    break
+                if event.id == turn_id or (turn_id is None and tag == call_tag):
+                    output.result_of = call.id
+                    break
+                in_turn = (
+                    turn_id is not None
+                    and isinstance(event, ToolCallEvent)
+                    and event.llm_response_id == turn_id
+                ) or (isinstance(event, PythonOutput) and event.result_of is not None)
+                if is_model_visible(event) and not in_turn:
+                    break
+        manager.add(output)
+
     def _record_cancelled_cell(
+        self,
         runtime: RuntimeServices,
         tool_call_id: str,
         execution_count: int,
         cancel: asyncio.CancelledError,
         metadata: dict[str, Any],
+        call_tag: str | None = None,
     ) -> None:
         """Record a cell interrupted by cancellation so the model can see it.
 
@@ -2497,8 +2552,9 @@ Standard Python builtins and agent instance (`self`) are available."""
         a cancel is a later fact about the turn, recorded by appending, not by
         rewriting an earlier event (which would also invalidate cached prompt
         prefixes). ``metadata`` is the tag the cell's normal ``PythonOutput``
-        would carry (the prefill tag for a prefill step). ``_execute_code``
-        calls this and re-raises the cancellation.
+        would carry (the prefill tag for a prefill step), and ``call_tag`` is
+        passed on to ``_add_cell_output``. ``_execute_code`` calls this and
+        re-raises the cancellation.
 
         The same exception passes through every enclosing cell of a nested
         call, and each ``execute_code`` frame appends its own result, innermost
@@ -2509,7 +2565,9 @@ Standard Python builtins and agent instance (`self`) are available."""
         """
         results = getattr(cancel, "execution_results", None)
         partial = results.pop() if results else None
-        runtime.event_manager.add(
+        self._add_cell_output(
+            runtime,
+            call_tag,
             PythonOutput(
                 tool_call_id=tool_call_id,
                 execution_count=execution_count,
@@ -2518,7 +2576,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 execution_status=ResultStatus.CANCELLED,
                 images=partial.images if partial is not None else [],
                 metadata=metadata,
-            )
+            ),
         )
 
     def _handle_return_result(
@@ -3525,12 +3583,15 @@ Standard Python builtins and agent instance (`self`) are available."""
         target_method_name: str,
         tool_call_id: str | None = None,
         output_metadata: dict[str, Any] | None = None,
+        call_tag: str | None = None,
     ) -> Any:
         """Execute Python code via the runtime.
 
         If the cell is cancelled while it runs, the cancel is recorded with
         ``_record_cancelled_cell`` (tagged with ``output_metadata``) under
         ``tool_call_id`` and the current execution count, then re-raised.
+        ``call_tag`` is the tag of a model-written cell's tool-call event (see
+        ``_add_cell_output``).
         """
         from nooa.events import ExecutionResult
 
@@ -3601,6 +3662,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                             session.execution_count,
                             cancel,
                             output_metadata or {},
+                            call_tag,
                         )
                     except Exception:
                         logger.exception(

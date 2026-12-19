@@ -217,15 +217,26 @@ def _markdown_message_content(block: ResolvedBlock) -> str:
     return f"### {role_label}{inline_meta}\n\n{block.content}"
 
 
-def _tool_result_message(event: ToolCallEvent) -> RenderedMessage:
-    """Project one execution event into a provider-neutral tool result."""
+def _tool_result_message(event: ToolCallEvent, content: str | None = None) -> RenderedMessage:
+    """Project one execution event (or ``content``, a cell's output) into a tool result."""
     if event.result is None:
         raise UnsupportedContextLayout(f"ToolCallEvent {event.tool_call_id!r} has no result")
     return RenderedMessage(
         role=Role.TOOL,
-        content=event.result.content,
+        content=event.result.content if content is None else content,
         tool_call_id=event.tool_call_id,
     )
+
+
+def _message_content(
+    block: ResolvedBlock, wrap_content: "Callable[[ResolvedBlock], str] | None"
+) -> str:
+    """The text of a non-tool event's message, wrapped as the formatter wraps events."""
+    if wrap_content is not None and (
+        block.event is None or block.metadata.expr or block.metadata.tag
+    ):
+        return wrap_content(block)
+    return block.content or ""
 
 
 def _event_block_to_messages(
@@ -283,12 +294,7 @@ def _event_block_to_messages(
         ]
 
     # Non-tool event
-    content = (
-        wrap_content(block)
-        if wrap_content is not None
-        and (block.event is None or block.metadata.expr or block.metadata.tag)
-        else (block.content or "")
-    )
+    content = _message_content(block, wrap_content)
     images = getattr(block.event, "images", None) if block.event is not None else None
     return [
         RenderedMessage(
@@ -315,6 +321,11 @@ def _event_blocks_to_messages(
     Legacy and synthetic ``ToolCallEvent`` objects without a response link
     remain independently renderable. Linked executions are only projected as
     part of a complete canonical response/result batch.
+
+    A ``PythonOutput`` that the strategy marked with ``result_of`` is rendered
+    as that call's tool result, in place of the receipt, and is not shown
+    again. An unmarked output, or one whose call is not among the blocks,
+    stays a message of its own.
     """
     return [
         message
@@ -332,8 +343,10 @@ def _event_block_projections(
 
     A replayable ``LLMResponse`` expands at its own position to the assistant
     call batch followed by all linked results. Linked execution sidecars then
-    project to an empty list at their stored positions.
+    project to an empty list at their stored positions, as does an output shown as a result.
     """
+    from nooa.events import PythonOutput
+
     replayable_turn_ids = {
         block.event.id
         for block in blocks
@@ -349,9 +362,29 @@ def _event_block_projections(
         ):
             executions.setdefault(event.llm_response_id, {})[event.tool_call_id] = event
 
+    # Call event id -> index of the first output block marked as that call's result.
+    # An output with images stays a message: a tool message carries text only.
+    cell_outputs: dict[str, int] = {}
+    for index, block in enumerate(blocks):
+        output = block.event
+        if isinstance(output, PythonOutput) and output.result_of and not output.images:
+            cell_outputs.setdefault(output.result_of, index)
+    shown_as_result: set[int] = set()
+
+    def tool_result(event: ToolCallEvent, position: int) -> RenderedMessage:
+        """The call's tool result; a marked output after ``position`` takes the receipt's place."""
+        index = cell_outputs.get(event.id)
+        if index is None or index <= position:
+            return _tool_result_message(event)
+        shown_as_result.add(index)
+        return _tool_result_message(event, _message_content(blocks[index], wrap_content))
+
     projections: list[list[RenderedMessage]] = []
-    for block in blocks:
+    for index, block in enumerate(blocks):
         event = block.event
+        if index in shown_as_result:
+            projections.append([])
+            continue
         if _is_llm_response(event) and event.replay_tool_calls:
             by_call_id = executions.get(event.id, {})
             # Old archives/direct constructions can contain duplicate ids.
@@ -378,7 +411,7 @@ def _event_block_projections(
                 )
             ]
             for call in event.replay_tool_calls:
-                projection.append(_tool_result_message(by_call_id[call.id]))
+                projection.append(tool_result(by_call_id[call.id], index))
             projections.append(projection)
             continue
 
@@ -393,7 +426,10 @@ def _event_block_projections(
             projections.append([])
             continue
 
-        projections.append(_event_block_to_messages(block, wrap_content=wrap_content))
+        projection = _event_block_to_messages(block, wrap_content=wrap_content)
+        if isinstance(event, ToolCallEvent) and len(projection) == 2:
+            projection[1] = tool_result(event, index)
+        projections.append(projection)
     return projections
 
 

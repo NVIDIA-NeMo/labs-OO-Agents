@@ -122,6 +122,51 @@ class Investigator(Agent, llm=llm):
         ...
 ```
 
+### Where the model sees a cell's output
+
+By default a Python cell's tool message is a short receipt, normally
+`status: accepted` (`status: error` when the harness rejects the code or the
+`return_result` value), and the cell's output follows as a user message
+(`<sys tag="N">PythonOutput(...)</sys>`). The receipt is written before the cell
+runs, so a generation method of the same agent that the cell calls can see a
+complete call and result. (A model turn with more cells is left out of that
+nested request until all its cells have run.)
+
+`CodeActConfig(cell_output_as_tool_result=True)` gives the standard
+tool-calling layout: the output, with the same `<sys tag="N">` text, is the
+content of the cell's tool message and is not sent again. Turn it on for a model
+fine-tuned on that layout; most general models work the same either way. These
+cells keep the default layout:
+
+- a cell that ran a generation method of the same agent (a nested request may
+  have seen its receipt);
+- a cell whose output has images (many chat APIs take only text in a tool
+  message);
+- the prefill cells that show the method's inputs.
+
+The tool results of a model turn are shown together right after the turn. So
+when the output of a cell stays a user message, the later cells of the same turn
+keep the default layout too, also after an output with images, and the outputs
+stay in the order the cells ran.
+
+The choice is stored on the output event (`PythonOutput.result_of`), so a
+resumed session renders as it was recorded. A custom context view gets this
+layout only when the cell's call and its output are on the same side of the
+view's `CacheBoundary`; the stock views place the boundary after the history.
+
+With `MarkdownBlockFormatter`, a cell output shown as a tool message still
+starts with the `### User Message` heading.
+[Issue #691](https://github.com/NVIDIA-NeMo/labs-OO-Agents/issues/691) tracks
+this.
+
+```python
+class Investigator(Agent, llm=llm):
+    @strategy(CodeActStrategy(config=CodeActConfig(cell_output_as_tool_result=True)))
+    async def investigate(self, question: str) -> str:
+        """Investigate the question."""
+        ...
+```
+
 ## Strategy selection is not model selection
 
 The strategy controls the interaction pattern. The LLM setting controls which
