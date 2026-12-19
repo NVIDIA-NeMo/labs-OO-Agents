@@ -407,6 +407,8 @@ class MessageJournalCallback(CustomLogger):
     blocks that were already sent for that session.
     """
 
+    _retain_input_blocks = False
+
     def __init__(self, base_url: str | list[str]) -> None:
         super().__init__()
         if isinstance(base_url, str):
@@ -551,7 +553,9 @@ class MessageJournalCallback(CustomLogger):
         call_id = kwargs.get("litellm_call_id", "")
 
         payload = get_journal_payload()
-        input_blocks = dict(payload.blocks) if payload is not None else {}
+        input_blocks = (
+            dict(payload.blocks) if payload is not None and self._retain_input_blocks else {}
+        )
         if payload is not None:
             set_journal_payload(None)  # consume
             self._send_new_blocks(session_id, payload.blocks)
@@ -696,6 +700,8 @@ class FileMessageJournalCallback(MessageJournalCallback):
     HTTP callback implementation so live and file journals have identical
     payload semantics.
     """
+
+    _retain_input_blocks = True
 
     def __init__(self, writer: Any) -> None:
         CustomLogger.__init__(self)

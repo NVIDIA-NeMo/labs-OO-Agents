@@ -209,3 +209,56 @@ def test_explicit_journal_api_isolates_failed_writers(tmp_path, monkeypatch, sta
     healthy_records = _journal_records(healthy, "explicit-api")
     assert len([r for r in healthy_records if r["type"] == "call"]) == 1
     assert not [r for r in _journal_records(broken, "explicit-api") if r["type"] == "call"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_http_viewer_joining_midcall_does_not_receive_earlier_input_bodies(monkeypatch, fails):
+    import nooa.tracing._litellm_journal as journal
+
+    posted = []
+
+    def post(url, payload, **kwargs):
+        posted.append((url, payload))
+        if kwargs.get("on_success") is not None:
+            kwargs["on_success"]()
+
+    monkeypatch.setattr(journal, "_post_json", post)
+    callback = journal.MessageJournalCallback("http://original.invalid")
+    monkeypatch.setattr(callback, "_session", lambda: "http-eligibility")
+    content = "private input from before the second viewer joined"
+    digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+    set_journal_payload(
+        JournalPayload(
+            skeleton=[{"role": "user", "parts": [{"block_hash": digest}]}], blocks={digest: content}
+        )
+    )
+    kwargs = {"litellm_call_id": "http-eligibility", "model": "local-test"}
+    callback.log_pre_api_call("local-test", [], kwargs)
+    callback.add_destination("http://late.invalid")
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    if fails:
+        callback.log_failure_event(kwargs, RuntimeError("local failure"), now, now)
+    else:
+        callback.log_success_event(
+            kwargs,
+            SimpleNamespace(
+                choices=[SimpleNamespace(message={"role": "assistant", "content": "output"})],
+                usage=None,
+            ),
+            now,
+            now,
+        )
+    late = [(url, body) for url, body in posted if url.startswith("http://late.invalid/")]
+    assert any(url.endswith("/calls") for url, _ in late), (
+        "the late viewer was not actually eligible for completion"
+    )
+    assert not any(
+        entry["hash"] == digest for url, body in late if url.endswith("/blocks") for entry in body
+    )
+    assert any(
+        entry["hash"] == digest
+        for url, body in posted
+        if url.startswith("http://original.invalid/") and url.endswith("/blocks")
+        for entry in body
+    )
+    assert not callback._call_inputs and not callback._call_input_blocks

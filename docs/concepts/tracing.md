@@ -110,6 +110,9 @@ its completion. A later writer starts with the next completion; it cannot receiv
 a call without the corresponding prerequisites. A failed writer is logged and
 skipped independently, so healthy writers still receive their completions.
 Failed writes remain best-effort and do not promise later recovery of that call.
+Retaining inputs for completion-time replay applies only to portable files.
+An HTTP viewer joining during a call keeps the existing pre-call input boundary;
+it does not receive saved input bodies from before it joined.
 Construction of a journal-file exporter already registers its
 message writer; it can receive records before a later tracing configuration call.
 Cleanup unregisters a rejected candidate but does not retract records already
