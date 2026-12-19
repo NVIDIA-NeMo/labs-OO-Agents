@@ -80,8 +80,7 @@ from nooa.config import TruncationConfig, effective
 from nooa.overflow import OverflowDir
 from nooa.runtime.cell_deadline import deadline_cancel
 from nooa.snapshot import Text, TextStream, cut, render_output, render_python
-from nooa.tools import BashSession
-from nooa.tools._bash_process import drain_output_pipes
+from nooa.tools import BashSession, drain_output_pipes
 from nooa_atom.agent.metrics import atom_metrics
 from nooa_atom.agent.work_manager import (
     _progress_sink,
