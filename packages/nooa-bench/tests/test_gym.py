@@ -3483,3 +3483,164 @@ def test_a_task_skill_moves_to_a_name_no_grant_holds_whatever_the_order(tmp_path
     assert harness.agent.skill_docs is servers["skill_docs"]
     assert harness.agent.skill_docs_2 is skill
     assert list(harness._task_skills) == ["skill_docs_2"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "skills_dir",
+        "task_metadata",
+        "task_context",
+        "run_command",
+        "workdir",
+        "working_dir",
+        "mcp_servers",
+    ],
+)
+def test_only_explicit_keyword_parameters_receive_worker_inputs(name):
+    import inspect
+
+    from nooa_bench.gym import explicit_keywords
+    from nooa_bench.gym_worker import _constructor_kwargs, _task_information
+
+    class Harness:
+        pass
+
+    for kind in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.VAR_POSITIONAL,
+        inspect.Parameter.VAR_KEYWORD,
+    ):
+        Harness.__signature__ = inspect.Signature([inspect.Parameter(name, kind)])
+        supported = kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        assert (name in explicit_keywords(Harness)) is supported
+        if name in ("run_command", "workdir", "working_dir"):
+            assert (name in _constructor_kwargs(Harness, None, "/workspace", {})) is supported
+        if name in ("task_metadata", "task_context", "skills_dir"):
+            payload = {"task_context": {"skills_dir": "/skills"}} if name == "skills_dir" else {}
+            if name == "skills_dir" and not supported:
+                with pytest.raises(ValueError, match="takes no `skills_dir`"):
+                    _task_information(payload, Harness, {})
+            else:
+                assert (name in _task_information(payload, Harness, {})) is supported
+
+
+@pytest.mark.parametrize("agent_kind", ["atom", "bench"])
+async def test_task_skill_binding_parity_and_runtime(tmp_path, monkeypatch, agent_kind):
+    from nooa_bench.gym import BenchAgentHarness
+
+    from nooa.agentdoc import doc
+    from nooa.skill import Skill
+
+    monkeypatch.setattr("nooa.agent._auto_tracing_attempted", True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    skills = tmp_path / "task-skills"
+    declared = ["llm", "task-tools", "docs", "two-words", "two_words", "skill-docs"]
+    expected = [
+        "skill_llm",
+        "skill_task_tools",
+        "skill_docs_2",
+        "two_words",
+        "skill_two_words",
+        "skill_docs",
+    ]
+    folders = []
+    for index, name in enumerate(declared):
+        folder = skills / str(index)
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Guide {index}\n---\nRead guide {index}."
+        )
+        folders.append(folder)
+    granted, server = Skill(content="Resources tools."), object()
+
+    def check(agent):
+        assert agent.task_tools is granted and agent.docs is server
+        for i, attr in enumerate(expected):
+            assert f"Read guide {i}." in doc(getattr(agent, attr))
+            assert attr in str(agent.context_manager["task_skills"])
+            if agent_kind == "atom":
+                assert attr in agent.skills.search(f"Guide {i}")
+                assert f"Read guide {i}." in agent.skills.doc(attr)
+
+    if agent_kind == "atom":
+        AtomHarness = pytest.importorskip("nooa_atom.gym").AtomHarness
+
+        from nooa.interactive import Done, TaskResult
+
+        class Harness(AtomHarness):
+            benchmark_policy_required = False
+
+            async def episode(self, root, task):
+                check(root._agent)
+                return Done(
+                    explanation="checked bindings",
+                    result=TaskResult(solution_description="ok", evidence="ok", how_to_verify="ok"),
+                )
+
+        async def connect(session, grants):
+            session._agent.docs = server
+
+        monkeypatch.setattr("nooa_atom.gym._connect_mcp_grants", connect)
+        kwargs = {"mcp_servers": {"docs": {"url": "https://example.invalid"}}}
+    else:
+        Harness = BenchAgentHarness
+        kwargs = {}
+
+    async def invoke(harness):
+        harness.bind_gym_skill(granted)
+        if agent_kind == "atom":
+            await harness.solve("Use the guides.")
+        else:
+            harness.bind_mcp_servers({"docs": server})
+            check(harness.agent)
+            await harness.agent.aclose()
+            for skill in harness._task_skills.values():
+                await skill.detach()
+        return "ok"
+
+    episode = await run_gym_episode(
+        lambda llm: Harness(llm, workdir=str(tmp_path), skills_dir=skills, **kwargs),
+        invoke,
+        model_url="http://example.invalid/v1",
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert json.loads(episode.runtime["task_skill_bindings"]) == [
+        {"source_folder": str(folder), "declared_name": name, "binding": attr}
+        for folder, name, attr in zip(folders, declared, expected, strict=True)
+    ]
+
+
+@pytest.mark.parametrize("problem", ["invalid", "unreadable", "unbound"])
+async def test_bench_task_skill_error_names_the_folder_before_the_turn(
+    tmp_path, monkeypatch, problem
+):
+    from nooa_bench.bench_agent import BenchAgent
+    from nooa_bench.gym import BenchAgentHarness
+
+    folder = _skill_folder(tmp_path, "guide", "A guide.")
+    if problem == "invalid":
+        (folder / "SKILL.md").write_text("---\nname: [not, a, string]\ndescription: A guide\n---\n")
+    elif problem == "unreadable":
+        (folder / "SKILL.md").write_bytes(b"\xff")
+    else:
+        original = BenchAgent.__setattr__
+
+        def skip_task_skill(self, name, value):
+            if name != "guide":
+                original(self, name, value)
+
+        monkeypatch.setattr(BenchAgent, "__setattr__", skip_task_skill)
+    episode = await run_gym_episode(
+        lambda llm: BenchAgentHarness(llm, workdir=str(tmp_path), skills_dir=tmp_path),
+        lambda agent: pytest.fail("turn must not start"),
+        model_url="http://example.invalid/v1",
+    )
+    assert episode.stop_reason == "error" and not episode.model_calls
+    assert str(folder) in episode.error

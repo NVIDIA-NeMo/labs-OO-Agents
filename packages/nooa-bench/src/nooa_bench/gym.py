@@ -26,7 +26,6 @@ import ast as _ast
 import asyncio
 import functools
 import inspect
-import itertools
 import json
 import keyword
 import logging
@@ -60,6 +59,12 @@ from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.skill import Skill, TextSkill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
+from nooa.task_skills import (
+    TaskSkillError,
+    allocate_task_skills,
+    load_task_skills,
+    task_skill_records,
+)
 from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
 
 __all__ = [
@@ -624,48 +629,20 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
 logger = logging.getLogger(__name__)
 
 
-def load_task_skills(skills_dir: str | Path) -> dict[str, TextSkill]:
-    """The skills a task brings: each folder of ``skills_dir`` that holds a ``SKILL.md``.
-
-    Keyed by the Python name the skill gets on the agent (its id with every character that a
-    name cannot hold replaced by ``_``). A folder that is missing, holds no skill, or holds
-    two skills of one name is the task's own error and is refused: running the task without
-    the skills it declares would be a different task.
-    """
-    root = Path(skills_dir)
-    if not root.is_dir():
-        raise ValueError(f"the task's skills_dir {str(root)!r} is not a directory here")
-    skills: dict[str, TextSkill] = {}
-    for folder in sorted(path for path in root.iterdir() if path.is_dir()):
-        if not any((folder / name).is_file() for name in ("SKILL.md", "skill.md")):
-            continue
-        skill = TextSkill(path=folder)
-        attr = re.sub(r"\W", "_", skill.id)
-        if not attr.isidentifier() or keyword.iskeyword(attr):
-            attr = f"skill_{attr}"
-        if attr in skills:
-            raise ValueError(f"the task's skills_dir holds two skills named {attr!r}")
-        skills[attr] = skill
-    if not skills:
-        raise ValueError(f"the task's skills_dir {str(root)!r} holds no folder with a SKILL.md")
-    return skills
-
-
 def bind_task_skills(agent: Any, skills: Mapping[str, TextSkill]) -> None:
-    """Put a task's skills on ``agent`` as ``agent.<name>`` and name them in its context.
-
-    The context block gives each skill's name and description, as the Agent Skills format
-    intends; the instructions are the skill's documentation (``doc(self.<name>)``), read when
-    the model decides to use it. A name the agent already uses is refused, not shadowed.
-    """
+    """Bind and advertise skills with the supplied names, without replacing agent attributes."""
     for attr, skill in skills.items():
-        if hasattr(agent, attr):
-            raise ValueError(
-                f"cannot bind the task's skill {attr!r} as agent.{attr}: the agent already "
-                "defines it"
-            )
-        setattr(agent, attr, skill)
-        skill.attach(agent)
+        try:
+            if hasattr(agent, attr):
+                raise ValueError("the agent already defines it")
+            setattr(agent, attr, skill)
+            skill.attach(agent)
+            if getattr(agent, attr) is not skill:
+                raise ValueError("attribute does not hold the skill")
+        except Exception as error:
+            raise TaskSkillError(
+                f"cannot bind task skill {skill.source_dir} as self.{attr}: {error}"
+            ) from error
     agent.context_manager["task_skills"] = _task_skills_block(skills)
 
 
@@ -710,39 +687,31 @@ class BenchAgentHarness:
         # Read before the agent exists: a task whose skills cannot be loaded starts nothing.
         task_skills = load_task_skills(skills_dir) if skills_dir is not None else {}
         self.agent = BenchAgent(llm=llm, working_dir=workdir, **bench_agent_kwargs)
-        self._task_skills = task_skills
-        if task_skills:
-            bind_task_skills(self.agent, task_skills)
+        self._task_skills = allocate_task_skills(task_skills.values(), dir(self.agent))
+        if self._task_skills:
+            bind_task_skills(self.agent, self._task_skills)
+        self._reserved_grants: set[str] = set()
 
-    def _make_room(self, attr: str, reserved: Iterable[str] = ()) -> None:
-        """Move a task skill that holds ``attr`` to a free ``skill_<attr>`` name.
-
-        The task's skills are bound first, at construction. A tool or MCP server that Gym
-        grants under the same name keeps that name, as it has without a skills folder, and
-        the skill stays usable under the other one: neither input makes the other unusable.
-        ``reserved`` are the names of the grants being bound together; the skill takes none
-        of them, so the result does not depend on the order of the grants.
-        """
-        skill = self._task_skills.get(attr)
-        if skill is None:
+    def _reserve_grants(self, names: Iterable[str]) -> None:
+        """Reallocate from declarations, not previous aliases, as Gym grants arrive."""
+        self._reserved_grants.update(names)
+        if self._reserved_grants.isdisjoint(self._task_skills):
             return
-        taken = set(reserved)
-        candidates = itertools.chain(
-            [f"skill_{attr}"], (f"skill_{attr}_{n}" for n in itertools.count(2))
+        for attr in self._task_skills:
+            delattr(self.agent, attr)
+        rebound = allocate_task_skills(
+            self._task_skills.values(), {*dir(self.agent), *self._reserved_grants}
         )
-        renamed = next(
-            name for name in candidates if name not in taken and not hasattr(self.agent, name)
-        )
-        delattr(self.agent, attr)
-        setattr(self.agent, renamed, skill)
-        self._task_skills = {
-            (renamed if name == attr else name): value for name, value in self._task_skills.items()
-        }
-        self.agent.context_manager["task_skills"] = _task_skills_block(self._task_skills)
+        self._task_skills = {}
+        bind_task_skills(self.agent, rebound)
+        self._task_skills = rebound
+
+    def _gym_task_skill_records(self) -> list[dict[str, str]]:
+        return task_skill_records(self._task_skills)
 
     def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
         """Put the environment's tools on the BenchAgent, where its code can call them."""
-        self._make_room(attr)
+        self._reserve_grants([attr])
         if hasattr(self.agent, attr):
             raise ValueError(
                 f"cannot bind the task's tools as self.{attr}: BenchAgent already defines it"
@@ -752,8 +721,7 @@ class BenchAgentHarness:
 
     def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
         """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
-        for attr in servers:
-            self._make_room(attr, reserved=servers)
+        self._reserve_grants(servers)
         bind_mcp_servers(self.agent, servers)
 
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
@@ -822,10 +790,19 @@ def load_task_media(entries: Iterable[Mapping[str, Any]] | None) -> list[Any]:
     return media
 
 
+def explicit_keywords(callable_: Callable[..., Any]) -> set[str]:
+    """Parameters that explicitly accept a keyword of their own name."""
+    return {
+        p.name
+        for p in inspect.signature(callable_).parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+
+
 def accepts_attachments(method: Callable[..., Any]) -> bool:
     """Whether an agent's entry point takes the task's media (an ``attachments`` parameter)."""
     try:
-        return "attachments" in inspect.signature(method).parameters
+        return "attachments" in explicit_keywords(method)
     except (TypeError, ValueError):
         return False
 
@@ -1336,16 +1313,23 @@ _STOP_REASONS: tuple[tuple[type[BaseException], str], ...] = (
 )
 
 
-def _classify(exc: BaseException) -> tuple[str, str]:
-    """Walk the cause chain: NOOA wraps limit errors, and Atom wraps turn failures."""
+def _exception_chain(exc: BaseException) -> Iterable[BaseException]:
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _classify(exc: BaseException) -> tuple[str, str]:
+    """Walk the cause chain: NOOA wraps limit errors, and Atom wraps turn failures."""
+    for current in _exception_chain(exc):
+        if isinstance(current, TaskSkillError):
+            return "error", str(current)
         for error_type, reason in _STOP_REASONS:
             if isinstance(current, error_type):
                 return reason, str(current)
-        current = current.__cause__ or current.__context__
     return "error", f"{type(exc).__name__}: {exc}"
 
 
@@ -1662,6 +1646,7 @@ async def run_gym_episode(
     hooks: _ToolHooks | None = None
     required = policy_required
     gap_receipt: dict[str, Any] | None = None
+    task_skill_error: str | None = None
 
     def render(
         stop: str, *, error: str | None = None, return_value: Any = None, verdict: bool = True
@@ -1703,6 +1688,11 @@ async def run_gym_episode(
             terminal_response_id=terminal_response_id,
             compactions=compactions,
         )
+        records = getattr(type(agent), "_gym_task_skill_records", None)
+        if callable(records) and (bindings := records(agent)):
+            episode.runtime["task_skill_bindings"] = json.dumps(bindings)
+        if task_skill_error is not None:
+            episode.runtime["task_skill_error"] = task_skill_error
         nonlocal gap_receipt
         policy = required or client._required_episode_policy is not None
         if policy and not verdict:
@@ -1768,7 +1758,9 @@ async def run_gym_episode(
                 receipt["phase"] != "final" or receipt["verdict"] != "pass"
             ):
                 episode.stop_reason, episode.return_value = "error", None
-                episode.error = "benchmark policy/coverage verdict failed or incomplete"
+                episode.error = (
+                    task_skill_error or "benchmark policy/coverage verdict failed or incomplete"
+                )
         return episode
 
     if snapshot is not None:
@@ -1841,6 +1833,10 @@ async def run_gym_episode(
         stop_reason, error = _classify(exc)
     except Exception as exc:
         stop_reason, error = _classify(exc)
+        task_skill_error = next(
+            (str(cause) for cause in _exception_chain(exc) if isinstance(cause, TaskSkillError)),
+            None,
+        )
     except asyncio.CancelledError:
         reason = interrupt() if interrupt is not None else None
         if reason is None:

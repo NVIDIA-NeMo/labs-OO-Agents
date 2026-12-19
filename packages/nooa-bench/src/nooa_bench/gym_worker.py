@@ -37,7 +37,10 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   What the task says is never overridden: ``agent_kwargs`` that name one of the three are
   refused when the task says something under that name, and are left as they are when it
   does not. The result's ``runtime`` names what the agent was given (``task_information``),
-  so a reader sees which rollouts used it.
+  so a reader sees which rollouts used it. For Atom and BenchAgent, ``task_skill_bindings``
+  is a JSON array (in the string-valued runtime map) of source folders, declared names, and
+  actual attribute names. Skills take free declared names first, then ``skill_<name>`` and
+  numbered alternatives in source folder order; existing capabilities and grants keep theirs.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to the turn method as ``attachments`` and shown
   to the model with the task; an agent whose turn method has no such parameter is refused.
@@ -100,7 +103,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import inspect
 import json
 import os
 import shlex
@@ -115,11 +117,13 @@ from typing import Any
 
 from nooa.unifiedllm import HttpConfig, RetryConfig
 from nooa_bench.gym import (
+    BenchAgentHarness,
     GymEpisode,
     accepts_attachments,
     bind_gym_tools,
     bind_mcp_servers,
     connect_mcp_servers,
+    explicit_keywords,
     is_stdio_mcp_grant,
     load_task_media,
     resource_tools,
@@ -260,7 +264,7 @@ def _constructor_kwargs(
     agent_cls: type, run_command: Callable[[str], Any], workdir: str, agent_kwargs: dict[str, Any]
 ) -> dict[str, Any]:
     """``agent_kwargs`` verbatim, plus the worker-supplied values the constructor names explicitly."""
-    params = inspect.signature(agent_cls).parameters
+    params = explicit_keywords(agent_cls)
     supplied = {"run_command": run_command, "workdir": workdir, "working_dir": workdir}
     return {**{k: v for k, v in supplied.items() if k in params}, **agent_kwargs}
 
@@ -289,7 +293,7 @@ def _task_information(
             raise ValueError(f"{name} must be an object, got {type(value).__name__}")
         given_objects[name] = value
     context, metadata = given_objects["task_context"], given_objects["task_metadata"]
-    params = inspect.signature(agent_cls).parameters
+    params = explicit_keywords(agent_cls)
     given: dict[str, Any] = {}
     skills_dir = context.get("skills_dir")
     # What the task says is never overridden by the run's settings. A run that used one of these
@@ -464,7 +468,7 @@ async def run_payload(
     if (
         run_command is not None
         and not allow_local_shell
-        and "run_command" not in inspect.signature(agent_cls).parameters
+        and "run_command" not in explicit_keywords(agent_cls)
     ):
         raise ValueError(
             f"{payload['agent']} does not take run_command: it runs shell commands with a shell "
@@ -514,7 +518,7 @@ async def run_payload(
     if mcp_grants:
         if "mcp_servers" in supplied:
             raise ValueError("mcp_servers is given by Gym's grants, not by agent_kwargs")
-        if "mcp_servers" in inspect.signature(agent_cls).parameters:
+        if "mcp_servers" in explicit_keywords(agent_cls):
             supplied = {**supplied, "mcp_servers": mcp_grants}  # the agent's own way
         else:
             worker_grants = dict(mcp_grants)
@@ -583,7 +587,11 @@ async def run_payload(
         if policy_failed:
             episode.stop_reason, episode.return_value = "error", None
             codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"
+            # A refused task skill is a pre-turn input error, not just a missing
+            # verdict. Preserve its actionable diagnostic alongside the policy failure.
             episode.error = f"benchmark policy verdict missing, failed, or incomplete ({codes})"
+            if task_error := episode.runtime.get("task_skill_error"):
+                episode.error += f": {task_error}"
         # A Gym tool that failed on the server's side: the task's state is not what the agent's
         # calls should have made it, so the run is not one to grade, however it went on. An agent
         # that calls the tool from its own code can catch the failure and finish.
@@ -605,6 +613,7 @@ async def run_payload(
             and episode.stop_reason != "timeout_exceeded"
             and not policy_failed
             and not tool_failed
+            and not episode.runtime.get("task_skill_error")
         ):
             # The run wound down after the stop as something else (the agent swallowed the
             # cancellation, or its teardown raised). The stop still classifies the episode; what
@@ -679,6 +688,8 @@ async def run_payload(
                 # the episode can be rendered, so a stop that lands during a slow discovery
                 # still leaves a `timeout_exceeded` result. The task's own tools are bound by
                 # now, so a name shared between the two grants is refused.
+                if isinstance(agent, BenchAgentHarness):
+                    agent._reserve_grants(name.replace("-", "_") for name in worker_grants)
                 connected.update(await connect_mcp_servers(worker_grants))
                 bind_mcp_servers(agent, connected)
         except BaseException:

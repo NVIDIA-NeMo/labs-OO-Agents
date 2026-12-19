@@ -129,7 +129,7 @@ def _find_skill_md(skill_dir: Path) -> Path | None:
     return matches.get("SKILL.md") or matches.get("skill.md")
 
 
-def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
+def _parse_frontmatter(content: str, *, strict: bool = False) -> tuple[dict[str, Any], str]:
     """Parse SKILL.md frontmatter compatible with Claude Code's lenient behaviour.
 
     Strategy: try ``yaml.safe_load`` on the whole block first — it handles
@@ -143,8 +143,9 @@ def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     """
     if not content.startswith("---"):
         raise ValueError("SKILL.md must start with YAML frontmatter (---)")
-    parts = content.split("---", 2)
-    if len(parts) < 3:
+    # A declaration delimiter is a line, not three dashes inside a YAML scalar.
+    parts = re.split(r"(?m)^---[ \t]*$", content, maxsplit=2) if strict else content.split("---", 2)
+    if len(parts) < 3 or (strict and parts[0]):
         raise ValueError("SKILL.md frontmatter not properly closed with ---")
 
     fm_text = parts[1]
@@ -155,7 +156,9 @@ def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
         meta = yaml.safe_load(fm_text) or {}
         if not isinstance(meta, dict):
             raise ValueError("SKILL.md frontmatter must be a YAML mapping")
-    except yaml.YAMLError:
+    except yaml.YAMLError as error:
+        if strict:
+            raise ValueError("invalid YAML in SKILL.md frontmatter") from error
         # --- Fallback: line-by-line regex (Claude Code-compatible) ---
         meta = {}
         for line in fm_text.splitlines():
@@ -168,6 +171,11 @@ def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
                 meta[key] = str(parsed) if isinstance(parsed, list) else parsed
             except yaml.YAMLError:
                 meta[key] = raw  # invalid scalar — keep as raw string
+
+    if strict:
+        for key in ("name", "description"):
+            if not isinstance(meta.get(key), str) or not meta[key].strip():
+                raise ValueError(f"SKILL.md requires a non-empty string {key!r}")
 
     # Coerce any top-level list values to strings (e.g. argument-hint: [label])
     for key, val in meta.items():
@@ -518,20 +526,29 @@ class TextSkill(Skill):
     Each instance gets a generated subclass of its class whose docstring is the
     ``SKILL.md`` description and body, so ``doc()`` shows the instructions and
     ``isinstance(skill, TextSkill)`` holds. It has ``id``, ``description``, a
-    ``files`` manifest and a ``shell`` that starts in the skill root.
+    ``files`` manifest and a ``shell`` that starts in the skill root. ``strict=True``
+    requires valid YAML with a nonempty name and description, and uses the declared
+    name rather than the directory name as the default id (for task-supplied skills).
     """
 
     id: str
     description: str
     files: list[SkillFile]
 
-    def __init__(self, *, path: Path | str, id: str | None = None) -> None:
+    def __init__(self, *, path: Path | str, id: str | None = None, strict: bool = False) -> None:
         # Import lazily: ShellTools itself subclasses Skill, so importing it at
         # module initialization time would create a circular import.
         from nooa.tools.shell_tools import ShellTools
 
         skill_path = Path(path).resolve()
-        skill_id, description, body = _parse_skill_md(skill_path)
+        if strict:
+            declaration = _find_skill_md(skill_path)
+            if declaration is None or not declaration.is_file():
+                raise ValueError("missing regular SKILL.md file")
+            meta, body = _parse_frontmatter(declaration.read_text(encoding="utf-8"), strict=True)
+            skill_id, description = meta["name"].strip(), meta["description"].strip()
+        else:
+            skill_id, description, body = _parse_skill_md(skill_path)
         class_name = "".join(word.capitalize() for word in skill_id.split("-"))
         self.__class__ = type(  # pyright: ignore[reportAttributeAccessIssue]
             class_name,

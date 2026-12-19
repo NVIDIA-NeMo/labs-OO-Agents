@@ -34,6 +34,13 @@ from nooa.agentdoc import doc, hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
+from nooa.skill import TextSkill
+from nooa.task_skills import (
+    TaskSkillError,
+    allocate_task_skills,
+    load_task_skills,
+    task_skill_records,
+)
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
@@ -280,17 +287,32 @@ async def _connect_mcp_grants(
             )
 
 
-def _with_host_trust(factory: Any, folders: frozenset[Path]) -> Any:
+def _with_host_trust(factory: Any, folders: frozenset[Path], task_root: Path | None) -> Any:
     """``factory`` that first adopts the harness's workspace trust.
 
     The registry builds each agent in a fresh ``contextvars.Context``, so the
     trust ``solve`` holds would not reach the skills and settings the agent
-    loads while it is built.
+    loads while it is built. Check the effective plugin roots in that same context.
     """
 
-    def build(*args: Any, **kwargs: Any) -> Any:
+    def build(options: SessionOptions, storage: Any) -> Any:
         adopt_host_trust(folders)
-        return factory(*args, **kwargs)
+        if task_root is not None:
+            # A task path can also be a configured or conventional workspace
+            # plugin root. Refuse ambiguous ownership before generic discovery.
+            from nooa_atom.workspace.settings import load_skills_dirs
+
+            workspace = options.workspace
+            plugin_roots = load_skills_dirs(
+                workspace, explicit=options.additional_skills_dirs or ()
+            )
+            plugin_roots.append((workspace / ".nooa" / "skills").resolve())
+            for root in plugin_roots:
+                if task_root.is_relative_to(root) or root.is_relative_to(task_root):
+                    raise TaskSkillError(
+                        f"task skills_dir {task_root} overlaps Atom plugin directory {root}; use separate directories"
+                    )
+        return factory(options, storage)
 
     return build
 
@@ -352,14 +374,10 @@ class AtomHarness(Agent):
         parsed_skills_dirs = _parse_additional_skills_dirs(additional_skills_dirs, workspace)
         task_skills_dir: Path | None = None
         if skills_dir is not None:
-            # The folder of skills the task itself brings (Gym's worker passes it by this
-            # name). It joins the run's own folders; Atom's skill manager loads them all.
             if not isinstance(skills_dir, (str, Path)) or not Path(skills_dir).is_absolute():
-                raise ValueError("skills_dir must be an absolute path")
-            if not Path(skills_dir).is_dir():
-                raise ValueError(f"the task's skills_dir {str(skills_dir)!r} is not a directory")
+                raise TaskSkillError("skills_dir must be an absolute path")
             task_skills_dir = Path(skills_dir).resolve()
-            parsed_skills_dirs = tuple(dict.fromkeys((*parsed_skills_dirs, task_skills_dir)))
+        task_skills = load_task_skills(task_skills_dir) if task_skills_dir is not None else {}
         super().__init__(llm=llm)
         unknown = [key for key in extra if key.startswith(("experimental_", "benchmark_"))]
         # The benchmark policy guard is opt-in: any benchmark key (or a receipt path)
@@ -408,6 +426,8 @@ class AtomHarness(Agent):
                 }
                 if parsed_skills_dirs:
                     inputs["additional_skills_dirs"] = [str(p) for p in parsed_skills_dirs]
+                if task_skills_dir is not None:
+                    inputs["skills_dir"] = str(task_skills_dir)
                 self.benchmark_guard.record_inputs(**inputs)
             except BaseException:
                 self.benchmark_guard.violate("construction_configuration_invalid")
@@ -434,6 +454,8 @@ class AtomHarness(Agent):
         self.additional_skills_dirs: tuple[Path, ...] = parsed_skills_dirs
         # The folder of skills the task itself brings; each must be loaded (see _prepare_root).
         self.task_skills_dir: Path | None = task_skills_dir
+        self._task_skills = task_skills
+        self._task_skill_records: list[dict[str, str]] = []
         # Session records (<id>.db) live under sessions_dir. A directory the harness created for
         # one rollout is removed after solve(); a caller-supplied one is left alone.
         self._owned_root: Path | None = None
@@ -485,14 +507,16 @@ class AtomHarness(Agent):
             shutil.rmtree(self._owned_root, ignore_errors=True)
 
     @hidden
-    def _note_task_tools_scope(self, session: Any) -> None:
-        """Tell a delegated worker that it does not have the task's tools.
+    def _prepare_child_capabilities(self, session: Any) -> None:
+        """Install task text for a delegated worker; the root alone owns the task tools.
 
         They are bound on the root only: a child session shares MCP servers with its parent
         and nothing else. Without this a worker that calls ``self.task_tools`` fails with an
         attribute error and no word on why.
         """
-        if self._gym_skill is None or not getattr(session, "parent_id", None):
+        if self.task_skills_dir is not None:
+            self._bind_task_text(session._agent, load_task_skills(self.task_skills_dir))
+        if self._gym_skill is None:
             return
         _, attr = self._gym_skill
         session._agent.context["task_tools_scope"] = Context(
@@ -505,28 +529,6 @@ class AtomHarness(Agent):
     async def _prepare_root(self, session: Any) -> None:
         """The root's ``prepare`` step: trace under the harness, attach tools, connect MCP grants."""
         await _trace_root_under_harness(session)
-        if self.task_skills_dir is not None:
-            # The skill manager skips a skill whose name is taken or that fails to load. For a
-            # folder the run adds that is tolerable; a task without one of its own skills is a
-            # different task, so the rollout does not start.
-            loaded = {
-                Path(entry.source).resolve()
-                for entry in session._agent.skills.entries()
-                if entry.source and entry.source != "client"
-            }
-            missing = sorted(
-                folder.name
-                for folder in self.task_skills_dir.iterdir()
-                if folder.is_dir()
-                and any((folder / name).is_file() for name in ("SKILL.md", "skill.md"))
-                and folder.resolve() not in loaded
-            )
-            if missing:
-                raise ValueError(
-                    f"the task's skills were not loaded from {self.task_skills_dir}: "
-                    f"{', '.join(missing)} (a name that is already taken, or a SKILL.md that "
-                    "does not load)"
-                )
         if self._gym_skill is not None:
             skill, attr = self._gym_skill
             agent = session._agent
@@ -566,6 +568,38 @@ class AtomHarness(Agent):
                     prefix=True,
                 )
         await _connect_mcp_grants(session, self._mcp_grants)
+        if self._task_skills:
+            self._task_skill_records = self._bind_task_text(session._agent, self._task_skills)
+
+    @hidden
+    def _gym_task_skill_records(self) -> list[dict[str, str]]:
+        return self._task_skill_records
+
+    @hidden
+    def _bind_task_text(self, agent: Any, skills: Mapping[str, TextSkill]) -> list[dict[str, str]]:
+        reserved = {name.replace("-", "_") for name in self._mcp_grants}
+        if self._gym_skill is not None:
+            reserved.add(self._gym_skill[1])
+        reserved.update(entry.name for entry in agent.skills.entries())
+        bindings = allocate_task_skills(skills.values(), {*dir(agent), *reserved})
+        for attr, skill in bindings.items():
+            try:
+                agent.skills.registry.register(f"cmd.{attr}", skill)
+                if (
+                    getattr(agent, attr) is not skill
+                    or agent.skills.entry(attr).key != f"cmd.{attr}"
+                ):
+                    raise ValueError("attribute or catalog entry does not hold the skill")
+            except Exception as error:
+                raise TaskSkillError(
+                    f"cannot bind task skill {skill.source_dir} as self.{attr}: {error}"
+                ) from error
+        agent.context["task_skills"] = Context(
+            "Skills this task brings; read instructions with print(self.skills.doc('<name>')).\n"
+            + "\n".join(f"- {attr}: {skill.description}" for attr, skill in bindings.items()),
+            prefix=True,
+        )
+        return task_skill_records(bindings)
 
     @hidden
     def benchmark_policy_receipt(self) -> dict[str, Any] | None:
@@ -639,6 +673,10 @@ class AtomHarness(Agent):
         harness = self
 
         class HookedRegistry(SessionRegistry):
+            async def _inherit_tools(self, child, parent):
+                await super()._inherit_tools(child, parent)
+                harness._prepare_child_capabilities(child)
+
             def _publish(self, session, reservation):
                 # Closed sessions leave registry.sessions; preserve publication
                 # identities for final coverage of the entire episode tree.
@@ -650,7 +688,6 @@ class AtomHarness(Agent):
             async def _build(self, options, handle, *, restore=False):
                 guard.expect(handle, options)
                 session = await super()._build(options, handle, restore=restore)
-                harness._note_task_tools_scope(session)
                 try:
                     guard.install(session)
                     guard.check_session(session, require_ready=False)
@@ -674,7 +711,7 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=_with_host_trust(create_session_agent, outer_trust),
+            agent_factory=_with_host_trust(create_session_agent, outer_trust, self.task_skills_dir),
             llm_factory=refuse_alias,
         )
         outcome, error = None, None
@@ -758,9 +795,12 @@ class AtomHarness(Agent):
         harness = self
 
         class HookedRegistry(SessionRegistry):
+            async def _inherit_tools(self, child, parent):
+                await super()._inherit_tools(child, parent)
+                harness._prepare_child_capabilities(child)
+
             async def _build(self, options, handle, *, restore=False):
                 session = await super()._build(options, handle, restore=restore)
-                harness._note_task_tools_scope(session)
 
                 # Atom starts each session loop in a fresh Context; carry the
                 # harness hooks (tool records, invocation ids) into it.
@@ -776,7 +816,7 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=_with_host_trust(create_session_agent, outer_trust),
+            agent_factory=_with_host_trust(create_session_agent, outer_trust, self.task_skills_dir),
             llm_factory=refuse_alias,
         )
         try:
