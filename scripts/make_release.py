@@ -39,11 +39,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
+
+try:
+    from scripts import capability_ab
+except ImportError:  # `python scripts/make_release.py`
+    import capability_ab
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -735,77 +739,12 @@ def build_and_smoke(
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class ArmResults:
-    """Everything one checkout's eval run produced, indexed for comparison."""
-
-    label: str
-    # test_case ("sentiment_single_001") -> pass flags across every model and run
-    by_case: dict[str, list[bool]] = field(default_factory=lambda: defaultdict(list))
-    case_tier: dict[str, str] = field(default_factory=dict)
-    # (model, test_name) -> pass flags; the granularity collapse detection needs
-    by_test: dict[tuple[str, str], list[bool]] = field(default_factory=lambda: defaultdict(list))
-    errors: dict[tuple[str, str], dict[str, int]] = field(
-        default_factory=lambda: defaultdict(lambda: defaultdict(int))
-    )
-    output_tokens: int = 0
-    total_tokens: int = 0
-    errored: int = 0
-    result_path: str | None = None
-    lock_sha256: str | None = None
-
-    def error_rate(self) -> float:
-        _, total = self.counts()
-        return self.errored / total if total else 0.0
-
-    def rate(self, key: tuple[str, str]) -> float | None:
-        results = self.by_test.get(key)
-        return sum(results) / len(results) if results else None
-
-    def counts(self) -> tuple[int, int]:
-        flags = [p for rs in self.by_case.values() for p in rs]
-        return sum(flags), len(flags)
-
-    def overall(self) -> float:
-        passed, total = self.counts()
-        return passed / total if total else 0.0
-
-    def tier_counts(self) -> dict[str, tuple[int, int]]:
-        acc: dict[str, list[bool]] = defaultdict(list)
-        for case, flags in self.by_case.items():
-            acc[self.case_tier.get(case, "stable")].extend(flags)
-        return {t: (sum(f), len(f)) for t, f in acc.items()}
-
-    def per_model(self) -> dict[str, float]:
-        acc: dict[str, list[bool]] = defaultdict(list)
-        for (model, _), results in self.by_test.items():
-            acc[model].extend(results)
-        return {m: sum(r) / len(r) for m, r in acc.items() if r}
-
-
-def parse_results(path: Path, label: str) -> ArmResults:
-    arm = ArmResults(label=label)
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if rec.get("_type") != "result":
-            continue
-        passed = bool(rec.get("passed"))
-        test_name = rec.get("test_name") or rec.get("agent_class", "?")
-        case = rec.get("test_case") or test_name
-        arm.by_case[case].append(passed)
-        arm.case_tier.setdefault(case, rec.get("tier") or "stable")
-        arm.by_test[(rec.get("model", "?"), test_name)].append(passed)
-        if rec.get("error_type"):
-            arm.errors[(rec.get("model", "?"), test_name)][rec["error_type"]] += 1
-            arm.errored += 1
-        arm.output_tokens += rec.get("output_tokens") or 0
-        arm.total_tokens += rec.get("total_tokens") or 0
-    return arm
+ArmResults = capability_ab.ArmResults
+Diff = capability_ab.Diff
+parse_results = capability_ab.parse_results
+compare = capability_ab.compare
+_bar = capability_ab._bar
+_mark = capability_ab._mark
 
 
 def env_extras() -> list[str]:
@@ -900,7 +839,9 @@ def run_capability_arm(
         and json.loads(marker.read_text(encoding="utf-8")) == signature
     ):
         ok(f"{label}: reusing cached results ({existing.name})")
-        return parse_results(existing, label)
+        arm = parse_results(existing, label)
+        arm.reused = True
+        return arm
 
     scope = f"{len(models)} models × {runs} runs" + (f" × {limit} samples" if limit else "")
     print(f"  {DIM}{label}: full suite × {scope}{RESET}")
@@ -1067,305 +1008,6 @@ def worktree_at(tag: str):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-@dataclass
-class Diff:
-    regressions: list[str] = field(default_factory=list)
-    new_errors: list[str] = field(default_factory=list)
-    beyond_noise: list[str] = field(default_factory=list)
-    added: list[str] = field(default_factory=list)
-    removed: list[str] = field(default_factory=list)
-    models_changed: list[str] = field(default_factory=list)
-    floor_breach: str | None = None
-    markdown: str = ""
-
-    @property
-    def hard_gate_passed(self) -> bool:
-        return self.floor_breach is None
-
-    @property
-    def clean(self) -> bool:
-        # `removed` counts, `added` does not: a test that vanished may be hiding
-        # a regression, whereas a new test has no baseline to regress from.
-        return not (
-            self.regressions
-            or self.new_errors
-            or self.beyond_noise
-            or self.removed
-            or self.floor_breach
-        )
-
-
-def _mark(delta: float, *, inverse: bool = False) -> str:
-    """Trend marker matching the MR report's vocabulary."""
-    if delta == 0:
-        return "➖"
-    good = delta < 0 if inverse else delta > 0
-    return "✅" if good else "❌"
-
-
-def _bar(base_rate: float, head_rate: float, width: int = 20) -> str:
-    """Blue up to the shared level, green for gain / red for loss, grey for the rest."""
-    now, was = round(head_rate * width), round(base_rate * width)
-    shared = min(now, was)
-    gained, lost = max(0, now - was), max(0, was - now)
-    return "🟦" * shared + "🟩" * gained + "🟥" * lost + "⬜" * (width - shared - gained - lost)
-
-
-def compare(
-    base: ArmResults, head: ArmResults, prev_tag: str, sha: str, runs: int = GATE_RUNS
-) -> Diff:
-    diff = Diff()
-    bp, bt = base.counts()
-    hp, ht = head.counts()
-    b, h = base.overall(), head.overall()
-    delta_pts = (h - b) * 100
-
-    # A model present in only one arm makes every one of its tests look added or
-    # removed. That is a change to GATE_MODELS, not to the test suite, so it is
-    # tracked separately and never counted as a disappearing test.
-    shared_models = {m for m, _ in base.by_test} & {m for m, _ in head.by_test}
-    diff.models_changed = sorted(
-        ({m for m, _ in base.by_test} | {m for m, _ in head.by_test}) - shared_models
-    )
-
-    # ---- collapse / new-error detection, at (model, test) granularity -------
-    # Per-test deltas are reported only on collapse. With ~3 samples per test
-    # per run a per-test wobble is mostly noise, and a report that lists every
-    # wobble trains people to skim past the part that matters.
-    for key in sorted(set(base.by_test) | set(head.by_test)):
-        model, test = key
-        if model not in shared_models:
-            continue
-        br, hr = base.rate(key), head.rate(key)
-        if br is None:
-            diff.added.append(f"{model}/{test}")
-            continue
-        if hr is None:
-            # Counts against `clean`: deleting or renaming a failing test would
-            # otherwise erase the regression it represents, and the run would
-            # report "no regressions" while quietly testing less than before.
-            diff.removed.append(f"{model}/{test}")
-            continue
-        if br >= COLLAPSE_BEFORE and hr <= COLLAPSE_AFTER:
-            diff.regressions.append(
-                f"| `{test}` | {model} | {br:.0%} | {hr:.0%} | {(hr - br) * 100:+.1f}% ❌ |"
-            )
-        before = set(base.errors.get(key, {}))
-        for etype, count in head.errors.get(key, {}).items():
-            if etype not in before:
-                diff.new_errors.append(f"| `{test}` | {model} | {count}× `{etype}` | 0 before |")
-
-    if delta_pts < -AGGREGATE_NOISE_PTS:
-        diff.beyond_noise.append(f"overall {delta_pts:+.1f} pts (band ±{AGGREGATE_NOISE_PTS})")
-    bm, hm = base.per_model(), head.per_model()
-    for model in sorted(set(bm) & set(hm)):
-        d = (hm[model] - bm[model]) * 100
-        if d < -AGGREGATE_NOISE_PTS:
-            diff.beyond_noise.append(f"{model} {d:+.1f} pts")
-
-    # Per tier as well as overall: a stable-tier regression can be masked in the
-    # aggregate by frontier tests improving at the same time, which is exactly
-    # the trade nobody wants to make silently.
-    tiers_head, tiers_base = head.tier_counts(), base.tier_counts()
-    for tier in sorted(set(tiers_head) & set(tiers_base)):
-        p0, t0 = tiers_base[tier]
-        p1, t1 = tiers_head[tier]
-        if not (t0 and t1):
-            continue
-        d = (p1 / t1 - p0 / t0) * 100
-        if d < -AGGREGATE_NOISE_PTS:
-            diff.beyond_noise.append(f"{tier} tier {d:+.1f} pts")
-
-    # ---- floor gate --------------------------------------------------------
-    # An absolute floor, not a delta threshold. A low floor survives run-to-run
-    # LLM variance while still catching catastrophe; the delta stays advisory.
-    stable_p, stable_t = tiers_head.get("stable", (0, 0))
-    stable_rate = stable_p / stable_t if stable_t else 0.0
-    if not stable_t:
-        diff.floor_breach = "candidate produced no stable-tier samples"
-    elif stable_rate < STABLE_FLOOR:
-        diff.floor_breach = f"stable tier at {stable_rate:.1%}, floor is {STABLE_FLOOR:.0%}"
-
-    # ---- markdown ----------------------------------------------------------
-    md: list[str] = ["## 🧪 Capability Test Results", ""]
-    if diff.floor_breach:
-        md.append(f"❌ **Release BLOCKED** — {diff.floor_breach}")
-    elif diff.clean:
-        md.append(
-            f"✅ **Release OK** — Stable tier at {stable_rate:.1%} "
-            f"(floor: {STABLE_FLOOR:.0%}), no regressions beyond noise"
-        )
-    else:
-        md.append(
-            f"⚠️ **Review required** — Stable tier at {stable_rate:.1%} "
-            f"(floor: {STABLE_FLOOR:.0%}), {len(diff.regressions)} collapse(s), "
-            f"{len(diff.new_errors)} new error type(s), "
-            f"{len(diff.removed)} removed test(s)"
-        )
-    md += [
-        "",
-        "---",
-        "",
-        f"**{h:.1%}** {_bar(b, h)} **{delta_pts:+.1f}%**",
-        "",
-        f"{hp}/{ht} tests passing *({hp - bp:+d} from {prev_tag})*",
-        "",
-        "| Metric | " + prev_tag + " | This release | Change |",
-        "|--------|----------|--------------|--------|",
-        f"| Tests Passed | {bp}/{bt} | {hp}/{ht} | {hp - bp:+d} {_mark(hp - bp)} |",
-        f"| Success Rate | {b:.1%} | {h:.1%} | {delta_pts:+.1f}% {_mark(delta_pts)} |",
-        f"| Collapsed tests | — | {len(diff.regressions)} | "
-        f"{len(diff.regressions)} {_mark(len(diff.regressions), inverse=True)} |",
-        f"| New error types | — | {len(diff.new_errors)} | "
-        f"{len(diff.new_errors)} {_mark(len(diff.new_errors), inverse=True)} |",
-        f"| Output Tokens | {base.output_tokens:,} | {head.output_tokens:,} | "
-        f"{head.output_tokens - base.output_tokens:+,} |",
-        f"| Total Tokens | {base.total_tokens:,} | {head.total_tokens:,} | "
-        f"{head.total_tokens - base.total_tokens:+,} |",
-        "",
-        "<details>",
-        "<summary>📊 Per-tier breakdown</summary>",
-        "",
-        f"| Tier | {prev_tag} | This release | Change | Expected |",
-        "|------|----------|--------------|--------|----------|",
-    ]
-    for tier in sorted(set(tiers_head) | set(tiers_base)):
-        p0, t0 = tiers_base.get(tier, (0, 0))
-        p1, t1 = tiers_head.get(tier, (0, 0))
-        r0 = p0 / t0 if t0 else 0.0
-        r1 = p1 / t1 if t1 else 0.0
-        d = (r1 - r0) * 100
-        expected = f"≥{STABLE_FLOOR:.0%}" if tier == "stable" else "—"
-        md.append(
-            f"| {tier.title()} | {p0}/{t0} ({r0:.1%}) | {p1}/{t1} ({r1:.1%}) | "
-            f"{p1 - p0:+d} / {d:+.1f}% {_mark(d)} | {expected} |"
-        )
-    md += ["", "</details>", ""]
-
-    if diff.regressions:
-        md += [
-            "<details open>",
-            "<summary>❌ Collapsed tests</summary>",
-            "",
-            f"| Test | Model | {prev_tag} | This release | Change |",
-            "|------|-------|----------|--------------|--------|",
-            *diff.regressions,
-            "",
-            "</details>",
-            "",
-        ]
-    if diff.new_errors:
-        md += [
-            "<details open>",
-            "<summary>❌ New error types</summary>",
-            "",
-            "| Test | Model | This release | Baseline |",
-            "|------|-------|--------------|----------|",
-            *diff.new_errors,
-            "",
-            "</details>",
-            "",
-        ]
-
-    md += [
-        "<details>",
-        "<summary>📋 Per-test breakdown</summary>",
-        "",
-        "| Test | Status |",
-        "|------|--------|",
-    ]
-    for case in sorted(set(head.by_case) | set(base.by_case)):
-        flags = head.by_case.get(case)
-        if flags is None:
-            md.append(f"| {case} | ⬜ removed |")
-            continue
-        icon = "✅" if all(flags) else "❌"
-        new = " *(new)*" if case not in base.by_case else ""
-        md.append(f"| {case} | {icon} {sum(flags)}/{len(flags)}{new} |")
-    md += [
-        "",
-        "</details>",
-        "",
-        f"*{prev_tag} → `{sha[:8]}`* | *{len({m for m, _ in head.by_test})} models × "
-        f"{runs} runs* | *both arms run fresh*",
-    ]
-    diff.markdown = "\n".join(md)
-
-    # ---- terminal view -----------------------------------------------------
-    print()
-    print(f"{BOLD}{'═' * 72}{RESET}")
-    print(f"{BOLD} CAPABILITY DIFF   {prev_tag} → HEAD ({sha[:8]}){RESET}")
-    n_models = len({m for m, _ in head.by_test})
-    print(f" {DIM}{n_models} models · {len(head.by_case)} cases · {runs} runs{RESET}")
-    print(f"{BOLD}{'═' * 72}{RESET}\n")
-    print(f" {_bar(b, h)}")
-    colour = RED if delta_pts < -AGGREGATE_NOISE_PTS else (GREEN if delta_pts > 0 else "")
-    print(
-        f" {BOLD}{h:.1%}{RESET}  {colour}{delta_pts:+.1f} pts{RESET}   "
-        f"{hp}/{ht} passing ({hp - bp:+d})\n"
-    )
-
-    print(f" {BOLD}PER TIER{RESET}")
-    for tier in sorted(set(tiers_head) | set(tiers_base)):
-        p0, t0 = tiers_base.get(tier, (0, 0))
-        p1, t1 = tiers_head.get(tier, (0, 0))
-        r0, r1 = (p0 / t0 if t0 else 0.0), (p1 / t1 if t1 else 0.0)
-        d = (r1 - r0) * 100
-        c = RED if d < -AGGREGATE_NOISE_PTS else ""
-        print(f"   {tier:<12} {r0:>6.1%} → {r1:>6.1%}  {c}{d:+5.1f}{RESET}  ({p1}/{t1})")
-
-    print(f"\n {BOLD}PER MODEL{RESET}")
-    for model in sorted(set(bm) | set(hm)):
-        if model not in bm or model not in hm:
-            print(f"   {model:<26} {DIM}only in one arm{RESET}")
-            continue
-        d = (hm[model] - bm[model]) * 100
-        c = RED if d < -AGGREGATE_NOISE_PTS else ""
-        print(f"   {model:<26} {bm[model]:>6.1%} → {hm[model]:>6.1%}  {c}{d:+5.1f}{RESET}")
-
-    if diff.regressions:
-        print(
-            f"\n {BOLD}{RED}COLLAPSED{RESET} {DIM}(≥{COLLAPSE_BEFORE:.0%} → "
-            f"≤{COLLAPSE_AFTER:.0%}){RESET}"
-        )
-        for row in diff.regressions:
-            print(f"   {RED}!{RESET} {row.strip('|').replace('|', ' ').replace('`', '')}")
-    if diff.new_errors:
-        print(f"\n {BOLD}{RED}NEW ERROR TYPES{RESET}")
-        for row in diff.new_errors:
-            print(f"   {RED}!{RESET} {row.strip('|').replace('|', ' ').replace('`', '')}")
-    if diff.added or diff.removed or diff.models_changed:
-        print(f"\n {BOLD}TEST SET CHANGES{RESET}")
-        for line in diff.added[:10]:
-            print(f"   {GREEN}+{RESET} {line} {DIM}(no baseline){RESET}")
-        if len(diff.added) > 10:
-            print(f"   {DIM}… and {len(diff.added) - 10} more added{RESET}")
-        for line in diff.removed[:10]:
-            print(f"   {RED}-{RESET} {line} {DIM}(gone from HEAD){RESET}")
-        if len(diff.removed) > 10:
-            print(f"   {DIM}… and {len(diff.removed) - 10} more removed{RESET}")
-        for model in diff.models_changed:
-            print(f"   {YELLOW}~{RESET} {model} {DIM}ran in only one arm — not compared{RESET}")
-
-    print(f"\n{BOLD}{'─' * 72}{RESET}")
-    if diff.floor_breach:
-        print(f" {RED}VERDICT: BLOCKED — {diff.floor_breach}.{RESET}")
-    elif diff.clean:
-        print(
-            f" {GREEN}VERDICT: OK — stable tier {stable_rate:.1%}, no regressions "
-            f"beyond noise.{RESET}"
-        )
-    else:
-        print(
-            f" {YELLOW}VERDICT: {len(diff.regressions)} collapse(s), "
-            f"{len(diff.new_errors)} new error type(s), "
-            f"{len(diff.beyond_noise)} aggregate drop(s), "
-            f"{len(diff.removed)} removed test(s) — REVIEW REQUIRED.{RESET}"
-        )
-    print(f"{BOLD}{'─' * 72}{RESET}")
-    return diff
-
-
 def capability_diff(
     prev_tag: str,
     sha: str,
@@ -1424,7 +1066,21 @@ def capability_diff(
             base_arm = run_capability_arm(
                 tree, prev_tag, f"{prev_tag.replace('/', '_')}-{scope}", models, runs, limit
             )
-    diff = compare(base_arm, head_arm, prev_tag, sha, runs)
+    diff = compare(
+        base_arm,
+        head_arm,
+        prev_tag,
+        sha,
+        runs,
+        policy=capability_ab.ComparisonPolicy(
+            stable_floor=STABLE_FLOOR,
+            aggregate_noise_points=AGGREGATE_NOISE_PTS,
+            max_error_rate=MAX_ERROR_RATE,
+            collapse_before=COLLAPSE_BEFORE,
+            collapse_after=COLLAPSE_AFTER,
+        ),
+    )
+    capability_ab.print_comparison(base_arm, head_arm, diff)
     report_path = artifact_dir / "capability-report.md" if artifact_dir else REPORT_PATH
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(diff.markdown, encoding="utf-8")
