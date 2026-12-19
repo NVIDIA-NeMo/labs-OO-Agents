@@ -3,6 +3,7 @@
 """Background-job lifecycle: timeouts spare earlier jobs; close() may keep them."""
 
 import asyncio
+import contextlib
 import gc
 import os
 import shlex
@@ -199,6 +200,64 @@ async def test_foreground_handoff_never_overrides_default_cleanup_or_interrupt(
         finally:
             call.cancel()
             await asyncio.gather(call, return_exceptions=True)
+
+
+async def _abandon_service(session, tmp_path, reap):
+    """Leave a bash service running at the host PID after cancelling run()."""
+    earlier = await _start_job(session, "sleep 60 >/dev/null 2>&1")
+    reap.append(earlier)
+    host = session._process.pid
+    reap.append(host)
+    (tmp_path / "service.sh").write_text("sleep 60 & echo $! > child.pid; wait\n")
+    call = asyncio.create_task(session.run("exec /bin/bash ./service.sh"))
+    try:
+        pidfile = tmp_path / "child.pid"
+        async with asyncio.timeout(5):
+            while not pidfile.exists() or not pidfile.read_text().strip():
+                await asyncio.sleep(0.02)
+        child = int(pidfile.read_text())
+        reap.append(child)
+        return earlier, host, child
+    finally:
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses /proc for process identity")
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("action", ["close", "drop", "reset", "loop-change"])
+def test_bash_service_handoff_vs_restart(tmp_path, reap, action):
+    session = BashSession(cwd=tmp_path, keep_background_on_close=True)
+    with asyncio.Runner() as original, asyncio.Runner() as replacement:
+        earlier, host, child = original.run(_abandon_service(session, tmp_path, reap))
+        runner = replacement if action == "loop-change" else original
+        try:
+            if action == "drop":
+                finalizer = session._process_owner._finalizer
+                del session
+                gc.collect()
+                assert not finalizer.alive
+            elif action == "close":
+                runner.run(session.close())
+            else:
+                if action == "reset":
+                    runner.run(session.reset())
+                new_pid, _, status = runner.run(session.run("echo $$"))
+                assert status == 0 and int(new_pid) != host
+                assert runner.run(_wait_dead(host, timeout=2))
+                assert runner.run(_wait_dead(child, timeout=2))
+            assert _alive(earlier)
+            if action in ("close", "drop"):
+                assert _alive(host) and _alive(child)
+        finally:
+            for pid in reap:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            reap.clear()
+            if action != "drop":
+                runner.run(session.close())
+            # Let the transports observe the exits on the loop that owns them.
+            original.run(asyncio.sleep(0.05))
 
 
 async def test_close_kills_background_jobs_by_default(tmp_path, reap):

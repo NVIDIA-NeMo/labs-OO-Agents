@@ -13,6 +13,7 @@ import subprocess
 import sys
 import weakref
 from collections.abc import Iterable
+from typing import BinaryIO
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,8 @@ class _BashProcess:
         self.process: asyncio.subprocess.Process | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._finalizer: weakref.finalize[..., object] | None = None
-        self._program: str | None = None  # what the owned process ran when it was started
+        self._program: str | None = None  # fallback if the original address space is not readable
+        self._maps: BinaryIO | None = None
 
     def attach(self, session: object, process: asyncio.subprocess.Process) -> None:
         """Own a bash just started on the running loop; it ends if ``session`` is dropped."""
@@ -71,8 +73,24 @@ class _BashProcess:
             self._finalizer.detach()
         self.process = process
         self._program = _program(process.pid)
+        self._close_maps()
+        # An open Linux maps file belongs to the address space at open(), not
+        # to whatever this PID runs later. It reaches EOF after even a bash-to-bash exec.
+        with contextlib.suppress(OSError, TypeError, ValueError):
+            self._maps = open(f"/proc/{int(process.pid)}/maps", "rb", buffering=0)
         self._loop = asyncio.get_running_loop()
-        self._finalizer = weakref.finalize(session, self.kill_now, process)
+        self._finalizer = weakref.finalize(session, self._on_drop, process)
+
+    def _close_maps(self) -> None:
+        if self._maps is not None:
+            self._maps.close()
+            self._maps = None
+
+    def _on_drop(self, process: asyncio.subprocess.Process) -> None:
+        try:
+            self.kill_now(process)
+        finally:
+            self._close_maps()
 
     def kill_now(self, process: asyncio.subprocess.Process, *, interrupt: bool = False) -> None:
         """End ``process`` without waiting: for the finalizer, and from another loop."""
@@ -91,6 +109,9 @@ class _BashProcess:
 
     def _replaced(self, process: asyncio.subprocess.Process) -> bool:
         """Whether ``process`` is no longer the bash that was started (it ran ``exec``)."""
+        if self._maps is not None:
+            with contextlib.suppress(OSError):
+                return not os.pread(self._maps.fileno(), 1, 0)
         now = _program(process.pid)
         return self._program is not None and now is not None and now != self._program
 
@@ -117,6 +138,7 @@ class _BashProcess:
         if finalizer is not None:
             finalizer.detach()
         if self.process is process:  # not restarted meanwhile
+            self._close_maps()
             self.process = self._loop = self._finalizer = None
 
     async def _close_group(self, process: asyncio.subprocess.Process) -> None:

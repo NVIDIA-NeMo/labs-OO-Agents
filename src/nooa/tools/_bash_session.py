@@ -822,9 +822,64 @@ class BashSession:
                 if not recovered:
                     self._diagnose_death("timeout_recovery_failed")
                     logger.warning("Timeout recovery failed — resetting session")
-                    await self.reset(interrupt=True)
+                    await self.reset()
 
         return lines, timed_out
+
+    async def _command_descendants(self, root_pid: int) -> dict[int, str | None]:
+        """Snapshot descendants, excluding background jobs reported by the last command."""
+        try:
+            children: dict[int, list[tuple[int, str | None]]] = {}
+            if sys.platform == "linux":
+                # Minimal benchmark images often have /proc but no procps.
+                # Read PPID and start time from the same stat record.
+                for entry in Path("/proc").iterdir():
+                    if not entry.name.isdecimal():
+                        continue
+                    try:
+                        # Bytes: a process name may hold non-UTF-8 bytes.
+                        stat = (entry / "stat").read_bytes()
+                        fields = stat.rsplit(b")", 1)[1].split()
+                        parent, identity = int(fields[1]), fields[19].decode("ascii")
+                    except (OSError, IndexError, ValueError):
+                        # Processes may exit between enumeration and read.
+                        continue
+                    children.setdefault(parent, []).append((int(entry.name), identity))
+            else:
+                process_list = await asyncio.create_subprocess_exec(
+                    "ps",
+                    "-eo",
+                    "pid=,ppid=",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    stdout, _ = await asyncio.wait_for(process_list.communicate(), timeout=2.0)
+                except TimeoutError:
+                    process_list.kill()
+                    await process_list.communicate()
+                    raise
+                if process_list.returncode:
+                    raise OSError(f"ps exited with status {process_list.returncode}")
+                for line in stdout.decode().splitlines():
+                    pid, parent = map(int, line.split())
+                    children.setdefault(parent, []).append((pid, None))
+            descendants: dict[int, str | None] = {}
+            pending = list(children.get(root_pid, []))
+            while pending:
+                pid, identity = pending.pop()
+                if pid in self._background_pids or pid in descendants:
+                    continue
+                descendants[pid] = identity
+                pending.extend(children.get(pid, []))
+            return descendants
+        except (TimeoutError, OSError, ValueError) as error:
+            logger.warning(
+                "Could not snapshot command descendants (%s): %s",
+                type(error).__name__,
+                error,
+            )
+            return {}
 
     async def _interrupt_and_recover(
         self,
@@ -853,61 +908,7 @@ class BashSession:
                     self._sentinel_done(sentinel)
                     return True
 
-        async def snapshot_children() -> dict[int, str | None]:
-            try:
-                children: dict[int, list[tuple[int, str | None]]] = {}
-                if sys.platform == "linux":
-                    # Minimal benchmark images often have /proc but no procps.
-                    # Read PPID and start time from the same stat record.
-                    for entry in Path("/proc").iterdir():
-                        if not entry.name.isdecimal():
-                            continue
-                        try:
-                            # Bytes: a process name may hold non-UTF-8 bytes.
-                            stat = (entry / "stat").read_bytes()
-                            fields = stat.rsplit(b")", 1)[1].split()
-                            parent, identity = int(fields[1]), fields[19].decode("ascii")
-                        except (OSError, IndexError, ValueError):
-                            # Processes may exit between enumeration and read.
-                            continue
-                        children.setdefault(parent, []).append((int(entry.name), identity))
-                else:
-                    process_list = await asyncio.create_subprocess_exec(
-                        "ps",
-                        "-eo",
-                        "pid=,ppid=",
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    try:
-                        stdout, _ = await asyncio.wait_for(process_list.communicate(), timeout=2.0)
-                    except TimeoutError:
-                        process_list.kill()
-                        await process_list.communicate()
-                        raise
-                    if process_list.returncode:
-                        raise OSError(f"ps exited with status {process_list.returncode}")
-                    for line in stdout.decode().splitlines():
-                        pid, parent = map(int, line.split())
-                        children.setdefault(parent, []).append((pid, None))
-                descendants: dict[int, str | None] = {}
-                pending = list(children.get(proc.pid, []))
-                while pending:
-                    pid, identity = pending.pop()
-                    if pid in self._background_pids or pid in descendants:
-                        continue
-                    descendants[pid] = identity
-                    pending.extend(children.get(pid, []))
-                return descendants
-            except (TimeoutError, OSError, ValueError) as error:
-                logger.warning(
-                    "Could not snapshot command descendants for timeout cleanup (%s): %s",
-                    type(error).__name__,
-                    error,
-                )
-                return {}
-
-        targets = await snapshot_children()
+        targets = await self._command_descendants(proc.pid)
         # Kept for the next call if a cancel interrupts the escalation. Only on Linux, where
         # the start time shows whether a PID still names the same process by then.
         self._unkilled = targets if sys.platform == "linux" else {}
@@ -919,7 +920,7 @@ class BashSession:
                 pass
         recovered = await try_drain(_SIGTERM_GRACE)
         # Refresh reachable descendants, but retain orphaned original targets.
-        for pid, identity in (await snapshot_children()).items():
+        for pid, identity in (await self._command_descendants(proc.pid)).items():
             targets.setdefault(pid, identity)
         _signal_processes(targets, signal.SIGKILL)
         self._unkilled = {}
@@ -1031,14 +1032,31 @@ class BashSession:
             pass
         await self.reset()
 
-    async def reset(self, *, interrupt: bool = False) -> None:
-        """Start a fresh session in the same cwd; ``interrupt`` forces the old foreground to end."""
+    async def _close_for_reset(self) -> None:
+        # Snapshot before killing bash: its children may immediately be reparented.
+        # An idle session has no outstanding command, only background jobs to keep.
+        proc = self._process
+        targets = {}
+        if (
+            self.keep_background_on_close
+            and self._outstanding_sentinel
+            and proc is not None
+            and proc.returncode is None
+        ):
+            targets = await self._command_descendants(proc.pid)
+        try:
+            await self.close(interrupt=True)
+        finally:
+            _signal_processes(targets, signal.SIGKILL)
+
+    async def reset(self) -> None:
+        """Stop the outgoing foreground and start a fresh session in the same cwd."""
         cwd = self._cwd
         if self._in_own_start():
             # Bash was lost while starting (startup drain or the init command).
             # This task already holds _start_lock, and a restart here would skip
             # the init, so fail this start(); the next call starts afresh.
-            await self.close(interrupt=interrupt)
+            await self._close_for_reset()
             self._cwd = cwd
             raise RuntimeError(
                 "bash stopped while starting (startup or the shell init command); "
@@ -1048,7 +1066,7 @@ class BashSession:
         # command waits for it instead of spawning a second bash beside it.
         self._ensure_lock_on_current_loop()
         async with self._start_lock:
-            await self.close(interrupt=interrupt)
+            await self._close_for_reset()
             self._cwd = cwd
             await self._start_unlocked()
 
