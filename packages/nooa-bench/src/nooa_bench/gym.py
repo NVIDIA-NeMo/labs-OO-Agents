@@ -42,7 +42,7 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel
 
-from nooa import Agent, strategy
+from nooa import Agent, Context, strategy
 from nooa.agents.summarization import summary_fork_active
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent, ToolResult
 from nooa.errors import (
@@ -56,7 +56,7 @@ from nooa.errors import (
 )
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
-from nooa.skill import Skill
+from nooa.skill import Skill, TextSkill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
 from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
@@ -73,9 +73,11 @@ __all__ = [
     "bind_gym_tools",
     "accepts_attachments",
     "bind_mcp_servers",
+    "bind_task_skills",
     "connect_mcp_servers",
     "is_stdio_mcp_grant",
     "load_task_media",
+    "load_task_skills",
     "gym_tools_skill",
     "resource_tools",
     "run_gym_episode",
@@ -621,6 +623,57 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
 logger = logging.getLogger(__name__)
 
 
+def load_task_skills(skills_dir: str | Path) -> dict[str, TextSkill]:
+    """The skills a task brings: each folder of ``skills_dir`` that holds a ``SKILL.md``.
+
+    Keyed by the Python name the skill gets on the agent (its id with every character that a
+    name cannot hold replaced by ``_``). A folder that is missing, holds no skill, or holds
+    two skills of one name is the task's own error and is refused: running the task without
+    the skills it declares would be a different task.
+    """
+    root = Path(skills_dir)
+    if not root.is_dir():
+        raise ValueError(f"the task's skills_dir {str(root)!r} is not a directory here")
+    skills: dict[str, TextSkill] = {}
+    for folder in sorted(path for path in root.iterdir() if path.is_dir()):
+        if not any((folder / name).is_file() for name in ("SKILL.md", "skill.md")):
+            continue
+        skill = TextSkill(path=folder)
+        attr = re.sub(r"\W", "_", skill.id)
+        if not attr.isidentifier() or keyword.iskeyword(attr):
+            attr = f"skill_{attr}"
+        if attr in skills:
+            raise ValueError(f"the task's skills_dir holds two skills named {attr!r}")
+        skills[attr] = skill
+    if not skills:
+        raise ValueError(f"the task's skills_dir {str(root)!r} holds no folder with a SKILL.md")
+    return skills
+
+
+def bind_task_skills(agent: Any, skills: Mapping[str, TextSkill]) -> None:
+    """Put a task's skills on ``agent`` as ``agent.<name>`` and name them in its context.
+
+    The context block gives each skill's name and description, as the Agent Skills format
+    intends; the instructions are the skill's documentation (``doc(self.<name>)``), read when
+    the model decides to use it. A name the agent already uses is refused, not shadowed.
+    """
+    lines = []
+    for attr, skill in skills.items():
+        if hasattr(agent, attr):
+            raise ValueError(
+                f"cannot bind the task's skill {attr!r} as agent.{attr}: the agent already "
+                "defines it"
+            )
+        setattr(agent, attr, skill)
+        skill.attach(agent)
+        lines.append(f"- self.{attr}: {skill.description}")
+    agent.context_manager["task_skills"] = Context(
+        "Skills this task brings. Before you use one, read its instructions with "
+        "print(doc(self.<name>)); its files are in self.<name>.files.\n" + "\n".join(lines),
+        prefix=True,
+    )
+
+
 class BenchAgentHarness:
     """NOOA's ``BenchAgent`` for a Gym rollout: ``agent: nooa_bench.gym:BenchAgentHarness``.
 
@@ -635,12 +688,27 @@ class BenchAgentHarness:
 
     A task's images (``attachments``) are passed to the agent as its ``supplied_context``
     argument; its first cell shows them with the task.
+
+    ``skills_dir`` is the folder of skills a task brings (see :func:`load_task_skills`). Each
+    skill is put on the agent and named in its context.
     """
 
-    def __init__(self, llm: Any, *, workdir: str | None = None, **bench_agent_kwargs: Any) -> None:
+    def __init__(
+        self,
+        llm: Any,
+        *,
+        workdir: str | None = None,
+        skills_dir: str | Path | None = None,
+        **bench_agent_kwargs: Any,
+    ) -> None:
         from nooa_bench.bench_agent import BenchAgent
 
+        # Read before the agent exists: a task whose skills cannot be loaded starts nothing.
+        task_skills = load_task_skills(skills_dir) if skills_dir is not None else {}
         self.agent = BenchAgent(llm=llm, working_dir=workdir, **bench_agent_kwargs)
+        self._task_skills = task_skills
+        if task_skills:
+            bind_task_skills(self.agent, task_skills)
 
     def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
         """Put the environment's tools on the BenchAgent, where its code can call them."""
@@ -666,7 +734,14 @@ class BenchAgentHarness:
                 # No images: the same call, and the same first request, as before.
                 return await self.agent._solve_task(task)
             finally:
-                await self.agent.aclose()
+                try:
+                    await self.agent.aclose()
+                finally:
+                    # Each of the task's skills has a shell of its own in its folder.
+                    for skill in self._task_skills.values():
+                        closing = skill.detach()
+                        if inspect.isawaitable(closing):
+                            await closing
 
 
 # A safety bound on one file a task brings in, not a limit on text a model reads. The same bound

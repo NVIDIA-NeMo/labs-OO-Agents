@@ -3240,3 +3240,153 @@ async def test_bench_agent_harness_lets_a_model_failure_through(tmp_path):
     harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path))
     with pytest.raises(Exception, match="no scripted response"):
         await harness.solve("anything")
+
+
+class TaskInformationReporter(ShellAgent):
+    """Probe: an agent that asks for the task's own information by name is handed it."""
+
+    def __init__(
+        self, llm, run_command, *, skills_dir=None, task_metadata=None, task_context=None, **kwargs
+    ):
+        super().__init__(llm, run_command, **kwargs)
+        self.given = {
+            "skills_dir": skills_dir,
+            "task_metadata": task_metadata,
+            "task_context": task_context,
+        }
+
+    async def report(self, task: str) -> str:
+        await self.solve(task)
+        return json.dumps(self.given)
+
+
+async def test_worker_hands_the_tasks_information_to_an_agent_that_names_it(tmp_path):
+    """What a task says about itself reaches the agent whole, by constructor argument, so a
+    new use of it is a change in an agent and never in the worker or in Gym."""
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    context = {"skills_dir": str(skills), "something_new": [1, 2]}
+    metadata = {"category": "hard", "source": "row 7"}
+    episode, _ = await _completed_worker(
+        tmp_path,
+        "test_gym:TaskInformationReporter",
+        turn_method="report",
+        task_context=context,
+        task_metadata=metadata,
+    )
+    assert json.loads(episode.return_value) == {
+        "skills_dir": str(skills),
+        "task_metadata": metadata,
+        "task_context": context,
+    }
+    # The result says what the agent was given, so a reader sees which rollouts used it.
+    assert episode.runtime["task_information"] == "skills_dir,task_context,task_metadata"
+
+
+async def test_a_task_without_information_gives_empty_mappings_and_no_skills_dir(tmp_path):
+    episode, _ = await _completed_worker(
+        tmp_path, "test_gym:TaskInformationReporter", turn_method="report"
+    )
+    assert json.loads(episode.return_value) == {
+        "skills_dir": None,
+        "task_metadata": {},
+        "task_context": {},
+    }
+
+
+async def test_an_agent_that_names_none_of_it_runs_as_before(tmp_path):
+    episode, _ = await _completed_worker(
+        tmp_path,
+        "test_gym:RenamedTurnAgent",
+        turn_method="go",
+        task_metadata={"category": "hard"},
+        task_context={"mcp_servers": []},
+    )
+    assert episode.stop_reason == "completed"
+    assert "task_information" not in episode.runtime
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (
+            {"task_context": {"skills_dir": "/task/skills"}},
+            "the task brings skills .* takes no `skills_dir`",
+        ),
+        ({"task_context": {"skills_dir": "relative"}}, "skills_dir must be an absolute path"),
+        ({"task_context": ["not", "an", "object"]}, "task_context must be an object"),
+        ({"task_metadata": "text"}, "task_metadata must be an object"),
+        ({"agent_kwargs": {"task_metadata": {}}}, "task_metadata is given by the task"),
+        ({"agent_kwargs": {"skills_dir": "/x"}}, "skills_dir is given by the task"),
+    ],
+)
+async def test_task_information_the_worker_cannot_honour_is_refused_before_anything_runs(
+    tmp_path, extra, message
+):
+    """A task that brings skills needs an agent that takes them, as with a task's images:
+    without them it would be a different task. And the information comes from the task only."""
+    from nooa_bench import gym_worker
+
+    with pytest.raises(ValueError, match=message):
+        await gym_worker.run_payload(
+            {
+                "task": "say hi",
+                "agent": "nooa_bench.gym:ShellAgent",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                **extra,
+            },
+            tmp_path / "result.json",
+            run_command=lambda c: asyncio.sleep(0, result="ok"),
+            handle_sigterm=False,
+        )
+    assert not (tmp_path / "result.json").exists()
+
+
+def _skill_folder(root, name: str, description: str, body: str = "Do the thing."):
+    folder = root / name
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: {description}\n---\n{body}\n", encoding="utf-8"
+    )
+    return folder
+
+
+async def test_bench_agent_harness_puts_the_tasks_skills_on_the_agent(tmp_path):
+    """BenchAgent has no skill manager. Its harness loads the task's skills, puts each on the
+    agent and names it in the context, so the model finds it without a line in the task text."""
+    from nooa_bench.gym import BenchAgentHarness
+
+    from nooa.agentdoc import doc
+
+    skills = tmp_path / "skills"
+    _skill_folder(skills, "pdf-forms", "Fill in PDF forms.", body="Use the fill tool.")
+    _skill_folder(skills, "charts", "Draw charts.")
+    (skills / "notes").mkdir()  # no SKILL.md: not a skill
+    llm = FakeLLMClient([], strict_exhaustion=True)
+    harness = BenchAgentHarness(llm, workdir=str(tmp_path), skills_dir=str(skills))
+    agent = harness.agent
+    assert sorted(harness._task_skills) == ["charts", "pdf_forms"]
+    assert agent.pdf_forms.description == "Fill in PDF forms."
+    assert "Use the fill tool." in doc(agent.pdf_forms)
+    block = agent.context_manager["task_skills"]
+    text = block.value if hasattr(block, "value") else str(block)
+    assert "- self.pdf_forms: Fill in PDF forms." in text
+    assert "- self.charts: Draw charts." in text
+    with pytest.raises(Exception, match="no scripted response"):
+        await harness.solve("anything")  # the skills' shells are closed when the task ends
+    # The model is shown the skills in its first request.
+    assert "- self.pdf_forms: Fill in PDF forms." in str(llm.calls[0].messages)
+
+
+@pytest.mark.parametrize("make", ["missing", "empty"])
+def test_bench_agent_harness_refuses_a_skills_dir_it_cannot_load(tmp_path, make):
+    from nooa_bench.gym import BenchAgentHarness
+
+    skills = tmp_path / "skills"
+    if make == "empty":
+        skills.mkdir()
+    with pytest.raises(ValueError, match="skills_dir"):
+        BenchAgentHarness(
+            FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path), skills_dir=str(skills)
+        )

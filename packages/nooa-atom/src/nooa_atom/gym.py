@@ -338,6 +338,7 @@ class AtomHarness(Agent):
         render_config: RenderConfig | Mapping[str, Any] | None = None,
         preload: list[str] | dict[str, str] | None = None,
         additional_skills_dirs: Sequence[str | Path] | None = None,
+        skills_dir: str | Path | None = None,
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         trust_workspace: bool | None = None,
         task_tools_presentation: str = "prefix",
@@ -349,6 +350,16 @@ class AtomHarness(Agent):
         mcp_grants = _parse_mcp_grants(mcp_servers)
         workspace = Path(workdir or Path.cwd()).resolve()
         parsed_skills_dirs = _parse_additional_skills_dirs(additional_skills_dirs, workspace)
+        if skills_dir is not None:
+            # The folder of skills the task itself brings (Gym's worker passes it by this
+            # name). It joins the run's own folders; Atom's skill manager loads them all.
+            if not isinstance(skills_dir, (str, Path)) or not Path(skills_dir).is_absolute():
+                raise ValueError("skills_dir must be an absolute path")
+            if not Path(skills_dir).is_dir():
+                raise ValueError(f"the task's skills_dir {str(skills_dir)!r} is not a directory")
+            parsed_skills_dirs = tuple(
+                dict.fromkeys((*parsed_skills_dirs, Path(skills_dir).resolve()))
+            )
         super().__init__(llm=llm)
         unknown = [key for key in extra if key.startswith(("experimental_", "benchmark_"))]
         # The benchmark policy guard is opt-in: any benchmark key (or a receipt path)
