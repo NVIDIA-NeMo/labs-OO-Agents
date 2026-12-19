@@ -218,6 +218,9 @@ class TextOnlyResponseContext:
     content: str
     call: "CurrentCall"
     return_type: Any
+    # Model-facing name of the strategy's Python cell tool. The strategy
+    # always sets it; code that builds a context itself must pass it.
+    python_tool_name: str
 
 
 @dataclass(frozen=True)
@@ -400,7 +403,7 @@ def _text_only_correction(
     if python_tool is None:
         how = (
             f"To finish `{method}`, call `return_result(value)`. "
-            "To do more work, call `execute_python(code)`. "
+            f"To do more work, call `{context.python_tool_name}(code)`. "
             "Re-issue your response now as one of those tool calls."
         )
         if continued:
@@ -408,7 +411,7 @@ def _text_only_correction(
             # for it again in one call would hit the same output limit.
             how = (
                 f"To finish `{method}`, call `return_result(value)`. "
-                "To do more work, call `execute_python(code)`. "
+                f"To do more work, call `{context.python_tool_name}(code)`. "
                 f"{CONTINUED_TEXT_NOTE}"
             )
     else:
@@ -989,9 +992,11 @@ Standard Python builtins and agent instance (`self`) are available."""
         )
         return "\n".join(lines)
 
+    _DEFAULT_PYTHON_TOOL_NAME = "execute_python"
+
     def _python_tool_name(self) -> str:
         """Return the model-facing name of the Python cell tool."""
-        return "execute_python"
+        return self.config.python_tool_name or self._DEFAULT_PYTHON_TOOL_NAME
 
     def _build_tools(self, return_type: Any, method_name: str) -> list[Tool]:
         """Build the model-facing tools for a generation turn."""
@@ -1005,7 +1010,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         return True
 
     def _available_tool_names(self) -> str:
-        return "execute_python, return_result"
+        return f"{self._python_tool_name()}, return_result"
 
     def _python_output_value(self, result: Any) -> Any:
         """Select the value exposed as the cell's Jupyter-style output."""
@@ -1013,30 +1018,34 @@ Standard Python builtins and agent instance (`self`) are available."""
 
     async def strategy_instructions(self, runtime: RuntimeServices) -> str:
         """Bind strategy-owned text explicitly; template self refers to the agent."""
-        return await self._strategy_instructions(runtime, restrictions=self._restrictions_text())
+        return await self._strategy_instructions(
+            runtime, restrictions=self._restrictions_text(), python_tool=self._python_tool_name()
+        )
 
     @strategy(TemplateStrategy())
-    async def _strategy_instructions(self, runtime: RuntimeServices, restrictions: str) -> str:
+    async def _strategy_instructions(
+        self, runtime: RuntimeServices, restrictions: str, python_tool: str
+    ) -> str:
         """
         ## Strategy
 
         Jupyter-like Python session. Parameters pre-loaded as locals; state persists across cells. Use `await` directly, `print`/`pprint` to debug, `print(doc(obj))` to inspect types. You MUST call a tool each turn — **plain-text responses do NOT end the session**. To finish, call `return_result(value)`. Repeated text-only responses will abort the run with an error.
 
         **Your two tools:**
-        - `execute_python(code)` — run a code cell
-        - `return_result(value)` — submit your final answer (also callable from inside `execute_python`)
+        - `{python_tool}(code)` — run a code cell
+        - `return_result(value)` — submit your final answer (also callable from inside `{python_tool}`)
 
         ## When to use which tool
 
         Use `return_result(...)` directly for simple answers determinable from the inputs alone (yes/no, one field, a single lookup).
 
-        Use `execute_python(...)` for lists/batches, arithmetic, multi-step computation, transforms, or iteration. Always iterate in code — never construct large arrays by hand.
+        Use `{python_tool}(...)` for lists/batches, arithmetic, multi-step computation, transforms, or iteration. Always iterate in code — never construct large arrays by hand.
 
         For language tasks (classification, extraction, interpretation), use LLM reasoning — answer directly via `return_result`, or delegate to a `@strategy(PredictStrategy())` standalone function (see below). Don't keyword-match or regex.
 
         ## Returning computed results
 
-        After computing in code, call `return_result(variable)` **from within** `execute_python()`. This passes the variable directly. Do NOT re-type computed values in a separate `return_result` tool call.
+        After computing in code, call `return_result(variable)` **from within** `{python_tool}()`. This passes the variable directly. Do NOT re-type computed values in a separate `return_result` tool call.
 
         ## Helpers
 
@@ -1076,8 +1085,10 @@ Standard Python builtins and agent instance (`self`) are available."""
         ...
 
     @strategy(TemplateStrategy())
-    async def _tool_use_reminder(self, runtime: RuntimeServices, reason: str) -> str:
-        """{reason} Use `execute_python(code)` to run code, or `return_result(...)` to submit your answer."""
+    async def _tool_use_reminder(
+        self, runtime: RuntimeServices, reason: str, python_tool: str
+    ) -> str:
+        """{reason} Use `{python_tool}(code)` to run code, or `return_result(...)` to submit your answer."""
         ...
 
     @strategy(TemplateStrategy())
@@ -1381,6 +1392,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         content=_text,
                         call=call,
                         return_type=return_type,
+                        python_tool_name=self._python_tool_name(),
                     )
                     action = self.on_text_only(context)
                     if inspect.isawaitable(action):
@@ -1474,7 +1486,9 @@ Standard Python builtins and agent instance (`self`) are available."""
                 runtime.event_manager.add(
                     DebugTrace(content=f"Empty response: {_response_debug_details(response)}")
                 )
-                feedback = await self._tool_use_reminder(runtime, reason="Empty response received.")
+                feedback = await self._tool_use_reminder(
+                    runtime, reason="Empty response received.", python_tool=self._python_tool_name()
+                )
                 runtime.event_manager.add(Error(content=feedback))
 
         # Loop exhausted without success
@@ -3819,7 +3833,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         """
 
         def return_result(*args: Any, **kwargs: Any) -> None:
-            """Submit the final answer from within execute_python code.
+            """Submit the final answer from within a code cell.
 
             Usage:
                 - return_result(value)               # single positional -> "result" field

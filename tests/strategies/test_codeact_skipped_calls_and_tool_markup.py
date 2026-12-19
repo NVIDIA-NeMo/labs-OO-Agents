@@ -453,6 +453,7 @@ def test_both_text_only_corrections_come_from_one_function():
         content="plain words",
         response=SimpleNamespace(reasoning=None),
         call=SimpleNamespace(method_name="answer"),
+        python_tool_name="execute_python",
     )
     v2 = CodeActV2()._retry_text_only_response(context)
     expected = (

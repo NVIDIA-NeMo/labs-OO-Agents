@@ -132,7 +132,7 @@ _LEGACY_TOOL_HINT: Annotated[str, hidden] = (
 _TOOL_HINT: Annotated[str, hidden] = (
     "Run commands with `sh = Shell()`: `r = await sh.run(cmd)` waits for the result; "
     '`self.jobs.launch(sh.run(cmd), name="build")` runs it in the background. Child agents '
-    "also go on `self.jobs`, documented in the python_cell_tools block. python_cell runs in Atom's own Python (your thinking "
+    "also go on `self.jobs`, documented in the python_cell_tools block. {python_tool} runs in Atom's own Python (your thinking "
     "environment). The task's code, packages and tests live in the task environment: run them "
     'through a Shell (e.g. sh.run("python3 script.py")); don\'t install task packages into '
     "Atom's Python."
@@ -174,7 +174,9 @@ def _error_name(
     return match.group("name")
 
 
-def _mcp_tool_hint(agent: Any, error: BaseException, formatted: str) -> str | None:
+def _mcp_tool_hint(
+    agent: Any, error: BaseException, formatted: str, *, python_tool: str
+) -> str | None:
     """Name the MCP server of a tool called as a bare name or as ``self.<tool>``; counted."""
     skills = getattr(agent, "skills", None)
     if not isinstance(skills, SkillManager):
@@ -191,7 +193,9 @@ def _mcp_tool_hint(agent: Any, error: BaseException, formatted: str) -> str | No
     return f"`{name}` is a tool of MCP server {server}: {call_form(server, name)}"
 
 
-def _name_error_hint(agent: Any, error: BaseException, formatted: str) -> str | None:
+def _name_error_hint(
+    agent: Any, error: BaseException, formatted: str, *, python_tool: str
+) -> str | None:
     """Point a cell's ``name 'x' is not defined`` at the python_cell_state block; counted."""
     name = _error_name(error, formatted, NameError)
     if name is None:
@@ -206,7 +210,9 @@ def _name_error_hint(agent: Any, error: BaseException, formatted: str) -> str | 
     return hint
 
 
-def _module_not_found_hint(agent: Any, error: BaseException, formatted: str) -> str | None:
+def _module_not_found_hint(
+    agent: Any, error: BaseException, formatted: str, *, python_tool: str
+) -> str | None:
     """Point a cell's ``No module named 'x'`` at the task's python3; counted.
 
     A cell runs in Atom's Python, which usually lacks the task's packages.
@@ -217,7 +223,7 @@ def _module_not_found_hint(agent: Any, error: BaseException, formatted: str) -> 
     module = name.split(".", 1)[0]
     atom_metrics().module_not_found_hint(name)
     return (
-        "python_cell runs in Atom's own Python, not the task's; the task's python3 may have "
+        f"{python_tool} runs in Atom's own Python, not the task's; the task's python3 may have "
         f'{module}: check with await sh.run("python3 -", stdin="import {module}")'
     )
 
@@ -250,6 +256,8 @@ def _preloaded_names(agent: Any) -> dict[str, Any]:
 
 
 # The hints a failed cell can get; the first that applies is the only one added.
+# Each hint takes (agent, error, formatted, *, python_tool) and returns a hint or None;
+# python_tool is the strategy's model-facing name of the Python cell tool.
 _CELL_ERROR_HINTS = (_mcp_tool_hint, _name_error_hint, _module_not_found_hint)
 
 
@@ -392,14 +400,16 @@ class AtomCodeAct(CodeActV2):
             return formatted
         agent = getattr(runtime, "agent", None)
         for hint_for in _CELL_ERROR_HINTS:
-            hint = hint_for(agent, result.error, formatted)
+            hint = hint_for(agent, result.error, formatted, python_tool=self._python_tool_name())
             if hint:
                 return f"{formatted}\n\n{hint}"
         return formatted
 
     def _build_execute_python_tool(self) -> Any:
         tool = super()._build_execute_python_tool()
-        tool.description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
+        tool.description = tool.description.replace(
+            _LEGACY_TOOL_HINT, _TOOL_HINT.format(python_tool=self._python_tool_name())
+        )
         return tool
 
 
