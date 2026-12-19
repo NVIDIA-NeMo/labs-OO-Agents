@@ -10,7 +10,7 @@ import traceback
 
 import httpx
 import pytest
-from nooa_atom.benchmark_policy import POLICY
+from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyViolation
 from nooa_bench.gym import GymEpisode, _RecordingClient
 from nooa_bench.gym_worker import main
 
@@ -548,6 +548,17 @@ async def test_the_stop_does_not_save_a_clean_result_while_a_broken_rule_is_bein
         await asyncio.gather(task, return_exceptions=True)
 
 
+def read_late_policy_error(output):
+    episode, receipt = read(output)
+    assert episode.stop_reason == "error" and episode.return_value is None
+    assert episode.runtime["benchmark_policy_phase"] == receipt["phase"] == "final"
+    assert episode.runtime["benchmark_policy_verdict"] == receipt["verdict"] == "fail"
+    codes = [row["code"] for row in receipt["violations"]]
+    assert codes == ["title_mutation"]
+    assert episode.runtime["benchmark_policy_violations"] == ",".join(codes)
+    return episode
+
+
 async def test_a_rule_broken_after_the_final_result_was_built_is_not_saved_as_a_clean_run(
     tmp_path, wire, monkeypatch
 ):
@@ -569,9 +580,7 @@ async def test_a_rule_broken_after_the_final_result_was_built_is_not_saved_as_a_
     monkeypatch.setattr(GymEpisode, "to_json", to_json)
     await main(inputs, output)
     assert late
-    left = GymEpisode.from_json(output.read_text())
-    assert left.stop_reason == "error" and left.return_value is None
-    assert left.runtime["benchmark_policy_violations"]
+    read_late_policy_error(output)
 
 
 async def test_a_rule_broken_after_a_stopped_run_wound_down_is_not_saved_as_a_stop(
@@ -611,9 +620,7 @@ async def test_a_rule_broken_after_a_stopped_run_wound_down_is_not_saved_as_a_st
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
     assert late
-    left = GymEpisode.from_json(output.read_text())
-    assert left.stop_reason == "error" and left.runtime["stop_signal"] == "SIGTERM"
-    assert left.runtime["benchmark_policy_violations"]
+    assert read_late_policy_error(output).runtime["stop_signal"] == "SIGTERM"
 
 
 async def test_two_threads_that_break_rules_at_once_do_not_block_each_other(
@@ -641,7 +648,10 @@ async def test_two_threads_that_break_rules_at_once_do_not_block_each_other(
     def refuse_under_the_guard_lock(guard):
         with guard._lock:
             holds_guard_lock.set()
-            guard.refuse("identity_or_title_bound_exceeded")
+            try:
+                guard.refuse("identity_or_title_bound_exceeded")
+            except BenchmarkPolicyViolation:
+                pass  # The refusal is expected; its recorded code is asserted below.
 
     def unlink(self, *args, **kwargs):
         result = original_unlink(self, *args, **kwargs)

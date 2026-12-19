@@ -715,14 +715,12 @@ async def run_payload(
                 release_tool(server)
     try:
         if not write(episode):
-            # A rule was broken after the final result was built (model code on a thread that
-            # outlived the turn). The result is not a clean run, and it says so.
-            episode.stop_reason, episode.return_value = "error", None
-            episode.error = "a benchmark rule was broken after the result was built"
-            episode.runtime["benchmark_policy_violations"] = (
-                episode.runtime.get("benchmark_policy_violations") or "recorded_after_result"
-            )
-            write(episode)
+            # A rule was broken after the final render. Refresh the policy evidence from the
+            # guard's receipt, just as for the original result; keep the finished turn's data.
+            episode.runtime.update(render[0]("error").runtime)
+            if not write(episode):
+                # The other thread invalidated the result but has not recorded the rule yet.
+                raise RuntimeError("final policy receipt does not yet name the broken rule")
     except BaseException:
         if checkpointed and not deadline_saved:
             output_path.unlink(missing_ok=True)
