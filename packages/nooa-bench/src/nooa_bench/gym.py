@@ -635,12 +635,26 @@ class BenchAgentHarness:
 
     A task's images (``attachments``) are passed to the agent as its ``supplied_context``
     argument; its first cell shows them with the task.
+
+    ``sessions_dir`` is a folder for the agent's session records: the event history of the
+    agent, and of each agent it delegates to, as one database file each. A caller that wants
+    them after the run (Gym, with ``artifact_sessions``) names a folder it copies out. It is
+    the argument ``AtomHarness`` takes for the same purpose.
     """
 
-    def __init__(self, llm: Any, *, workdir: str | None = None, **bench_agent_kwargs: Any) -> None:
+    def __init__(
+        self,
+        llm: Any,
+        *,
+        workdir: str | None = None,
+        sessions_dir: str | Path | None = None,
+        **bench_agent_kwargs: Any,
+    ) -> None:
         from nooa_bench.bench_agent import BenchAgent
 
-        self.agent = BenchAgent(llm=llm, working_dir=workdir, **bench_agent_kwargs)
+        self.agent = BenchAgent(
+            llm=llm, working_dir=workdir, sessions_dir=sessions_dir, **bench_agent_kwargs
+        )
 
     def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
         """Put the environment's tools on the BenchAgent, where its code can call them."""
