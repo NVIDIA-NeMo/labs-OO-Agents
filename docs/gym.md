@@ -99,9 +99,10 @@ of any server that implements the OpenAI Responses API.
 ```
 
 ```sh
-mkdir -p /tmp/gym-try
-uv run python -m nooa_bench.gym_worker payload.json result.json
-uv run python read_result.py
+mkdir -p /tmp/gym-try &&
+  rm -f result.json &&
+  uv run python -m nooa_bench.gym_worker payload.json result.json &&
+  uv run python read_result.py
 ```
 
 `read_result.py`:

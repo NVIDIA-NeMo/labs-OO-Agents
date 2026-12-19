@@ -91,9 +91,10 @@ base URL of a server that implements the OpenAI Responses API.
 ```
 
 ```sh
-mkdir -p /tmp/gym-try
-uv run python -m nooa_bench.gym_worker payload.json result.json
-uv run python read_result.py
+mkdir -p /tmp/gym-try &&
+  rm -f result.json &&
+  uv run python -m nooa_bench.gym_worker payload.json result.json &&
+  uv run python read_result.py
 ```
 
 `read_result.py`:
@@ -109,9 +110,9 @@ print(episode.stop_reason, episode.error, len(episode.model_calls), "model calls
 
 - The agent's commands run on this machine, in `workdir`, with your
   permissions. Never point `workdir` at a folder with work in it.
-- Expect `completed`. If a result exists, read its `stop_reason` and `error`;
-  exit code 0 alone does not mean the task succeeded. If none exists, read
-  the worker exit status and stderr: startup may have failed before an episode existed.
+- If the worker exits nonzero, stop and read stderr; a result file is not
+  evidence of success. After exit 0, read the new episode's `stop_reason`
+  and `error`. Expect `completed`; exit 0 alone does not mean the task succeeded.
 - The module text of `nooa_bench.gym_worker` lists every payload key
   (`uv run python -m pydoc nooa_bench.gym_worker`).
 
