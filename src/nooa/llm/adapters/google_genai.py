@@ -9,14 +9,18 @@ config schema.
 
 How the request maps onto ``generateContent``:
 
-- ``systemInstruction`` stays empty. ``Instructions`` are sent as ``user``
-  text in their place: the leading ones are the first user content, in
-  order; later ones become ``<instructions>...</instructions>`` text at
-  their place, so the prefix before them stays the same. The reason is
-  prompt caching: on Vertex AI a long ``systemInstruction`` gets no implicit
-  cache hits (https://github.com/googleapis/python-genai/issues/1880; 0 of 9
-  repeated calls hit on Vertex), while the same text as the first user
-  content is cached.
+- Where the leading ``Instructions`` go is the ``instructions_placement``
+  setting. ``user_message`` (the default) leaves ``systemInstruction``
+  empty and sends them as ``user`` text, the first user content, in order.
+  The reason is prompt caching: on Vertex AI a long ``systemInstruction``
+  gets no implicit cache hits (https://github.com/googleapis/python-genai/issues/1880;
+  0 of 9 repeated calls hit on Vertex, measured again through the NVIDIA
+  inference hub), while the same text as the first user content is cached.
+  ``system_instruction`` sends them as ``systemInstruction``, one text part
+  each, for endpoints that cache it; Connect picks the placement by testing
+  the endpoint. With either placement, later instructions become
+  ``<instructions>...</instructions>`` user text at their place, so the
+  prefix before them stays the same.
 - Turns keep their order: an ``Input`` and instructions become ``user``
   content, an ``Output`` ``model`` content; consecutive turns of one role
   are merged into one content, parts in order (a turn with nothing to send
@@ -108,7 +112,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Mapping
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import httpx2
 from google import genai
@@ -291,6 +295,11 @@ class GoogleGenAISettings(StandardSettings, GoogleGenAIRequestFields):
         default=False,
         description="Send output types as response_json_schema; off asks in an instruction",
     )
+    instructions_placement: Literal["user_message", "system_instruction"] = Field(
+        default="user_message",
+        description="Where the leading instructions go: the first user content (caches on "
+        "Vertex AI), or systemInstruction",
+    )
 
 
 _OWNED_FIELDS = frozenset(
@@ -428,7 +437,7 @@ class GoogleGenAIAdapter:
     ) -> tuple[list[genai_types.Content], genai_types.GenerateContentConfig]:
         """The ``contents`` and ``config`` of ``generate_content`` for ``request``."""
         settings = self.settings
-        wire = _Wire()
+        wire = _Wire(system=settings.instructions_placement == "system_instruction")
         for turn in request.turns:
             if isinstance(turn, Instructions):
                 wire.instructions(turn.text)
@@ -463,6 +472,8 @@ class GoogleGenAIAdapter:
             ]
             if request.tool_use == "must_not":
                 config["tool_config"] = {"function_calling_config": {"mode": "NONE"}}
+        if wire.system:
+            config["system_instruction"] = {"parts": [{"text": text} for text in wire.system]}
         contents = wire.finish()
         if not contents:
             raise BadRequest(f"{ADAPTER_NAME}: the request has no content to send")
@@ -512,9 +523,14 @@ def _check_capabilities(capabilities: Capabilities) -> None:
 
 
 class _Wire:
-    """Builds ``contents`` from the turns in order, merging consecutive contents of one role."""
+    """Builds ``contents`` from the turns in order, merging consecutive contents of one role.
 
-    def __init__(self) -> None:
+    With ``system``, the leading instructions are kept in ``self.system``
+    (for ``systemInstruction``) instead of the contents.
+    """
+
+    def __init__(self, *, system: bool = False) -> None:
+        self.system: list[str] | None = [] if system else None
         self.contents: list[tuple[str, list[dict[str, Any]]]] = []
         self.started = False  # an Input or Output was sent: later instructions are wrapped
         self.names: dict[str, str] = {}  # tool name per call id, from the calls seen so far
@@ -542,6 +558,9 @@ class _Wire:
             return
         if late or self.started:
             text = f"<instructions>\n{text}\n</instructions>"
+        elif self.system is not None:
+            self.system.append(text)
+            return
         self._add("user", [{"text": text}])
 
     def input(self, turn: Input) -> None:

@@ -247,6 +247,52 @@ def test_system_prompt_is_the_first_user_content_and_system_instruction_stays_em
     ]
 
 
+def test_instructions_placement_defaults_to_the_first_user_content() -> None:
+    assert GoogleGenAISettings(model=MODEL).instructions_placement == "user_message"
+
+
+def test_system_instruction_placement_sends_the_leading_instructions_as_system_instruction() -> (
+    None
+):
+    body = sent(
+        LLMRequest(
+            turns=[
+                Instructions(text=SYSTEM),
+                Instructions(text="Be brief."),
+                ask("Hi."),
+                Output(parts=(Text(text="Hello."),)),
+                Instructions(text="Answer in French."),
+                ask(CONTEXT),
+            ]
+        ),
+        instructions_placement="system_instruction",
+    )
+    assert body["systemInstruction"] == {"parts": [{"text": SYSTEM}, {"text": "Be brief."}]}
+    # later instructions stay at their place in the contents, as with user_message
+    assert body["contents"] == [
+        {"role": "user", "parts": [{"text": "Hi."}]},
+        {"role": "model", "parts": [{"text": "Hello."}]},
+        {
+            "role": "user",
+            "parts": [
+                {"text": "<instructions>\nAnswer in French.\n</instructions>"},
+                {"text": CONTEXT},
+            ],
+        },
+    ]
+
+
+def test_system_instruction_placement_without_instructions_sends_none() -> None:
+    body = sent(LLMRequest(turns=[ask("Hi.")]), instructions_placement="system_instruction")
+    assert "systemInstruction" not in body
+    assert body["contents"] == [{"role": "user", "parts": [{"text": "Hi."}]}]
+
+
+def test_an_unknown_instructions_placement_is_refused() -> None:
+    with pytest.raises(ValueError, match="instructions_placement"):
+        GoogleGenAISettings(model=MODEL, instructions_placement="system")
+
+
 def test_turns_keep_their_order_and_the_trailing_context_stays_last() -> None:
     call = ToolCall(id="call_1", name="lookup", arguments='{"query":"q"}')
     turns = [
