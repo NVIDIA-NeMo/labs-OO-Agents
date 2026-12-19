@@ -842,6 +842,15 @@ def test_a_directory_name_is_shown_as_bounded_escaped_data(tmp_path):
     assert "chars omitted; full output not kept]" in label
     assert len(label) < 160 + 80
     assert _directory_label("/app") == "/app"
+    # The length is a setting of the package, like every limit on text a model reads.
+    from nooa_bench.limits import BenchLimits
+
+    short = BenchAgent(
+        llm=FakeLLMClient(),
+        working_dir=str(tmp_path),
+        configs=[BenchLimits(directory_label_chars=8)],
+    )
+    assert _directory_label("/a/long/directory", short).startswith("/a/long/ [...")
     agent = BenchAgent(llm=FakeLLMClient(), working_dir=str(tmp_path))
     agent._install_python_tools(hostile)
     text = _fixed_text(agent, "working_directory_at_start")

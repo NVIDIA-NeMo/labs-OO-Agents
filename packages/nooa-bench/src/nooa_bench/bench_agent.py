@@ -136,19 +136,23 @@ _SOLVE_CONTEXT = {
 
 
 @_hidden
-def _directory_label(path: Any) -> str:
-    """A directory as text for a prompt: one escaped line that keeps its first 160 characters.
+def _directory_label(path: Any, agent: Any = None) -> str:
+    """A directory as text for a prompt: one escaped line of bounded length.
 
     A directory name can come from a workspace or a caller. It is shown as data and must not
-    be able to change the structure of the prompt around it. A longer name is cut the standard
-    way (``nooa.snapshot``), so the line says how much was left out.
+    be able to change the structure of the prompt around it. A name longer than
+    ``BenchLimits.directory_label_chars`` (of the config in force for ``agent``) is cut the
+    standard way (``nooa.snapshot``), so the line says how much was left out.
     """
     from html import escape
 
+    from nooa.config import effective
     from nooa.snapshot import cut, render_output
+    from nooa_bench.limits import BenchLimits
 
+    limit = effective(BenchLimits, agent).directory_label_chars
     text = escape(str(path).replace("\n", "\\n").replace("\r", "\\r"), quote=False)
-    return render_output(cut(text, head=160, tail=0)).replace("\n", " ")
+    return render_output(cut(text, head=limit, tail=0)).replace("\n", " ")
 
 
 @_hidden
@@ -223,7 +227,7 @@ class BenchAgent(
     @no_trace
     def _working_directory_context(self) -> str:
         """Render the application's shell location as a bounded context label."""
-        return "Working directory for self.shell: " + _directory_label(self.shell.cwd)
+        return "Working directory for self.shell: " + _directory_label(self.shell.cwd, self)
 
     def _install_python_tools(self, cwd: str) -> None:
         """Install the shell tools rooted at the working directory.
@@ -240,7 +244,7 @@ class BenchAgent(
         # model needs from the first request on. It is set with the shell, so an evaluation
         # that installs a shell in another directory is described by that directory.
         self.context_manager["working_directory_at_start"] = Context(
-            "self.shell starts in " + _directory_label(cwd), prefix=True
+            "self.shell starts in " + _directory_label(cwd, self), prefix=True
         )
 
     @_hidden
