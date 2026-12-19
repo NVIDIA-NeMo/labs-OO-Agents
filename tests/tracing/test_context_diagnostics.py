@@ -107,6 +107,141 @@ def notification_seed(request, tmp_path):
         store.close()
 
 
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_existing_summary_cannot_claim_a_reused_child_tag(traced, notification_seed, rewrite):
+    from nooa.context_blocks import EventStatus
+
+    exporter = traced()
+    agent = notification_seed()
+    manager = agent.event_manager
+    manager.collapse("1", "2", "original")
+    backend = manager._backend
+    assert backend.remove("1")
+    replacement = Task(prompt="replacement", tag="1", status=EventStatus.ARCHIVED)
+    backend.store("1", replacement)
+    backend.remove_active_tag("1")
+    with context_diagnostics():
+        manager.collapse("1", "2", "updated" if rewrite else None)
+        assert agent.events.get("1").id == replacement.id
+    capture = _capture(exporter)
+    compaction, read = capture["operations"]
+    assert compaction["refs"] == [] and compaction["omitted_refs"] == 2
+    assert compaction["later_original_read_operations"] == 0
+    assert read["observed_archived_originals"] == 1
+    assert not capture["references_complete"]
+
+
+@pytest.mark.parametrize("operation", ["get", "collapse"])
+def test_same_session_trace_handoff_is_an_explicit_capture_omission(traced, operation):
+    from opentelemetry import context as otel_context
+
+    from nooa.tracing import attach_trace_context, capture_trace_context
+    from nooa.tracing._session import session_scope
+
+    exporter = traced()
+    agent = _seed()
+    other = trace.get_tracer(__name__).start_span("other-trace", context=otel_context.Context())
+    try:
+        with session_scope("handoff"):
+            target = trace.set_span_in_context(other, capture_trace_context())
+            with context_diagnostics():
+                attach_trace_context(target)
+                result = (
+                    agent.events.get("1")
+                    if operation == "get"
+                    else agent.events.collapse("1", "2", "summary")
+                )
+                assert result
+            assert trace.get_current_span() is other
+        capture = _capture(exporter)
+        assert capture["operations"] == []
+        assert capture["expected_operations"] == capture["omitted_operations"] == 1
+        assert capture["observer_errors"] == 0
+    finally:
+        other.end()
+
+
+@pytest.mark.parametrize("name", ["code_execution", None])
+def test_other_span_names_cannot_share_a_linked_call_identity(traced, name):
+    spans = _with_request(traced)
+    competitor = copy.deepcopy(next(span for span in spans if span["name"] == "llm_call"))
+    competitor["name"] = name
+    spans.append(competitor)
+    report = build_context_diagnostics(spans)
+    assert report["calls"] == []
+    assert all(row["next_call_span_id"] is None for row in report["captures"][0]["operations"])
+
+
+@pytest.mark.parametrize("stage", ["execute", "commit"])
+@pytest.mark.parametrize("kind", ["busy", "io", "integrity"])
+def test_sqlite_receipts_preserve_ordinary_error_and_reconnect_ownership(
+    traced, tmp_path, monkeypatch, stage, kind
+):
+    import sqlite3
+
+    from nooa.storage.sqlite import SQLiteStorageManager
+
+    if sqlite3.sqlite_version_info < (3, 35, 0):
+        pytest.skip("Native SQLite has no RETURNING support")
+    exporter = traced()
+    store = SQLiteStorageManager(tmp_path / "ordinary-errors.sqlite3")
+    backend = store.event_backend
+    agent = _seed(backend=backend)
+    original = backend._conn
+    attempts = []
+    error = (
+        sqlite3.IntegrityError("constraint failed")
+        if kind == "integrity"
+        else sqlite3.OperationalError("disk I/O error" if kind == "io" else "database is locked")
+    )
+
+    class Connection:
+        failing = True
+        writing = False
+
+        def execute(self, sql, *args):
+            self.writing = sql.startswith("UPDATE events SET data = ?, status = ?")
+            if self.writing:
+                attempts.append("returning" if " RETURNING " in sql else "plain")
+                if self.failing and stage == "execute":
+                    self.failing = False
+                    raise error
+            return original.execute(sql, *args)
+
+        def __enter__(self):
+            original.__enter__()
+            return self
+
+        def __exit__(self, etype, value, tb):
+            if self.writing and self.failing and stage == "commit" and etype is None:
+                self.failing = False
+                original.rollback()
+                raise error
+            return original.__exit__(etype, value, tb)
+
+    def reconnect():
+        attempts.append("reconnect")
+
+    try:
+        monkeypatch.setattr(backend, "_conn", Connection())
+        monkeypatch.setattr(backend, "_on_io_error", reconnect)
+        with context_diagnostics():
+            if kind == "io":
+                assert agent.events.collapse("1", "2", "summary") == "1..2"
+            else:
+                with pytest.raises(type(error), match=str(error)):
+                    agent.events.collapse("1", "2", "summary")
+        if kind == "io":
+            assert attempts == ["returning", "reconnect", "returning", "returning"]
+        else:
+            assert attempts == ["returning"]
+            assert backend.get("1").status.value == "active"
+            assert _capture(exporter)["operations"] == []
+    finally:
+        monkeypatch.setattr(backend, "_conn", original)
+        store.close()
+
+
 def _capture(exporter):
     """Return a single complete report capture for assertions."""
     [capture] = build_context_diagnostics(_normalized(exporter))["captures"]
@@ -153,7 +288,7 @@ def test_compaction_and_all_public_reads_preserve_actual_return_semantics(traced
     assert [r["returned_or_child_count"] for r in rows[3:8]] == [1, 2, 0, 1, 2]
     assert all(r["refs"] == [] and r["status"] == "error" for r in rows[-2:])
     assert rows[-2]["requested_count"] == 2
-    assert capture["metadata_complete"] and capture["references_complete"]
+    assert capture["metadata_complete"] and not capture["references_complete"]
     assert capture["repeated_original_returns"] > 0
     assert SECRET not in json.dumps(build_context_diagnostics(_normalized(exporter)))
     assert SECRET not in json.dumps(_normalized(exporter))
@@ -188,7 +323,7 @@ def test_diagnostic_compactions_preserve_nested_call_provenance(traced, notifica
     assert summary.source_call_ids == ["A", "B", "C"]
     assert {event.tag for event in related} == {"2", first, final}
     capture = _capture(exporter)
-    assert capture["metadata_complete"] and capture["references_complete"]
+    assert capture["metadata_complete"] and not capture["references_complete"]
     compactions = [row for row in capture["operations"] if row["operation"] == "collapse"]
     assert [row["action"] for row in compactions] == ["create", "rewrite", "create"]
     assert compactions[-1]["summary_id"] == summary.id
@@ -2518,7 +2653,7 @@ def test_worker_finishing_after_call_close_cannot_change_its_timing(monkeypatch)
 
 
 @pytest.mark.parametrize("rewrite", [False, True])
-def test_existing_summary_reports_current_child_archival_status(traced, rewrite):
+def test_existing_summary_omits_unverified_historical_children(traced, rewrite):
     from nooa.context_blocks import EventStatus
 
     exporter = traced()
@@ -2529,7 +2664,7 @@ def test_existing_summary_reports_current_child_archival_status(traced, rewrite)
         agent.event_manager.collapse("1", "2", "updated" if rewrite else None)
     [row] = _capture(exporter)["operations"]
     assert row["action"] == ("rewrite" if rewrite else "noop")
-    assert {ref["tag"]: ref["archived"] for ref in row["refs"]} == {"1": False, "2": True}
+    assert row["refs"] == [] and row["omitted_refs"] == 2
 
 
 def test_archive_identity_uses_the_checked_read_epoch(traced, monkeypatch):
@@ -2617,16 +2752,16 @@ def test_existing_summary_collection_cannot_cross_an_archive_swap(
     other_manager = EventManager(other.event_backend)
     for _ in range(2):
         other_manager.add(Task(prompt="other archive"))
-    original = manager.get
+    original = _Capture._record
     swapped = []
 
-    def get(tag):
-        if tag == "1" and not swapped:
+    def record(capture, **kwargs):
+        if not swapped:
             swapped.append(True)
             manager.set_backend(other.event_backend)
-        return original(tag)
+        return original(capture, **kwargs)
 
-    monkeypatch.setattr(manager, "get", get)
+    monkeypatch.setattr(_Capture, "_record", record)
     with context_diagnostics():
         assert manager.collapse("1", "2", "updated" if rewrite else None) == "1..2"
     capture = _capture(exporter)
@@ -2739,7 +2874,7 @@ def test_custom_backend_without_write_receipts_keeps_compaction_and_omits_refs(t
     assert agent.event_manager.get("1..2").summary_text == "summary"
 
 
-@pytest.mark.parametrize("failure", ["old-sqlite", "execute", "commit"])
+@pytest.mark.parametrize("failure", ["old-sqlite", "execute"])
 def test_sqlite_receipt_unavailable_preserves_the_original_write(
     traced, tmp_path, monkeypatch, failure
 ):
@@ -2747,6 +2882,8 @@ def test_sqlite_receipt_unavailable_preserves_the_original_write(
 
     from nooa.storage.sqlite import SQLiteStorageManager
 
+    if failure != "old-sqlite" and sqlite3.sqlite_version_info < (3, 35, 0):
+        pytest.skip("Native SQLite has no RETURNING support")
     exporter = traced()
     store = SQLiteStorageManager(tmp_path / "receipt.sqlite3")
     backend = store.event_backend
@@ -2761,7 +2898,9 @@ def test_sqlite_receipt_unavailable_preserves_the_original_write(
             self.recording = " RETURNING " in sql
             if self.recording and failure == "execute":
                 refused.append(sql)
-                raise sqlite3.OperationalError("receipt refused")
+                error = sqlite3.OperationalError('near "RETURNING": syntax error')
+                error.sqlite_errorcode = sqlite3.SQLITE_ERROR
+                raise error
             return original.execute(sql, *args)
 
         def __enter__(self):
@@ -2769,10 +2908,6 @@ def test_sqlite_receipt_unavailable_preserves_the_original_write(
             return self
 
         def __exit__(self, kind, value, traceback):
-            if self.recording and failure == "commit" and kind is None:
-                refused.append("commit")
-                original.rollback()
-                raise sqlite3.OperationalError("receipt commit refused")
             return original.__exit__(kind, value, traceback)
 
     try:

@@ -47,6 +47,7 @@ class _Capture:
         self.id = uuid4().hex
         self.managers: WeakKeyDictionary[Any, tuple[Any, str]] = WeakKeyDictionary()
         self.session_id = get_session()
+        self.trace_id = span.get_span_context().trace_id
         self.total = 0
         self.recorded = 0
         self.errors = 0
@@ -71,6 +72,8 @@ class _Capture:
                 return
             self.total += 1
             try:
+                if trace.get_current_span().get_span_context().trace_id != self.trace_id:
+                    return  # Same-session trace handoffs are counted omissions.
                 manager = operation["manager"]
                 if archive_token is not None and archive_token is not getattr(
                     manager, "_diagnostic_archive", None
@@ -113,7 +116,8 @@ class _Capture:
             return
         if defer_export:
             return finish
-        finish()
+        if finish is not None:
+            finish()
 
     def _record(
         self,
@@ -131,7 +135,7 @@ class _Capture:
         generation_id: str | None,
         turn_number: int | None,
         confirmation: _CompactionProof | None = None,
-    ) -> Callable[[], None]:
+    ) -> Callable[[], None] | None:
         """Prepare a normal span so SDK event-count limits do not discard operations."""
         from nooa.tracing import capture_trace_context
 
@@ -163,7 +167,7 @@ class _Capture:
             # another Summary's handlers. Keep its missing references explicit.
             events = (
                 []
-                if context_exports_deferred()
+                if action != "create" or context_exports_deferred()
                 else [
                     manager.get(tag)
                     for tag in summary.children_tags[: config.trace_context_max_refs]
@@ -193,6 +197,8 @@ class _Capture:
         attrs[_PREFIX + "digest"] = metadata_digest(attrs)
         attrs["openinference.span.kind"] = "CHAIN"
         parent_context = capture_trace_context()
+        if trace.get_current_span(parent_context).get_span_context().trace_id != self.trace_id:
+            return None
         started = False
 
         def emit() -> None:

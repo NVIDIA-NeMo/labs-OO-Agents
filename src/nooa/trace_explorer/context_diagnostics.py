@@ -364,12 +364,16 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
     # physical span cannot safely identify two different logical calls.
     for span in islice(spans, _MAX_INPUT_SPANS):
         identity = (span.get("trace_id"), span.get("span_id"))
-        if span.get("name") != "llm_call" or not all(isinstance(v, str) for v in identity):
+        if not all(isinstance(v, str) for v in identity):
             continue
         if identity in owners:
             attrs = span.get("attributes", {})
             candidate = (identity[0], attrs.get("generation.id"), attrs.get("nooa.llm.turn_index"))
-            if candidate != owners[identity] or type(candidate[2]) is not int:
+            if (
+                span.get("name") != "llm_call"
+                or candidate != owners[identity]
+                or type(candidate[2]) is not int
+            ):
                 conflicting.add(identity)
     selected_calls = {}
     for trace_id, request in requests:

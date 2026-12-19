@@ -171,6 +171,10 @@ recursively. Archive IDs are capture-local, so agents with overlapping tags
 remain separate. The report counts repeated archived-original returns across
 operations, not duplicate entries within one batch.
 
+Only observed creation can supply confirmed historical child identities.
+Rewrite and no-op rows count their children as omitted: resolving a stored tag
+today cannot establish which event occupied it during earlier compaction.
+
 For each operation, the report identifies the next recorded request for that
 archive. Each request marks the start of a logical call, before middleware
 and any recovery retries; it is not a per-attempt or post-middleware payload
@@ -212,6 +216,9 @@ Child references are retained only when the status write confirms that exact
 event identity. Reused tags cannot confirm an older event. Custom backends
 without this private receipt, or SQLite without usable `UPDATE RETURNING`,
 still perform compaction normally but report those child references as omitted.
+SQLite only falls back from a refused `RETURNING` syntax clause. Busy,
+integrity, disk-I/O and commit failures keep the ordinary propagation or
+reconnect policy; diagnostics does not replay them as receipt failures.
 Same-range rewrites are observed after the stored text is updated; a no-op is
 observed after resolving the existing range. Neither same-range path emits a
 new Summary notification. If creation fails after reservation, that unexported
@@ -256,6 +263,9 @@ as incomplete. Persistent `set_session(...)` and `attach_trace_context(...)`
 changes made within a scope survive its exit, including parent and attribute
 changes or cleared context. Constructing additional
 `EventsApi` adapters does not change the agent's diagnostic owner or limits.
+Within the same session, attaching a parent from another trace counts subsequent
+operations as omissions in the original capture. Open a nested diagnostic scope
+under the new parent to observe that trace; no cross-trace call link is inferred.
 
 The harness `time_llm_call` timer excludes observed diagnostic intervals,
 including compaction recovery and awaited workers with copied Python contexts.

@@ -537,21 +537,25 @@ class SQLiteEventBackend:
                 0,
             )
             written = []
-            try:
-                with self._conn:
+            with self._conn:
+                try:
                     cursor = self._conn.execute(
                         update + (" RETURNING event_id" if recording else ""), params
                     )
-                    if recording:
-                        written = cursor.fetchall()  # The unique tag selects at most one row.
-            except sqlite3.DatabaseError:
-                if not recording:
-                    raise
-                written = []
-                # Receipt support must not change the ordinary write contract.
-                # The failed transaction has rolled back; retry the original SQL.
-                with self._conn:
-                    self._conn.execute(update, params)
+                except sqlite3.OperationalError as exc:
+                    if not (
+                        recording
+                        and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
+                        and str(exc) == 'near "RETURNING": syntax error'
+                    ):
+                        raise
+                    # Only a refused receipt clause may use the original SQL.
+                    # Busy, integrity, I/O and commit errors retain the backend's
+                    # ordinary propagation/reconnect policy without an extra write.
+                    recording = False
+                    cursor = self._conn.execute(update, params)
+                if recording:
+                    written = cursor.fetchall()  # The unique tag selects at most one row.
             if written and written[0][0] == event.id:
                 _record_status_write(self, tag, event.id, status)
             return True
