@@ -2715,6 +2715,7 @@ async def test_a_callers_shell_is_not_silently_dropped_for_an_agent_with_its_own
         "agent": "nooa_bench.gym:BenchAgentHarness",
         "model_url": "http://127.0.0.1:1/v1",
         "workdir": str(tmp_path),
+        "model_call": {"retries": 0},  # The refused connection is intentional.
     }
     with pytest.raises(ValueError, match="does not take run_command"):
         await gym_worker.run_payload(
