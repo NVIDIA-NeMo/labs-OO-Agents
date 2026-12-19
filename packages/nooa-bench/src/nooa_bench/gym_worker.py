@@ -28,7 +28,9 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
 
   * ``skills_dir``: the task's folder of skills (``task_context["skills_dir"]``, an absolute
     path in this sandbox). A task that brings one is refused for an agent whose constructor
-    does not name ``skills_dir``: without its skills it would be a different task.
+    does not name ``skills_dir``: without its skills it would be a different task. What the
+    folder holds is Agent Skills, one folder per skill with a ``SKILL.md``; those are the
+    entries an agent must load. Anything else in it is not part of the contract.
   * ``task_metadata``: the row's metadata, an empty mapping when the task has none.
   * ``task_context``: the whole object, an empty mapping when there is none.
 
