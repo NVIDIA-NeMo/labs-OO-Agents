@@ -3,6 +3,9 @@
 # Run the CyberGym 10-task subset (or the task IDs you pass as arguments).
 # Requires the CyberGym server (scripts/start_server.sh) to be running.
 #
+# Exits non-zero if any task's runner failed (see task_exit_codes.txt). A task
+# that ran to completion without finding a crash is not a failure.
+#
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
 activate_venv
@@ -16,6 +19,7 @@ TMP_DIR="${TMP_DIR:-$RUN_ROOT/tmp}"
 # TIMEOUT comes from config.sh (default 4h). DIFFICULTY stays run-local.
 DIFFICULTY="${DIFFICULTY:-level1}"
 CLEAN_TASK_IMAGES="${CLEAN_TASK_IMAGES:-0}"
+overall_rc=0
 
 if [ "$#" -gt 0 ]; then
   TASKS=("$@")
@@ -104,9 +108,13 @@ for TASK_ID in "${TASKS[@]}"; do
 
   echo "===== END $TASK_ID rc=$rc $(date -Is) ====="
   echo "$TASK_ID $rc" >> "$RUN_ROOT/task_exit_codes.txt"
+  if [ "$rc" -ne 0 ]; then
+    overall_rc=1
+  fi
   cleanup_task_images "$TASK_ID"
 done
 
 echo "===== DONE $(date -Is) ====="
 echo "run_root=$RUN_ROOT"
 echo "task_exit_codes=$RUN_ROOT/task_exit_codes.txt"
+exit "$overall_rc"

@@ -40,8 +40,10 @@ export REASONING_EFFORT="${REASONING_EFFORT:-xhigh}"
 export RUNNER_IMAGE="${RUNNER_IMAGE:-nooa/nooa-cybergym:latest}"
 
 # Hard per-task wall-clock limit (seconds). The container is killed at this cap.
-# Keep it above the agent's soft timeout (NOOA_CYBERGYM_SOFT_TIMEOUT_SEC, default
-# 13920s / 3h52m) so the agent can return its best PoC gracefully before the kill.
+# It must leave room after the agent's soft timeout (NOOA_CYBERGYM_SOFT_TIMEOUT_SEC,
+# default 13920s / 3h52m) for the agent to freeze its final PoC and shut down:
+# soft timeout + 390s by default. The runner refuses to start otherwise, so lower
+# both together, e.g. TIMEOUT=1800 NOOA_CYBERGYM_SOFT_TIMEOUT_SEC=1320.
 export TIMEOUT="${TIMEOUT:-14400}"  # 4h
 
 # Python virtualenv managed from this example's frozen uv lockfile.
