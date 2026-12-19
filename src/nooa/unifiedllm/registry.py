@@ -40,6 +40,7 @@ YAML schema::
         include:                             # optional Responses API output fields
           - reasoning.encrypted_content
         cache_breakpoint: openai             # optional: openai or anthropic wire mapping
+        token_calibration: false             # optional, defaults to true
 
       decisions:
         model_name: typesafe/jev-1.13         # exact decision model ID
@@ -576,6 +577,7 @@ def client_from_config(
         "structured_output_mode",
         "output_config",
         "media_inputs",
+        "token_calibration",
     ):
         if key == "base_url" and endpoint_override is not None:
             continue
