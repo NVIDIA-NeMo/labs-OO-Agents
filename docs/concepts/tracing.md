@@ -100,7 +100,10 @@ one at a time while the old destinations remain active. Only after registration
 finishes are the old processors removed and retired. A registration error detaches
 this call's new processors; other changes made by provider hooks retain their
 normal semantics. Each replacement retires only the processors it actually
-detaches, so nested replacements cannot share cleanup ownership. Other processor
+detaches, so nested replacements cannot share cleanup ownership. Cleanup paths
+forward at most one shutdown attempt per wrapped processor,
+including after an exception; failed cleanup remains best-effort. This guard is
+not a join or drain barrier for concurrent callers. Other processor
 registrations are preserved. This retains normal SDK registration-hook behavior;
 it is not an atomic live cutover or a new drain or durability guarantee. Finish
 or join trace-producing work before reconfiguring, flushing or inspecting files. The SDK

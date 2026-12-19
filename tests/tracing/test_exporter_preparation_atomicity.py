@@ -390,3 +390,110 @@ def test_nested_replacement_retires_each_detached_http_exporter_once(monkeypatch
         assert shutdowns == [True]
     finally:
         provider.shutdown()
+
+
+def test_rollback_does_not_repeat_a_nested_replacements_candidate_cleanup(monkeypatch):
+    from datetime import UTC, datetime
+
+    import litellm
+
+    import nooa.tracing._litellm_journal as journal
+    from nooa.tracing._context_sideband import set_journal_payload
+    from nooa.tracing._journal_exporter import JournalExporter
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    posted, nested = [], []
+    url = "http://rollback-retirement.invalid"
+    monkeypatch.setattr(
+        journal, "_post_json", lambda destination, payload, **kwargs: posted.append(destination)
+    )
+
+    class Memory(InMemorySpanExporter):
+        synchronous = True
+
+    class Provider(TracerProvider):
+        armed = False
+        registrations = 0
+
+        def add_span_processor(self, processor):
+            if self.armed:
+                self.registrations += 1
+                if self.registrations == 2:
+                    self.armed = False
+                    successor = JournalExporter(url)
+                    successor.synchronous = True
+                    nested.append(successor)
+                    tracing._replace_exporters(self, [successor])
+                    raise RuntimeError("outer hook failed after nested replacement")
+            super().add_span_processor(processor)
+
+    provider = Provider(shutdown_on_exit=False)
+    tracing._add_exporters(provider, [Memory()])
+    candidate = JournalExporter(url)
+    candidate.synchronous = True
+    provider.armed = True
+    try:
+        with pytest.raises(RuntimeError, match="outer hook failed"):
+            tracing._replace_exporters(provider, [candidate, Memory()])
+        assert [
+            tracing._processor_exporter(p) for p in provider._active_span_processor._span_processors
+        ] == nested
+        callback = nested[0]._callback
+        set_journal_payload(None)
+        kwargs = {"litellm_call_id": "rollback-retirement", "model": "local-test"}
+        callback.log_pre_api_call("local-test", [], kwargs)
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        callback.log_failure_event(kwargs, RuntimeError("local failure"), now, now)
+        assert any(destination.startswith(url + "/") for destination in posted)
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_processor_forwards_one_shutdown_attempt_even_after_failure(raises):
+    from types import SimpleNamespace
+
+    from nooa.tracing._secret_scrubber import SecretScrubSpanProcessor
+
+    calls = []
+
+    def shutdown():
+        calls.append(True)
+        if raises:
+            raise RuntimeError("cleanup may have partially completed")
+
+    processor = SecretScrubSpanProcessor(SimpleNamespace(shutdown=shutdown))
+    if raises:
+        with pytest.raises(RuntimeError, match="partially completed"):
+            processor.shutdown()
+    else:
+        processor.shutdown()
+    processor.shutdown()
+    assert calls == [True]
+
+
+def test_concurrent_processor_shutdown_has_one_delegate_attempt():
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from nooa.tracing._secret_scrubber import SecretScrubSpanProcessor
+
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def shutdown():
+        calls.append(True)
+        entered.set()
+        assert release.wait(timeout=5)
+
+    processor = SecretScrubSpanProcessor(SimpleNamespace(shutdown=shutdown))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(processor.shutdown)
+        try:
+            assert entered.wait(timeout=5)
+            second = pool.submit(processor.shutdown)
+            second.result(timeout=2)
+            assert calls == [True]
+        finally:
+            release.set()
+        first.result(timeout=5)
