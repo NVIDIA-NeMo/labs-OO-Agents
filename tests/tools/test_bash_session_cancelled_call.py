@@ -382,23 +382,60 @@ async def test_a_recovery_cancelled_after_the_command_answered_resets_the_sessio
         await s.close()
 
 
-async def test_snapshot_cwd_env_leaves_the_abandoned_command_to_the_next_call(tmp_path, reap):
+async def test_snapshot_cwd_env_leaves_a_needed_reset_to_the_next_call(tmp_path, monkeypatch):
+    """A recovery cancelled after the command answered needs a reset; a snapshot must not do it."""
     s = BashSession(cwd=tmp_path)
+    try:
+        await s.run("export KEPT=yes")
+        await _abandon(s, "sleep 0.5; echo late")
+        await asyncio.sleep(1.0)
+        bash = s._process.pid
+        drain = bash_session._drain_remaining
+
+        async def stuck_drain(streams, chunk_size):
+            await asyncio.Event().wait()
+            yield 0, b""
+
+        monkeypatch.setattr(bash_session, "_drain_remaining", stuck_drain)
+        with pytest.raises(TimeoutError):  # cancelled in the drain, after the sentinel
+            await asyncio.wait_for(s.run("echo second", timeout=10), timeout=0.5)
+        monkeypatch.setattr(bash_session, "_drain_remaining", drain)
+
+        assert await s.snapshot_cwd_env() is None
+        assert s._process.pid == bash  # not reset
+
+        out, _, code = await s.run('echo "${KEPT:-unset}"', timeout=10)
+        assert (out, code) == ("unset", 0)  # the next call resets, as before
+        assert s._process.pid != bash
+    finally:
+        await s.close()
+
+
+async def test_snapshot_cwd_env_ends_the_abandoned_command_and_reads_its_context(tmp_path, reap):
+    s = BashSession(cwd=tmp_path)
+    (tmp_path / "sub").mkdir()
     pid_file = tmp_path / "abandoned.pid"
     try:
         await s.run("export FOO=bar")
-        await _abandon(s, f"sh -c 'echo $$ > {pid_file}; exec sleep 30'", ready=pid_file)
+        # The cancelled command changed directory and exported a variable before it hung.
+        await _abandon(
+            s,
+            f"cd sub; export LATE=set; sh -c 'echo $$ > {pid_file}; exec sleep 30'",
+            ready=pid_file,
+        )
         abandoned = int(pid_file.read_text())
         reap.append(abandoned)
+        assert s.cwd == tmp_path  # the tracked directory is stale until recovery
 
-        assert await s.snapshot_cwd_env() is None  # at once, without stopping it
-        assert _alive(abandoned)
+        snapshot = await s.snapshot_cwd_env()
 
+        assert await _wait_dead(abandoned, 2)
+        assert snapshot is not None
+        cwd, env = snapshot
+        assert cwd == str(tmp_path / "sub")
+        assert env["FOO"] == "bar" and env["LATE"] == "set"
         out, _, code = await s.run("echo ok", timeout=10)
         assert (out, code) == ("ok", 0)
-        assert await _wait_dead(abandoned, 2)
-        snapshot = await s.snapshot_cwd_env()
-        assert snapshot is not None and snapshot[1]["FOO"] == "bar"
     finally:
         await s.close()
 

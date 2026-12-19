@@ -111,6 +111,29 @@ async def test_run_starts_in_the_shell_directory_with_its_exports(agent, tmp_pat
     ]
 
 
+async def test_run_right_after_a_cancelled_shell_call_uses_its_context(agent, tmp_path):
+    # A cell timeout cancels a shell call after its command changed directory and
+    # exported a variable; the tracked directory has not caught up yet.
+    (tmp_path / "sub").mkdir()
+    ready = tmp_path / "ready"
+    call = asyncio.create_task(
+        agent.shell.run(f"cd sub; export JOBS_LATE_VAR=set; touch {ready}; sleep 30")
+    )
+    for _ in range(250):
+        if ready.exists():
+            break
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(0.1)
+    assert not call.done()
+    call.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await call
+
+    await agent.jobs.run('echo "${JOBS_LATE_VAR:-unset}"; pwd', name="after_cancel")
+    item = await _next(agent)
+    assert item.stdout.splitlines() == ["set", str(tmp_path / "sub")]
+
+
 async def test_run_takes_stdin_and_cwd(agent, tmp_path):
     (tmp_path / "d").mkdir()
     await agent.jobs.run("cat; pwd", name="stdin_job", stdin="hello\n", cwd="d")
@@ -1283,6 +1306,7 @@ async def test_a_name_taken_by_a_child_during_the_await_keeps_the_old_job_and_cl
 @pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="needs /proc")
 async def test_a_name_taken_by_a_job_during_the_await_closes_the_log(agent, tmp_path):
     log = tmp_path / "new.log"
+    log.write_text("earlier output\n")
     _gate_shell_context(agent, lambda: agent.jobs.after(30, name="t"))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -1293,5 +1317,6 @@ async def test_a_name_taken_by_a_job_during_the_await_closes_the_log(agent, tmp_
     assert [
         w for w in caught if issubclass(w.category, ResourceWarning)
     ] == []  # closed, not leaked
+    assert log.read_text() == "earlier output\n"  # not truncated
     assert agent.jobs.get("t").kind == "after"
     await agent.jobs.cancel("t")
