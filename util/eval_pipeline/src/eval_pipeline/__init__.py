@@ -6,13 +6,13 @@ This package provides a high-level API for evaluating agents:
 
 Example (Python - recommended):
     from eval_pipeline import Evaluator, ExactMatchScorer
-    from nooa.unifiedllm import CompletionClient
+    from nooa.llm import load_llm
 
-    # Create evaluator with your LLM clients
+    # Create evaluator with your LLMs (aliases of model_config.yaml)
     evaluator = Evaluator(
         models={
-            "gpt-4": CompletionClient(model="openai/gpt-4", ...),
-            "claude": CompletionClient(model="anthropic/claude-3", ...),
+            "gpt-4": load_llm("gpt-4"),
+            "claude": load_llm("claude"),
         },
         output_dir="experiments/results",
     )

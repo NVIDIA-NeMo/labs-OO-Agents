@@ -34,7 +34,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from nooa.agent import Agent
-from nooa.decisions import DecisionRequest, DecisionResponse, UnifiedDecisionModel
+from nooa.decisions import DecisionRequest, DecisionResponse
 from nooa.events import ExecutionResult
 from nooa.llm import LLM, LLMRequest, LLMResponse
 from nooa.runtime.actor import ActorRuntime
@@ -129,7 +129,7 @@ class LLMCallContext(BaseModel):
 
     Attributes:
         request: The ``nooa.llm.LLMRequest`` about to be sent: the turns, the
-                 tools, the tool choice and the output type. Middleware may
+                 tools and the output type. Middleware may
                  replace it (requests are immutable: build a new one, for
                  example with ``request.model_copy(update={"turns": ...})``).
                  Model settings are not part of a request; they belong to the
@@ -184,7 +184,8 @@ class DecisionCallContext(BaseModel):
     # attributes middleware needs.
     agent: Any = None
     runtime: ActorRuntime | None = None
-    client: UnifiedDecisionModel | None = Field(default=None, frozen=True)
+    # A nooa.llm.DecisionModel, or any object with an async adecide(request).
+    client: Any = Field(default=None, frozen=True)
     response: DecisionResponse | None = None
 
 

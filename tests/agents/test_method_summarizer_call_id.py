@@ -24,9 +24,11 @@ from nooa.agents import MethodSummarizer
 from nooa.config import CodeActConfig
 from nooa.config.summarizer_config import MethodSummarizerConfig
 from nooa.events import AfterTurn
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # =============================================================================
 # Helpers
@@ -56,7 +58,7 @@ def _pp_resp(code: str) -> LLMResponse:
     return _resp(code)
 
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def _get_events_with_metadata(agent):
@@ -85,12 +87,10 @@ class TestCodeActSingleTurnCallId:
                 """Return 42."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = MyAgent(llm=fake_llm)
+        agent = MyAgent(llm=scripted_llm)
         result = await agent.answer()
         assert result == 42
 
@@ -110,12 +110,10 @@ class TestCodeActSingleTurnCallId:
                 """Return 42."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = MyAgent(llm=fake_llm)
+        agent = MyAgent(llm=scripted_llm)
         await agent.answer()
 
         events = _get_events_with_metadata(agent)
@@ -157,13 +155,11 @@ class TestCodeActMultiTurnCallId:
                 """Compute something."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_exec_python("x = 2 + 3\nprint(x)")]),
-                _resp("", tool_calls=[_return_result(result=5)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_exec_python("x = 2 + 3\nprint(x)")]),
+            _resp("", tool_calls=[_return_result(result=5)]),
         )
-        agent = MyAgent(llm=fake_llm)
+        agent = MyAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 5
 
@@ -191,12 +187,10 @@ class TestPurePythonSingleTurnCallId:
                 """Return greeting."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _pp_resp("return 'hello'"),
-            ]
+        scripted_llm = fake_llm(
+            _pp_resp("return 'hello'"),
         )
-        agent = MyAgent(llm=fake_llm)
+        agent = MyAgent(llm=scripted_llm)
         result = await agent.greet()
         assert result == "hello"
 
@@ -229,15 +223,13 @@ class TestNestedCallsCallId:
                 """Do child work."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # parent: calls child
-                _pp_resp("result = await self.child_method()\nreturn f'parent-{result}'"),
-                # child
-                _pp_resp("return 'child'"),
-            ]
+        scripted_llm = fake_llm(
+            # parent: calls child
+            _pp_resp("result = await self.child_method()\nreturn f'parent-{result}'"),
+            # child
+            _pp_resp("return 'child'"),
         )
-        agent = MyAgent(llm=fake_llm)
+        agent = MyAgent(llm=scripted_llm)
         result = await agent.parent_method()
         assert result == "parent-child"
 
@@ -261,13 +253,11 @@ class TestNestedCallsCallId:
                 """Do child work."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _pp_resp("result = await self.child_method()\nreturn f'parent-{result}'"),
-                _pp_resp("return 'child'"),
-            ]
+        scripted_llm = fake_llm(
+            _pp_resp("result = await self.child_method()\nreturn f'parent-{result}'"),
+            _pp_resp("return 'child'"),
         )
-        agent = MyAgent(llm=fake_llm)
+        agent = MyAgent(llm=scripted_llm)
         await agent.parent_method()
 
         events = _get_events_with_metadata(agent)
@@ -327,14 +317,13 @@ class TestExceptionMidCallCallId:
                 ...
 
         # LLM returns code that causes execution error, then retries exhaust
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_exec_python("raise ValueError('boom')")]),
-                _resp("", tool_calls=[_exec_python("raise ValueError('boom again')")]),
-                _resp("", tool_calls=[_exec_python("raise ValueError('boom 3')")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_exec_python("raise ValueError('boom')")]),
+            _resp("", tool_calls=[_exec_python("raise ValueError('boom again')")]),
+            _resp("", tool_calls=[_exec_python("raise ValueError('boom 3')")]),
+            strict=False,
         )
-        agent = MyAgent(llm=fake_llm)
+        agent = MyAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError):
             await agent.fail_method()
@@ -358,14 +347,13 @@ class TestExceptionMidCallCallId:
                 """This will fail."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_exec_python("raise ValueError('boom')")]),
-                _resp("", tool_calls=[_exec_python("raise ValueError('boom again')")]),
-                _resp("", tool_calls=[_exec_python("raise ValueError('boom 3')")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_exec_python("raise ValueError('boom')")]),
+            _resp("", tool_calls=[_exec_python("raise ValueError('boom again')")]),
+            _resp("", tool_calls=[_exec_python("raise ValueError('boom 3')")]),
+            strict=False,
         )
-        agent = MyAgent(llm=fake_llm)
+        agent = MyAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError):
             await agent.fail_method()
@@ -413,12 +401,10 @@ class TestDeterministicMethodCallId:
                 """Process data using lookup."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _pp_resp("val = self.lookup('abc')\nreturn val"),
-            ]
+        scripted_llm = fake_llm(
+            _pp_resp("val = self.lookup('abc')\nreturn val"),
         )
-        agent = MyAgent(llm=fake_llm)
+        agent = MyAgent(llm=scripted_llm)
         result = await agent.process()
         assert result == "value-abc"
 
@@ -445,15 +431,13 @@ class TestPurePythonMultiTurnCallId:
                 """Return an integer."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # First attempt: returns wrong type (string)
-                _pp_resp("return 'not an int'"),
-                # Second attempt: correct
-                _pp_resp("return 42"),
-            ]
+        scripted_llm = fake_llm(
+            # First attempt: returns wrong type (string)
+            _pp_resp("return 'not an int'"),
+            # Second attempt: correct
+            _pp_resp("return 42"),
         )
-        agent = MyAgent(llm=fake_llm)
+        agent = MyAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 

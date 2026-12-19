@@ -1,35 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit, route-local media permissions; no discovery or payload inspection."""
+"""Media helpers for content blocks: an attachment's kind and audio format names."""
 
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal, get_args
-
-from pydantic import BeforeValidator
-
-MediaInput = Literal["image", "audio", "video", "pdf"]
-"""A kind of media a model can be allowed to receive (its ``media_inputs``)."""
+from typing import Any, Literal
 
 AttachmentKind = Literal["image", "audio", "video", "pdf", "file"]
-"""What an attachment is: a ``MediaInput``, or ``"file"`` for any file that is not a PDF."""
-
-_MEDIA_INPUTS: frozenset[str] = frozenset(get_args(MediaInput))
-
-
-def validate_media_inputs(value: object) -> tuple[MediaInput, ...]:
-    """Absent/null/empty is text-only; reject strings, unknowns and duplicates."""
-    if value is None:
-        return ()
-    if not isinstance(value, (list, tuple)):
-        raise ValueError("media_inputs must be a list of image, audio, video, pdf")
-    if any(not isinstance(item, str) or item not in _MEDIA_INPUTS for item in value):
-        raise ValueError("media_inputs values must be image, audio, video, pdf")
-    if len(set(value)) != len(value):
-        raise ValueError("media_inputs must not contain duplicates")
-    return tuple(value)  # type: ignore[return-value]  # checked against MediaInput above
-
-
-MediaInputs = Annotated[tuple[MediaInput, ...], BeforeValidator(validate_media_inputs)]
+"""What an attachment is: a media kind, or ``"file"`` for any file that is not a PDF."""
 
 # Content-block ``type`` -> attachment kind. Every ``file`` kind is narrowed to
 # ``pdf`` or ``file`` by its MIME type in attachment_kind().

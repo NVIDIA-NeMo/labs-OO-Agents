@@ -16,11 +16,8 @@ Usage (from runner.py)::
     # tokens == {"n_input_tokens": 1234, "n_output_tokens": 567}
 
 Every ``LLM.acall`` the runtime makes goes through ``acall_counting()``,
-which adds the reply's usage. An old ``nooa.unifiedllm`` client (behind the
-temporary bridge) reports its usage itself through ``actor.py``'s LLM metrics
-bridge, which calls ``accumulate_tokens()`` on its ``"token_usage"`` event.
-A count is ``None`` once a call did not report it: a total with an unknown
-part is unknown, never a smaller sum.
+which adds the reply's usage. A count is ``None`` once a call did not
+report it: a total with an unknown part is unknown, never a smaller sum.
 """
 
 from __future__ import annotations
@@ -67,9 +64,7 @@ async def acall_counting(llm: Any, request: LLMRequest) -> LLMResponse:
     The one place the runtime sends a request to an ``LLM`` (the actor's call
     and the summary fork), so every call is counted once, a reply that ends
     in ``OutputLimit`` or ``Refused`` with the usage of its partial response
-    (the error is raised again). An ``LLM`` that
-    counts its usage itself (``counts_own_usage``: the bridge to an old
-    client, which reports through its metrics callback) is not counted again.
+    (the error is raised again).
     """
     from nooa.llm import OutputLimit, Refused
 
@@ -77,13 +72,13 @@ async def acall_counting(llm: Any, request: LLMRequest) -> LLMResponse:
         response = await llm.acall(request)
     except (OutputLimit, Refused) as exc:
         # A cut-off or refused reply was still paid for: count its partial usage.
-        _count(llm, exc.partial)
+        _count(exc.partial)
         raise
-    _count(llm, response)
+    _count(response)
     return response
 
 
-def _count(llm: Any, response: Any) -> None:
+def _count(response: Any) -> None:
     usage = getattr(response, "usage", None)
-    if usage is not None and not getattr(llm, "counts_own_usage", False):
+    if usage is not None:
         accumulate_tokens(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens)

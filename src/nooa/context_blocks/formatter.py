@@ -11,9 +11,8 @@ Two orthogonal formatters:
    system message.
 
 2. :class:`ProviderFormatter` — a thin syntactic adapter that reshapes the
-   neutral message list into the OpenAI-compatible ``list[dict]`` that
-   UnifiedLLM accepts (:class:`OpenAIProviderFormatter`, also the shape of
-   traces and relays), or into the turns of a ``nooa.llm`` request
+   neutral message list into an OpenAI-compatible ``list[dict]``
+   (:class:`OpenAIProviderFormatter`, the shape of traces and relays), or into the turns of a ``nooa.llm`` request
    (:class:`TurnsProviderFormatter`). Provider-specific wire translation
    happens downstream (LiteLLM, the client's own projection, or a
    ``nooa.llm`` adapter), never here.

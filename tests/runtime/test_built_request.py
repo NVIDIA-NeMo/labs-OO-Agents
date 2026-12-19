@@ -7,18 +7,18 @@ import pytest
 from nooa import Agent, Context
 from nooa.context_blocks import DynamicLiveContext, RenderConfig
 from nooa.events import Message
+from nooa.llm import ContextExceeded, LLMUsage
+from nooa.llm.testing import fake_llm
 from nooa.runtime.actor import _current_llm_var, _current_method_var
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage
-
-
-class ContextWindowExceededError(Exception):
-    pass
+from nooa.runtime.request_view import request_messages
 
 
 @pytest.mark.parametrize("middleware", [False, True])
 async def test_rebuild_after_compaction_sends_one_consistent_request(middleware):
-    llm = FakeLLMClient()
-    llm.config["max_tokens"] = 4000
+    llm = fake_llm(
+        usage=LLMUsage(input_tokens=100, output_tokens=1),
+        max_output_tokens=4000,
+    )
 
     class Builder(Agent, llm=llm):
         builds: int = 0
@@ -52,13 +52,15 @@ async def test_rebuild_after_compaction_sends_one_consistent_request(middleware)
 
     sent = []
 
-    async def call(messages, **kwargs):
-        sent.append(str(messages))
-        if len(sent) == 1:
-            raise ContextWindowExceededError("context window exceeded")
-        return LLMResponse(content="ok", usage=LLMUsage(input_tokens=100, output_tokens=1))
+    def first(request):
+        sent.append(str(request_messages(request.turns)))
+        raise ContextExceeded("context window exceeded")
 
-    llm.acall = call
+    def second(request):
+        sent.append(str(request_messages(request.turns)))
+        return "ok"
+
+    llm.fake.extend([first, second])
 
     async def answer():
         pass

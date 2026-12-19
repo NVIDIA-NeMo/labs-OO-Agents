@@ -145,11 +145,11 @@ Typed methods also let an agent route decision-shaped work to a model built for
 probabilities and choices while its chat LLM handles ordinary generation:
 
 ```python
-import os
 from enum import StrEnum
 from typing import Annotated
 
-from nooa import Agent, Criteria, DecisionClient, DecisionModel, DecideStrategy, strategy
+from nooa import Agent, Criteria, DecideStrategy, strategy
+from nooa.llm import load_decision_model
 
 
 class Department(StrEnum):
@@ -169,11 +169,9 @@ DepartmentChoice = Annotated[
 ]
 
 
-decision_model = DecisionClient(
-    "typesafe/jev-1.13",
-    endpoint="https://openrouter.ai/api/alpha/decisions",
-    api_key=os.environ["OPENROUTER_API_KEY"],
-)
+# "decisions" is a decision model entry of model_config.yaml, e.g. a
+# systemone-decisions endpoint (see Model configuration).
+decision_model = load_decision_model("decisions")
 
 
 class SupportAgent(Agent, llm=llm, decision_model=decision_model):
@@ -191,7 +189,7 @@ The `route()` method uses the configured decision model; `draft_reply()` uses
 the chat LLM. A `DecideStrategy` method always needs a decision model: without
 one it raises `DecisionModelRequiredError` instead of quietly asking the chat
 LLM. To answer simple decisions with a chat model, pass
-`decision_model=DecisionModel.from_llm(llm)` explicitly.
+`decision_model=decisions_from_llm(llm)` (from `nooa`) explicitly.
 
 See [Decision models](concepts/decisions.md) for boolean, choice, score,
 threshold, composite-result, and lifecycle details.

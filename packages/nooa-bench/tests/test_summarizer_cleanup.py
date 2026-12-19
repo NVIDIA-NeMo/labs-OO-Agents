@@ -12,9 +12,8 @@ from nooa_bench.rlm_bench_agent import RLMBenchAgent
 from nooa.events import Message
 from nooa.interactive import SummarizationConfig
 from nooa.llm import Input, LLMRequest, LLMResponse, LLMUsage, Output, Text
-from nooa.runtime._legacy_llm import legacy_llm
+from nooa.llm.testing import fake_llm
 from nooa.runtime.middleware import LLMCallContext
-from nooa.unifiedllm import FakeLLMClient
 
 
 @pytest.mark.asyncio
@@ -29,7 +28,7 @@ async def test_close_drains_pending_summary_before_shell_and_shared_client(
     cleaning, release = asyncio.Event(), asyncio.Event()
     if not cancel_close:
         release.set()
-    llm = FakeLLMClient()
+    llm = fake_llm()
     agent = agent_type(
         llm=llm,
         working_dir=str(tmp_path),
@@ -65,7 +64,7 @@ async def test_close_drains_pending_summary_before_shell_and_shared_client(
     ctx = LLMCallContext(
         agent=agent,
         runtime=agent.runtime,
-        client=legacy_llm(llm),
+        client=llm,
         request=LLMRequest(turns=(Input(parts=("task",)),)),
     )
 

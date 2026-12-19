@@ -13,10 +13,9 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.llm import LLM, ConfigError
-from nooa.llm.testing import fake_llm
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
 from nooa.method_llm import resolve_method_llm, validate_method_llm_spec
 from nooa.strategies.predict import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 # Model aliases load through nooa.llm.loader.load_llm; tests replace it.
 LOAD_LLM = "nooa.llm.loader.load_llm"
@@ -91,25 +90,26 @@ class TestValidation:
 
         assert standalone._plan_llm is client  # type: ignore[attr-defined]
 
-    def test_duck_typed_client_accepted(self) -> None:
-        """Clients have never been required to subclass UnifiedLLM."""
+    def test_object_that_is_not_an_llm_is_rejected(self) -> None:
+        """A client-like object that is not a ``nooa.llm.LLM`` is a TypeError."""
 
         class DuckLLM:
             async def acall(self, messages, tools=None, **kwargs):  # noqa: ANN001, ANN003
                 raise NotImplementedError
 
-        duck = DuckLLM()
-        validate_method_llm_spec(duck, "method")  # must not raise
-        assert resolve_method_llm(duck, object(), "method") is duck
+        with pytest.raises(TypeError, match="must be an LLM"):
+            validate_method_llm_spec(DuckLLM(), "method")
+        with pytest.raises(TypeError):
+            resolve_method_llm(DuckLLM(), object(), "method")
 
     def test_client_subclass_defining_call_is_not_treated_as_resolver(self) -> None:
         """isinstance runs before the callable check, so a client stays a client."""
 
-        class CallableClient(FakeLLMClient):
+        class CallableClient(FakeLLM):
             def __call__(self, agent):  # noqa: ANN001, ANN204
                 raise AssertionError("must not be invoked as a resolver")
 
-        client = CallableClient()
+        client = CallableClient(FakeAdapter())
         assert resolve_method_llm(client, object(), "method") is client
 
     def test_class_object_is_treated_as_factory_not_client(self) -> None:

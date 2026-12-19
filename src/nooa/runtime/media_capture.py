@@ -249,7 +249,7 @@ def show(obj: Any) -> None:
 
 
 def _current_capabilities() -> Any:
-    """The capabilities of the LLM the current agent call uses, or None (no call, old client)."""
+    """The capabilities of the LLM the current agent call uses, or None outside an agent call."""
     from nooa.llm import Capabilities
     from nooa.runtime.actor import _current_llm_var
 

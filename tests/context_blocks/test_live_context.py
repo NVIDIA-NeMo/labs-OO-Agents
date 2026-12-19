@@ -24,10 +24,10 @@ from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockForma
 from nooa.context_blocks.live_context import snapshot_due
 from nooa.context_blocks.renderer import render_context
 from nooa.default_context_view import ManagedContextView
+from nooa.llm import Text
 from nooa.llm.testing import fake_llm
-from nooa.llm_types import AssistantText, LLMResponse
+from nooa.llm_types import CacheBoundary, LLMResponse
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import CacheBoundary
 
 
 class LiveAgent(Agent, llm=fake_llm()):
@@ -68,7 +68,7 @@ def _after_boundary(items) -> list:
 
 
 def _respond(agent, text="reply") -> None:
-    agent.event_manager.add(LLMResponse(parts=(AssistantText(text=text),)))
+    agent.event_manager.add(LLMResponse(parts=(Text(text=text),)))
 
 
 def _render(items) -> list:
@@ -219,7 +219,7 @@ class TestSnapshotDue:
 
     @staticmethod
     def _response(text="r"):
-        return LLMResponse(parts=(AssistantText(text=text),))
+        return LLMResponse(parts=(Text(text=text),))
 
     def test_the_first_request_is_due(self):
         assert snapshot_due([], 5) is True

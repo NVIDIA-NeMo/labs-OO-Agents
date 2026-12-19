@@ -27,7 +27,7 @@ from nooa_memory.schema import Memory, MemoryType
 from nooa_memory.store import MemoryStore
 
 from nooa.agent import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
 @pytest.fixture
@@ -42,7 +42,7 @@ def store():
     s.close()
 
 
-class _HostAgent(Agent, llm=FakeLLMClient()):
+class _HostAgent(Agent, llm=fake_llm()):
     pass
 
 

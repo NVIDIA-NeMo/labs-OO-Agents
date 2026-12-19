@@ -138,7 +138,7 @@ it as running its build.
   ACP server serves several workspaces, so a package name there can shadow the
   same import for later sessions on other workspaces.
 
-The model settings this server uses (`llm_config.yaml`, `secrets.yaml`) are read
+The model settings this server uses (`model_config.yaml`, `secrets.yaml`) are read
 when it starts; their project layer comes from the launch directory and is
 skipped when that directory is not trusted.
 

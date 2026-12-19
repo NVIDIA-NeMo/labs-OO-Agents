@@ -16,8 +16,8 @@ from nooa_atom.gym import AtomHarness
 from nooa_atom.session.options import SessionOptions
 from test_benchmark_policy import PolicyFake
 
+from nooa.llm.testing import fake_llm
 from nooa.storage import InMemoryStorageManager
-from nooa.unifiedllm import FakeLLMClient
 
 _TEXT_SKILL = """---
 name: external-review
@@ -138,7 +138,7 @@ async def test_relative_additional_skills_dir_resolves_against_workdir_and_dedup
     _write_text_skill(rel_dir)
 
     harness = AtomHarness(
-        FakeLLMClient(),
+        fake_llm(),
         workdir=workspace,
         additional_skills_dirs=["custom_skills", "./custom_skills", rel_dir],
     )
@@ -149,7 +149,7 @@ async def test_relative_additional_skills_dir_resolves_against_workdir_and_dedup
     options = SessionOptions(
         workspace=workspace,
         agent_spec=ATOM_SPEC,
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         additional_skills_dirs=["custom_skills", "./custom_skills"],
     )
     agent = create_session_agent(options, InMemoryStorageManager())
@@ -208,7 +208,7 @@ async def test_session_options_inherit_preserves_additional_skills_dirs(tmp_path
     parent = SessionOptions(
         workspace=workspace,
         agent_spec=ATOM_SPEC,
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         additional_skills_dirs=[ext_dir, "rel_skills"],
     )
     child = parent.inherit(name="child")
@@ -237,7 +237,7 @@ async def test_untrusted_workspace_and_late_trust_keep_additional_skills_dirs(
     options = SessionOptions(
         workspace=workspace,
         agent_spec=ATOM_SPEC,
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         additional_skills_dirs=[ext_dir],
     )
     agent = create_session_agent(options, InMemoryStorageManager())

@@ -18,12 +18,14 @@ from pydantic import BaseModel, BeforeValidator
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.current_call import CurrentCall
 from nooa.strategies.generated_code import ReturnValueValidator
 from nooa.strategies.predict import PredictStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # ---------------------------------------------------------------------------
 # Types defined in this module — stringified by PEP 563
@@ -214,7 +216,7 @@ def _resp(content: str = "", tool_calls: list | None = None) -> LLMResponse:
     )
 
 
-_DUMMY_LLM = FakeLLMClient()
+_DUMMY_LLM = fake_llm()
 
 
 class TestCodeActExecutePEP563:
@@ -234,12 +236,10 @@ class TestCodeActExecutePEP563:
                 """Answer {question}."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(tool_calls=[_return_result_call({"value": "42"})]),
-            ]
+        scripted_llm = fake_llm(
+            _resp(tool_calls=[_return_result_call({"value": "42"})]),
         )
-        agent = SolveAgent(llm=fake_llm)
+        agent = SolveAgent(llm=scripted_llm)
         result = await agent.solve("What is 6*7?")
         assert isinstance(result, MyResult)
         assert result.value == "42"
@@ -254,12 +254,10 @@ class TestCodeActExecutePEP563:
                 """Greet {name}."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(tool_calls=[_return_result_call("Hello, world!")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp(tool_calls=[_return_result_call("Hello, world!")]),
         )
-        agent = StrAgent(llm=fake_llm)
+        agent = StrAgent(llm=scripted_llm)
         result = await agent.greet("world")
         assert result == "Hello, world!"
 
@@ -273,12 +271,10 @@ class TestCodeActExecutePEP563:
                 """Answer {question} as CSV."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(tool_calls=[_return_result_call("col1,col2\na,b")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp(tool_calls=[_return_result_call("col1,col2\na,b")]),
         )
-        agent = CSVAgent(llm=fake_llm)
+        agent = CSVAgent(llm=scripted_llm)
         result = await agent.solve("give me data")
         assert result == "col1,col2\na,b"
 
@@ -301,12 +297,10 @@ class TestPredictExecutePEP563:
                 """Classify {text}."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(content='{"value": "positive"}'),
-            ]
+        scripted_llm = fake_llm(
+            _resp(content='{"value": "positive"}'),
         )
-        agent = PredictAgent(llm=fake_llm)
+        agent = PredictAgent(llm=scripted_llm)
         result = await agent.classify("great product")
         assert isinstance(result, MyResult)
         assert result.value == "positive"
@@ -321,12 +315,10 @@ class TestPredictExecutePEP563:
                 """Summarize {text}."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(content='{"value": "short summary"}'),
-            ]
+        scripted_llm = fake_llm(
+            _resp(content='{"value": "short summary"}'),
         )
-        agent = PredictStrAgent(llm=fake_llm)
+        agent = PredictStrAgent(llm=scripted_llm)
         result = await agent.summarize("long text here")
         assert result == "short summary"
 
@@ -354,12 +346,10 @@ class TestPurePythonIsTaskCompletePEP563:
                 """Do some side-effect work."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(content="print('done')"),
-            ]
+        scripted_llm = fake_llm(
+            _resp(content="print('done')"),
         )
-        agent = VoidAgent(llm=fake_llm)
+        agent = VoidAgent(llm=scripted_llm)
         # Should complete without raising GenerationError (void return accepted)
         result = await agent.do_work()
         assert result is None
@@ -374,12 +364,10 @@ class TestPurePythonIsTaskCompletePEP563:
                 """Return str(x * 2)."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(content="return str(x * 2)"),
-            ]
+        scripted_llm = fake_llm(
+            _resp(content="return str(x * 2)"),
         )
-        agent = StrPurePythonAgent(llm=fake_llm)
+        agent = StrPurePythonAgent(llm=scripted_llm)
         result = await agent.compute(21)
         assert result == "42"
 

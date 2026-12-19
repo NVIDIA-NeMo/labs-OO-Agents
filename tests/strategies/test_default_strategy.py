@@ -11,7 +11,7 @@ Tests include:
 - Integration tests verifying agents actually use the override (TestAgentUsesDefaultStrategy)
 """
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -22,6 +22,7 @@ from nooa import (
     set_default_strategy,
 )
 from nooa.config import CodeActConfig
+from nooa.llm.testing import fake_llm
 from nooa.strategies.pure_python import PurePythonStrategy
 
 # Experimental strategies are exposed at the top level only as FutureWarning
@@ -125,11 +126,8 @@ class TestAgentUsesDefaultStrategy:
         This is the key integration test that verifies the strategy override
         actually affects agent execution, not just the getter function.
         """
-        # Create a mock LLM
-        mock_llm = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = "return 'test'"
-        mock_llm.complete = AsyncMock(return_value=mock_response)
+        # The strategy's execute is replaced below, so the LLM is never called.
+        mock_llm = fake_llm()
 
         # Define agent class (no explicit @strategy decorator)
         class TestAgent(Agent, llm=mock_llm):
@@ -160,9 +158,8 @@ class TestAgentUsesDefaultStrategy:
     @pytest.mark.asyncio
     async def test_agent_uses_codeact_when_no_override(self):
         """Without override, agent should use CodeActStrategy."""
-        # Create a mock LLM with proper async support
-        mock_llm = MagicMock()
-        mock_llm.acall = AsyncMock()
+        # The strategy's execute is replaced below, so the LLM is never called.
+        mock_llm = fake_llm()
 
         # Define agent class
         class TestAgent(Agent, llm=mock_llm):

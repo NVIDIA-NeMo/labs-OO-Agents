@@ -44,11 +44,14 @@ PAGES = [
     "docs/local-models.md",
     "README.md",
     "docs/tour.md",
+    "docs/concepts/decisions.md",
+    "docs/concepts/llm-admission-control.md",
     "skills/nooa-connect/SKILL.md",
     "skills/nooa-model-configuration/SKILL.md",
 ]
+_READ_ONLY = ("docs/tour.md", "docs/concepts/")
 RUN_PYTHON = {
-    *(page for page in PAGES if page.startswith("docs/") and page != "docs/tour.md"),
+    *(page for page in PAGES if page.startswith("docs/") and not page.startswith(_READ_ONLY)),
     "skills/nooa-model-configuration/SKILL.md",
 }
 """Pages whose ``nooa.llm`` blocks run; on the others they are compiled and import-checked only."""

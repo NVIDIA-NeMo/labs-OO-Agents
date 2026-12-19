@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Provider-independent values returned by :mod:`nooa.unifiedllm` and the stored assistant turn.
+"""The stored assistant turn and the values stored with it.
 
 The stored assistant turn (``LLMResponse``, an event) holds the parts of
-``nooa.llm``: ``Text``, ``ToolCall`` and ``Reasoning``. ``AssistantText`` and
-``AssistantReasoning`` are their older names.
+``nooa.llm``: ``Text``, ``ToolCall`` and ``Reasoning``.
 """
 
 from __future__ import annotations
@@ -35,17 +34,14 @@ from nooa.snapshot import capture, object_like
 
 _logger = logging.getLogger(__name__)
 
-# Provider stop reasons meaning the provider refused or filtered the request.
-# LiteLLM reports Anthropic's ``refusal`` stop reason as ``content_filter``.
-REFUSAL_FINISH_REASONS = frozenset({"content_filter", "refusal"})
-
 
 class CacheBoundary(BaseModel):
-    """End the stable prefix in a UnifiedLLM message list.
+    """End the stable prefix in a rendered message list.
 
-    Renderers and middleware pass this object through unchanged. UnifiedLLM
-    consumes it after projecting assistant turns, so provider-specific expansion
-    cannot move the boundary. It is never sent to a model. The read-only mapping
+    Renderers and middleware pass this object through unchanged. The runtime
+    turns it into a ``nooa.llm.CacheBoundary`` when it builds the request, so
+    provider-specific expansion cannot move the boundary. It is never sent to a
+    model. The read-only mapping
     is its public JSON view for integrations such as NeMo Relay, not a second
     input format: direct callers should pass CacheBoundary(). Like LLMResponse,
     it is a Pydantic model so SDK utilities can read it without special handling.
@@ -120,13 +116,6 @@ def assistant_message(
         message["tool_calls"] = calls
     return message
 
-
-# TODO(remove-unifiedllm): only the old stack and its tests use these two names.
-AssistantText = Text
-"""The stored name of ``nooa.llm.Text`` (kept until the old client is removed)."""
-
-AssistantReasoning = Reasoning
-"""The stored name of ``nooa.llm.Reasoning`` (kept until the old client is removed)."""
 
 AssistantPart = Annotated[Text | ToolCall | Reasoning, Field(discriminator="kind")]
 """One part of a stored assistant turn: ``Text``, ``ToolCall`` or ``Reasoning`` of ``nooa.llm``.
@@ -299,21 +288,21 @@ class LLMUsage(BaseModel):
 
 
 class LLMResponse(EventBase):
-    """Response produced by UnifiedLLM and stored by NOOA: the stored assistant turn.
+    """The stored assistant turn: a model's reply as NOOA records it.
 
     ``parts`` are the ``nooa.llm`` output parts (``Text``, ``ToolCall``,
     ``Reasoning``); ``output`` gives the turn as a ``nooa.llm.Output`` and
     ``from_response`` builds the turn from a ``nooa.llm.LLMResponse``. Stored
     tool calls without an id or a name still load (see ``lenient_tool_call``).
 
-    UnifiedLLM creates a fresh object for every call. The runtime records that
-    same object; renderers project its conversational fields while telemetry
-    consumers read its model and usage metadata.
+    The runtime builds a fresh object for every call and records it;
+    renderers project its conversational fields while telemetry consumers read
+    its model and usage metadata.
 
     Parts are immutable; model_copy also strips native state on part edits
     because Pydantic's frozen fields alone do not protect copy(update=...).
 
-    Pass this object directly back in a client's message list. Mapping access
+    Mapping access
     exposes public values only; replace the list element with dict(response)
     to edit it without native state. Nested projected containers are detached:
     editing them alone does not modify this response.
@@ -348,14 +337,6 @@ class LLMResponse(EventBase):
         description=(
             "NOOA-normalized outcome: stop, tool_calls, length, or error; provider-specific "
             "finish reasons are deliberately collapsed into these four portable values"
-        ),
-    )
-    provider_finish_reason: str | None = Field(
-        default=None,
-        repr=False,
-        description=(
-            "The provider's own stop reason before normalization (e.g. 'content_filter', "
-            "'refusal', 'max_output_tokens'); None when the provider reported none"
         ),
     )
     usage: LLMUsage | None = Field(
@@ -423,8 +404,8 @@ class LLMResponse(EventBase):
             # only; opaque state from the old representation is intentionally lost.
             parts: list[AssistantPart] = []
             if value.get("reasoning"):
-                parts.append(AssistantReasoning(text=value["reasoning"]))
-            parts.append(AssistantText(text=value.get("content", "")))
+                parts.append(Reasoning(text=value["reasoning"]))
+            parts.append(Text(text=value.get("content", "")))
             parts.extend(
                 lenient_tool_call(call).model_copy(update={"native": None})
                 for call in value.get("tool_calls", [])
@@ -502,7 +483,7 @@ class LLMResponse(EventBase):
 
     @property
     def content(self) -> Annotated[str, spec(max_string=None)]:
-        return "".join(part.text for part in self.parts if isinstance(part, AssistantText))
+        return "".join(part.text for part in self.parts if isinstance(part, Text))
 
     def __instance_values__(self) -> dict[str, Any]:
         """Display readable response values, not the archived provider parts."""
@@ -517,22 +498,13 @@ class LLMResponse(EventBase):
     @property
     def reasoning(self) -> str | None:
         return (
-            "\n".join(
-                part.text
-                for part in self.parts
-                if isinstance(part, AssistantReasoning) and part.text
-            )
+            "\n".join(part.text for part in self.parts if isinstance(part, Reasoning) and part.text)
             or None
         )
 
     @property
     def tool_calls(self) -> list[ToolCall]:
         return [part for part in self.parts if isinstance(part, ToolCall)]
-
-    @property
-    def refused(self) -> bool:
-        """True when the provider refused or filtered this request (finish_reason is "error")."""
-        return self.provider_finish_reason in REFUSAL_FINISH_REASONS
 
     @property
     def replay_tool_calls(self) -> tuple[ToolCall, ...]:
@@ -658,10 +630,8 @@ class LLMResponse(EventBase):
 
     def replace_text(self, text: str) -> LLMResponse:
         """Replace visible text, retaining readable reasoning and public tool calls."""
-        parts: list[AssistantPart] = [
-            part for part in self.parts if not isinstance(part, AssistantText)
-        ]
-        parts.insert(0, AssistantText(text=text))
+        parts: list[AssistantPart] = [part for part in self.parts if not isinstance(part, Text)]
+        parts.insert(0, Text(text=text))
         return self.replace_parts(tuple(parts))
 
     def public_message(self) -> dict[str, Any]:

@@ -16,8 +16,8 @@ import httpx
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
-from nooa.decisions.client import BooleanAnswer, BooleanQuestion, DecisionRequest
 from nooa.decisions.media import DecisionAttachment
+from nooa.decisions.requests import BooleanAnswer, BooleanQuestion, DecisionRequest
 from nooa.llm import (
     AuthError,
     BadRequest,

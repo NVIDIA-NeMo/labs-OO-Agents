@@ -250,8 +250,8 @@ class TruncationConfig(BaseModel):
             )
         ),
     ] = 5
-    # Output-token planning reserve, used only when UnifiedLLM cannot resolve
-    # a reply cap from client defaults, reasoning settings or call overrides.
+    # Output-token planning reserve, used only when the loaded model has no
+    # reply cap (``LLM.max_output_tokens`` is None).
     # The reserve shrinks the usable window for the default
     # context-block budget (``(context_window - reserve) // 2``), for the
     # ``ctx N%`` utilization / nearly-full warning, and for post-error archive

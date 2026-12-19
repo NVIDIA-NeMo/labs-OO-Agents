@@ -7,10 +7,10 @@ These replace host reads/writes of the private ``agent._llm`` (e.g. a host's
 """
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
-_LLM_A = FakeLLMClient()
-_LLM_B = FakeLLMClient()
+_LLM_A = fake_llm()
+_LLM_B = fake_llm()
 
 
 class _LLMAgent(Agent, llm=_LLM_A):

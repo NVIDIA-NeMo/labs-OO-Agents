@@ -20,7 +20,8 @@ from typing import Any
 
 from pydantic import JsonValue
 
-from nooa.decisions.client import (
+from nooa.decisions.media import DecisionAttachment
+from nooa.decisions.requests import (
     BooleanAnswer,
     BooleanQuestion,
     ChoiceAnswer,
@@ -30,7 +31,6 @@ from nooa.decisions.client import (
     ScoreAnswer,
     ScoreQuestion,
 )
-from nooa.decisions.media import DecisionAttachment
 from nooa.llm.capabilities import Capabilities, MediaSupport
 from nooa.llm.connect._fixtures import media_fixture
 from nooa.llm.connect._types import Check, Finding

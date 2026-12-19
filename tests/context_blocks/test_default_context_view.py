@@ -21,6 +21,7 @@ from nooa.default_context_view import (
 )
 from nooa.events import Task
 from nooa.llm.testing import fake_llm
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.current_call import CurrentCall
 
 # These tests inspect live blocks in the assembled request: the dynamic policy.
@@ -361,8 +362,8 @@ async def test_history_override_changes_only_replayed_events():
 
     from nooa import strategy
     from nooa.default_context_view import CodeActView
+    from nooa.llm.testing import fake_llm
     from nooa.llm_types import LLMResponse, ToolCall
-    from nooa.unifiedllm import FakeLLMClient
 
     class CurrentCallView(CodeActView):
         def history(self, agent, call):
@@ -378,7 +379,7 @@ async def test_history_override_changes_only_replayed_events():
             finish_reason="tool_calls",
         )
 
-    llm = FakeLLMClient([finish("one", "c1"), finish("two", "c2")])
+    llm = fake_llm(finish("one", "c1"), finish("two", "c2"))
 
     class Solver(Agent, llm=llm):
         @strategy(context_view=CurrentCallView())
@@ -390,8 +391,8 @@ async def test_history_override_changes_only_replayed_events():
     await agent.solve("first problem")
     await agent.solve("second problem")
 
-    request = str(llm.calls[1].messages)
-    assert llm.calls[1].messages[0]["role"] == "system"
+    request = str(request_messages(llm.requests[1].turns))
+    assert request_messages(llm.requests[1].turns)[0]["role"] == "system"
     assert "system_prompt" in request
     assert "<state" in request
     assert "second problem" in request
@@ -400,7 +401,7 @@ async def test_history_override_changes_only_replayed_events():
 
 async def test_history_override_still_passes_through_replayable():
     from nooa.events import LLMResponse
-    from nooa.unifiedllm import ToolCall
+    from nooa.llm import ToolCall
 
     incomplete = LLMResponse(
         tool_calls=[ToolCall(id="missing", name="execute_python", arguments="{}")],

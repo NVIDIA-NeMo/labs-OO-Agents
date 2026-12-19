@@ -93,9 +93,7 @@ async def test_harness_runs_one_atom_session_to_its_result(tmp_path, monkeypatch
     assert any("hello.txt" in cell for cell in hooks.cells), (
         hooks.cells
     )  # Atom prefills an inspection cell first
-    assert (
-        llm._response_queue == type(llm._response_queue)()
-    )  # exactly the scripted calls were made
+    assert llm.fake.remaining == 0  # exactly the scripted calls were made
 
 
 async def test_harness_refuses_an_unknown_turn_method(tmp_path):
@@ -387,4 +385,4 @@ async def test_guarded_harness_episode_hook_keeps_one_session_and_a_passing_verd
     assert result.evidence == "42"  # the second turn saw the first turn's Python state
     receipt = harness.benchmark_policy_receipt()
     assert receipt is not None and receipt["verdict"] == "pass", receipt
-    assert llm._response_queue == type(llm._response_queue)()  # exactly the scripted calls
+    assert llm.fake.remaining == 0  # exactly the scripted calls were made

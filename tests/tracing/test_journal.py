@@ -239,7 +239,7 @@ def test_safe_msg_to_dict_redacts_json_encoded_opaque_state():
 
 @pytest.mark.parametrize("json_encoded", [False, True])
 def test_safe_msg_to_dict_redacts_private_replay_envelope(json_encoded):
-    from nooa.unifiedllm.replay_state import LLM_STATE_KEY
+    LLM_STATE_KEY = "_nooa_llm_state"  # the replay envelope key of older stored messages
 
     message = {LLM_STATE_KEY: {"payload": {"future_provider_blob": "opaque-state"}}}
     original = {"content": json.dumps(message)} if json_encoded else message

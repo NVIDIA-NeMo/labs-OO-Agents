@@ -197,9 +197,9 @@ async def test_model_activation_failure_is_not_retried_implicitly(make_session, 
     old = session._agent.llm
     from nooa_atom.session import session as session_module
 
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    new = FakeLLMClient([])
+    new = fake_llm()
     session._pending_model = ("bad", None, new)
     attempts = []
 
@@ -222,7 +222,9 @@ async def test_model_activation_failure_is_not_retried_implicitly(make_session, 
 
 async def test_model_metadata_failure_keeps_the_prior_pending_model(make_session, monkeypatch):
     session, _ = make_session(start=False)
-    client, prior = object(), object()
+    from nooa.llm.testing import fake_llm
+
+    client, prior = fake_llm(), object()
     session._pending_model = ("prior", None, prior)
     session._llm_factory = lambda _alias, _workspace, **_settings: client
 

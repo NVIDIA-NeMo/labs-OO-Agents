@@ -18,9 +18,11 @@ import pytest
 
 from nooa import Agent, InvariantError, strategy
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategy_validation import normalize_conditions, run_postconditions, run_preconditions
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 
 def _return_result_call(result, call_id: str = "call_ret") -> ToolCall:
@@ -36,7 +38,7 @@ def _resp(tool_calls: list) -> LLMResponse:
     )
 
 
-_DUMMY_LLM = FakeLLMClient()
+_DUMMY_LLM = fake_llm()
 
 # --------------------------------------------------------------------------- #
 # unit: strategy_validation helpers
@@ -117,23 +119,21 @@ class _ValidatedAgent(Agent, llm=_DUMMY_LLM):
 
 @pytest.mark.asyncio
 async def test_postcondition_rejects_then_accepts_on_retry():
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp([_return_result_call("bad", "c1")]),  # InvariantError -> retry
-            _resp([_return_result_call("good", "c2")]),
-        ]
+    fake = fake_llm(
+        _resp([_return_result_call("bad", "c1")]),  # InvariantError -> retry
+        _resp([_return_result_call("good", "c2")]),
     )
     agent = _ValidatedAgent(llm=fake)
     assert await agent.solve("q") == "good"
-    assert fake.call_count == 2  # one retry for the rejected result
+    assert len(fake.requests) == 2  # one retry for the rejected result
 
 
 @pytest.mark.asyncio
 async def test_no_violation_passes_first_try():
-    fake = FakeLLMClient(scripted_responses=[_resp([_return_result_call("good")])])
+    fake = fake_llm(_resp([_return_result_call("good")]))
     agent = _ValidatedAgent(llm=fake)
     assert await agent.solve("q") == "good"
-    assert fake.call_count == 1
+    assert len(fake.requests) == 1
 
 
 class _PlainAgent(Agent, llm=_DUMMY_LLM):
@@ -145,10 +145,10 @@ class _PlainAgent(Agent, llm=_DUMMY_LLM):
 
 @pytest.mark.asyncio
 async def test_no_postconditions_configured_is_unaffected():
-    fake = FakeLLMClient(scripted_responses=[_resp([_return_result_call("bad")])])
+    fake = fake_llm(_resp([_return_result_call("bad")]))
     agent = _PlainAgent(llm=fake)
     assert await agent.solve("q") == "bad"  # no postcondition -> no rejection
-    assert fake.call_count == 1
+    assert len(fake.requests) == 1
 
 
 def _post_buggy(agent, result, call):
@@ -166,11 +166,11 @@ class _BuggyAgent(Agent, llm=_DUMMY_LLM):
 async def test_buggy_postcondition_surfaces_as_infra_error_not_retry():
     """A postcondition that raises a non-InvariantError must not be swallowed as
     model-correctable feedback (it's an infra/programming error)."""
-    fake = FakeLLMClient(scripted_responses=[_resp([_return_result_call("anything")])])
+    fake = fake_llm(_resp([_return_result_call("anything")]))
     agent = _BuggyAgent(llm=fake)
     with pytest.raises(RuntimeError, match="postcondition"):
         await agent.solve("q")
-    assert fake.call_count == 1  # no spurious retry loop
+    assert len(fake.requests) == 1  # no spurious retry loop
 
 
 def _post_cancel(agent, result, call):
@@ -199,9 +199,7 @@ async def test_return_result_cancellation_is_reported_to_tool_hook() -> None:
 
     set_hooks(Hooks())  # type: ignore[arg-type]
     try:
-        agent = CancellingAgent(
-            llm=FakeLLMClient(scripted_responses=[_resp([_return_result_call("done")])])
-        )
+        agent = CancellingAgent(llm=fake_llm(_resp([_return_result_call("done")])))
         with pytest.raises(asyncio.CancelledError):
             await agent.solve()
     finally:

@@ -1,22 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The runtime does not use the old LLM stack (``nooa.unifiedllm``).
+"""The old LLM stack (``nooa.unifiedllm``) is gone and stays gone.
 
-Two guards, until the old stack is removed (TODO(remove-unifiedllm)):
-
+- the package does not exist and cannot be imported;
+- no Python file in the repository (``src/``, ``packages/``, ``tests/``,
+  ``examples/``, ``util/``, ``scripts/``, the root ``conftest.py``) and no
+  notebook imports it, and no removal TODO marker for it is left (an
+  example pinned to a released NOOA runs against that release and is not
+  scanned);
 - at run time: in a fresh process, ``import nooa``, one agent call and one
   Atom headless turn, both on ``nooa.llm.testing.fake_llm``, import neither
-  ``nooa.unifiedllm`` nor LiteLLM;
-- in the source: no module under ``src/`` or ``packages/*/src`` imports
-  ``nooa.unifiedllm`` outside ``ALLOWED`` (the old stack itself, tests, and
-  the parts that move off it later).
+  ``nooa.unifiedllm`` nor LiteLLM.
 """
 
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -28,59 +31,34 @@ ROOT = Path(__file__).resolve().parents[2]
 
 OLD_STACK = "nooa.unifiedllm"
 
-# Paths (relative to the repository, "/"-separated; a trailing "/" is a
-# directory, a trailing "*" a prefix) that may still import the old stack.
-ALLOWED = {
-    # The old stack itself.
-    "src/nooa/unifiedllm/": "the old stack",
-    # TODO(remove-unifiedllm): the bridge that runs an old client behind the LLM call path,
-    # and the old-stack names the runtime looks up only once they are loaded.
-    "src/nooa/runtime/_legacy_llm.py": "bridge for old clients",
-    # TODO(remove-unifiedllm): the Decisions client moves to nooa.llm.
-    "src/nooa/decisions/": "Decisions client",
-    # TODO(remove-unifiedllm): the deprecated ACP package.
-    "packages/nooa-acp/src/": "deprecated nooa-acp package",
-    # TODO(remove-unifiedllm): the gym policy client wraps the old Responses client.
-    "packages/nooa-bench/src/nooa_bench/gym.py": "bench gym",
-    # TODO(remove-unifiedllm): the gym worker's model_call settings are the old client's
-    # HttpConfig and RetryConfig.
-    "packages/nooa-bench/src/nooa_bench/gym_worker.py": "bench gym worker",
-    # TODO(remove-unifiedllm): the trace viewer's playground re-run calls LiteLLM with the
-    # old registry's API key lookup; it moves to load_llm_from_entry.
-    "src/nooa/viewer/trace_routes.py": "viewer playground re-run",
-    # TODO(remove-unifiedllm): resolved_config()/get_model_config() read the old registry
-    # into the old ModelConfig shape; they move to read_llm_config.
-    "src/nooa/config/resolved.py": "typed view of the old model config",
-}
+_SCANNED = ("src", "packages", "tests", "examples", "util", "scripts")
+_SKIPPED_DIRS = {".venv", "node_modules", "__pycache__", ".git", "build", "dist"}
+# Examples that pin a released NOOA (their pyproject.toml) and run against that
+# release; they move to nooa.llm when their pin does.
+_PINNED_EXAMPLES = (Path("examples/officeqa_v2"),)
 
 
-def _allowed(rel: str) -> bool:
-    for pattern in ALLOWED:
-        if pattern.endswith("/") and rel.startswith(pattern):
-            return True
-        if pattern.endswith("*") and rel.startswith(pattern[:-1]):
-            return True
-        if rel == pattern:
-            return True
-    return False
-
-
-def _source_files() -> list[Path]:
-    roots = [ROOT / "src", *sorted((ROOT / "packages").glob("*/src"))]
-    files = []
-    for root in roots:
-        for path in sorted(root.rglob("*.py")):
-            parts = path.relative_to(root).parts
-            if "tests" in parts or path.name.startswith("test_") or path.name == "conftest.py":
-                continue
-            files.append(path)
+def _repo_files(suffix: str) -> list[Path]:
+    files = [ROOT / "conftest.py"] if suffix == ".py" else []
+    for top in _SCANNED:
+        for path in sorted((ROOT / top).rglob(f"*{suffix}")):
+            rel = path.relative_to(ROOT)
+            if _SKIPPED_DIRS.isdisjoint(rel.parts) and not any(
+                rel.is_relative_to(pinned) for pinned in _PINNED_EXAMPLES
+            ):
+                files.append(path)
     return files
 
 
 def _package_of(path: Path) -> list[str]:
-    """The dotted package that ``path`` is in (``src/nooa/a/b.py`` -> ``nooa.a``)."""
+    """The dotted package that ``path`` is in (``src/nooa/a/b.py`` -> ``nooa.a``).
+
+    Outside a ``src`` directory (examples) it is the directory path, which is
+    enough to resolve relative imports within the example.
+    """
     rel = path.relative_to(ROOT).parts
-    return list(rel[rel.index("src") + 1 : -1])
+    start = rel.index("src") + 1 if "src" in rel else 0
+    return list(rel[start:-1])
 
 
 def _imported_modules(source: str, package: list[str]) -> list[tuple[int, str]]:
@@ -105,29 +83,80 @@ def _is_old_stack(module: str) -> bool:
     return module == OLD_STACK or module.startswith(OLD_STACK + ".")
 
 
-def test_only_allowed_paths_import_the_old_stack() -> None:
+def _old_stack_spec_origin() -> str:
+    """Where ``nooa.unifiedllm`` would be imported from, in a fresh process.
+
+    ``"None"``: nothing to import, or only a leftover directory without source.
+    """
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import importlib.util; spec = importlib.util.find_spec('nooa.unifiedllm'); "
+            "print(spec and spec.origin)",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def test_the_old_stack_does_not_exist() -> None:
+    # A checkout can keep a stale ``__pycache__`` directory after the package
+    # is deleted; that is not the package. What counts is source: no tracked
+    # file, no Python file, and nothing that imports as a module.
+    old_dir = ROOT / "src" / "nooa" / "unifiedllm"
+    if (ROOT / ".git").exists():
+        tracked = subprocess.run(
+            ["git", "ls-files", "--", "src/nooa/unifiedllm"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert tracked.stdout.strip() == ""
+    assert not list(old_dir.rglob("*.py"))
+    assert _old_stack_spec_origin() == "None"
+    spec = importlib.util.find_spec("nooa.unifiedllm")
+    assert spec is None or spec.origin is None
+
+
+def test_no_file_imports_the_old_stack() -> None:
     offenders = []
-    for path in _source_files():
+    for path in _repo_files(".py"):
         rel = path.relative_to(ROOT).as_posix()
-        if _allowed(rel):
-            continue
         source = path.read_text(encoding="utf-8")
         for line, module in _imported_modules(source, _package_of(path)):
             if _is_old_stack(module):
                 offenders.append(f"{rel}:{line}: {module}")
     assert not offenders, (
-        "These modules import the old LLM stack; use nooa.llm instead "
-        "(or, for an old client's names, nooa.runtime._legacy_llm):\n" + "\n".join(offenders)
+        "These files import the removed LLM stack; use nooa.llm instead:\n" + "\n".join(offenders)
     )
 
 
-def test_every_allowed_path_exists() -> None:
-    """A stale entry would silently allow a new file of that name."""
-    for pattern in ALLOWED:
-        if pattern.endswith("*"):
-            assert list((ROOT / pattern).parent.glob(Path(pattern).name)), pattern
-        else:
-            assert (ROOT / pattern.rstrip("/")).exists(), pattern
+_NOTEBOOK_IMPORT = re.compile(
+    r"(?:from|import)\s+nooa\.unifiedllm\b|from\s+nooa\s+import\s+unifiedllm\b"
+)
+
+
+def test_no_notebook_imports_the_old_stack() -> None:
+    offenders = [
+        path.relative_to(ROOT).as_posix()
+        for path in _repo_files(".ipynb")
+        if _NOTEBOOK_IMPORT.search(path.read_text(encoding="utf-8"))
+    ]
+    assert not offenders, offenders
+
+
+def test_no_removal_marker_is_left() -> None:
+    marker = "TODO(" + "remove-unifiedllm)"  # split so this file does not match itself
+    offenders = []
+    for path in _repo_files(".py"):
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if marker in line:
+                offenders.append(f"{path.relative_to(ROOT).as_posix()}:{number}")
+    assert not offenders, offenders
 
 
 def test_the_scan_sees_relative_and_absolute_imports() -> None:

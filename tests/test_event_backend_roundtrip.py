@@ -40,9 +40,10 @@ from nooa.events import (
     Summary,
     Task,
 )
+from nooa.llm import Reasoning as AssistantReasoning
+from nooa.llm import Text, ToolCall
 from nooa.runtime.event_backend import InMemoryBackend
 from nooa.storage.sqlite import SQLiteEventBackend
-from nooa.unifiedllm import AssistantReasoning, AssistantText, ToolCall
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -259,7 +260,7 @@ def test_event_roundtrip_via_all_events(backend, tag, event, expected_type, expe
                     text="Check the inputs before running the tool.",
                     native={"opaque": {"provider": "state"}},
                 ),
-                AssistantText(text="done"),
+                Text(text="done"),
                 ToolCall(
                     id="call-state",
                     name="execute_python",

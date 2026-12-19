@@ -265,25 +265,7 @@ class CodingAgent(InteractiveAgent):
             try:
                 await self.queue_manager.shutdown()
             finally:
-                try:
-                    await shell.close()
-                finally:
-                    await self._close_old_client()
-
-    async def _close_old_client(self) -> None:
-        """Close an old-style client (``aclose``); an ``LLM`` is never closed per agent.
-
-        A ``nooa.llm.LLM`` shares its connections with every other LLM of the
-        process; its host closes them once (``nooa.llm.close_llm_connections``).
-        """
-        # TODO(remove-unifiedllm): only the deprecated nooa-acp host gives it an old client.
-        try:
-            llm = self.llm
-        except RuntimeError:
-            return
-        aclose = getattr(llm, "aclose", None)
-        if callable(aclose):
-            await aclose()
+                await shell.close()
 
 
 # A blocked subprocess/os.system: use the agent's shell.

@@ -28,8 +28,10 @@ import itertools  # noqa: F401
 import json  # noqa: F401
 import math  # noqa: F401
 import re  # noqa: F401
+from collections.abc import Callable
 from pathlib import Path  # noqa: F401
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np  # noqa: F401
 
@@ -518,6 +520,7 @@ class ArcSolverBase(InteractiveAgent):
         reflect_every: int = 8,
         skill_path: str | Path | None = None,
         effort_ladder: list[tuple[float, str]] | None = None,
+        llm_for_effort: Callable[[str], Any] | None = None,
         visual: str = "off",
         png_scale: int = 8,
         max_actions_per_turn: int = MAX_ACTIONS_PER_TURN,
@@ -547,6 +550,10 @@ class ArcSolverBase(InteractiveAgent):
             self._effort_ladder[0][1] if self._effort_ladder else None
         )
         self._ladder_downshifts = 0
+        # Builds the LLM for a lower rung (a model's reasoning level is fixed
+        # when it is loaded); each is built once, on its first use.
+        self._llm_for_effort = llm_for_effort
+        self._ladder_llms: dict[str, Any] = {}
         self.run_dir = Path(run_dir)
         # game_id is the real id (kept off the agent surface). The agent only
         # ever sees `alias` — an opaque per-run handle carrying no game identity
@@ -640,8 +647,7 @@ class ArcSolverBase(InteractiveAgent):
             self.context["arc_skill"] = Path(skill_path).read_text(encoding="utf-8")
         self.context.set_dynamic("arc_game", "self.format_game_context()")
 
-        # Step reasoning_effort down the ladder as a turn runs long (wraps
-        # self._llm.acall — must come after super().__init__ set self._llm).
+        # Step reasoning_effort down the ladder as a turn runs long.
         self._install_effort_ladder()
 
         # tail() starts at end-of-file — the harness must not write state 0
@@ -650,37 +656,35 @@ class ArcSolverBase(InteractiveAgent):
 
     @hidden
     def _install_effort_ladder(self) -> None:
-        """Wrap ``self._llm.acall`` so each call's ``reasoning_effort`` follows the
-        ladder for how long the current turn has run.
+        """Send each LLM call at the ladder's effort for how long the current turn has run.
 
         A single already-running call can't be downshifted mid-flight — only the
         NEXT call picks a lower effort — so this bounds slow *multi-call* turns,
         not a single hung request (for that, see the harness kill / retry bounds).
-        Injects ``reasoning_effort`` as a per-call kwarg, which overrides the
-        client's built-in effort (``api_params = {**self.config, **kwargs}``)
-        without building or mutating a second client.
+        An ``llm_call`` middleware sends a downshifted call to the LLM loaded
+        at that effort (``llm_for_effort``) and returns its reply; calls at
+        the primary effort go to the agent's own LLM.
         """
         ladder = self._effort_ladder
-        if len(ladder) < 2:
+        if len(ladder) < 2 or self._llm_for_effort is None:
             return  # only the primary rung — nothing to step down to
-        llm = self._llm
-        orig_acall = getattr(llm, "acall", None)
-        if orig_acall is None:
-            return
         primary = ladder[0][1]
 
-        async def _laddered_acall(*args, **kwargs):
-            if "reasoning_effort" not in kwargs:
-                elapsed = time.monotonic() - self._turn_started_at
-                effort = _effort_for_elapsed(elapsed, ladder)
-                if effort is not None and effort != primary:
-                    kwargs["reasoning_effort"] = effort
-                    if effort != self._ladder_active_effort:
-                        self._ladder_active_effort = effort
-                        self._ladder_downshifts += 1
-            return await orig_acall(*args, **kwargs)
+        async def _laddered_call(ctx, nxt):
+            elapsed = time.monotonic() - self._turn_started_at
+            effort = _effort_for_elapsed(elapsed, ladder)
+            if effort is None or effort == primary:
+                return await nxt(ctx)
+            if effort != self._ladder_active_effort:
+                self._ladder_active_effort = effort
+                self._ladder_downshifts += 1
+            llm = self._ladder_llms.get(effort)
+            if llm is None:
+                llm = self._ladder_llms[effort] = self._llm_for_effort(effort)
+            ctx.response = await llm.acall(ctx.request)
+            return ctx
 
-        llm.acall = _laddered_acall
+        self.event_manager.intercept("llm_call", _laddered_call)
 
     # ------------------------------------------------------------------ state
 

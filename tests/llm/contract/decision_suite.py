@@ -39,7 +39,7 @@ from typing import Any, ClassVar
 import httpx
 import pytest
 
-from nooa.decisions.client import (
+from nooa.decisions.requests import (
     BooleanAnswer,
     BooleanQuestion,
     ChoiceAnswer,
@@ -109,7 +109,6 @@ def image_request(image: Image | None = None) -> DecisionRequest:
     """A boolean question about one PNG image, built by the decision schema."""
     return compile_decision_schema(bool, "Visible damage?").request(
         {"photo": image or Image.from_bytes(PNG, media_type="image/png")},
-        media_inputs=["image"],
     )
 
 

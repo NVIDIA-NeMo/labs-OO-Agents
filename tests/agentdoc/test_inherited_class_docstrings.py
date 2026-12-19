@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from nooa import Agent
 from nooa.agentdoc import doc
 from nooa.agentdoc._structured import extract_type_info
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
 @pytest.mark.parametrize("base", [object, Agent, BaseModel])
@@ -28,7 +28,7 @@ def test_inherits_user_class_and_method_docs(base, as_instance):
     class Child(Parent):
         pass
 
-    instance = Child(llm=FakeLLMClient()) if base is Agent else Child()
+    instance = Child(llm=fake_llm()) if base is Agent else Child()
     result = doc(instance if as_instance else Child)
     assert "Domain instructions for this tool." in result
     assert "Search the domain index." in result

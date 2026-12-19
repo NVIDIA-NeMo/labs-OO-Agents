@@ -27,6 +27,7 @@ from atom_test_agents import (
 )
 
 from nooa.context_blocks import DynamicLiveContext, RenderConfig
+from nooa.runtime.request_view import request_messages
 
 TIMEOUT = 30
 
@@ -334,7 +335,7 @@ async def test_a_command_meant_for_the_agent_runs_a_turn(atom_adapter, workspace
     response = await _prompt(adapter, session_id, '/review-this "two words"')
     assert response.stop_reason == "end_turn"
     [llm] = adapter.test_models.made
-    assert "Review two words" in str(llm.calls[0].messages)
+    assert "Review two words" in str(request_messages(llm.requests[0].turns))
     assert client.texts(AgentMessageChunk, session_id)[-1] == "Reviewed.\n\n"
 
 
@@ -396,7 +397,7 @@ async def test_turns_run_with_the_tracing_hooks_registered(
 
 
 async def test_usage_answers_with_the_token_totals(atom_adapter, workspace, client):
-    from nooa.unifiedllm import LLMUsage
+    from nooa.llm_types import LLMUsage
 
     adapter = await atom_adapter(
         [reply("Hi.", usage=LLMUsage(input_tokens=11, output_tokens=2, cached_input_tokens=7))]
@@ -499,8 +500,8 @@ async def test_the_first_prompt_asks_the_agent_for_a_title(atom_adapter, workspa
     await _prompt(adapter, session_id, "fix the parser")
     await _prompt(adapter, session_id, "and the lexer")
     [llm] = adapter.test_models.made
-    assert "[session-title]" in str(llm.calls[0].messages)
-    assert "[session-title]" not in str(llm.calls[1].messages[-3:])
+    assert "[session-title]" in str(request_messages(llm.requests[0].turns))
+    assert "[session-title]" not in str(request_messages(llm.requests[1].turns)[-3:])
     titles = [u.title for u in client.updates(session_id, SessionInfoUpdate) if u.title]
     assert titles == ["Parser fix"]
     # The request is housekeeping: not part of the conversation.

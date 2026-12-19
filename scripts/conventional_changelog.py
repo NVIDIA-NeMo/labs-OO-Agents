@@ -8,7 +8,7 @@ Every pull request title follows Conventional Commits
     <type>(<scope>)!: <description>
 
 ``type`` is one of ``TYPES``; ``(scope)`` is optional and names the package or
-area (``nooa-atom``, ``unifiedllm``...); ``!`` marks a breaking change. Pull
+area (``nooa-atom``, ``llm``...); ``!`` marks a breaking change. Pull
 requests do not edit ``CHANGELOG.md``: at release, ``notes`` turns the titles of
 the pull requests merged since the last tag into the new changelog section, so
 merging one pull request no longer makes every other one conflict.

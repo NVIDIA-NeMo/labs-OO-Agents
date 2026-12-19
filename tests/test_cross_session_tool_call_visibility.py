@@ -10,7 +10,7 @@ Session structure (two calls to agent.respond()):
 - Session 1 (call 1 + 2 on FakeLLM): LLM runs execute_python with marker code, returns result
 - Session 2 (call 3 on FakeLLM): single call, return_result immediately
 
-After session 2, `fake_llm.last_messages` holds exactly what the LLM received for that
+After session 2, `request_messages(fake_llm.requests[-1].turns)` holds exactly what the LLM received for that
 one call — the full multi-session message history built by OpenAIProviderFormatter.
 
 Background: investigated after trace 20260409_144053_2102fe64 showed an agent
@@ -31,14 +31,17 @@ from typing import Any
 import pytest
 
 from nooa import Agent
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.storage import SQLiteStorageManager
 from nooa.storage.in_memory import InMemoryStorageManager
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # A distinctive string we can grep for in the serialized session 2 message list.
 _MARKER = "CROSS_SESSION_TOOLCALL_MARKER_d4e5f6"
 
-_TEST_LLM = FakeLLMClient()  # module-level placeholder required for class definition
+_TEST_LLM = fake_llm()  # module-level placeholder required for class definition
 
 
 def _resp(content: str = "", tool_calls: list[ToolCall] | None = None) -> LLMResponse:
@@ -102,28 +105,26 @@ class TestCrossSessionEventVisibility:
 
         session1_code = f"result = 42  # {_MARKER}"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # --- Session 1 ---
-                _resp(tool_calls=[_execute_python(session1_code, call_id="s1c1")]),
-                _resp(tool_calls=[_return_result("session1_done", call_id="s1c2")]),
-                # --- Session 2: single call ---
-                _resp(tool_calls=[_return_result("session2_done", call_id="s2c1")]),
-            ]
+        scripted_llm = fake_llm(
+            # --- Session 1 ---
+            _resp(tool_calls=[_execute_python(session1_code, call_id="s1c1")]),
+            _resp(tool_calls=[_return_result("session1_done", call_id="s1c2")]),
+            # --- Session 2: single call ---
+            _resp(tool_calls=[_return_result("session2_done", call_id="s2c1")]),
         )
 
-        agent = SimpleAgent(llm=fake_llm, storage=storage)
+        agent = SimpleAgent(llm=scripted_llm, storage=storage)
 
         result1 = await agent.respond("first message")
         assert result1 == "session1_done"
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2
 
         # Session 2 makes exactly one LLM call → last_messages = session 2's full context
         result2 = await agent.respond("second message")
         assert result2 == "session2_done"
-        assert fake_llm.call_count == 3
+        assert len(scripted_llm.requests) == 3
 
-        serialized = json.dumps(fake_llm.last_messages)
+        serialized = json.dumps(request_messages(scripted_llm.requests[-1].turns))
 
         # Session 1's execute_python code must appear as an assistant tool_use message
         assert _MARKER in serialized, (
@@ -134,7 +135,7 @@ class TestCrossSessionEventVisibility:
         # Verify it appears specifically as a tool_use (assistant role), not just in user content
         assistant_tool_uses = [
             m
-            for m in fake_llm.last_messages
+            for m in request_messages(scripted_llm.requests[-1].turns)
             if m.get("role") == "assistant" and m.get("tool_calls")
         ]
         execute_python_calls = [
@@ -168,25 +169,23 @@ class TestCrossSessionEventVisibility:
         stdout_marker = f"STDOUT_{_MARKER}"
         session1_code = f"print('{stdout_marker}')"
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(tool_calls=[_execute_python(session1_code, call_id="s1c1")]),
-                _resp(tool_calls=[_return_result("s1_done", call_id="s1c2")]),
-                _resp(tool_calls=[_return_result("s2_done", call_id="s2c1")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp(tool_calls=[_execute_python(session1_code, call_id="s1c1")]),
+            _resp(tool_calls=[_return_result("s1_done", call_id="s1c2")]),
+            _resp(tool_calls=[_return_result("s2_done", call_id="s2c1")]),
         )
 
-        agent = SimpleAgent(llm=fake_llm, storage=storage)
+        agent = SimpleAgent(llm=scripted_llm, storage=storage)
 
         result1 = await agent.respond("first")
         assert result1 == "s1_done"
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2
 
         result2 = await agent.respond("second")
         assert result2 == "s2_done"
-        assert fake_llm.call_count == 3
+        assert len(scripted_llm.requests) == 3
 
-        serialized = json.dumps(fake_llm.last_messages)
+        serialized = json.dumps(request_messages(scripted_llm.requests[-1].turns))
 
         assert stdout_marker in serialized, (
             "Session 1's stdout output is NOT visible in session 2's LLM context.\n"

@@ -14,9 +14,9 @@ import pytest
 
 from nooa import Agent
 from nooa.events import ExecutionResult
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 _CELL = """\
 import sys

@@ -31,10 +31,11 @@ from nooa_cli.commands import discover_commands
 from nooa.context_blocks.events import ToolCallEvent
 from nooa.errors import GenerationError
 from nooa.interactive import Done
+from nooa.llm.testing import FakeLLM, fake_llm, tool_reply
+from nooa.runtime.request_view import request_messages
 from nooa.skill import Skill, slash_command
 from nooa.slash_dispatch import SlashCommandResult
 from nooa.strategies.codeact import MAX_ITERATIONS_MESSAGE, OUTPUT_TOKENS_EXHAUSTED_MESSAGE
-from nooa.unifiedllm import FakeLLMClient
 
 
 @pytest.fixture(autouse=True)
@@ -87,14 +88,16 @@ async def close_every_adapter(monkeypatch):
             await adapter.close()
 
 
-def _completed_llm() -> FakeLLMClient:
-    return FakeLLMClient.with_tool_call(
-        "execute_python",
-        {
-            "code": (
-                "self.message('ACP response')\nreturn_result(Done(explanation='request complete'))"
-            )
-        },
+def _completed_llm() -> FakeLLM:
+    return fake_llm(
+        tool_reply(
+            "execute_python",
+            {
+                "code": (
+                    "self.message('ACP response')\nreturn_result(Done(explanation='request complete'))"
+                )
+            },
+        )
     )
 
 
@@ -139,47 +142,33 @@ def test_acp_command_is_discovered_as_cli_plugin():
     assert dict(discover_commands())["acp"] is command
 
 
-def test_acp_command_passes_the_nvidia_key_for_nvidia_models():
+def test_acp_command_loads_the_model_alias_with_the_launch_trust():
     runner = CliRunner()
     with (
         patch("nooa.secrets.load_secrets_into_env"),
-        patch("nooa.unifiedllm.get_llm_client") as get_llm_client,
+        patch("nooa.workspace_trust.launch_project_trusted", return_value=False),
+        patch("nooa.llm.load_llm") as load_llm,
         patch("nooa_acp.server.serve") as serve,
         patch("nooa_acp.cli.asyncio.run"),
     ):
-        result = runner.invoke(
-            command,
-            ["--model", "nvidia_nim/nvidia/nemotron-3-super-120b-a12b"],
-            env={"NVIDIA_API_KEY": "nvapi-test"},
-        )
+        result = runner.invoke(command, ["--model", "nemotron-super"])
 
-    assert result.exit_code == 0
-    llm_factory = serve.call_args.args[0]
-    llm_factory()
-    get_llm_client.assert_called_once_with(
-        "nvidia_nim/nvidia/nemotron-3-super-120b-a12b",
-        client_type=None,
-        api_key="nvapi-test",
-    )
+        assert result.exit_code == 0, result.output
+        serve.call_args.args[0]()
+    load_llm.assert_called_once_with("nemotron-super", trust_project_config=False)
 
 
-def test_acp_command_leaves_the_key_alone_for_other_providers():
-    runner = CliRunner()
+async def test_serve_closes_the_shared_llm_connections_once_at_exit():
     with (
-        patch("nooa.secrets.load_secrets_into_env"),
-        patch("nooa.unifiedllm.get_llm_client") as get_llm_client,
-        patch("nooa_acp.server.serve") as serve,
-        patch("nooa_acp.cli.asyncio.run"),
+        patch("nooa_acp.server.run_agent", AsyncMock()) as run_agent,
+        patch("nooa_acp.server.close_llm_connections", AsyncMock()) as close_connections,
     ):
-        result = runner.invoke(
-            command,
-            ["--model", "openai/gpt-4o-mini"],
-            env={"NVIDIA_API_KEY": "nvapi-test"},
-        )
+        from nooa_acp.server import serve
 
-    assert result.exit_code == 0
-    serve.call_args.args[0]()
-    get_llm_client.assert_called_once_with("openai/gpt-4o-mini", client_type=None)
+        await serve(_completed_llm)
+
+    run_agent.assert_awaited_once()
+    close_connections.assert_awaited_once_with()
 
 
 class _MCPTools:
@@ -728,7 +717,9 @@ async def test_adapter_includes_resource_links_in_prompt(tmp_path):
         [resource_link_block("README", "file:///workspace/README.md")],
     )
 
-    assert "Resource README: file:///workspace/README.md" in str(llm.last_messages)
+    assert "Resource README: file:///workspace/README.md" in str(
+        request_messages(llm.requests[-1].turns)
+    )
     await adapter.close()
 
 
@@ -1577,16 +1568,18 @@ async def test_bootstrap_updates_do_not_interleave_into_a_replay(tmp_path):
     await adapter.close()
 
 
-def _remembering_llm() -> FakeLLMClient:
-    return FakeLLMClient.with_tool_call(
-        "execute_python",
-        {
-            "code": (
-                "self.v.remembered = 'kept across a reload'\n"
-                "self.message('noted')\n"
-                "return_result(Done(explanation='noted'))"
-            )
-        },
+def _remembering_llm() -> FakeLLM:
+    return fake_llm(
+        tool_reply(
+            "execute_python",
+            {
+                "code": (
+                    "self.v.remembered = 'kept across a reload'\n"
+                    "self.message('noted')\n"
+                    "return_result(Done(explanation='noted'))"
+                )
+            },
+        )
     )
 
 
