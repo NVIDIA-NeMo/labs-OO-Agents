@@ -30,7 +30,10 @@ cancels jobs, which stops their commands.
 
 Scope exit closes all owned Bash sessions through the existing preservation
 path, including after an exception or cancellation. The shell exits and a
-separate drainer keeps background output pipes readable. The services remain
+detached reader drains inherited stdout and stderr, including Atom's per-command
+output pipes. Services do not have to redirect their output to stay alive.
+This preservation applies to normal close, not to a foreground command whose
+timeout forces the shell to restart. The services remain
 owned by the external harness, which must clean them up after verification or
 on an aborted episode. Scope exit does not itself kill services.
 

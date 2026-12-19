@@ -160,6 +160,24 @@ async def test_timeout_kills_nested_command_but_spares_earlier_job(
         await session.close()
 
 
+async def test_failed_timeout_recovery_stops_exec_but_keeps_earlier_job(
+    tmp_path, reap, monkeypatch
+):
+    from nooa.tools import _bash_session
+
+    monkeypatch.setattr(_bash_session, "_SIGTERM_GRACE", 0.1)
+    monkeypatch.setattr(_bash_session, "_SIGKILL_GRACE", 0.1)
+    async with asyncio.timeout(20), preserve_background_services(), BashSession(cwd=tmp_path) as s:
+        earlier = await _start_job(s, "sleep 60 >/dev/null 2>&1")
+        reap.append(earlier)
+        foreground = int((await s.run("echo $$"))[0])
+        reap.append(foreground)
+        _, _, code = await s.run("trap '' INT; exec sleep 60", timeout=0.3)
+        assert code == 124 and await _wait_dead(foreground, timeout=2)
+        assert (await s.run("echo restarted"))[0] == "restarted"
+    assert _alive(earlier)
+
+
 async def test_close_kills_background_jobs_by_default(tmp_path, reap):
     session = BashSession(cwd=tmp_path)
     pid = await _start_job(session, "nohup sleep 60 >/dev/null 2>&1")

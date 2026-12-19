@@ -1185,6 +1185,56 @@ async def test_earlier_background_job_survives_timeout_and_cancel_until_close(tm
             os.kill(bg, 9)
 
 
+@pytest.mark.parametrize("replace_bash", [False, True])
+async def test_scoped_forced_timeout_ends_foreground_only(tmp_path, replace_bash):
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    pidfile = tmp_path / "foreground.pid"
+    earlier = None
+    try:
+        async with asyncio.timeout(25), preserve_background_services(), Shell(tmp_path) as sh:
+            # The user's USR1 trap forces a restart rather than in-place recovery.
+            earlier = int(
+                (await sh.run("trap ':' USR1; sleep 60 >/dev/null 2>&1 & echo $!")).stdout
+            )
+            command = "echo $BASHPID > foreground.pid; exec sleep 60"
+            if not replace_bash:
+                command = f"( {command} ); touch should-not-run"
+            result = await sh.run(command, timeout=0.5)
+            assert result.returncode == 124 and result.timed_out and "restarted" in result.stderr
+            await until_dead(int(pidfile.read_text()), timeout=2)
+            assert not (tmp_path / "should-not-run").exists()
+            assert (await sh.run("echo ready")).stdout == "ready\n"
+        assert alive(earlier)
+    finally:
+        for pid in [earlier, int(pidfile.read_text()) if pidfile.exists() else None]:
+            if pid is not None and alive(pid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, 9)
+                await until_dead(pid)
+
+
+async def test_scoped_writer_can_flush_both_streams_after_shell_close(tmp_path):
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    pid = None
+    try:
+        async with asyncio.timeout(20), preserve_background_services(), Shell(tmp_path) as sh:
+            # Write more than either FIFO can buffer, but only after both owners close.
+            result = await sh.run(
+                "(while [ ! -f go ]; do sleep 0.02; done; "
+                "head -c 2097152 /dev/zero && head -c 2097152 /dev/zero >&2 && touch done) & echo $!"
+            )
+            pid = int(result.stdout)
+        (tmp_path / "go").touch()
+        await until((tmp_path / "done").exists, timeout=4)
+    finally:
+        if pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, 9)
+            await until_dead(pid)
+
+
 async def test_inherited_preserve_scope_keeps_background_past_shell_close(tmp_path):
     """Pinned inherited limit: a harness's preserve scope outranks Shell.aclose."""
     from nooa.tools.shell_lifecycle import preserve_background_services
@@ -1214,12 +1264,12 @@ def gated_close(monkeypatch):
     state = {"armed": False, "entered": asyncio.Event(), "gate": asyncio.Event(), "spawned": []}
     original_close, original_start = BashSession.close, BashSession.start
 
-    async def close(self):
+    async def close(self, **kwargs):
         if state["armed"]:
             state["armed"] = False
             state["entered"].set()
             await state["gate"].wait()
-        return await original_close(self)
+        return await original_close(self, **kwargs)
 
     async def start(self):
         await original_start(self)

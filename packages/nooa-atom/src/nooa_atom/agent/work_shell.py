@@ -81,6 +81,7 @@ from nooa.overflow import OverflowDir
 from nooa.runtime.cell_deadline import deadline_cancel
 from nooa.snapshot import Text, TextStream, cut, render_output, render_python
 from nooa.tools import BashSession
+from nooa.tools._bash_process import drain_output_pipes
 from nooa_atom.agent.metrics import atom_metrics
 from nooa_atom.agent.work_manager import (
     _progress_sink,
@@ -204,14 +205,24 @@ class _Capture:
         with contextlib.suppress(ValueError):  # closed: late output has no reader
             self.stream.write(chunk)
 
-    async def pump(self, stream: asyncio.StreamReader) -> None:
-        with contextlib.suppress(Exception):
+    async def pump(
+        self, stream: asyncio.StreamReader, transport: asyncio.BaseTransport, keep_background: bool
+    ) -> None:
+        try:
             while chunk := await stream.read(_CHUNK_BYTES):
                 self.feed(chunk)
                 if self.progress is not None:
                     self.progress.feed(chunk)
             if self.progress is not None:
                 self.progress.feed(b"", final=True)
+        except asyncio.CancelledError:
+            # A background writer inherited this command FIFO, not bash's stdout/stderr.
+            # Hand off before Shell.close (or loop shutdown) closes our last reader.
+            if keep_background and not transport.is_closing():
+                drain_output_pipes([transport])
+            raise
+        except Exception:
+            pass
 
     def text(self, *, final: bool) -> Text:
         """The stream so far (``final``: closed, its file kept only if cut).
@@ -305,8 +316,8 @@ def _start_time(pid: int) -> str | None:
         return None
 
 
-def _descendants(pid: int) -> dict[int, str]:
-    """``pid``'s descendant processes (pid -> start time), from /proc; {} when unavailable."""
+def _descendants(pid: int, *, exclude: dict[int, str] | None = None) -> dict[int, str]:
+    """Descendants (PID -> start time), skipping excluded subtrees; {} without /proc."""
     if sys.platform != "linux":
         return {}
     children: dict[int, list[tuple[int, str]]] = {}
@@ -325,7 +336,7 @@ def _descendants(pid: int) -> dict[int, str]:
     pending = list(children.get(pid, []))
     while pending:
         child, started = pending.pop()
-        if child not in found:
+        if child not in found and (not exclude or exclude.get(child) != started):
             found[child] = started
             pending.extend(children.get(child, []))
     return found
@@ -898,7 +909,8 @@ class Shell:
                 opened.append(await _open_fifo(fifo))
                 write_fds.add(opened[-1][2])
             for capture, (reader, transport, _) in zip((out, err), opened, strict=True):
-                pumps.append((asyncio.create_task(capture.pump(reader)), transport, capture))
+                pump = capture.pump(reader, transport, session.keep_background_on_close)
+                pumps.append((asyncio.create_task(pump), transport, capture))
             statusfile = directory / f"{stem}.status"
             fifos.append(statusfile)  # removed with the FIFOs
             wrapped = self._wrap(command, pidfile, statusfile, source, fifos[0], fifos[1])
@@ -1151,26 +1163,34 @@ class Shell:
         None: the Shell was closed meanwhile, so there is nothing to restart.
         """
         bash = self._running_bash()
-        if self._user_usr1:
-            bash = None  # no trap of ours to skip the rest with: restart, said so
-        elif bash is not None:
+        targets: dict[int, str] = {}
+        if not self._user_usr1 and bash is not None:
             _signal({bash: _start_time(bash) or ""}, signal.SIGUSR1)  # skip the rest of it
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            if bash is None:
-                break
-            targets = {pid: s for pid, s in _descendants(bash).items() if pid not in before}
+            if bash is None or self._user_usr1:
+                break  # no trap of ours to skip the rest with: restart, said so
+            targets.update(_descendants(bash, exclude=before))
             if not targets:
                 break  # a shell builtin is running (or /proc is unavailable)
             _signal(targets, sig)
             with contextlib.suppress(TimeoutError, Exception):
                 await asyncio.wait_for(asyncio.shield(inner), _INTERRUPT_GRACE)
             if inner.done():
+                _signal(targets, signal.SIGKILL)  # also kill descendants orphaned by TERM
                 return False
         inner.cancel()
         await asyncio.gather(inner, return_exceptions=True)
         if self._generation != generation:
             return None  # closed: aclose ended bash; no restart
-        await session.close()
+        if session.keep_background_on_close and (bash := self._running_bash()) is not None:
+            # This is a failed interrupt, not an idle close. Stop the shell first so it
+            # cannot resume the script when its foreground child dies. The shell itself
+            # can be the timed-out program (exec); spare only earlier background jobs.
+            targets.update(_descendants(bash, exclude=before))
+        try:
+            await session.close(interrupt=True)
+        finally:
+            _signal(targets, signal.SIGKILL)
         if self._generation != generation:  # closed while that close ran
             return None
         cwd_note = self._fallback_cwd(session)
