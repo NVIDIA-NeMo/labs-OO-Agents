@@ -137,15 +137,18 @@ _SOLVE_CONTEXT = {
 
 @_hidden
 def _directory_label(path: Any) -> str:
-    """A directory as text for a prompt: one line, escaped, at most 160 characters.
+    """A directory as text for a prompt: one escaped line that keeps its first 160 characters.
 
     A directory name can come from a workspace or a caller. It is shown as data and must not
-    be able to change the structure of the prompt around it.
+    be able to change the structure of the prompt around it. A longer name is cut the standard
+    way (``nooa.snapshot``), so the line says how much was left out.
     """
     from html import escape
 
-    text = str(path).replace("\n", "\\n").replace("\r", "\\r")
-    return escape(text[:160], quote=False)
+    from nooa.snapshot import cut, render_output
+
+    text = escape(str(path).replace("\n", "\\n").replace("\r", "\\r"), quote=False)
+    return render_output(cut(text, head=160, tail=0)).replace("\n", " ")
 
 
 @_hidden
