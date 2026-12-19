@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, RootModel, ValidationError
 from pydantic_core import PydanticSerializationError
 
 from nooa.llm import (
@@ -390,6 +390,34 @@ def test_tool_needs_name_and_model():
         Tool(name="", description="d", parameters_model=_tool().parameters_model)
     with pytest.raises(ValidationError):
         Tool(name="t", description="d", parameters_model=dict)
+
+
+def test_tool_rejects_parameters_that_are_not_an_object():
+    with pytest.raises(
+        ValidationError, match="tool 'names': parameters_model must describe an object"
+    ):
+        Tool(name="names", description="d", parameters_model=RootModel[list[str]])
+
+
+def test_tool_accepts_a_root_model_of_an_object_model():
+    tool = Tool(name="point", description="d", parameters_model=RootModel[Point])
+    assert tool.parameters_model is RootModel[Point]
+
+
+def test_tool_accepts_an_object_with_list_fields():
+    class Names(BaseModel):
+        names: list[str]
+
+    assert Tool(name="names", description="d", parameters_model=Names).parameters_model is Names
+
+
+def test_tool_from_callable_is_an_object_of_its_parameters():
+    def lookup(names: list[str], limit: int = 3):
+        pass
+
+    schema = Tool.from_callable(lookup).parameters_model.model_json_schema()
+    assert schema["type"] == "object"
+    assert set(schema["properties"]) == {"names", "limit"}
 
 
 @pytest.mark.parametrize("name", ["look_up-2", "a", "x" * 64])

@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable
+    from collections.abc import AsyncIterator
 
     from nooa.tools._bash_session import BashSession
 
@@ -20,18 +20,6 @@ shell_service_scope: ContextVar[BackgroundServiceScope | None] = ContextVar(
     "shell_service_scope", default=None
 )
 """The scope that owns the shells created here (``preserve_background_services``); None: none."""
-
-
-def keep_pipes_read(fds: Iterable[int]) -> None:
-    """Keep these pipe read ends read by a detached process until their writers have exited.
-
-    For a caller that reads a command's output through pipes of its own and leaves the command
-    to the host: once the caller is gone, the command's next write would fail (EPIPE) without a
-    reader. Best-effort: a failure to start the reader is logged.
-    """
-    from nooa.tools._bash_process import spawn_fd_drainer
-
-    spawn_fd_drainer(fds)
 
 
 class BackgroundServiceScope:

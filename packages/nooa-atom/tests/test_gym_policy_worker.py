@@ -322,7 +322,13 @@ async def test_worker_sigterm_checkpoint_is_incomplete_until_final_coverage_and_
                 await asyncio.sleep(0.01)
         callbacks[signal.SIGTERM]()
         checkpoint, interim = read(output)
-        assert checkpoint.stop_reason == "error" and interim["phase"] == "pending"
+        # The save at the stop is all a worker leaves when it is killed before the turn has
+        # wound down. With no broken rule it is a stop at the budget, which Gym grades.
+        assert interim["phase"] == "pending"
+        assert checkpoint.stop_reason == ("error" if violation else "timeout_exceeded")
+        assert checkpoint.runtime["benchmark_policy_verdict"] == (
+            "fail" if violation else "incomplete"
+        )
         await task
     finally:
         if not task.done():
@@ -334,6 +340,104 @@ async def test_worker_sigterm_checkpoint_is_incomplete_until_final_coverage_and_
     assert episode.stop_reason == ("error" if violation else "timeout_exceeded")
     assert receipt["verdict"] == ("fail" if violation else "pass")
     assert not callbacks
+
+
+@pytest.mark.parametrize("violation", [False, True])
+async def test_a_checkpoint_under_a_policy_stays_a_checkpoint_unless_a_rule_was_broken(
+    tmp_path, wire, violation
+):
+    """A worker that is killed without warning leaves its last checkpoint as the result. Gym
+    recognises it by the stop reason `checkpoint` and, when it stopped the worker at its time
+    budget, grades the rollout as unfinished. Under a policy the checkpoint was saved as an
+    error, so such a rollout failed and was run again. The checkpoint of a run that broke a rule
+    is still an error, and it is saved when the rule is broken: a kill must not hide it."""
+    scripts, calls, clients = wire
+    if violation:
+        # The cell breaks a rule and runs on; no model call follows that could save anything.
+        scripts.append(
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\nawait asyncio.sleep(1000)"
+        )
+    else:
+        scripts.extend(["print('working')", asyncio.Event()])
+    _, inputs, output = payload(tmp_path)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or (
+                violation and clients[0]._required_episode_policy.counts["rename"] == 0
+            ):
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        saved = GymEpisode.from_json(output.read_text())
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    # What the result file held while the worker was still running, as after a SIGKILL.
+    assert saved.runtime["benchmark_policy_required"] == "true"
+    assert "benchmark_policy_verdict" not in saved.runtime
+    assert "stop_signal" not in saved.runtime
+    if violation:
+        assert saved.stop_reason == "error"
+        assert saved.runtime["benchmark_policy_violations"]
+        assert "benchmark policy verdict missing" in saved.error
+    else:
+        assert saved.stop_reason == "checkpoint", saved.error
+        assert "benchmark_policy_violations" not in saved.runtime
+
+
+async def test_a_failed_save_of_a_broken_rule_does_not_leave_the_earlier_checkpoint(
+    tmp_path, wire, monkeypatch
+):
+    """The checkpoint before the violation says nothing of it. If the save that records the
+    violation fails and the worker is then killed, that earlier checkpoint must not be what Gym
+    reads: it would be graded as a run that only ran out of time."""
+    from pathlib import Path
+
+    scripts, calls, clients = wire
+    scripts.extend(
+        [
+            "print('working')",
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\nawait asyncio.sleep(1000)",
+        ]
+    )
+    _, inputs, output = payload(tmp_path)
+    original = Path.write_text
+    clean: list[str] = []
+
+    def failing(self, data, *args, **kwargs):
+        if self.parent == output.parent and self.name.startswith(f".{output.name}."):
+            if "benchmark_policy_violations" in data:
+                raise OSError("disk full")
+            clean.append(GymEpisode.from_json(data).stop_reason)
+        return original(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        assert clean and set(clean) == {"checkpoint"}  # a clean checkpoint was on disk before
+        assert not output.exists()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_model_that_only_replies_in_plain_text_ends_as_a_named_stop(tmp_path, wire):
+    """The model's own failure to act is a stop Gym can grade, like an iteration limit: the worker
+    names it, and the policy still passes. It used to be reported as a plain error, which Gym
+    treats as a broken run and runs again."""
+    scripts, calls, _ = wire
+    scripts.extend([{"note": "I am done"}] * 6)  # replies with text and no tool call
+    _, inputs, output = payload(tmp_path)
+    await main(inputs, output)
+    episode, receipt = read(output)
+    assert episode.stop_reason == "text_only_limit_exceeded", episode.error
+    assert "plain text without a tool call" in episode.error
+    assert receipt["verdict"] == "pass" and receipt["phase"] == "final"
+    assert episode.return_value is None
 
 
 async def test_worker_missing_final_verdict_interface_cannot_be_replaced_by_done(

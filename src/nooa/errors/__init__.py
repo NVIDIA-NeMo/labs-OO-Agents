@@ -72,6 +72,24 @@ class RetryLimitExceeded(GenerationError):
     pass
 
 
+class TextOnlyLimitExceeded(GenerationError):
+    """Generation stopped because the model kept replying in plain text without a tool call."""
+
+    pass
+
+
+class ResultValidationLimitExceeded(GenerationError):
+    """Generation stopped because the returned result failed validation more often than its retries allow."""
+
+    pass
+
+
+class OutputTokensExhausted(GenerationError):
+    """Generation stopped because replies kept ending at the output-token limit before a tool call was complete."""
+
+    pass
+
+
 # =============================================================================
 # Validation Errors
 # =============================================================================

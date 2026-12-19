@@ -27,15 +27,23 @@ session loop.
 Under it, an unattended Atom turn can finish and leave a job running by naming
 it: `TaskResult(..., leave_running=["server"])`. The job must run a Shell
 command (`self.jobs.launch(sh.run("cmd"), name="server")`). Its command is
-then not stopped when the session closes: a detached process keeps reading
+then not stopped when the session closes, even if the command is a loop in
+bash itself. The handoff waits for bash to open its command files; the agent
+need not add a sleep after launch. Detached readers keep draining
 its output, and it is left to the host like a Shell's background process. A
 job that is not named is refused as before, and the refusal names the field.
 A name that is not a running job is refused too. Outside such a scope
 `leave_running` is refused, because jobs stop when the session closes.
+The permission belongs to that launch: cancelling it still stops the command,
+and a new job using the same name does not inherit it.
 
 Scope exit closes all owned Bash sessions through the existing preservation
-path, including after an exception or cancellation. The shell exits and a
-separate drainer keeps background output pipes readable. The services remain
+path, including after an exception or cancellation. Except for an explicitly
+retained foreground command, bash exits.
+Detached readers drain inherited stdout and stderr, including Atom's per-command
+output pipes. Services do not have to redirect their output to stay alive.
+This preservation applies to normal close, not to a foreground command whose
+timeout forces the shell to restart. The services remain
 owned by the external harness, which must clean them up after verification or
 on an aborted episode. Scope exit does not itself kill services.
 

@@ -49,7 +49,7 @@ class _BashProcess:
     background jobs running; False ends the whole process group. It is read when
     bash is ended, so it can change while bash runs.
 
-    Under ``keep_background`` a process that is no longer bash is left running too. A command
+    On normal close under ``keep_background``, a process that replaced bash is left running too. A command
     such as ``exec python3 server.py`` replaces bash with the server under the same process
     id; ending "bash" would then end the very process that was to be kept.
 
@@ -74,13 +74,13 @@ class _BashProcess:
         self._loop = asyncio.get_running_loop()
         self._finalizer = weakref.finalize(session, self.kill_now, process)
 
-    def kill_now(self, process: asyncio.subprocess.Process) -> None:
+    def kill_now(self, process: asyncio.subprocess.Process, *, interrupt: bool = False) -> None:
         """End ``process`` without waiting: for the finalizer, and from another loop."""
         if process.returncode is not None:
             return
         if self.keep_background:
             _spawn_output_drainer(process)
-            if self._replaced(process):
+            if not interrupt and self._replaced(process):
                 return
         else:
             with contextlib.suppress(OSError):
@@ -94,17 +94,23 @@ class _BashProcess:
         now = _program(process.pid)
         return self._program is not None and now is not None and now != self._program
 
-    async def close(self) -> None:
-        """End bash, gracefully if it was started on the running loop."""
+    async def close(self, *, interrupt: bool = False, leave_foreground: bool = False) -> None:
+        """End bash; on a forced interrupt, stop even a foreground program that replaced it."""
         process, finalizer = self.process, self._finalizer
         if process is None:
             return
         if process.returncode is None:
-            if self._loop is not asyncio.get_running_loop():
+            if self.keep_background and leave_foreground and not interrupt:
+                # The service can be bash itself (a loop of builtins), not just a child
+                # or an exec replacement. EOF lets bash exit once the command ends.
+                _spawn_output_drainer(process)
+                if process.stdin is not None:
+                    process.stdin.close()
+            elif self._loop is not asyncio.get_running_loop():
                 # Cross-loop (gl-212): transport is dead, just kill immediately.
-                self.kill_now(process)
+                self.kill_now(process, interrupt=interrupt)
             elif self.keep_background:
-                await self._close_keeping_background(process)
+                await self._close_keeping_background(process, interrupt=interrupt)
             else:
                 await self._close_group(process)
         # Only now: if this close() is cancelled above, a drop still ends bash.
@@ -126,10 +132,12 @@ class _BashProcess:
             with contextlib.suppress(OSError):
                 os.killpg(os.getpgid(process.pid), signal.SIGKILL)
 
-    async def _close_keeping_background(self, process: asyncio.subprocess.Process) -> None:
+    async def _close_keeping_background(
+        self, process: asyncio.subprocess.Process, *, interrupt: bool
+    ) -> None:
         """End bash only; its background jobs keep running with drained output."""
         _spawn_output_drainer(process)
-        if process.stdin is not None:
+        if not interrupt and process.stdin is not None:
             # A non-interactive bash exits at EOF without signalling its jobs.
             try:
                 process.stdin.close()
@@ -137,7 +145,7 @@ class _BashProcess:
                 return
             except (TimeoutError, OSError):
                 pass
-        if self._replaced(process):
+        if not interrupt and self._replaced(process):
             # Not bash any more: a command replaced it with `exec`, and that program is what the
             # caller asked to keep. It is left running; nothing here waits for it.
             return
@@ -145,26 +153,6 @@ class _BashProcess:
             os.kill(process.pid, signal.SIGKILL)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(process.wait(), timeout=_CLOSE_GRACE)
-
-
-def spawn_fd_drainer(fds: Iterable[int]) -> None:
-    """Keep reading these pipe read ends in a detached process until their writers have exited.
-
-    For output pipes whose writers outlive this process: without a reader their next write
-    gets EPIPE/SIGPIPE. Best-effort: failures are only logged.
-    """
-    fds = list(fds)
-    try:
-        subprocess.Popen(
-            [sys.executable, "-c", _DRAIN_SCRIPT, *map(str, fds)],
-            pass_fds=fds,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except Exception:
-        logger.warning("Could not start the background-output drainer", exc_info=True)
 
 
 def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> None:
@@ -175,8 +163,22 @@ def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> None:
     """
     try:
         transport = proc._transport  # type: ignore[attr-defined]
-        fds = [transport.get_pipe_transport(fd).get_extra_info("pipe").fileno() for fd in (1, 2)]
+        drain_output_pipes(transport.get_pipe_transport(fd) for fd in (1, 2))
+    except Exception:
+        logger.warning("Could not get bash's output pipes", exc_info=True)
+
+
+def drain_output_pipes(transports: Iterable[asyncio.BaseTransport]) -> None:
+    """Pass live read ends to a detached reader before their asyncio transports close."""
+    try:
+        fds = [transport.get_extra_info("pipe").fileno() for transport in transports]
+        subprocess.Popen(
+            [sys.executable, "-c", _DRAIN_SCRIPT, *map(str, fds)],
+            pass_fds=fds,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
     except Exception:
         logger.warning("Could not start the background-output drainer", exc_info=True)
-        return
-    spawn_fd_drainer(fds)

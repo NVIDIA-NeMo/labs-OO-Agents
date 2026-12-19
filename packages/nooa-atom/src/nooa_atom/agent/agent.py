@@ -295,6 +295,8 @@ class AtomCodeAct(CodeActV2):
             for var, token in reversed(tokens):
                 var.reset(token)
         if isinstance(result, TaskResult):
+            if contract is not None and contract.settle_work:
+                await owner.accept_handoff()
             result = finished(result)
         if (
             call.method_name == "handle"
@@ -500,11 +502,10 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
     """
     if not isinstance(result, (Done, TaskResult)):
         return
-    running = [job.name for job in agent.jobs.running() if _active(job)]
+    running = {job.name: job for job in agent.jobs.running() if _active(job)}
     keeps = shell_service_scope.get() is not None  # a host that keeps a Shell's processes
     leave = list(dict.fromkeys(getattr(result, "leave_running", None) or ()))
-    if leave:
-        _check_leave_running(agent, leave, running, keeps)
+    handoff = _check_leave_running(leave, running, keeps) if leave else {}
     live = [name for name in running if name not in leave]
     if live:
         names = ", ".join(repr(name) for name in live)
@@ -522,12 +523,13 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
             "(await self.jobs.get(name).cancel()), or return Waiting(on=[...]) until it "
             "delivers. Idle shells and subagents may stay open." + services
         )
-    # What the session's close leaves running; the check above has just accepted these names.
-    agent._leave_running = tuple(leave)
+    agent._shells.propose_handoff(handoff)
 
 
 @hidden
-def _check_leave_running(agent: Any, leave: list[str], running: list[str], keeps: bool) -> None:
+def _check_leave_running(
+    leave: list[str], running: dict[str, Job], keeps: bool
+) -> dict[Job, Shell]:
     """``TaskResult.leave_running`` names running jobs whose Shell command a host can keep."""
     shown = ", ".join(repr(name) for name in leave)
     if not keeps:
@@ -545,15 +547,29 @@ def _check_leave_running(agent: Any, leave: list[str], running: list[str], keeps
             + (", ".join(repr(name) for name in running) or "none")
             + "."
         )
-    in_shell = agent._shells.running_jobs()
-    other = [name for name in leave if name not in in_shell]
-    if other:
-        raise InvariantError(
-            "Only a job that runs a Shell command can be left running, as in "
-            "self.jobs.launch(sh.run('cmd'), name=...): "
-            + ", ".join(repr(name) for name in other)
-            + " is not one. Cancel it or wait for it."
-        )
+    handoff = {}
+    for name in leave:
+        job = running[name]
+        shell = _launched_shell(job._work)
+        if shell is None:
+            raise InvariantError(
+                "Only a job that runs a Shell command can be left running, as in "
+                f"self.jobs.launch(sh.run('cmd'), name=...): {name!r} is not one. "
+                "Cancel it or wait for it."
+            )
+        if shell in handoff.values():
+            raise InvariantError("Only one foreground command per Shell can be left running.")
+        handoff[job] = shell
+    return handoff
+
+
+@hidden
+def _launched_shell(work: Any) -> Shell | None:
+    """Recognize a direct Shell.run at launch, even before its task is scheduled."""
+    if not inspect.iscoroutine(work) or work.cr_code is not Shell.run.__code__:
+        return None
+    frame = work.cr_frame
+    return frame.f_locals["self"] if frame is not None else None
 
 
 _CHILD_ASKS: Annotated[str, hidden] = (
@@ -1166,7 +1182,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
             try:
                 # The commands of the jobs the last TaskResult named in ``leave_running`` are
                 # handed to the host first: cancelling such a job then ends only its await.
-                self._shells.leave_running(getattr(self, "_leave_running", ()))
+                self._shells.handoff_on_close()
                 await self.jobs.aclose()
             finally:
                 await self._shells.aclose()

@@ -399,43 +399,114 @@ def _finish(leave_running):
     )
 
 
-# A job whose command is a child of bash, and one that replaced bash with `exec`. Both keep
-# writing to their output, which nobody in this process reads once the episode has closed.
-_TICK = "while :; do echo tick; sleep 0.2; done"
+# Both an exec replacement and a shell-language service are foreground commands.
+# Prove each can do useful work *after* close, including writes larger than both FIFOs.
+_WRITE = (
+    "i=0; while [ $i -lt 300 ]; do i=$((i+1)); "
+    "if [ -f go ]; then head -c 1048576 /dev/zero && head -c 1048576 /dev/zero >&2 "
+    "&& touch done; break; fi; sleep 0.1; done"
+)
 _SERVERS = {
-    "child": f"sh -c 'echo $$ > server.pid; {_TICK}'",
-    "exec": f"echo $$ > server.pid; exec sh -c '{_TICK}'",
+    "builtin": f"echo $$ > server.pid; {_WRITE}",
+    "child": f"bash -c 'echo $$ > server.pid; {_WRITE}'",
+    "exec": f"echo $$ > server.pid; exec sh -c '{_WRITE}'",
 }
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc to tell a zombie from a process")
+@pytest.mark.skipif(sys.platform != "linux", reason="uses process groups for service teardown")
 @pytest.mark.parametrize("server", list(_SERVERS))
 async def test_a_job_named_in_leave_running_outlives_the_episode(tmp_path, monkeypatch, server):
-    """The agent starts a server as a job, which is its natural tool, and finishes with
-    `leave_running=['server']`. The job's command is still running when solve() returns, and
-    still after it has written more output."""
+    import asyncio
+    from collections import Counter
+
+    from nooa_atom.agent.work_shell import Shell, ShellOwner
+
+    from nooa.tools import _bash_process
+
+    # Hold bash startup until synchronous validation has recognized the launched
+    # coroutine. This interleaving cannot be repaired with a yield in the model cell.
+    proposed = asyncio.Event()
+    boot, propose = Shell._boot, ShellOwner.propose_handoff
+
+    async def delayed_boot(shell, session):
+        await proposed.wait()
+        return await boot(shell, session)
+
+    def release(owner, jobs):
+        propose(owner, jobs)
+        proposed.set()
+
+    monkeypatch.setattr(Shell, "_boot", delayed_boot)
+    monkeypatch.setattr(ShellOwner, "propose_handoff", release)
+    # Count the descriptors actually passed to detached processes, across both
+    # bash and Atom capture paths. Each command FIFO needs exactly one new reader.
+    fifo_handoffs = Counter()
+    popen = _bash_process.subprocess.Popen
+
+    def record_popen(args, *positional, **kwargs):
+        if isinstance(args, list) and _bash_process._DRAIN_SCRIPT in args:
+            for fd in kwargs["pass_fds"]:
+                path = os.readlink(f"/proc/self/fd/{fd}").removesuffix(" (deleted)")
+                if path.endswith(".fifo"):
+                    fifo_handoffs[path] += 1
+        return popen(args, *positional, **kwargs)
+
+    monkeypatch.setattr(_bash_process.subprocess, "Popen", record_popen)
+    monkeypatch.chdir(tmp_path)
+    start = f"self.jobs.launch(Shell().run({_SERVERS[server]!r}), name='server')\n"
+    llm = CellLLM([python_cell(start + _finish(["server"]), "call-1")])
+    try:
+        async with asyncio.timeout(30):
+            result = await _solve(_harness(llm, workdir=tmp_path), "Start a server, then finish.")
+            assert result.leave_running == ["server"] and len(llm.calls) == 1
+            assert sorted(fifo_handoffs.values()) == [1, 1], fifo_handoffs
+            (tmp_path / "go").touch()
+            async with asyncio.timeout(5):
+                while not (tmp_path / "done").exists():
+                    await asyncio.sleep(0.02)
+    finally:
+        pidfile = tmp_path / "server.pid"
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(os.getpgid(int(pidfile.read_text())), signal.SIGKILL)
+
+
+async def test_kept_child_cannot_leave_a_replacement_job_by_reusing_its_name(tmp_path, monkeypatch):
     import asyncio
 
+    from test_work_shell import until_dead
+
     monkeypatch.chdir(tmp_path)
-    start = (
-        f"self.jobs.launch(Shell().run({_SERVERS[server]!r}, timeout=3600), name='server')\n"
-        "await Shell().run('while [ ! -s server.pid ]; do sleep 0.05; done')\n"
+    # The second request returns a question, not a new TaskResult. Closing the kept
+    # child must not apply its first result's permission to the new generation.
+    parent = (
+        "kid = self.jobs.launch(Subagent('run services'), name='kid')\n"
+        "assert (await kid.send('first')).leave_running == ['server']\n"
+        "assert isinstance(await kid.send('replace'), Question)\n" + FINISH
     )
-    llm = CellLLM([python_cell(start + _finish(["server"]), "call-1")])
-    harness = _harness(llm, workdir=tmp_path)
-    result = await _solve(harness, "Start a server, then finish.")
-    assert result.leave_running == ["server"] and len(llm.calls) == 1
-    pid = int((tmp_path / "server.pid").read_text())
+    first = (
+        "sh = Shell()\n"
+        "self.jobs.launch(sh.run('echo $$ > first.pid; exec sleep 30'), name='server')\n"
+        + _finish(["server"])
+    )
+    second = (
+        "await self.jobs.get('server').cancel()\n"
+        "self.jobs.launch(sh.run('echo $$ > second.pid; exec sleep 30'), name='server')\n"
+        "await Shell().run('until [ -s second.pid ]; do sleep 0.02; done', timeout=5)\n"
+        "return_result(NeedInput(question='keep this one too?'))"
+    )
+    llm = CellLLM([python_cell(text, str(i)) for i, text in enumerate((parent, first, second), 1)])
     try:
-        await asyncio.sleep(1.5)  # several more writes into pipes this process no longer reads
-        os.kill(pid, 0)  # gone: ProcessLookupError
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        assert stat.rsplit(")", 1)[1].split()[0] != "Z"  # nor a zombie
-    finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(os.getpgid(pid), signal.SIGKILL) if server == "child" else os.kill(
-                pid, signal.SIGKILL
+        async with asyncio.timeout(45):
+            result = await _solve(_harness(llm, workdir=tmp_path), "Coordinate the services.")
+            assert result.report == "done" and len(llm.calls) == 3
+            await until_dead(
+                *(int((tmp_path / f"{k}.pid").read_text()) for k in ("first", "second")), timeout=2
             )
+    finally:
+        for pidfile in tmp_path.glob("*.pid"):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
 
 
 @pytest.mark.parametrize(
@@ -470,4 +541,45 @@ def test_leave_running_is_refused_where_nothing_keeps_a_job():
     from nooa.strategy_validation import InvariantError
 
     with pytest.raises(InvariantError, match="nothing keeps a job running"):
-        _check_leave_running(None, ["server"], ["server"], False)
+        _check_leave_running(["server"], {}, False)
+
+
+async def test_guarded_harness_episode_hook_keeps_one_session_and_a_passing_verdict(
+    tmp_path, monkeypatch
+):
+    """Under the benchmark policy, two messages into one root session keep the verdict ``pass``."""
+    monkeypatch.chdir(tmp_path)
+    first = (
+        "kept = 41\n"
+        "return_result(TaskResult(solution_description='first', evidence='e', "
+        "how_to_verify='v', report='first'))"
+    )
+    second = (
+        "return_result(TaskResult(solution_description='second', evidence=str(kept + 1), "
+        "how_to_verify='v', report='second'))"
+    )
+    llm = CellLLM([python_cell(first, "call-1"), python_cell(second, "call-2")])
+    seen: list[str] = []
+
+    class TwoMessages(AtomHarness):
+        async def episode(self, root, task):
+            seen.append((await root.prompt(task)).result.report)
+            return await root.prompt("the next input")
+
+    harness = TwoMessages(
+        llm,
+        benchmark_policy=POLICY,
+        experimental_done_reflection=False,
+        benchmark_allow_session_titles=False,
+        benchmark_policy_path=tmp_path / f"{uuid4().hex}.atom-policy.json",
+        turn_method="handle_batch",
+        workdir=tmp_path,
+        sessions_dir=tmp_path / "sessions",
+    )
+    result = await _solve(harness, "start")
+    assert seen == ["first"]
+    assert isinstance(result, TaskResult) and result.report == "second"
+    assert result.evidence == "42"  # the second turn saw the first turn's Python state
+    receipt = harness.benchmark_policy_receipt()
+    assert receipt is not None and receipt["verdict"] == "pass", receipt
+    assert llm._response_queue == type(llm._response_queue)()  # exactly the scripted calls

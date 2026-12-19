@@ -822,7 +822,7 @@ class BashSession:
                 if not recovered:
                     self._diagnose_death("timeout_recovery_failed")
                     logger.warning("Timeout recovery failed — resetting session")
-                    await self.reset()
+                    await self.reset(interrupt=True)
 
         return lines, timed_out
 
@@ -1031,14 +1031,14 @@ class BashSession:
             pass
         await self.reset()
 
-    async def reset(self) -> None:
-        """Kill the current session and start a fresh one, preserving cwd."""
+    async def reset(self, *, interrupt: bool = False) -> None:
+        """Start a fresh session in the same cwd; ``interrupt`` forces the old foreground to end."""
         cwd = self._cwd
         if self._in_own_start():
             # Bash was lost while starting (startup drain or the init command).
             # This task already holds _start_lock, and a restart here would skip
             # the init, so fail this start(); the next call starts afresh.
-            await self.close()
+            await self.close(interrupt=interrupt)
             self._cwd = cwd
             raise RuntimeError(
                 "bash stopped while starting (startup or the shell init command); "
@@ -1048,12 +1048,12 @@ class BashSession:
         # command waits for it instead of spawning a second bash beside it.
         self._ensure_lock_on_current_loop()
         async with self._start_lock:
-            await self.close()
+            await self.close(interrupt=interrupt)
             self._cwd = cwd
             await self._start_unlocked()
 
-    async def close(self) -> None:
-        """Terminate the bash session cleanly."""
+    async def close(self, *, interrupt: bool = False, leave_foreground: bool = False) -> None:
+        """End the session. A host may keep the foreground on normal, scoped close only."""
         # A cancelled escalation's targets are the abandoned command's own processes, not
         # background jobs: kill them now, as the next call would, even with keep_background.
         # They stay recorded: one whose identity could not be read is retried by that call.
@@ -1070,7 +1070,7 @@ class BashSession:
             self._control_transport = None
         self._control_reader = None
 
-        await self._process_owner.close()
+        await self._process_owner.close(interrupt=interrupt, leave_foreground=leave_foreground)
         self._background_pids = frozenset()
         self._started = False
         self._ready = False

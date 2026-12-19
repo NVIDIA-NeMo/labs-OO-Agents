@@ -4,6 +4,7 @@
 
 import asyncio
 import concurrent.futures
+import contextlib
 import copy
 import gc
 import json
@@ -932,8 +933,6 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
     """A host grant authenticates with its headers only, for the tool's whole lifetime."""
     from fake_oauth_mcp import FakeHeaderMCPServer
 
-    from nooa.mcp.tool import MCPTool
-
     for name in (
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -943,13 +942,6 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
         "all_proxy",
     ):
         monkeypatch.delenv(name, raising=False)
-    refreshes = []
-
-    async def refresh(self):
-        refreshes.append(self)
-        return self._client
-
-    monkeypatch.setattr(MCPTool, "_refresh_access_token", refresh)
     server = FakeHeaderMCPServer(value="granted-key").start()
     try:
         # A cached user token for the same URL must not be used either.
@@ -961,12 +953,14 @@ async def test_a_granted_tool_never_tries_oauth_on_a_later_401(servers, monkeypa
         servers._trust("granted")
         await servers.connect(["granted"])
         tool = servers.tool("granted")
+        # No OAuth provider and no refresh hook: the headers are all it sends.
+        assert not isinstance(tool._client, AuthorizedHTTPClient)
+        assert tool._session_owner._refresh is None
         server.value, server.status = "rotated", 401  # the header no longer works
         with pytest.raises(RuntimeError, match="401"):
             await tool._call_tool("echo", {"text": "hi"})
     finally:
         server.stop()
-    assert refreshes == []
     assert servers._token_path.read_text() == cached  # nothing written
     assert len(server.authorization) >= 2  # discovery and the refused call
     assert not any("cached-user-token" in (auth or "") for auth in server.authorization)
@@ -1344,3 +1338,85 @@ async def test_a_view_that_fails_while_a_forget_stops_it_leaves_no_view_marked(
     assert await servers.forget_auth("remote") == ["remote"]  # the URL is not refused
     await child.aclose()
     await servers.aclose()
+
+
+@pytest.mark.parametrize(
+    "foreign",
+    [
+        {"grant": "client_credentials", "client_id": "machine"},  # another grant's token
+        {"generation": "a-later-generation"},  # replaced since the provider loaded it
+    ],
+)
+async def test_listing_uses_the_providers_token_not_a_foreign_disk_entry(
+    servers, oauth_server, monkeypatch, foreign
+):
+    """The tool listing sends the token the provider holds, not what the file holds now."""
+    oauth_server.valid_tokens.update({"held-token", "foreign-token"})
+    await FileTokenStorage(oauth_server.url, servers._token_path).set_tokens(
+        OAuthToken(access_token="held-token", token_type="Bearer", expires_in=3600)
+    )
+    connect = AuthorizedHTTPClient.connect_to_server
+
+    @contextlib.asynccontextmanager
+    async def connect_then_replace(self):
+        async with connect(self) as session:
+            yield session
+        # Another process rewrites the entry before the listing reads anything.
+        data = json.loads(servers._token_path.read_text())
+        data[oauth_server.url] = {
+            **data[oauth_server.url],
+            "tokens": {"access_token": "foreign-token", "token_type": "Bearer"},
+            "expires_at": time.time() + 3600,
+            **foreign,
+        }
+        servers._token_path.write_text(json.dumps(data))
+
+    listed: list[dict[str, str]] = []
+    create = MCPManager.create_url_server
+
+    async def spy(name, url, *, headers, **kwargs):
+        listed.append(dict(headers))
+        return await create(name, url, headers=headers, **kwargs)
+
+    monkeypatch.setattr(AuthorizedHTTPClient, "connect_to_server", connect_then_replace)
+    monkeypatch.setattr(MCPManager, "create_url_server", spy)
+    servers.register("remote", url=oauth_server.url)
+    approve(servers, "remote")
+    try:
+        await servers.connect(["remote"])
+        assert [h.get("Authorization") for h in listed] == ["Bearer held-token"]
+    finally:
+        await servers.aclose()
+
+
+async def test_listing_sends_no_authorization_without_a_held_token(servers, monkeypatch):
+    """No valid token in the provider: the listing carries no bearer, whatever the file holds."""
+    from fake_oauth_mcp import FakeHeaderMCPServer
+
+    for name in _PROXY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    server = FakeHeaderMCPServer(value="key").start()
+    connect = AuthorizedHTTPClient.connect_to_server
+
+    @contextlib.asynccontextmanager
+    async def connect_then_write(self):
+        async with connect(self) as session:
+            yield session
+        await FileTokenStorage(server.url, servers._token_path).set_tokens(
+            OAuthToken(access_token="foreign-token", token_type="Bearer", expires_in=3600)
+        )
+
+    monkeypatch.setattr(AuthorizedHTTPClient, "connect_to_server", connect_then_write)
+    definition = {"url": server.url, "headers": {"X-Api-Key": "key"}}
+    (servers.project_dir / "settings.yaml").write_text(
+        json.dumps({"atom": {"mcp_servers": {"plain": definition}}})
+    )
+    servers.refresh_settings()
+    try:
+        approve(servers, "plain")
+        await servers.connect(["plain"])
+        assert "Bearer foreign-token" not in server.authorization
+        assert set(server.authorization) == {None}
+    finally:
+        await servers.aclose()
+        server.stop()

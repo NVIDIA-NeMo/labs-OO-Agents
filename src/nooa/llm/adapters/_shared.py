@@ -1,0 +1,541 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Small helpers that several adapters share, as plain functions.
+
+Adapters may call them; no adapter has to. They know no provider: some
+carry a rule that comes from one provider's API and that the other
+adapters' APIs follow too; each such docstring names the API the rule comes
+from. What they cover: the standard settings every adapter has
+(``StandardSettings``), their check against the capabilities
+(``check_standard_settings``) and the settings with the chosen reasoning
+level applied (``effective_settings``); the request fields an entry sets
+(``request_fields``, ``merge_fields``); the API key read from its variable
+(``read_api_key``); tool names (``check_tool_name``, OpenAI's function-name
+rule); tool parameter schemas without Pydantic's titles (``tool_schema``);
+the instruction that asks for a JSON answer (``json_instruction``); usage
+counts read from a reply (``usage_count``); extra
+request fields that would replace one the adapter sets
+(``check_extra_fields``); answers in a Markdown fence (``strip_fence``);
+cache marks (``keep_last_breakpoints``, with the limit of the adapter's
+API) and what an HTTP error says (``retry_after`` with OpenAI's
+``retry-after-ms``, ``should_not_retry`` with the OpenAI and Anthropic
+SDKs' ``x-should-retry``, ``has_media``, and ``stated_media_limit``, the
+image count an error message states). For adapters that call an HTTP API
+with ``httpx`` directly: the error for a failed status
+(``raise_for_http_status``) or a failure without a response
+(``http_transport_failure``), the JSON body of a reply (``json_body``) and a
+number in a reply (``real_number``).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from typing import Any
+
+import httpx
+from pydantic import BaseModel, Field, ValidationError
+
+from nooa.llm.capabilities import Capabilities
+from nooa.llm.errors import (
+    AuthError,
+    BadRequest,
+    CallTimeout,
+    ConfigError,
+    MediaLimit,
+    MediaRejected,
+    ModelError,
+    RateLimited,
+    Transient,
+)
+from nooa.llm.types import Input, LLMRequest, Tool, ToolResult
+from nooa.media import Media
+from nooa.snapshot import cut, render_output
+
+__all__ = [
+    "StandardSettings",
+    "check_extra_fields",
+    "check_standard_settings",
+    "check_tool_name",
+    "effective_settings",
+    "has_media",
+    "http_transport_failure",
+    "json_body",
+    "json_instruction",
+    "keep_last_breakpoints",
+    "merge_fields",
+    "raise_for_http_status",
+    "read_api_key",
+    "real_number",
+    "request_fields",
+    "retry_after",
+    "should_not_retry",
+    "stated_media_limit",
+    "strip_fence",
+    "tool_schema",
+    "usage_count",
+]
+
+_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+# ---- settings ----
+
+
+class StandardSettings(BaseModel):
+    """The settings every adapter's config schema has, in the same terms.
+
+    ``reasoning_level`` is one of ``capabilities.reasoning_levels``; the
+    adapter sends it as its API's reasoning field, or, when
+    ``reasoning_settings`` has the level, sends that level's request fields
+    instead (``effective_settings``). ``max_output_tokens`` is the reply
+    ceiling; the adapter sends it as its API's ceiling field. Unset, nothing
+    is sent.
+
+    ``reasoning_settings`` maps a level to the request fields it sends; each
+    adapter narrows the values to its own request-fields model.
+    """
+
+    reasoning_level: str | None = Field(default=None, min_length=1)
+    max_output_tokens: int | None = Field(default=None, gt=0, description="Reply ceiling")
+    reasoning_settings: dict[str, BaseModel] = Field(
+        default_factory=dict,
+        description="Request fields to send per reasoning level, instead of the reasoning field",
+    )
+
+
+def check_standard_settings(
+    adapter: str, settings: StandardSettings, capabilities: Capabilities
+) -> None:
+    """Raise ``ConfigError`` for a level, level table or ceiling the capabilities don't allow.
+
+    The level must be one of ``capabilities.reasoning_levels``, every key of
+    ``reasoning_settings`` too (so a misspelled level fails at load), and
+    the ceiling must not be above ``capabilities.max_output_tokens``.
+    """
+    levels = capabilities.reasoning_levels
+    listed = ", ".join(levels) or "none"
+    level = settings.reasoning_level
+    if level is not None and level not in levels:
+        raise ConfigError(f"{adapter}: reasoning_level {level!r} is not one of {listed}")
+    for name in settings.reasoning_settings:
+        if name not in levels:
+            raise ConfigError(
+                f"{adapter}: reasoning_settings has {name!r}, which is not one of {listed}"
+            )
+    ceiling, limit = settings.max_output_tokens, capabilities.max_output_tokens
+    if ceiling is not None and limit is not None and ceiling > limit:
+        raise ConfigError(f"{adapter}: max_output_tokens {ceiling} is above the model's {limit}")
+
+
+def effective_settings[S: StandardSettings](adapter: str, settings: S) -> S:
+    """``settings`` with the chosen level's request fields in place of the entry's.
+
+    When ``reasoning_settings`` has the ``reasoning_level``, each field that
+    level sets replaces the whole top-level field of the entry (a level's
+    ``thinking: {type: disabled}`` replaces the entry's ``thinking`` object;
+    nothing is merged key by key). The result is validated again as the
+    adapter's settings model, so its checks see what is sent, and the
+    adapter reads only these settings. Without such a level, ``settings`` is
+    returned as it is. A combination the model refuses is ``ConfigError``.
+    """
+    level = settings.reasoning_level
+    chosen = settings.reasoning_settings.get(level) if level is not None else None
+    if chosen is None:
+        return settings
+    fields = {**settings.model_dump(exclude_unset=True), **chosen.model_dump(exclude_unset=True)}
+    try:
+        return type(settings).model_validate(fields)
+    except ValidationError as exc:
+        # the messages only: the input may hold header values
+        problems = "; ".join(error["msg"] for error in exc.errors())
+        raise ConfigError(
+            f"{adapter}: reasoning_settings[{level!r}] with the entry's settings: {problems}"
+        ) from exc
+
+
+def request_fields(settings: BaseModel, fields: type[BaseModel]) -> dict[str, Any]:
+    """The request fields ``settings`` set, named and nested as the API takes them.
+
+    ``fields`` is the adapter's model of the request fields an entry may set
+    (mixed into its config schema); a field left ``None`` is not sent. Pass
+    the ``effective_settings``, so a reasoning level's fields are the ones
+    sent.
+    """
+    return settings.model_dump(mode="json", include=set(fields.model_fields), exclude_none=True)
+
+
+def merge_fields(body: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
+    """``body`` with ``fields`` merged in, one level deep; ``None`` values are left out.
+
+    For what the adapter derives itself (an effort, a format, an include
+    list) on top of the request fields. A field whose value is a mapping on
+    both sides is merged key by key (so ``text.format`` joins
+    ``text.verbosity``); any other value replaces. Leaving ``None`` out
+    keeps the server's (or SDK's) default for a setting that is unset.
+    """
+    for key, value in fields.items():
+        if value is None:
+            continue
+        current = body.get(key)
+        if isinstance(value, Mapping) and isinstance(current, Mapping):
+            body[key] = {**current, **value}
+        else:
+            body[key] = value
+    return body
+
+
+def read_api_key(adapter: str, api_key_env: str | None) -> str | None:
+    """The key in the variable ``api_key_env``, or ``None`` without a variable.
+
+    A variable that is not set (or empty) is ``ConfigError``.
+    """
+    if api_key_env is None:
+        return None
+    key = os.environ.get(api_key_env, "")
+    if not key:
+        raise ConfigError(f"{adapter}: the API key variable {api_key_env} is not set")
+    return key
+
+
+def check_extra_fields(
+    adapter: str, setting: str, fields: Iterable[str], owned: Iterable[str]
+) -> None:
+    """Raise ``ConfigError`` when an extras setting names a field the adapter sets itself.
+
+    ``fields`` are the names an entry's ``setting`` (such as ``extra_body``)
+    adds to each request; ``owned`` are those the adapter sets from the
+    request and its other settings. An extra of the same name would replace
+    the adapter's value on the wire (the model, the messages, the tool
+    policy, the storage instruction...), so it is refused when the adapter is
+    built. Other names (such as ``top_k``) pass.
+    """
+    taken = sorted(set(fields) & set(owned))
+    if taken:
+        raise ConfigError(
+            f"{adapter}: {setting} can't set {', '.join(taken)}: the adapter sets "
+            "that request field itself; use the adapter's own setting for it"
+        )
+
+
+# ---- request helpers ----
+
+
+def check_tool_name(adapter: str, name: str) -> None:
+    """Raise ``BadRequest`` unless ``name`` is 1-64 letters, digits, ``_`` or ``-``.
+
+    The rule is OpenAI's for function names; the other adapters check the
+    same rule, so one set of tools works with every adapter.
+    """
+    if not _TOOL_NAME.fullmatch(name):
+        raise BadRequest(
+            f"{adapter}: tool name {name!r} must be 1-64 letters, digits, '_' or '-'",
+        )
+
+
+def tool_schema(tool: Tool) -> dict[str, Any]:
+    """The JSON schema of ``tool``'s parameters, as every adapter sends it.
+
+    It is the parameters model's ``model_json_schema()`` without the
+    ``title`` keywords Pydantic generates from class and field names: they
+    tell the model nothing the names don't and cost prompt space on every
+    call. Only the keyword goes; a property named ``title`` stays, and so
+    does data such as a ``default`` or ``enum`` value holding a ``title`` key.
+    Output type schemas are not changed.
+    """
+    return _without_titles(tool.parameters_model.model_json_schema())
+
+
+_SUBSCHEMA_MAPS = frozenset(
+    {"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"}
+)
+"""Keywords whose value maps names to schemas."""
+
+_SUBSCHEMA_LISTS = frozenset({"anyOf", "oneOf", "allOf", "prefixItems", "items"})
+"""Keywords whose value is a list of schemas (``items`` in its old tuple form)."""
+
+_SUBSCHEMAS = frozenset(
+    {
+        "items",
+        "additionalProperties",
+        "additionalItems",
+        "contains",
+        "propertyNames",
+        "not",
+        "if",
+        "then",
+        "else",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+"""Keywords whose value is one schema."""
+
+
+def _without_titles(node: Any) -> Any:
+    if not isinstance(node, dict):
+        return node
+    cleaned: dict[str, Any] = {}
+    for key, value in node.items():
+        if key == "title" and isinstance(value, str):
+            continue
+        if key in _SUBSCHEMA_MAPS and isinstance(value, dict):
+            value = {name: _without_titles(sub) for name, sub in value.items()}
+        elif key in _SUBSCHEMA_LISTS and isinstance(value, list):
+            value = [_without_titles(sub) for sub in value]
+        elif key in _SUBSCHEMAS:
+            value = _without_titles(value)
+        cleaned[key] = value
+    return cleaned
+
+
+def keep_last_breakpoints(marks: list[dict[str, Any]], key: str, limit: int) -> None:
+    """Take ``key`` off all but the last ``limit`` of ``marks``.
+
+    ``marks`` are the marked content parts in prompt order; ``limit`` is the
+    most cache breakpoints the adapter's API takes per request. The last
+    marks cover the longest prefixes, so they are the ones kept.
+    """
+    for part in marks[: max(0, len(marks) - limit)]:
+        part.pop(key, None)
+
+
+def json_instruction(schema: Mapping[str, Any]) -> str:
+    """The last instruction that asks for an answer fitting ``schema``."""
+    return (
+        "Answer with only one JSON value that fits this JSON schema, "
+        "with no other text:\n" + json.dumps(schema)
+    )
+
+
+# ---- response helpers ----
+
+
+def strip_fence(text: str) -> str:
+    """The JSON inside a Markdown code fence, for answers without a response format."""
+    match = re.fullmatch(r"\s*```(?:json)?\s*\n(.*)\n\s*```\s*", text, re.DOTALL)
+    return match.group(1) if match else text
+
+
+def usage_count(value: object) -> int | None:
+    """A token count of a reply's usage; one that is not a count (not an int, or < 0) is ``None``.
+
+    Usage is read from the reply as the server sent it, so a broken count
+    becomes unknown instead of failing the whole reply.
+    """
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+# ---- errors ----
+
+
+def should_not_retry(headers: Mapping[str, str]) -> bool:
+    """True when the server says, with ``x-should-retry: false``, that a retry can't help.
+
+    The header is the one the OpenAI and Anthropic SDKs honour in their own
+    retry loops (their servers send it). A status that is
+    otherwise transient (408, 409, 5xx) then maps to ``BadRequest``, which
+    the ``LLM`` class does not retry; 429 stays ``RateLimited``.
+    """
+    return headers.get("x-should-retry", "").strip().lower() == "false"
+
+
+def has_media(request: LLMRequest) -> bool:
+    """Whether any input of ``request`` holds media, in its parts or tool results.
+
+    A 413 is then a media limit rather than a context overflow.
+    """
+    for turn in request.turns:
+        if not isinstance(turn, Input):
+            continue
+        for part in turn.parts:
+            content = part.content if isinstance(part, ToolResult) else (part,)
+            if isinstance(content, tuple) and any(isinstance(c, Media) for c in content):
+                return True
+    return False
+
+
+# Phrasings of a per-request image count limit, such as "Too many images: 7
+# (max 5)", "too many images: 101 > 100", "at most 5 images", "image limit is 5", "exceeds the maximum of 5
+# images" and "Exceeded maximum number of images (50) allowed". The number
+# captured is the limit, unless a size unit follows it (_SIZE_UNIT: "image
+# limit is 5 MB" is not a count).
+_MEDIA_LIMIT_PHRASES = (
+    re.compile(r"too many images\b.{0,40}?\b(?:max(?:imum)?|limit)\D{0,12}(\d+)"),
+    re.compile(r"too many images\b\D{0,12}\d+\s*>\s*(\d+)"),  # "too many images: 101 > 100"
+    re.compile(
+        r"\b(?:at most|maximum of|max(?:imum)?(?: number of)?|up to|no more than|limit of)"
+        r"\s*:?\s*(\d+)\s*(?:images?|image inputs?|image_url)\b"
+    ),
+    re.compile(
+        r"\b(?:images?|image inputs?) (?:per request |count |number )?"
+        r"(?:limit|maximum|max)\s*(?:is|of|=|:)?\s*(\d+)\b"
+    ),
+    re.compile(r"\bexceeds? the (?:maximum|max|limit) of (\d+) images?\b"),
+    re.compile(r"\bmax(?:imum)?(?:\s+number\s+of)?\s+images?\s*\(\s*(\d+)\s*\)"),
+)
+_SIZE_UNIT = re.compile(r"\s*(?:[kmgt]i?b|bytes?|px|pixels?|tokens?)\b")
+
+
+def stated_media_limit(*texts: str | None) -> int | None:
+    """The per-request image count an error message states, else ``None``.
+
+    For ``MediaLimit.limit``. No API reports the limit in a structured
+    field, so this is generic phrase matching over the provider's error
+    texts (the message, the body's error message): ``"Too many images: 7
+    (max 5)"`` gives 5, ``"image limit is 5 MB"`` (a size) gives ``None``.
+    The first text that states a count wins.
+    """
+    for text in texts:
+        lowered = (text or "").lower()
+        if "image" not in lowered:
+            continue
+        for pattern in _MEDIA_LIMIT_PHRASES:
+            for match in pattern.finditer(lowered):
+                if not _SIZE_UNIT.match(lowered, match.end(1)):
+                    return int(match.group(1))
+    return None
+
+
+def retry_after(headers: Mapping[str, str]) -> float | None:
+    """Seconds to wait from ``retry-after-ms`` or ``retry-after`` (seconds or a date).
+
+    ``retry-after-ms`` is OpenAI's header (its SDK reads it first);
+    ``retry-after`` is the HTTP standard one.
+    """
+    raw_ms = headers.get("retry-after-ms")
+    if raw_ms is not None:
+        try:
+            value = float(raw_ms) / 1000
+        except ValueError:
+            value = math.nan
+        if math.isfinite(value) and value >= 0:
+            return value
+    raw = headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(raw)
+        except (TypeError, ValueError):
+            return None
+        if date.tzinfo is None:
+            return None
+        value = max(0.0, (date - datetime.now(UTC)).total_seconds())
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+# ---- HTTP replies (adapters that use httpx directly) ----
+
+_DETAIL_CHARS = 300
+
+
+def http_error_detail(response: httpx.Response) -> str:
+    """A short text of what an error body says, as ``": text"``, or ``""``."""
+    try:
+        data = response.json()
+    except ValueError:
+        text = response.text.strip()
+    else:
+        error = data.get("error") if isinstance(data, Mapping) else None
+        if isinstance(error, Mapping) and isinstance(error.get("message"), str):
+            text = error["message"]
+        elif isinstance(error, str):
+            text = error
+        elif isinstance(data, Mapping) and isinstance(data.get("message"), str):
+            text = data["message"]
+        else:
+            text = json.dumps(data, ensure_ascii=False)
+    text = " ".join(text.split())
+    # one line: the kept start, then the note on what was left out
+    text = render_output(cut(text, head=_DETAIL_CHARS, tail=0)).replace("\n", " ")
+    return f": {text}" if text else ""
+
+
+def raise_for_http_status(adapter: str, response: httpx.Response, *, has_media: bool) -> None:
+    """Raise the ``ModelError`` for a failed HTTP status; return on 2xx.
+
+    401 and 403 are ``AuthError``; 429 ``RateLimited`` and 408, 409 and 5xx
+    ``Transient`` (both with the Retry-After the server sent), unless the
+    server says ``x-should-retry: false``, which makes 408, 409 and 5xx
+    ``BadRequest``; 413 is ``MediaLimit`` when the request has media,
+    else ``BadRequest``; 415 is ``MediaRejected`` when the request has
+    media; any other status is ``BadRequest``. The message starts with
+    ``adapter``.
+    """
+    status = response.status_code
+    if 200 <= status < 300:
+        return
+    headers = response.headers
+    message = f"{adapter}: HTTP {status}{http_error_detail(response)}"
+    wait = retry_after(headers)
+    failure: ModelError
+    if status in (401, 403):
+        failure = AuthError(message)
+    elif status == 429:
+        failure = RateLimited(message, retry_after=wait)
+    elif (status in (408, 409) or status >= 500) and not should_not_retry(headers):
+        failure = Transient(message, retry_after=wait)
+    elif status == 413 and has_media:
+        failure = MediaLimit(message)
+    elif status == 415 and has_media:
+        failure = MediaRejected(message)
+    else:
+        failure = BadRequest(message)
+    raise failure
+
+
+def http_transport_failure(adapter: str, exc: httpx.HTTPError | httpx.InvalidURL) -> ModelError:
+    """The ``ModelError`` for an ``httpx`` failure without a response.
+
+    Timeouts are ``CallTimeout``; an address httpx can't use is
+    ``ConfigError``; other transport failures (a dropped or refused
+    connection) are ``Transient``; anything else is ``BadRequest``.
+    """
+    text = f"{adapter}: {type(exc).__name__}: {exc}"
+    if isinstance(exc, httpx.TimeoutException):
+        return CallTimeout(text)
+    if isinstance(exc, (httpx.UnsupportedProtocol, httpx.InvalidURL)):
+        return ConfigError(text)
+    if isinstance(exc, httpx.TransportError):
+        return Transient(text)
+    return BadRequest(text)
+
+
+def json_body(adapter: str, response: httpx.Response, *, what: str = "response") -> Any:
+    """The response's JSON body; a body that is not JSON is ``BadRequest``.
+
+    ``what`` names the reply in the message (``"the {what} (HTTP 200) is not JSON"``).
+    """
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise BadRequest(
+            f"{adapter}: the {what} (HTTP {response.status_code}) is not JSON: {exc}",
+        ) from exc
+
+
+def real_number(adapter: str, value: Any, field: str) -> float:
+    """``value`` as a float when it is a finite JSON number; else ``BadRequest``.
+
+    Booleans, strings (even ones that spell a number), ``None`` and
+    non-finite values are rejected; ``field`` names the value in the message.
+    """
+    number: float | None = None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except OverflowError:  # an int too large for a float
+            number = None
+    if number is None or not math.isfinite(number):
+        raise BadRequest(f"{adapter}: invalid reply: {field} must be a real number, got {value!r}")
+    return number

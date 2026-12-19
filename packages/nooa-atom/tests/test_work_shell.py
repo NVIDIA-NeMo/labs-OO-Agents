@@ -5,12 +5,13 @@
 import asyncio
 import contextlib
 import os
+import shutil
 from pathlib import Path
 
 import pytest
 from nooa_atom.agent.metrics import AtomHarnessMetrics
 from nooa_atom.agent.work_manager import WorkManager
-from nooa_atom.agent.work_shell import CommandResult, Shell
+from nooa_atom.agent.work_shell import CommandResult, Shell, _rg_dir
 
 from nooa.runtime.channels import QueueManager
 
@@ -541,6 +542,43 @@ async def test_exit_ends_the_bash_and_says_so(tmp_path):
         assert "this command ended the Shell's bash (exit 3)" in r.stderr
         r = await sh.run('echo "[$FOO] $PWD"')
         assert r.stdout == "[] /\n"  # a new bash: cwd kept, variables lost
+
+
+async def test_bundled_rg_runs_without_exposing_the_runtime_python(tmp_path, monkeypatch):
+    image_bin = tmp_path / "bin"  # an image with no rg and no python
+    image_bin.mkdir()
+    (image_bin / "base64").symlink_to(shutil.which("base64"))  # the Shell's wire protocol
+    monkeypatch.setenv("PATH", str(image_bin))
+    async with Shell(tmp_path) as sh:
+        r = await sh.run("rg --version")
+        assert (r.returncode, r.stdout[:8]) == (0, "ripgrep "), r.stderr
+        r = await sh.run("command -v python python3 pip || true")
+        assert r.stdout == ""
+        await sh.run("exit 3")
+        assert (await sh.run("rg --version")).returncode == 0  # a new bash has it too
+
+
+async def test_bundled_rg_installed_with_target(tmp_path, monkeypatch):
+    """`pip install --target` (sandbox runtimes) puts rg in site-packages/bin."""
+    site = tmp_path / "site-packages"
+    (site / "bin").mkdir(parents=True)
+    (site / "bin" / "rg").write_text("#!/bin/sh\necho ripgrep target\n")
+    (site / "bin" / "rg").chmod(0o755)
+    info = site / "ripgrep_bin-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: ripgrep-bin\nVersion: 1.0\n")
+    (info / "RECORD").write_text("bin/rg,,\n")
+    image_bin = tmp_path / "image-bin"
+    image_bin.mkdir()
+    (image_bin / "base64").symlink_to(shutil.which("base64"))
+    monkeypatch.setenv("PATH", str(image_bin))
+    monkeypatch.syspath_prepend(str(site))
+    _rg_dir.cache_clear()
+    try:
+        async with Shell(tmp_path) as sh:
+            assert (await sh.run("rg")).stdout == "ripgrep target\n"
+    finally:
+        _rg_dir.cache_clear()
 
 
 async def test_named_job_of_run_result_and_event(manager, tmp_path):
@@ -1147,6 +1185,56 @@ async def test_earlier_background_job_survives_timeout_and_cancel_until_close(tm
             os.kill(bg, 9)
 
 
+@pytest.mark.parametrize("replace_bash", [False, True])
+async def test_scoped_forced_timeout_ends_foreground_only(tmp_path, replace_bash):
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    pidfile = tmp_path / "foreground.pid"
+    earlier = None
+    try:
+        async with asyncio.timeout(25), preserve_background_services(), Shell(tmp_path) as sh:
+            # The user's USR1 trap forces a restart rather than in-place recovery.
+            earlier = int(
+                (await sh.run("trap ':' USR1; sleep 60 >/dev/null 2>&1 & echo $!")).stdout
+            )
+            command = "echo $BASHPID > foreground.pid; exec sleep 60"
+            if not replace_bash:
+                command = f"( {command} ); touch should-not-run"
+            result = await sh.run(command, timeout=0.5)
+            assert result.returncode == 124 and result.timed_out and "restarted" in result.stderr
+            await until_dead(int(pidfile.read_text()), timeout=2)
+            assert not (tmp_path / "should-not-run").exists()
+            assert (await sh.run("echo ready")).stdout == "ready\n"
+        assert alive(earlier)
+    finally:
+        for pid in [earlier, int(pidfile.read_text()) if pidfile.exists() else None]:
+            if pid is not None and alive(pid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, 9)
+                await until_dead(pid)
+
+
+async def test_scoped_writer_can_flush_both_streams_after_shell_close(tmp_path):
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    pid = None
+    try:
+        async with asyncio.timeout(20), preserve_background_services(), Shell(tmp_path) as sh:
+            # Write more than either FIFO can buffer, but only after both owners close.
+            result = await sh.run(
+                "(while [ ! -f go ]; do sleep 0.02; done; "
+                "head -c 2097152 /dev/zero && head -c 2097152 /dev/zero >&2 && touch done) & echo $!"
+            )
+            pid = int(result.stdout)
+        (tmp_path / "go").touch()
+        await until((tmp_path / "done").exists, timeout=4)
+    finally:
+        if pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, 9)
+            await until_dead(pid)
+
+
 async def test_inherited_preserve_scope_keeps_background_past_shell_close(tmp_path):
     """Pinned inherited limit: a harness's preserve scope outranks Shell.aclose."""
     from nooa.tools.shell_lifecycle import preserve_background_services
@@ -1176,12 +1264,12 @@ def gated_close(monkeypatch):
     state = {"armed": False, "entered": asyncio.Event(), "gate": asyncio.Event(), "spawned": []}
     original_close, original_start = BashSession.close, BashSession.start
 
-    async def close(self):
+    async def close(self, **kwargs):
         if state["armed"]:
             state["armed"] = False
             state["entered"].set()
             await state["gate"].wait()
-        return await original_close(self)
+        return await original_close(self, **kwargs)
 
     async def start(self):
         await original_start(self)

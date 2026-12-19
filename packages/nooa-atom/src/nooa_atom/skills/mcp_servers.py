@@ -796,6 +796,9 @@ class MCPServers:
                 headers=dict(config.get("headers") or {}),
                 transport=config["transport"],
                 tool_call_timeout=tool_call_timeout,
+                # Headers only: a 401 on a tool call must not fall back to an OAuth token
+                # cached for the same URL, nor refresh and write one.
+                use_oauth_cache=False,
             )
         )
         pending = _PendingSignIn(PastedSignIn(), opening, activate=True)
@@ -824,10 +827,6 @@ class MCPServers:
         if pending.stopped:
             # forget_auth ran while it opened: the server stays disconnected.
             raise _forgotten_while_connecting(name)
-        # Headers only: a 401 on a tool call must not fall back to an OAuth token
-        # cached for the same URL, nor refresh and write one.
-        if hasattr(tool, "_refresh_ctx"):
-            tool._refresh_ctx = {}
         return tool
 
     async def _discover(
@@ -858,6 +857,7 @@ class MCPServers:
         provider = oauth_provider(signin, storage, scope=config.get("oauth_scope"))
         if not config.get("oauth_client_id") and not config.get("oauth_redirect_uri"):
             provider.before_sign_in = lambda: self._choose_redirect(name, signin, provider)
+            provider.after_sign_in = signin.close_listener  # also when it ends before the callback
         client = AuthorizedHTTPClient(
             url,
             provider=provider,
@@ -871,11 +871,17 @@ class MCPServers:
             # The first connection signs in when the server asks for it.
             async with client.connect_to_server():
                 pass
-            tokens = await storage.get_tokens()
-            if tokens is not None and tokens.access_token:
-                headers["Authorization"] = f"Bearer {tokens.access_token}"
+            # The token the provider holds and just sent, never a fresh read of the
+            # file: the entry may meanwhile hold another grant's or generation's token.
+            if provider.context.is_token_valid():
+                headers["Authorization"] = f"Bearer {provider.context.current_tokens.access_token}"
             listed = await MCPManager.create_url_server(
-                name, url, headers=headers, transport=transport, tool_call_timeout=tool_call_timeout
+                name,
+                url,
+                headers=headers,
+                transport=transport,
+                tool_call_timeout=tool_call_timeout,
+                use_oauth_cache=False,  # this listing uses the token just obtained, nothing else
             )
             # Same generated class, but its calls go through the OAuth provider,
             # which refreshes tokens and signs in again when the server asks.

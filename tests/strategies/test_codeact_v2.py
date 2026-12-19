@@ -1328,7 +1328,7 @@ async def test_aliased_return_result_shows_a_value_field_it_was_given():
 @pytest.mark.asyncio
 async def test_max_result_retries_zero_fails_on_the_first_invalid_result():
     """0 is a budget, not "unset": the first invalid return_result ends the run."""
-    from nooa.errors import GenerationError
+    from nooa.errors import ResultValidationLimitExceeded
 
     llm = FakeLLMClient(
         scripted_responses=[
@@ -1345,7 +1345,7 @@ async def test_max_result_retries_zero_fails_on_the_first_invalid_result():
 
     agent = TestAgent()
     try:
-        with pytest.raises(GenerationError, match="after 1 attempts"):
+        with pytest.raises(ResultValidationLimitExceeded, match="after 1 attempts"):
             await agent.answer()
     finally:
         await agent.aclose()

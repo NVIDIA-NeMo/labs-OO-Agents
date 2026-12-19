@@ -160,6 +160,47 @@ async def test_timeout_kills_nested_command_but_spares_earlier_job(
         await session.close()
 
 
+async def test_failed_timeout_recovery_stops_exec_but_keeps_earlier_job(
+    tmp_path, reap, monkeypatch
+):
+    from nooa.tools import _bash_session
+
+    monkeypatch.setattr(_bash_session, "_SIGTERM_GRACE", 0.1)
+    monkeypatch.setattr(_bash_session, "_SIGKILL_GRACE", 0.1)
+    async with asyncio.timeout(20), preserve_background_services(), BashSession(cwd=tmp_path) as s:
+        earlier = await _start_job(s, "sleep 60 >/dev/null 2>&1")
+        reap.append(earlier)
+        foreground = int((await s.run("echo $$"))[0])
+        reap.append(foreground)
+        _, _, code = await s.run("trap '' INT; exec sleep 60", timeout=0.3)
+        assert code == 124 and await _wait_dead(foreground, timeout=2)
+        assert (await s.run("echo restarted"))[0] == "restarted"
+    assert _alive(earlier)
+
+
+@pytest.mark.parametrize("keep_background, interrupt", [(False, False), (True, True)])
+async def test_foreground_handoff_never_overrides_default_cleanup_or_interrupt(
+    tmp_path, reap, keep_background, interrupt
+):
+    async with (
+        asyncio.timeout(15),
+        BashSession(cwd=tmp_path, keep_background_on_close=keep_background) as session,
+    ):
+        pid = int((await session.run("echo $$"))[0])
+        reap.append(pid)
+        call = asyncio.create_task(session.run("echo ready > started; exec sleep 30"))
+        try:
+            while not (tmp_path / "started").exists():
+                await asyncio.sleep(0.01)
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            await session.close(leave_foreground=True, interrupt=interrupt)
+            assert await _wait_dead(pid, timeout=2)
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+
+
 async def test_close_kills_background_jobs_by_default(tmp_path, reap):
     session = BashSession(cwd=tmp_path)
     pid = await _start_job(session, "nohup sleep 60 >/dev/null 2>&1")
