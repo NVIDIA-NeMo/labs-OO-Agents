@@ -19,9 +19,9 @@ import pytest
 from nooa.llm import Capabilities, MediaSupport, OutputLimit
 from nooa.llm.adapters.google_genai import GoogleGenAIAdapter, GoogleGenAISettings
 from tests.llm.adapters.google_genai_test_helpers import MODEL, RECORDINGS, Replay
-from tests.llm.contract.suite import (
+from tests.llm.contract.llm_suite import (
     HTTP_ERRORS,
-    AdapterContract,
+    LLMAdapterContract,
 )
 
 KEY_ENV = "NOOA_TEST_GEMINI_KEY"
@@ -40,7 +40,7 @@ def _tool_configs(payload: Any) -> list[Any]:
     return found
 
 
-class TestGoogleGenAIContract(AdapterContract):
+class TestGoogleGenAIContract(LLMAdapterContract):
     supports_reasoning_replay = True
     # a too-large reply ceiling is a ConfigError; OutputLimit comes from a cut-off reply
     error_classes = tuple(cls for cls in HTTP_ERRORS if cls is not OutputLimit)

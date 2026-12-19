@@ -49,7 +49,7 @@ from tests.llm.adapters.google_genai_test_helpers import (
     text,
     thought,
 )
-from tests.llm.contract.suite import LOOKUP, PNG, PNG_BASE64
+from tests.llm.contract.llm_suite import LOOKUP, PNG, PNG_BASE64
 
 KEY_ENV = "NOOA_TEST_GEMINI_KEY"
 TOKEN_ENV = "NOOA_TEST_HUB_TOKEN"
@@ -598,7 +598,7 @@ def test_made_up_call_ids_differ_without_a_response_id() -> None:
 
 
 def test_structured_output_without_structured_outputs_asks_in_an_instruction() -> None:
-    from tests.llm.contract.suite import Answer
+    from tests.llm.contract.llm_suite import Answer
 
     body = sent(
         LLMRequest(turns=[ask("Paris?")], output_type=Answer),
