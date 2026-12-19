@@ -136,6 +136,19 @@ _SOLVE_CONTEXT = {
 
 
 @_hidden
+def _directory_label(path: Any) -> str:
+    """A directory as text for a prompt: one line, escaped, at most 160 characters.
+
+    A directory name can come from a workspace or a caller. It is shown as data and must not
+    be able to change the structure of the prompt around it.
+    """
+    from html import escape
+
+    text = str(path).replace("\n", "\\n").replace("\r", "\\r")
+    return escape(text[:160], quote=False)
+
+
+@_hidden
 def _problem_statement(task_input: dict) -> str:
     """Extract the task text from supported Harbor/benchmark field names."""
     for key in ("user_message", "problem_statement", "task_description"):
@@ -202,20 +215,12 @@ class BenchAgent(
         self.context_manager["working_directory"] = Context(
             expr="self._working_directory_context()"
         )
-        # Fixed, in the prefix: where the shell starts. It is the one fact of the live blocks a
-        # model needs from the first request on, and it does not change the prefix later.
-        self.context_manager["working_directory_at_start"] = Context(
-            f"self.shell starts in {cwd}", prefix=True
-        )
         install_summarizer(self._summarization, self)
 
     @no_trace
     def _working_directory_context(self) -> str:
         """Render the application's shell location as a bounded context label."""
-        from html import escape
-
-        path = str(self.shell.cwd).replace("\n", "\\n").replace("\r", "\\r")
-        return "Working directory for self.shell: " + escape(path[:160], quote=False)
+        return "Working directory for self.shell: " + _directory_label(self.shell.cwd)
 
     def _install_python_tools(self, cwd: str) -> None:
         """Install the shell tools rooted at the working directory.
@@ -227,6 +232,12 @@ class BenchAgent(
             cwd=cwd,
             init_command=_OPTIONAL_TESTBED_ACTIVATE,
             keep_background_on_close=True,
+        )
+        # Fixed, in the prefix: where this shell starts. It is the one fact of the live blocks a
+        # model needs from the first request on. It is set with the shell, so an evaluation
+        # that installs a shell in another directory is described by that directory.
+        self.context_manager["working_directory_at_start"] = Context(
+            "self.shell starts in " + _directory_label(cwd), prefix=True
         )
 
     @_hidden
