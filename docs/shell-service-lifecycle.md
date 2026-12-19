@@ -58,7 +58,11 @@ On Linux, timeout recovery discovers command descendants directly through
 `/proc`, so task images do not need `ps`. Each PID is paired with its process
 start time before signaling to protect against PID reuse. Earlier background
 jobs and their descendants remain excluded from command-timeout cleanup.
-Other platforms retain the `ps` fallback.
+Other platforms use `ps` without start times. A forced reset (including cleanup
+of a failed or cancelled shell start) signals reachable command descendants
+before closing bash; it does not signal those PIDs again after close. Timeout
+escalation likewise takes a fresh snapshot after its grace period. A process
+that escapes the snapshot may survive and needs external harness cleanup.
 
 Integrations that track terminal model errors can use
 `nooa.agents.summarization.summary_fork_active()` to identify best-effort
