@@ -1,0 +1,145 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""What happened while an agent was set up, reported through one named logger.
+
+Setting up an agent takes many small decisions that are invisible afterwards: a skill that
+was skipped because its name was taken, a tool that got another name, a server that was
+connected. Code that takes such a decision reports it with :func:`setup_event`, which logs
+to the logger ``nooa.setup``. A host that wants the report for one run (a benchmark worker
+writes it into the run's result) wraps the set-up in :func:`collect_setup`.
+
+Every event has the same few fields, so runs can be searched by them:
+
+``step``
+    What kind of step it was, as a short fixed word: ``skill``, ``tool``, ``mcp_server``,
+    ``constructor`` and so on.
+``item``
+    The thing the step was about: a skill's name, a server's name, an argument's name.
+``outcome``
+    What was done, as a short fixed word. By convention: ``loaded``, ``bound``, ``connected``
+    and ``given`` for the normal case; ``skipped``, ``renamed``, ``replaced`` and ``fallback``
+    for a decision a reader must know about.
+``detail``
+    One short sentence for a human: the reason, or the new name.
+
+The normal case is logged at ``INFO``, a decision a reader must know about at ``WARNING``.
+The logger propagates, so the same lines appear in the ordinary log.
+
+The collector belongs to the context it was started in (a context variable). asyncio tasks
+started inside it inherit it; a plain thread does not, unless its target runs in
+``contextvars.copy_context().run(...)``. Two set-ups in one process therefore keep their
+events apart.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any
+
+__all__ = ["SETUP_LOGGER_NAME", "collect_setup", "setup_event"]
+
+SETUP_LOGGER_NAME = "nooa.setup"
+
+_logger = logging.getLogger(SETUP_LOGGER_NAME)
+
+# A bound on one report, not a limit on text a model reads: the report goes into a run's
+# result, and a set-up that loops must not grow it without end.
+_MAX_EVENTS = 500
+_MAX_FIELD_CHARS = 300
+
+_collector: ContextVar[list[dict[str, str]] | None] = ContextVar(
+    "nooa_setup_collector", default=None
+)
+
+
+class _Collect(logging.Handler):
+    """Append each event of ``nooa.setup`` to the collector of the context it was logged in."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        events = _collector.get()
+        event = getattr(record, "setup_event", None)
+        if events is None or not isinstance(event, dict):
+            return
+        if len(events) < _MAX_EVENTS:
+            events.append(event)
+        elif len(events) == _MAX_EVENTS:
+            events.append(
+                {
+                    "step": "setup_log",
+                    "item": "events",
+                    "outcome": "cut",
+                    "level": "warning",
+                    "detail": f"more than {_MAX_EVENTS} events; the rest are in the log only",
+                }
+            )
+
+
+_handler = _Collect(level=logging.DEBUG)
+
+
+def _short(value: Any) -> str:
+    # snapshot: allow a bound on a field of a run record; nothing here is shown to a model
+    text = " ".join(str(value).split())
+    return text if len(text) <= _MAX_FIELD_CHARS else text[: _MAX_FIELD_CHARS - 1] + "…"
+
+
+def setup_event(
+    step: str,
+    item: str,
+    outcome: str,
+    *,
+    detail: str | None = None,
+    level: int = logging.INFO,
+) -> None:
+    """Report one decision taken while an agent was set up.
+
+    ``step`` and ``outcome`` are short fixed words and ``item`` names the thing (see the
+    module text). ``detail`` is one short sentence. ``level`` is ``logging.INFO`` for the
+    normal case and ``logging.WARNING`` for a skip, a rename, a replacement or a fallback.
+
+    The line goes to the logger ``nooa.setup`` and, inside :func:`collect_setup`, into the
+    collected report. Values are put on one line and cut to a few hundred characters: a
+    report names things, it does not carry their content.
+    """
+    event = {
+        "step": _short(step),
+        "item": _short(item),
+        "outcome": _short(outcome),
+        "level": logging.getLevelName(level).lower(),
+    }
+    if detail:
+        event["detail"] = _short(detail)
+    message = "%s %s: %s" + (" (%s)" if detail else "")
+    arguments = (event["step"], event["item"], event["outcome"]) + (
+        (event["detail"],) if detail else ()
+    )
+    _logger.log(level, message, *arguments, extra={"setup_event": event})
+
+
+@contextmanager
+def collect_setup() -> Iterator[list[dict[str, str]]]:
+    """Collect the set-up events of the code that runs inside the block, in order.
+
+    Yields the list the events are appended to; read it after the set-up, or at any time
+    while it runs. Each event is a mapping with ``step``, ``item``, ``outcome``, ``level``
+    and, when one was given, ``detail``. A nested block collects for itself, and the outer
+    block does not receive those events.
+
+    The logger's level is lowered to ``INFO`` for the block when it would hide the normal
+    case, and put back afterwards.
+    """
+    events: list[dict[str, str]] = []
+    token = _collector.set(events)
+    if _handler not in _logger.handlers:
+        _logger.addHandler(_handler)
+    previous = _logger.level
+    if not _logger.isEnabledFor(logging.INFO):
+        _logger.setLevel(logging.INFO)
+    try:
+        yield events
+    finally:
+        _logger.setLevel(previous)
+        _collector.reset(token)
