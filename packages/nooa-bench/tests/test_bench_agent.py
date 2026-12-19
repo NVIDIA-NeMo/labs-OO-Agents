@@ -615,7 +615,8 @@ def test_capability_and_delegation_examples_are_host_independent():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("agent_type", [BenchAgent, RLMBenchAgent])
-async def test_solve_task_uses_v2_single_tool_contract(agent_type, tmp_path):
+@pytest.mark.parametrize("live", [False, True])
+async def test_solve_task_uses_v2_single_tool_contract(agent_type, live, tmp_path):
     """Bench agents share CodeActV2's context contract.
 
     The single python_cell tool stays; duplicated framework blocks (state,
@@ -640,7 +641,9 @@ async def test_solve_task_uses_v2_single_tool_contract(agent_type, tmp_path):
             )
         ]
     )
-    agent = agent_type(llm=llm, working_dir=str(tmp_path))
+    # No live context by default; a caller that wants the live blocks names a policy.
+    render = {"render_config": {"live_context": {"kind": "append"}}} if live else {}
+    agent = agent_type(llm=llm, working_dir=str(tmp_path), **render)
     from nooa.context_blocks.models import ContextWindowStats
 
     llm.config["max_tokens"] = 8000
@@ -670,11 +673,24 @@ async def test_solve_task_uses_v2_single_tool_contract(agent_type, tmp_path):
 
         assert "<state" not in system_prompt
         assert "<execution_context" not in rendered
-        assert "<context_usage" in rendered
-        assert "Context: 24,000 / 120,000 usable tokens (20.0%)" in rendered
-        assert "Compact history: self.events.collapse" in rendered
-        assert "doc(self.events)" in rendered
-        assert "doc(self.context)" in rendered
+        if live:
+            assert "<context_usage" in rendered
+            assert "Context: 24,000 / 120,000 usable tokens (20.0%)" in rendered
+            assert "Compact history: self.events.collapse" in rendered
+            assert "Working directory for self.shell:" in rendered
+        else:
+            # Static prefix and history only: nothing that changes from turn to turn.
+            assert "<context_usage" not in rendered
+            assert "Working directory for self.shell:" not in rendered
+            assert all(
+                message.get("role") != "user" or "<context>" not in str(message.get("content", ""))
+                for message in llm.last_messages
+            )
+        # Where the shell starts is fixed and in the prefix either way.
+        assert f"self.shell starts in {tmp_path}" in system_prompt
+        # The pointers to the history and context APIs come with the live blocks.
+        assert ("doc(self.events)" in rendered) is live
+        assert ("doc(self.context)" in rendered) is live
         assert "<strategy_prompt" not in rendered
         assert "<python_cell_tools" in system_prompt
         assert "<python_cell_context" in system_prompt

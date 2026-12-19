@@ -36,6 +36,7 @@ with _hidden:
     from nooa.agentdoc import doc, spec
     from nooa.config import CodeActConfig, LoopGuardConfig
     from nooa.context_blocks import BlockMetadata, Role
+    from nooa.context_blocks.live_context import NoLiveContext
     from nooa.context_view import Block
     from nooa.default_context_view import CodeActV2View
     from nooa.interactive import SummarizationConfig, install_summarizer
@@ -177,6 +178,14 @@ class BenchAgent(
         **kwargs: Any,
     ) -> None:
         super().__init__(**({"llm": llm} if llm is not None else {}), **kwargs)
+        if "live_context" not in self.render_config.model_fields_set:
+            # No live context by default: every request is the static prefix plus the history,
+            # so a request extends the one before it and a model server can reuse its cache.
+            # A caller that wants the live blocks names a policy, for example
+            # render_config={"live_context": {"kind": "append"}}.
+            self.render_config = self.render_config.model_copy(
+                update={"live_context": NoLiveContext()}
+            )
         cwd = working_dir or next(
             (d for d in ("/testbed", "/app") if os.path.isdir(d)), os.getcwd()
         )
@@ -189,8 +198,14 @@ class BenchAgent(
         self.context_manager["python_cell_tools"] = Context(
             doc(ShellTools, MethodWriting), prefix=True
         )
+        # Live blocks: sent only under a live-context policy other than "off".
         self.context_manager["working_directory"] = Context(
             expr="self._working_directory_context()"
+        )
+        # Fixed, in the prefix: where the shell starts. It is the one fact of the live blocks a
+        # model needs from the first request on, and it does not change the prefix later.
+        self.context_manager["working_directory_at_start"] = Context(
+            f"self.shell starts in {cwd}", prefix=True
         )
         install_summarizer(self._summarization, self)
 
