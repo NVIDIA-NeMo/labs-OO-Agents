@@ -793,3 +793,63 @@ def test_bench_agents_enable_the_default_loop_guard():
     config = bench_agent_module._SOLVE_STRATEGY.config
     assert config.loop_guard == LoopGuardConfig()
     assert config.max_retries == 10
+
+
+@pytest.mark.asyncio
+async def test_sessions_dir_keeps_the_event_history_in_a_database_file(tmp_path):
+    """Without sessions_dir the history lives in memory and ends with the process. With it the
+    agent writes its events to a database file of its own in that folder, so a run can be
+    inspected afterwards; an agent it delegates to gets its own file there."""
+    import sqlite3
+
+    code = (
+        "return_result(TaskResult(solution_description='done', evidence='ran true', "
+        "how_to_verify='true'))"
+    )
+    llm = FakeLLMClient(
+        scripted_responses=[
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(id="call_1", name="python_cell", arguments=json.dumps({"code": code}))
+                ],
+                finish_reason="tool_calls",
+                assistant_message={"role": "assistant", "content": ""},
+            )
+        ]
+    )
+    sessions = tmp_path / "sessions"
+    agent = BenchAgent(llm=llm, working_dir=str(tmp_path), sessions_dir=sessions)
+    child = BenchAgent(llm=FakeLLMClient(), working_dir=str(tmp_path), sessions_dir=sessions)
+    try:
+        result = await agent._solve_task("solve the supplied task")
+        assert result.solution_description == "done"
+    finally:
+        await agent.close()
+        await child.close()
+    files = sorted(sessions.glob("*.db"))
+    assert len(files) == 2  # one per agent
+    rows = []
+    for file in files:
+        with sqlite3.connect(file) as connection:
+            tables = [name for (name,) in connection.execute("select name from sqlite_master")]
+            events = next(name for name in tables if "event" in name)
+            rows.append(connection.execute(f"select count(*) from {events}").fetchone()[0])
+    assert sorted(rows)[0] == 0 and sorted(rows)[1] > 0  # the agent that ran wrote its history
+    # A closed database is one file, with the manager's lock file beside it: no journal or
+    # write-ahead files that a copy of the folder would have to carry.
+    assert {path.suffix for path in sessions.iterdir()} == {".db", ".lock"}
+
+
+def test_sessions_dir_and_storage_together_are_refused(tmp_path):
+    from nooa.storage import InMemoryStorageManager
+
+    with pytest.raises(ValueError, match="sessions_dir or storage"):
+        BenchAgent(
+            llm=FakeLLMClient(),
+            working_dir=str(tmp_path),
+            sessions_dir=tmp_path / "sessions",
+            storage=InMemoryStorageManager(),
+        )
+    assert not (tmp_path / "sessions").exists()
