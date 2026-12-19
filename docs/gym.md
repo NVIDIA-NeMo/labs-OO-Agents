@@ -93,16 +93,19 @@ of any server that implements the OpenAI Responses API.
   "agent": "nooa_bench.gym:ShellAgent",
   "model_url": "http://localhost:8000/v1",
   "model_name": "my-model",
-  "workdir": "/tmp/gym-try",
   "max_policy_calls": 20
 }
 ```
 
+Save the template as `payload.json`. This check uses `jq` to set `workdir`
+to a new, empty directory for each invocation.
+
 ```sh
-mkdir -p /tmp/gym-try &&
-  result_dir=$(mktemp -d) &&
-  uv run python -m nooa_bench.gym_worker payload.json "$result_dir/result.json" &&
-  uv run python read_result.py "$result_dir/result.json"
+run_dir=$(mktemp -d) &&
+  mkdir "$run_dir/work" &&
+  jq --arg dir "$run_dir/work" '.workdir = $dir' payload.json > "$run_dir/payload.json" &&
+  uv run python -m nooa_bench.gym_worker "$run_dir/payload.json" "$run_dir/result.json" &&
+  uv run python read_result.py "$run_dir/result.json"
 ```
 
 `read_result.py`:
