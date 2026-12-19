@@ -6,7 +6,7 @@
 call) through the runner and reports which adapters it passed. Each row of
 the adapter table says how Connect tries its adapter (``connect_search``):
 the native adapters come first, in table order (``openai-chat``,
-``openai-responses``, ``anthropic-messages``) with the provider preset's
+``openai-responses``, ``anthropic-messages``, ``google-genai``) with the provider preset's
 adapter moved to the front. The fallback adapters (LiteLLM's) are tried
 only when no native adapter passed, none gave an unclear answer (a rate
 limit or a timeout says nothing about the API, so the user reruns
