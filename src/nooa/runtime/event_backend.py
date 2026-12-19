@@ -350,7 +350,16 @@ class InMemoryBackend:
         event = self.get(tag)
         if event is None:
             return False
+        from nooa.runtime._context_observation import (
+            _record_status_write,
+            _status_receipt_requested,
+        )
+
+        recording = _status_receipt_requested(self, tag)
+        identity = event.id if recording else None
         event.status = status
+        if recording and identity is not None and self._tag_to_event.get(tag) is event:
+            _record_status_write(self, tag, identity, status)
         return True
 
     def active_tags(self) -> list[str]:

@@ -327,6 +327,8 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
 
         try:
             call_span_id = _identity(span.get("span_id"), hex_length=16)
+            if call_span_id == "0" * 16:
+                raise ValueError("Invalid all-zero call span identity")
         except ValueError:
             damaged_calls.add(key)
             continue
@@ -352,6 +354,23 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
         if previous is not None and previous != call:
             raise ValueError("Conflicting logical-call metadata")
         calls[key][call["span_id"]] = call
+    owners = {
+        (call["trace_id"], call["span_id"]): key
+        for key, matches in calls.items()
+        for call in matches.values()
+    }
+    conflicting = set()
+    # Check all bounded input calls, including keys without a request row. A
+    # physical span cannot safely identify two different logical calls.
+    for span in islice(spans, _MAX_INPUT_SPANS):
+        identity = (span.get("trace_id"), span.get("span_id"))
+        if span.get("name") != "llm_call" or not all(isinstance(v, str) for v in identity):
+            continue
+        if identity in owners:
+            attrs = span.get("attributes", {})
+            candidate = (identity[0], attrs.get("generation.id"), attrs.get("nooa.llm.turn_index"))
+            if candidate != owners[identity] or type(candidate[2]) is not int:
+                conflicting.add(identity)
     selected_calls = {}
     for trace_id, request in requests:
         request["logical_call_span_id"] = None
@@ -363,7 +382,7 @@ def build_context_diagnostics(spans: list[dict[str, Any]]) -> dict[str, Any]:
             and (trace_id, request["generation_id"], request["turn_number"]) not in damaged_calls
         ):
             call = next(iter(candidates.values()))
-            if type(call["success"]) is bool:
+            if type(call["success"]) is bool and (trace_id, call["span_id"]) not in conflicting:
                 request["logical_call_span_id"] = call["span_id"]
                 selected_calls[(trace_id, call["span_id"])] = call
     for capture in captures.values():

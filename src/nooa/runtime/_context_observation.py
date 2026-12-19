@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+from nooa.context_blocks import EventStatus
 from nooa.events import EventBase, Summary
 
 _observer: ContextVar[Callable[..., Callable[[], None] | None] | None] = ContextVar(
@@ -21,6 +22,91 @@ _observer: ContextVar[Callable[..., Callable[[], None] | None] | None] = Context
 _log = logging.getLogger(__name__)
 # Internal notification-work cap, not a user-content preview or display limit.
 _MAX_DEFERRED_SCOPES = 128
+
+
+class _CompactionProof:
+    """Bounded prepared identities and their confirmed status-write results."""
+
+    def __init__(self) -> None:
+        self.expected: dict[str, str] = {}
+        self.confirmed: set[str] = set()
+
+
+def _new_compaction_proof() -> _CompactionProof | None:
+    if _observer.get() is None:
+        return None
+    try:
+        return _CompactionProof()
+    except (Exception, asyncio.CancelledError) as exc:
+        _warn_failure(exc)
+        return None
+
+
+class _StatusWriteReceipt:
+    def __init__(self, backend: Any, tag: str, expected_id: str) -> None:
+        self.backend: Any = backend
+        self.tag = tag
+        self.expected_id = expected_id
+        self.active = True
+        self.seen = False
+        self.confirmed = False
+        self.lock = threading.Lock()
+
+    def record(self, backend: Any, tag: str, event_id: str, status: EventStatus) -> None:
+        with self.lock:
+            if not self.active or self.backend is not backend or self.tag != tag:
+                return
+            matches = event_id == self.expected_id and status == EventStatus.ARCHIVED
+            self.confirmed = matches and (not self.seen or self.confirmed)
+            self.seen = True
+
+    def close(self) -> None:
+        with self.lock:
+            self.active = False
+            self.backend = None  # Inherited closed contexts must not retain storage.
+
+
+_status_receipt: ContextVar[_StatusWriteReceipt | None] = ContextVar(
+    "nooa_context_status_receipt", default=None
+)
+
+
+@contextmanager
+def _watch_status_write(
+    backend: Any, tag: str, expected_id: str
+) -> Iterator[_StatusWriteReceipt | None]:
+    receipt, token = None, None
+    try:
+        try:
+            receipt = _StatusWriteReceipt(backend, tag, expected_id)
+            token = _status_receipt.set(receipt)
+        except (Exception, asyncio.CancelledError) as exc:
+            _warn_failure(exc)
+        yield receipt
+    finally:
+        try:
+            if receipt is not None:
+                receipt.close()
+            if token is not None:
+                _status_receipt.reset(token)
+        except (Exception, asyncio.CancelledError) as exc:
+            _warn_failure(exc)
+
+
+def _status_receipt_requested(backend: Any, tag: str) -> bool:
+    receipt = _status_receipt.get()
+    return bool(
+        receipt is not None and receipt.active and receipt.backend is backend and receipt.tag == tag
+    )
+
+
+def _record_status_write(backend: Any, tag: str, event_id: str, status: EventStatus) -> None:
+    receipt = _status_receipt.get()
+    if receipt is not None:
+        try:
+            receipt.record(backend, tag, event_id, status)
+        except (Exception, asyncio.CancelledError) as exc:
+            _warn_failure(exc)
 
 
 class _DiagnosticTiming:
@@ -245,6 +331,7 @@ def observe_context(
     turn_number: int | None = None,
     defer_export: bool = False,
     archive_token: object | None = None,
+    confirmation: _CompactionProof | None = None,
 ) -> Callable[[], None] | None:
     """Notify an explicit observer; never change the operation or expose its text.
 
@@ -262,6 +349,8 @@ def observe_context(
         window = _deferred_exports.get()
         with _measure_context_observation():
             archive = {"archive_token": archive_token} if archive_token is not None else {}
+            if confirmation is not None:
+                archive["confirmation"] = confirmation
             finish = observer(
                 manager=manager,
                 operation=operation,

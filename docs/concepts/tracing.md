@@ -208,6 +208,10 @@ operation that exceeds the reader's reference bound.
 
 New-summary creation prepares bounded child identities and its sequence before
 changing the archive, without holding the capture lock during storage reads.
+Child references are retained only when the status write confirms that exact
+event identity. Reused tags cannot confirm an older event. Custom backends
+without this private receipt, or SQLite without usable `UPDATE RETURNING`,
+still perform compaction normally but report those child references as omitted.
 Same-range rewrites are observed after the stored text is updated; a no-op is
 observed after resolving the existing range. Neither same-range path emits a
 new Summary notification. If creation fails after reservation, that unexported
@@ -247,8 +251,10 @@ A capture observes only the trace session in which it starts. Work under another
 open a nested diagnostic scope in that session to observe it separately. Swapping
 an event manager's backend starts a new archive identity, so earlier reads are
 not linked to requests against the replacement archive. A read or initial request
-build overlapping a replacement is omitted and counted as incomplete. Persistent
-`set_session(...)` assignments made within a scope survive its exit. Constructing additional
+build or diagnostic child lookup overlapping a replacement is omitted and counted
+as incomplete. Persistent `set_session(...)` and `attach_trace_context(...)`
+changes made within a scope survive its exit, including parent and attribute
+changes or cleared context. Constructing additional
 `EventsApi` adapters does not change the agent's diagnostic owner or limits.
 
 The harness `time_llm_call` timer excludes observed diagnostic intervals,

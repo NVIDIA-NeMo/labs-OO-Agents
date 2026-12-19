@@ -15,19 +15,21 @@ from typing import Any
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 
 from nooa.config import TruncationConfig, effective
 from nooa.context_blocks import EventStatus
 from nooa.events import EventBase, Summary
 from nooa.runtime._context_observation import (
+    _CompactionProof,
     _observer,
     complete_context_export,
     context_exports_deferred,
     metadata_digest,
     reserve_context_scope,
 )
-from nooa.tracing._session import get_session, set_session
+from nooa.tracing._session import get_session
 
 _PREFIX = "nooa.context."
 # Protocol work/identity bounds, not previews of user values. Oversize identities
@@ -52,7 +54,12 @@ class _Capture:
         self.lock = threading.RLock()
 
     def __call__(
-        self, *, defer_export: bool = False, archive_token: object | None = None, **operation: Any
+        self,
+        *,
+        defer_export: bool = False,
+        archive_token: object | None = None,
+        confirmation: _CompactionProof | None = None,
+        **operation: Any,
     ) -> Callable[[], None] | None:
         """Record metadata only; isolate every observation failure from execution."""
         # asyncio.to_thread and explicit copy_context also propagate observers.
@@ -89,8 +96,16 @@ class _Capture:
                 return
         try:
             finish = self._record(
-                config=config, sequence=sequence, manager_id=manager_id, **operation
+                config=config,
+                sequence=sequence,
+                manager_id=manager_id,
+                confirmation=confirmation,
+                **operation,
             )
+            if archive_token is not None and archive_token is not getattr(
+                operation["manager"], "_diagnostic_archive", None
+            ):
+                return  # Metadata lookups crossed an archive replacement.
         except (Exception, asyncio.CancelledError):
             with self.lock:
                 if not self.closed:
@@ -115,6 +130,7 @@ class _Capture:
         requested_count: int | None,
         generation_id: str | None,
         turn_number: int | None,
+        confirmation: _CompactionProof | None = None,
     ) -> Callable[[], None]:
         """Prepare a normal span so SDK event-count limits do not discard operations."""
         from nooa.tracing import capture_trace_context
@@ -172,6 +188,8 @@ class _Capture:
         attrs[_PREFIX + "ref_summaries"] = [isinstance(event, Summary) for event in refs]
         attrs[_PREFIX + "ref_count"] = total
         attrs[_PREFIX + "omitted_refs"] = total - len(refs)
+        if confirmation is not None:
+            confirmation.expected.update((event.tag, event.id) for event in refs)
         attrs[_PREFIX + "digest"] = metadata_digest(attrs)
         attrs["openinference.span.kind"] = "CHAIN"
         parent_context = capture_trace_context()
@@ -185,6 +203,23 @@ class _Capture:
                     return
                 started = True
             try:
+                if summary is not None and action == "create":
+                    confirmed = confirmation.confirmed if confirmation is not None else set()
+                    indices = [
+                        i
+                        for i, event_id in enumerate(attrs[_PREFIX + "ref_ids"])
+                        if event_id in confirmed
+                    ]
+                    for field in ("ref_ids", "ref_tags", "ref_archived", "ref_summaries"):
+                        attrs[_PREFIX + field] = [attrs[_PREFIX + field][i] for i in indices]
+                    attrs[_PREFIX + "omitted_refs"] = total - len(indices)
+                    attrs[_PREFIX + "digest"] = metadata_digest(
+                        {
+                            key: value
+                            for key, value in attrs.items()
+                            if key not in (_PREFIX + "digest", "openinference.span.kind")
+                        }
+                    )
                 with self.tracer.start_as_current_span(
                     "context_operation",
                     context=parent_context,
@@ -255,6 +290,7 @@ def context_diagnostics() -> Iterator[None]:
     capture = None
     token = _observer.set(None)
     release_scope = None
+    entered_context = None
     try:
         try:
             admitted, release_scope = reserve_context_scope()
@@ -268,6 +304,7 @@ def context_diagnostics() -> Iterator[None]:
                         end_on_exit=False,
                     )
                 )
+                entered_context = otel_context.get_current()
                 recording = span.is_recording()
                 if recording:
                     capture = _Capture(tracer, span)
@@ -289,14 +326,25 @@ def context_diagnostics() -> Iterator[None]:
                     capture.managers.clear()
         try:
             # Do not pass application exceptions to diagnostic span processors.
-            session_at_exit = get_session()
+            exit_context = otel_context.get_current()
             try:
                 scope.close()
             finally:
-                # Detach our span without undoing an application-owned persistent
-                # session assignment made inside the diagnostic scope.
-                if get_session() != session_at_exit:
-                    set_session(session_at_exit)
+                # Undo our lexical binding while preserving application changes
+                # to persistent parents, attributes, sessions and cleared keys.
+                if entered_context is not None:
+                    changed = {
+                        key: value
+                        for key, value in exit_context.items()
+                        if key not in entered_context or entered_context[key] is not value
+                    }
+                    removed = entered_context.keys() - exit_context.keys()
+                    if changed or removed:
+                        restored = dict(otel_context.get_current())
+                        for key in removed:
+                            restored.pop(key, None)
+                        restored.update(changed)
+                        otel_context.attach(otel_context.Context(restored))
         except (Exception, asyncio.CancelledError):
             pass
         if span is not None:

@@ -27,7 +27,13 @@ from nooa.events import (
     EventBase,
     Summary,
 )
-from nooa.runtime._context_observation import _archive_token, defer_context_exports, observe_context
+from nooa.runtime._context_observation import (
+    _archive_token,
+    _new_compaction_proof,
+    _watch_status_write,
+    defer_context_exports,
+    observe_context,
+)
 from nooa.runtime.context_vars import _current_event_format_var, _generation_call_var
 from nooa.runtime.event_backend import EventBackend, InMemoryBackend
 
@@ -776,6 +782,7 @@ class EventManager:
             ),
         )
         summary.tag = summary_tag
+        confirmation = _new_compaction_proof()
         finish = observe_context(
             self,
             "collapse",
@@ -783,12 +790,21 @@ class EventManager:
             action="create",
             defer_export=True,
             archive_token=archive_token,
+            confirmation=confirmation,
         )
 
         # Archive the events and remove from active list
         all_archived = True
         for tag in tags_to_collapse:
-            confirmed = self._backend.set_status(tag, EventStatus.ARCHIVED)
+            backend = self._backend
+            expected_id = confirmation.expected.get(tag) if confirmation is not None else None
+            if confirmation is not None and expected_id is not None:
+                with _watch_status_write(backend, tag, expected_id) as receipt:
+                    confirmed = backend.set_status(tag, EventStatus.ARCHIVED)
+                if confirmed is True and receipt is not None and receipt.confirmed:
+                    confirmation.confirmed.add(expected_id)
+            else:
+                confirmed = backend.set_status(tag, EventStatus.ARCHIVED)
             all_archived = all_archived and confirmed is True
             self._backend.remove_active_tag(tag)
         if not all_archived:

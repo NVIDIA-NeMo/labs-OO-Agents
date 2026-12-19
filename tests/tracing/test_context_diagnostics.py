@@ -2254,7 +2254,7 @@ async def test_recovery_diagnostic_cost_is_excluded_but_archive_work_is_timed(
     assert durations == pytest.approx([5.0], abs=1e-10)
 
 
-@pytest.mark.parametrize("span_id", [None, "", "short", [], 123, "g" * 16])
+@pytest.mark.parametrize("span_id", [None, "", "short", [], 123, "g" * 16, "0" * 16])
 @pytest.mark.parametrize("valid_sibling", [False, True])
 def test_invalid_call_identity_keeps_the_report_and_join_unknown(traced, span_id, valid_sibling):
     spans = _with_request(traced)
@@ -2560,6 +2560,233 @@ def test_archive_identity_uses_the_checked_read_epoch(traced, monkeypatch):
         agent.events.get("1")
         assert state["reads"] == 2
         observe_context(manager, "request", generation_id="after-epoch-check", turn_number=1)
-    first, second, request = _capture(exporter)["operations"]
-    assert first["manager_id"] == second["manager_id"] != request["manager_id"]
-    assert first["next_request_sequence"] is second["next_request_sequence"] is None
+    capture = _capture(exporter)
+    first, request = capture["operations"]
+    assert first["manager_id"] != request["manager_id"]
+    assert first["next_request_sequence"] is None
+    assert capture["expected_operations"] == 3 and capture["omitted_operations"] == 1
+
+
+@pytest.mark.parametrize("second_request", [False, True])
+@pytest.mark.parametrize("field", ["generation.id", "nooa.llm.turn_index"])
+def test_one_call_span_identity_cannot_belong_to_two_logical_keys(traced, second_request, field):
+    spans = _with_request(traced)
+    call = copy.deepcopy(next(s for s in spans if s["name"] == "llm_call"))
+    call["attributes"][field] = (
+        "other-generation" if field == "generation.id" else call["attributes"][field] + 1
+    )
+    spans.append(call)
+    if second_request:
+        request = copy.deepcopy(
+            next(s for s in spans if s["attributes"].get(P + "operation") == "request")
+        )
+        request["span_id"] = "e" * 16
+        attrs = request["attributes"]
+        attrs[field] = call["attributes"][field]
+        attrs[P + "sequence"] = 1 + max(s["attributes"].get(P + "sequence", 0) for s in spans)
+        attrs[P + "digest"] = metadata_digest(
+            {
+                k: v
+                for k, v in attrs.items()
+                if (k.startswith(P) and k != P + "digest")
+                or k in ("generation.id", "nooa.llm.turn_index")
+            }
+        )
+        spans.append(request)
+        scope = next(s for s in spans if s["name"] == "context_diagnostics")
+        scope["attributes"][P + "expected_operations"] += 1
+        scope["attributes"][P + "recorded_operations"] += 1
+    report = build_context_diagnostics(spans)
+    assert report["calls"] == []
+    assert all(row["next_call_span_id"] is None for row in report["captures"][0]["operations"])
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_existing_summary_collection_cannot_cross_an_archive_swap(
+    traced, notification_seed, monkeypatch, rewrite
+):
+    from nooa.storage import InMemoryStorageManager
+
+    exporter = traced()
+    agent = notification_seed()
+    manager = agent.event_manager
+    manager.collapse("1", "2", "initial")
+    other = InMemoryStorageManager()
+    from nooa.runtime.event_manager import EventManager
+
+    other_manager = EventManager(other.event_backend)
+    for _ in range(2):
+        other_manager.add(Task(prompt="other archive"))
+    original = manager.get
+    swapped = []
+
+    def get(tag):
+        if tag == "1" and not swapped:
+            swapped.append(True)
+            manager.set_backend(other.event_backend)
+        return original(tag)
+
+    monkeypatch.setattr(manager, "get", get)
+    with context_diagnostics():
+        assert manager.collapse("1", "2", "updated" if rewrite else None) == "1..2"
+    capture = _capture(exporter)
+    assert swapped and capture["operations"] == []
+    assert capture["expected_operations"] == capture["omitted_operations"] == 1
+
+
+def test_compaction_references_require_the_identity_that_was_actually_archived(
+    traced, notification_seed, monkeypatch
+):
+    from nooa.context_blocks import EventStatus
+    from nooa.events import Summary
+
+    exporter = traced()
+    agent = notification_seed()
+    manager = agent.event_manager
+    manager.collapse("1", "2", "initial")
+    old = manager.get("1..2")
+    third_id = manager.get("3").id
+    backend = manager._backend
+    original = backend.set_status
+    replacement = []
+
+    def set_status(tag, status):
+        if tag == "1..2" and not replacement:
+            assert backend.remove(tag)
+            new = Summary(
+                source_call_ids=[],
+                summary_tag=tag,
+                replaced_range=(1, 2),
+                children_tags=[],
+                summary_text="replacement",
+            )
+            manager.add(new)
+            replacement.append(new)
+        return original(tag, status)
+
+    monkeypatch.setattr(backend, "set_status", set_status)
+    with context_diagnostics():
+        assert manager.collapse("1", "3", "outer") == "1..3"
+    [row] = _capture(exporter)["operations"]
+    assert {ref["id"] for ref in row["refs"]} == {third_id}
+    assert old.id not in {ref["id"] for ref in row["refs"]}
+    assert row["omitted_refs"] == 1
+    assert backend.get("1..2").status == EventStatus.ARCHIVED
+
+
+@pytest.mark.parametrize("shape", ["parent", "attributes", "clear"])
+@pytest.mark.parametrize("body_error", [False, True])
+def test_persistent_trace_attachment_survives_diagnostic_scope(traced, shape, body_error):
+    from opentelemetry import context as otel_context
+
+    from nooa.tracing import attach_trace_context, capture_trace_context, get_session
+    from nooa.tracing._session import get_span_attributes, session_scope
+
+    traced()
+    tracer = trace.get_tracer("attachment-test")
+    parent = tracer.start_span("persistent-parent")
+    with session_scope("B"):
+        captured = trace.set_span_in_context(parent, otel_context.get_current())
+    try:
+        with session_scope("A"):
+            previous = trace.get_current_span()
+            with (
+                pytest.raises(RuntimeError, match="application failure")
+                if body_error
+                else nullcontext()
+            ):
+                with context_diagnostics():
+                    target = (
+                        capture_trace_context()
+                        if shape == "attributes"
+                        else captured
+                        if shape == "parent"
+                        else otel_context.Context()
+                    )
+                    attach_trace_context(target, attributes={"application": "retained"})
+                    if body_error:
+                        raise RuntimeError("application failure")
+            assert get_span_attributes()["application"] == "retained"
+            if shape == "parent":
+                assert trace.get_current_span() is parent and get_session() == "B"
+            elif shape == "attributes":
+                assert trace.get_current_span() is previous and get_session() == "A"
+            else:
+                assert not trace.get_current_span().get_span_context().is_valid
+                assert get_session() is None
+    finally:
+        parent.end()
+
+
+def test_custom_backend_without_write_receipts_keeps_compaction_and_omits_refs(traced):
+    from nooa.runtime.event_backend import InMemoryBackend
+
+    class CustomBackend(InMemoryBackend):
+        def set_status(self, tag, status):
+            event = self.get(tag)
+            if event is None:
+                return False
+            event.status = status
+            return True
+
+    exporter = traced()
+    agent = _seed(backend=CustomBackend())
+    with context_diagnostics():
+        assert agent.event_manager.collapse("1", "2", "summary") == "1..2"
+    [row] = _capture(exporter)["operations"]
+    assert row["refs"] == [] and row["omitted_refs"] == 2
+    assert agent.event_manager.get("1").status.value == "archived"
+    assert agent.event_manager.get("1..2").summary_text == "summary"
+
+
+@pytest.mark.parametrize("failure", ["old-sqlite", "execute", "commit"])
+def test_sqlite_receipt_unavailable_preserves_the_original_write(
+    traced, tmp_path, monkeypatch, failure
+):
+    import sqlite3
+
+    from nooa.storage.sqlite import SQLiteStorageManager
+
+    exporter = traced()
+    store = SQLiteStorageManager(tmp_path / "receipt.sqlite3")
+    backend = store.event_backend
+    agent = _seed(backend=backend)
+    original = backend._conn
+    refused = []
+
+    class Connection:
+        recording = False
+
+        def execute(self, sql, *args):
+            self.recording = " RETURNING " in sql
+            if self.recording and failure == "execute":
+                refused.append(sql)
+                raise sqlite3.OperationalError("receipt refused")
+            return original.execute(sql, *args)
+
+        def __enter__(self):
+            original.__enter__()
+            return self
+
+        def __exit__(self, kind, value, traceback):
+            if self.recording and failure == "commit" and kind is None:
+                refused.append("commit")
+                original.rollback()
+                raise sqlite3.OperationalError("receipt commit refused")
+            return original.__exit__(kind, value, traceback)
+
+    try:
+        if failure == "old-sqlite":
+            monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 34, 0))
+        else:
+            monkeypatch.setattr(backend, "_conn", Connection())
+        with context_diagnostics():
+            assert agent.event_manager.collapse("1", "2", "summary") == "1..2"
+        [row] = _capture(exporter)["operations"]
+        assert row["refs"] == [] and row["omitted_refs"] == 2
+        assert backend.get("1").status.value == backend.get("2").status.value == "archived"
+        assert backend.get("1..2").summary_text == "summary"
+        assert bool(refused) == (failure != "old-sqlite")
+    finally:
+        monkeypatch.setattr(backend, "_conn", original)
+        store.close()

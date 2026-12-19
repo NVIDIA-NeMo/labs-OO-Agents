@@ -515,6 +515,11 @@ class SQLiteEventBackend:
         return self._retry_on_io_error(_do_remove)
 
     def set_status(self, tag: str, status: EventStatus) -> bool:
+        from nooa.runtime._context_observation import (
+            _record_status_write,
+            _status_receipt_requested,
+        )
+
         def _do_set_status() -> bool:
             row = self._conn.execute("SELECT data FROM events WHERE tag = ?", (tag,)).fetchone()
             if row is None:
@@ -524,11 +529,31 @@ class SQLiteEventBackend:
                 return False
             event.status = status
             new_data = self._serialize(event)
-            with self._conn:
-                self._conn.execute(
-                    "UPDATE events SET data = ?, status = ? WHERE tag = ?",
-                    (new_data, status.value, tag),
-                )
+            update = "UPDATE events SET data = ?, status = ? WHERE tag = ?"
+            params = (new_data, status.value, tag)
+            recording = _status_receipt_requested(self, tag) and sqlite3.sqlite_version_info >= (
+                3,
+                35,
+                0,
+            )
+            written = []
+            try:
+                with self._conn:
+                    cursor = self._conn.execute(
+                        update + (" RETURNING event_id" if recording else ""), params
+                    )
+                    if recording:
+                        written = cursor.fetchall()  # The unique tag selects at most one row.
+            except sqlite3.DatabaseError:
+                if not recording:
+                    raise
+                written = []
+                # Receipt support must not change the ordinary write contract.
+                # The failed transaction has rolled back; retry the original SQL.
+                with self._conn:
+                    self._conn.execute(update, params)
+            if written and written[0][0] == event.id:
+                _record_status_write(self, tag, event.id, status)
             return True
 
         return self._retry_on_io_error(_do_set_status)
