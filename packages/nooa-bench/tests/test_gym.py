@@ -3438,3 +3438,28 @@ async def test_a_runs_own_setting_of_such_a_name_is_kept_when_the_task_says_noth
     given = json.loads(episode.return_value)
     assert given["skills_dir"] == "/opt/run-skills" and given["task_metadata"] == {"mine": 1}
     assert episode.runtime["task_information"] == "task_context"
+
+
+def test_a_task_skill_gives_its_name_to_a_tool_gym_grants_under_the_same_name(tmp_path):
+    """The task's skills are bound first. A granted tool or MCP server of the same name keeps
+    that name, and the skill moves aside, so both stay usable."""
+    from nooa_bench.gym import BenchAgentHarness
+
+    from nooa.skill import Skill
+
+    skills = tmp_path / "skills"
+    _skill_folder(skills, "task-tools", "A skill that happens to be called task-tools.")
+    _skill_folder(skills, "docs", "A skill called docs.")
+    harness = BenchAgentHarness(
+        FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path), skills_dir=str(skills)
+    )
+    task_skill, docs_skill = harness.agent.task_tools, harness.agent.docs
+    granted, server = Skill(content="The tools Gym grants."), object()
+    harness.bind_gym_skill(granted)
+    harness.bind_mcp_servers({"docs": server})
+    assert harness.agent.task_tools is granted and harness.agent.skill_task_tools is task_skill
+    assert harness.agent.docs is server and harness.agent.skill_docs is docs_skill
+    block = harness.agent.context_manager["task_skills"]
+    text = block.value if hasattr(block, "value") else str(block)
+    assert "- self.skill_task_tools:" in text and "- self.skill_docs:" in text
+    assert "- self.task_tools:" not in text and "- self.docs:" not in text

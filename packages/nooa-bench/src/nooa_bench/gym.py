@@ -657,7 +657,6 @@ def bind_task_skills(agent: Any, skills: Mapping[str, TextSkill]) -> None:
     intends; the instructions are the skill's documentation (``doc(self.<name>)``), read when
     the model decides to use it. A name the agent already uses is refused, not shadowed.
     """
-    lines = []
     for attr, skill in skills.items():
         if hasattr(agent, attr):
             raise ValueError(
@@ -666,8 +665,12 @@ def bind_task_skills(agent: Any, skills: Mapping[str, TextSkill]) -> None:
             )
         setattr(agent, attr, skill)
         skill.attach(agent)
-        lines.append(f"- self.{attr}: {skill.description}")
-    agent.context_manager["task_skills"] = Context(
+    agent.context_manager["task_skills"] = _task_skills_block(skills)
+
+
+def _task_skills_block(skills: Mapping[str, TextSkill]) -> Context:
+    lines = [f"- self.{attr}: {skill.description}" for attr, skill in skills.items()]
+    return Context(
         "Skills this task brings. Before you use one, read its instructions with "
         "print(doc(self.<name>)); its files are in self.<name>.files.\n" + "\n".join(lines),
         prefix=True,
@@ -710,8 +713,32 @@ class BenchAgentHarness:
         if task_skills:
             bind_task_skills(self.agent, task_skills)
 
+    def _make_room(self, attr: str) -> None:
+        """Move a task skill that holds ``attr`` to ``skill_<attr>``.
+
+        The task's skills are bound first, at construction. A tool or MCP server that Gym
+        grants under the same name keeps that name, as it has without a skills folder, and
+        the skill stays usable under the other one: neither input makes the other unusable.
+        """
+        skill = self._task_skills.get(attr)
+        if skill is None:
+            return
+        renamed = f"skill_{attr}"
+        if hasattr(self.agent, renamed):
+            raise ValueError(
+                f"the task's skill {attr!r} and a granted tool share a name, and "
+                f"agent.{renamed} is taken too"
+            )
+        delattr(self.agent, attr)
+        setattr(self.agent, renamed, skill)
+        self._task_skills = {
+            (renamed if name == attr else name): value for name, value in self._task_skills.items()
+        }
+        self.agent.context_manager["task_skills"] = _task_skills_block(self._task_skills)
+
     def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
         """Put the environment's tools on the BenchAgent, where its code can call them."""
+        self._make_room(attr)
         if hasattr(self.agent, attr):
             raise ValueError(
                 f"cannot bind the task's tools as self.{attr}: BenchAgent already defines it"
@@ -721,6 +748,8 @@ class BenchAgentHarness:
 
     def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
         """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
+        for attr in servers:
+            self._make_room(attr)
         bind_mcp_servers(self.agent, servers)
 
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
