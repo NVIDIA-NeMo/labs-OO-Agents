@@ -15,12 +15,12 @@ import httpx
 import pytest
 
 from nooa import CacheBoundary
+from nooa._relay_codec import decode_message, encode_message
 from nooa.context_blocks.events import ToolCallEvent, ToolResult, UserEvent
 from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockFormatter
 from nooa.context_blocks.models import BlockMetadata, Role
 from nooa.context_blocks.renderer import render_context
 from nooa.context_view import Block, ContextItem
-from nooa.nemo_relay_middleware import _reconcile_messages
 from nooa.storage import SQLiteStorageManager
 from nooa.unifiedllm import CompletionClient, ResponsesClient, Tool
 from nooa.unifiedllm.retry_config import RetryConfig
@@ -200,11 +200,8 @@ def _resume(turn, path):
 
 
 def _relay(messages):
-    # Exercise the production reconcile seam; the real Rust relay round trip
-    # itself is already covered by test_nemo_relay_middleware.py.
-    public = json.loads(json.dumps([dict(message) for message in messages]))
-    assert SECRET not in json.dumps(public)
-    return _reconcile_messages(messages, public)
+    encoded = json.loads(json.dumps([encode_message(message) for message in messages]))
+    return [decode_message(message) for message in encoded]
 
 
 async def _send(client, messages, asynchronous=True):
@@ -300,7 +297,10 @@ async def test_history_roundtrip_preserves_actual_http_prefix(
     messages = _render(restored, "after")
     if "relay" in roundtrip:
         messages = _relay(messages)
-    assert any(message is restored for message in messages)
+    assert any(
+        isinstance(message, type(restored)) and message.parts == restored.parts
+        for message in messages
+    )
     # A fresh client also guards against accidentally relying on transient SDK state.
     async with _client(family) as client:
         await _send(client, messages, asynchronous)

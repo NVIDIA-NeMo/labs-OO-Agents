@@ -142,12 +142,12 @@ async def test_fake_client_consumes_boundaries_like_provider_clients(asynchronou
 
 
 def test_edited_relay_boundary_is_not_reinterpreted_as_cache_policy():
-    from nooa.nemo_relay_middleware import _reconcile_messages
+    from nooa._relay_codec import decode_message
 
     boundary = CacheBoundary()
     public = boundary.public_message()
     public["nooa_cache_boundary"] = False
-    messages = _reconcile_messages([boundary], [public])
+    messages = [decode_message(public)]
     assert messages[0] is public
     with ResponsesClient("openai/gpt-5.6") as client:
         with pytest.raises(ValueError, match="Pass CacheBoundary"):
