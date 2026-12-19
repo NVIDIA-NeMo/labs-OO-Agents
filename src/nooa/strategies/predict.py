@@ -31,6 +31,7 @@ from nooa.decorators import strategy
 from nooa.errors import GenerationError, ProviderRefusalError
 from nooa.events import AfterTurn, BeforeTurn, Error, Task
 from nooa.runtime.harness_metrics import get_harness_metrics
+from nooa.semantic import SemanticFeedback
 from nooa.snapshot import cut, render_output
 from nooa.strategies.base import (
     GenerationStrategy,
@@ -274,7 +275,9 @@ class PredictStrategy(GenerationStrategy):
         failed_attempts: list[dict[str, Any]] = []
 
         # Validation retry loop
-        for attempt in range(1, self.config.max_retries + 1):
+        attempt = 0
+        while attempt < self.config.max_retries:
+            attempt += 1
             raw_response_content = None  # Track raw response for error reporting
             llm_response = None  # Track raw LLM response
 
@@ -305,6 +308,7 @@ class PredictStrategy(GenerationStrategy):
                     parsed_response, response_model, return_type
                 )
 
+                validated_data = await self.accept_result(runtime, validated_data, call)
                 logger.debug(f"[PREDICT attempt={attempt}] Validation successful")
 
                 if self.config.output_serialization == "tool_call":
@@ -312,6 +316,10 @@ class PredictStrategy(GenerationStrategy):
 
                 return validated_data
 
+            except SemanticFeedback as e:
+                # Semantic retries have their own budget: not counted as attempts.
+                attempt -= 1
+                runtime.event_manager.add(Error(content=str(e)))
             except (PydanticValidationError, ValueError, TypeError, json.JSONDecodeError) as e:
                 # If we don't have raw_response_content yet but do have llm_response, try to extract it
                 if raw_response_content is None and llm_response is not None:

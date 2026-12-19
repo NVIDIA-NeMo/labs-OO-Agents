@@ -254,6 +254,10 @@ class CurrentCall:
     model: str | None = None
     context_window: int | None = None
     context_budget: int | None = None
+    # Semantic-type state (nooa.semantic): the result passed its check; the
+    # semantic retries this call has used.
+    semantic_checked: bool = field(default=False, repr=False, compare=False)
+    semantic_budget: Any | None = field(default=None, repr=False, compare=False)
     # Assembly support captured by the runtime. These fields carry no client
     # object or credentials and are excluded from the public representation.
     _context_format: "FormatConfig | None" = field(default=None, repr=False, compare=False)

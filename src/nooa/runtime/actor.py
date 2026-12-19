@@ -1996,6 +1996,9 @@ class ActorRuntime:
         try:
             # Execute nested strategy directly (we're already in a generation session)
             result = await strategy.execute(self, call)
+            from nooa.semantic import accept_result
+
+            result = await accept_result(self.agent, result, call)  # backstop
             return result
         except BaseException as e:
             exception_caught = e
@@ -2903,6 +2906,10 @@ class ActorRuntime:
 
                     try:
                         result = await strategy.execute(self, call)
+                        # Backstop: a no-op when the strategy already checked.
+                        from nooa.semantic import accept_result
+
+                        result = await accept_result(self.agent, result, call)
                         return result
                     finally:
                         _current_strategy_var.reset(strategy_token)

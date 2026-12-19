@@ -312,6 +312,30 @@ class GenerationStrategy(ABC, metaclass=AgentMeta):
         """
         ...
 
+    @property
+    def semantic_retries(self) -> int:
+        """Retries a semantic rejection allows, separate from structural retries."""
+        from nooa.semantic import DEFAULT_SEMANTIC_RETRIES
+
+        return getattr(getattr(self, "config", None), "semantic_retries", DEFAULT_SEMANTIC_RETRIES)
+
+    async def accept_result(self, runtime: RuntimeServices, value: Any, call: "CurrentCall") -> Any:
+        """Accept a structurally valid result: semantic check, then postconditions.
+
+        Repairing strategies call this in their retry loop and feed a
+        ``SemanticFeedback`` (an ``InvariantError``) back to the model; see
+        ``nooa.semantic.accept_result``.
+        """
+        from nooa.semantic import accept_result, budget_for
+
+        return await accept_result(
+            runtime.agent,
+            value,
+            call,
+            postconditions=getattr(getattr(self, "config", None), "postconditions", ()),
+            budget=budget_for(call, self.semantic_retries),
+        )
+
     async def call_with_instrumentation(
         self,
         callable_obj: Any,
