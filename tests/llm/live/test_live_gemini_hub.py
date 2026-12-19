@@ -122,3 +122,25 @@ async def test_tool_loop_replays_signatures_and_hits_the_cache() -> None:
     usage = again.usage
     assert usage is not None and usage.input_tokens
     assert usage.cached_input_tokens, f"no implicit cache hit: {json.dumps(usage.model_dump())}"
+
+
+async def test_connect_detect_and_placement_checks() -> None:
+    """The Connect plugin's detect and placement checks at the hub (about 35,000 tokens).
+
+    The placement check passes where the hub caches a long
+    ``systemInstruction``; either way it must give a clear answer.
+    """
+    from nooa.llm.connect import Endpoint, plan, run_checks
+    from nooa.llm.connect.plugins.google_genai import PLACEMENT_CHECK
+
+    hub = entry()
+    endpoint = Endpoint(model=hub["model"], base_url=hub["base_url"], api_key_env=None)
+    answers = {key: hub[key] for key in ("vertexai", "project", "location", "api_version")} | {
+        "access_token_env": KEY_ENV
+    }
+    planned = plan("google-genai", endpoint, answers)
+    checks = [c for c in planned.checks if c.name in ("text", PLACEMENT_CHECK)]
+    results = [r async for r in run_checks(planned.plugin, "probe", planned.settings, checks)]
+    statuses = {r.name: r.status for r in results}
+    assert statuses["text"] == "passed", results[0].detail
+    assert statuses[PLACEMENT_CHECK] in ("passed", "failed"), results[1].detail

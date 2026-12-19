@@ -30,7 +30,7 @@ from tests.llm.connect.plugin_http import litellm_served, served
 from tests.llm.loader_fakes import unregister
 
 VLLM = Endpoint(model="qwen3", base_url="https://vllm.example/v1", api_key_env="SERVER_KEY")
-NATIVE = ["openai-chat", "openai-responses", "anthropic-messages"]
+NATIVE = ["openai-chat", "openai-responses", "anthropic-messages", "google-genai"]
 
 
 def chat_ok(body: dict[str, Any]) -> httpx.Response:
@@ -52,10 +52,13 @@ def status(code: int, http: Any = httpx) -> Any:
     return handle
 
 
+HTTPX2 = ("anthropic-messages", "google-genai")
+"""The adapters whose SDK is built on httpx2."""
 MISSING = {
     "openai-chat": status(404),
     "openai-responses": status(404),
     "anthropic-messages": status(404, httpx2),
+    "google-genai": status(404, httpx2),
 }
 
 
@@ -66,7 +69,7 @@ def endpoint(**handlers: Any) -> Iterator[dict[str, list]]:
     with contextlib.ExitStack() as stack:
         bodies = {
             name: stack.enter_context(
-                served(name, handler, http=httpx2 if name == "anthropic-messages" else httpx)
+                served(name, handler, http=httpx2 if name in HTTPX2 else httpx)
             )
             for name, handler in chosen.items()
         }
@@ -87,11 +90,21 @@ def test_native_order_and_the_preset_first():
     assert connect_adapters("llm", "fallback") == ("litellm-chat", "litellm-responses")
     assert adapter_order(VLLM) == NATIVE
     nvidia = Endpoint(model="m", provider="nvidia")
-    assert adapter_order(nvidia) == ["openai-chat", "openai-responses", "anthropic-messages"]
+    assert adapter_order(nvidia) == NATIVE
     anthropic = Endpoint(model="m", provider="anthropic")
-    assert adapter_order(anthropic) == ["anthropic-messages", "openai-chat", "openai-responses"]
+    assert adapter_order(anthropic) == [
+        "anthropic-messages",
+        "openai-chat",
+        "openai-responses",
+        "google-genai",
+    ]
     openai = Endpoint(model="m", provider="openai")
-    assert adapter_order(openai) == ["openai-responses", "openai-chat", "anthropic-messages"]
+    assert adapter_order(openai) == [
+        "openai-responses",
+        "openai-chat",
+        "anthropic-messages",
+        "google-genai",
+    ]
     assert adapter_order(Endpoint(model="m", provider="custom")) == NATIVE
     assert adapter_order(VLLM, kind="decision") == ["systemone-decisions", "openai-decisions"]
 
@@ -129,10 +142,11 @@ def test_a_chat_only_server_speaks_openai_chat():
         ("passed", None),
         ("failed", "ConfigError"),
         ("failed", "ConfigError"),
+        ("failed", "ConfigError"),
     ]
     assert "does not take this adapter's request" in found.detections[1].result.detail
     assert not found.fallback and not found.stopped
-    assert [len(b) for b in bodies.values()] == [1, 1, 1]  # one detect call each
+    assert [len(b) for b in bodies.values()] == [1, 1, 1, 1]  # one detect call each
     assert found.detections[0].settings == {
         "model": "qwen3",
         "base_url": "https://vllm.example/v1",
@@ -169,10 +183,11 @@ def test_litellm_is_tried_only_when_no_native_adapter_works():
         ("openai-chat", False),
         ("openai-responses", False),
         ("anthropic-messages", False),
+        ("google-genai", False),
         ("litellm-chat", True),
         ("litellm-responses", True),
     ]
-    assert found.detections[3].settings["model"] == "openai/qwen3"
+    assert found.detections[4].settings["model"] == "openai/qwen3"
     assert [body["model"] for body in bodies] == ["qwen3", "qwen3"]
 
 
@@ -211,14 +226,15 @@ def test_a_key_every_adapter_refuses_stops_the_search():
         "openai_chat": status(401),
         "openai_responses": status(401),
         "anthropic_messages": status(401, httpx2),
+        "google_genai": status(401, httpx2),
     }
     with endpoint(**refused) as bodies, litellm_served(chat_ok, "vllm.example") as fallback:
         found = find(VLLM)
     assert found.stopped == "the endpoint refused the key"
     assert [(d.result.status, d.result.error) for d in found.detections] == [
         ("failed", "AuthError")
-    ] * 3
-    assert sum(len(b) for b in bodies.values()) == 3
+    ] * 4
+    assert sum(len(b) for b in bodies.values()) == 4
     assert not found.fallback and fallback == []
 
 
@@ -244,6 +260,7 @@ def test_a_refused_key_fails_only_that_adapter():
             "openai-chat": "AuthError",
             "openai-responses": "AuthError",
             "anthropic-messages": None,
+            "google-genai": "ConfigError",
         }
 
 
