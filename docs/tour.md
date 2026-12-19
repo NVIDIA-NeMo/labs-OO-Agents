@@ -16,15 +16,16 @@ step-by-step path, use the
 
 ## 1. A Python method that thinks
 
-Choose a model supported by LiteLLM and put `...` in an async method:
+Load a model you set up with [nooa connect](model-connect.md) by its alias
+and put `...` in an async method:
 
 ```python
 import asyncio
 
 from nooa import Agent
-from nooa.unifiedllm.registry import get_llm_client
+from nooa.llm import load_llm
 
-llm = get_llm_client("gpt-5-mini")
+llm = load_llm("gpt-5-mini")
 
 
 class FeedbackAgent(Agent, llm=llm):
@@ -43,6 +44,9 @@ async def main():
 
 asyncio.run(main())
 ```
+
+In tests, `nooa.llm.testing.fake_llm(...)` stands in for a model and plays
+scripted replies, so nothing is sent.
 
 Three familiar pieces of Python define the model call:
 
