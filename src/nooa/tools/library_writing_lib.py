@@ -469,7 +469,7 @@ class SkillWriting(Skill):
         if added:
             sys.path.insert(0, entry)
         try:
-            mgr._reload(lib_name)
+            await mgr._areload(lib_name)
         finally:
             if added and entry in sys.path:
                 sys.path.remove(entry)
