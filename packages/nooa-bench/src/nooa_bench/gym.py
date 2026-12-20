@@ -56,6 +56,7 @@ from nooa.errors import (
 )
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
+from nooa.setup_log import setup_event
 from nooa.skill import Skill, TextSkill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
@@ -1814,6 +1815,12 @@ async def run_gym_episode(
                     guard.violate = violate_then_checkpoint
             if tools:
                 bind_tools(agent, list(tools))
+                setup_event(
+                    "tool",
+                    "task_tools",
+                    "bound",
+                    detail=f"{len(tools)} tool(s): " + ", ".join(tool.name for tool in tools),
+                )
         except BaseException:
             # The agent is built but its turn will not start: it is asked to take down what
             # it set up at construction (an optional ``discard()``), as the worker does for

@@ -584,3 +584,33 @@ async def test_reloading_a_skill_is_not_a_name_conflict(tmp_path, registry, agen
     registry.discover_libs(tmp_path)  # rediscovering its own directory is no conflict either
     assert "local.notes" in registry.loaded()
     assert registry.name_conflicts() == []
+
+
+def test_a_skipped_and_a_loaded_skill_are_in_the_setup_report():
+    """A skill that is skipped because its name is taken leaves the agent without it. The
+    set-up report names it with the reason, so a run can be checked against what it loaded."""
+    from nooa.setup_log import collect_setup
+
+    class _Agent:
+        def __init__(self):
+            self.fake = "mine"
+
+    taken, free = MagicMock(), MagicMock()
+    taken.name, free.name = "nemo.fake", "nemo.other"
+    taken.load.return_value = free.load.return_value = FakeSkill
+    with collect_setup() as events:
+        with patch("nooa.skill_registry.entry_points", return_value=[taken, free]):
+            reg = SkillRegistry(_Agent())
+        reg.load(["nemo.fake", "nemo.other"])
+    by_item = {event["item"]: event for event in events if event["step"] == "skill"}
+    assert (
+        by_item["nemo.fake"]["outcome"] == "skipped" and by_item["nemo.fake"]["level"] == "warning"
+    )
+    assert "already has an attribute named fake" in by_item["nemo.fake"]["detail"]
+    assert by_item["nemo.other"] == {
+        "step": "skill",
+        "item": "nemo.other",
+        "outcome": "loaded",
+        "level": "info",
+        "detail": "self.other",
+    }

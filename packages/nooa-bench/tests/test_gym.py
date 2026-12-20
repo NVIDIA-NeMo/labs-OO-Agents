@@ -3782,3 +3782,21 @@ async def test_worker_can_checkpoint_while_task_skills_are_staging(tmp_path, mon
         if not run.done():
             run.cancel()
         await asyncio.gather(run, return_exceptions=True)
+
+
+async def test_the_result_carries_the_setup_report(tmp_path):
+    """What set-up decided is written into the result, so a rollout can be checked against it:
+    the constructor arguments the worker supplied and those of the run's own settings."""
+    episode, _ = await _completed_worker(
+        tmp_path,
+        "test_gym:RenamedTurnAgent",
+        turn_method="go",
+        agent_kwargs={"summarize_above": 100000},
+    )
+    report = json.loads(episode.runtime["setup"])
+    assert all(set(event) >= {"step", "item", "outcome", "level"} for event in report)
+    given = {event["item"]: event["detail"] for event in report if event["step"] == "constructor"}
+    assert given == {
+        "run_command": "supplied by the worker",
+        "summarize_above": "from agent_kwargs",
+    }
