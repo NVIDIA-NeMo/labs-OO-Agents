@@ -67,6 +67,7 @@ from nooa.task_skills import (
     task_skill_records,
 )
 from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
+from nooa_bench.harness import tools_skill as gym_tools_skill
 
 __all__ = [
     "GymEpisode",
@@ -546,53 +547,6 @@ def _checkpointed(tool: Tool, checkpoint: Callable[[], None]) -> Tool:
                 logger.warning("The episode checkpoint could not be written", exc_info=True)
 
     return replace(tool, callable=call)
-
-
-def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
-    """An async method with the tool's name, signature and documentation, calling the tool."""
-
-    async def call(self: Any, **arguments: Any) -> Any:
-        result = tool.callable(**arguments)
-        return await result if inspect.isawaitable(result) else result
-
-    parameters = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-    lines = [tool.description.strip() or tool.name]
-    fields = getattr(tool.parameters_model, "model_fields", None) or {}
-    if fields:
-        lines += ["", "Args:"]
-    for key, info in fields.items():
-        parameters.append(
-            inspect.Parameter(
-                key,
-                inspect.Parameter.KEYWORD_ONLY,
-                default=inspect.Parameter.empty if info.is_required() else info.default,
-                annotation=info.annotation if info.annotation is not None else Any,
-            )
-        )
-        lines.append(f"    {key}: {info.description or ''}".rstrip())
-    call.__name__ = call.__qualname__ = tool.name
-    call.__doc__ = "\n".join(lines)
-    call.__signature__ = inspect.Signature(parameters, return_annotation=Any)  # type: ignore[attr-defined]
-    return call
-
-
-def gym_tools_skill(
-    tools: list[Tool], *, name: str = "TaskTools", attr: str = "task_tools"
-) -> Skill:
-    """The environment's tools as one NOOA Skill: one async method per tool, documented.
-
-    A CodeAct agent discovers it through ``doc(self)`` and calls the methods from its cells,
-    the same way it uses any other skill on the agent.
-    """
-    methods = {tool.name: _skill_method(tool) for tool in tools}
-    skill_cls = type(name, (Skill,), {"__doc__": _task_tools_doc(list(methods), attr), **methods})
-    return skill_cls()
-
-
-def _task_tools_doc(names: list[str], attr: str) -> str:
-    # The first line is what a skill search matches and shows. It gives the call path first: an agent
-    # that read only "call them from your code" wrote `task_tools.<name>(...)` half the time.
-    return f"Tools provided for this task, called as `await self.{attr}.<name>(...)`: {', '.join(names)}."
 
 
 def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -> None:
