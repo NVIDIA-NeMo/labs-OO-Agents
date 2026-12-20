@@ -68,3 +68,15 @@ def untrusted_folders(monkeypatch, _trust_test_folders):
     from nooa import workspace_trust
 
     monkeypatch.setattr(workspace_trust, "trusted_folders", _trust_test_folders)
+
+
+@pytest.fixture(params=["native", "psutil-on-linux"])
+def process_tree_backend(request, monkeypatch):
+    """Also exercise the portable backend on Linux when the optional native module is installed."""
+    from nooa.tools import process_tree
+
+    if request.param == "psutil-on-linux":
+        if not process_tree._USE_PROCFS:
+            pytest.skip("psutil already exercised natively")
+        pytest.importorskip("psutil")
+        monkeypatch.setattr(process_tree, "_USE_PROCFS", False)
