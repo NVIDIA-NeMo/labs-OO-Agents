@@ -808,6 +808,33 @@ async def test_idle_preserved_close_runs_exit_hook(tmp_path):
     assert (tmp_path / "marker").read_text().strip() == "exited"
 
 
+async def test_overlapping_closes_leave_the_replacement_usable(tmp_path):
+    async with asyncio.timeout(10), BashSession(cwd=tmp_path, keep_background_on_close=True) as s:
+        # Hold the first close in EOF grace until the second close has entered.
+        await s.run("trap 'echo $$ > closing; while [[ ! -f release ]]; do :; done; > done' EXIT")
+        entered = asyncio.Event()
+
+        async def close_and_reopen():
+            await s.close()
+            return await s.run("generation=replacement; echo $$")
+
+        async def second_close():
+            entered.set()  # no yield before entering close()
+            await s.close()
+
+        async with asyncio.TaskGroup() as tasks:
+            reopened = tasks.create_task(close_and_reopen())
+            old = await wait_pid(tmp_path / "closing")
+            tasks.create_task(second_close())
+            await entered.wait()
+            (tmp_path / "release").touch()
+
+        pid, stderr, code = reopened.result()
+        assert code == 0 and not stderr and int(pid) != old
+        assert await s.run('echo "$$ $generation"') == (f"{pid} replacement", "", 0)
+        assert (tmp_path / "done").exists()  # neither ordinary close interrupted the EXIT trap
+
+
 async def test_idle_preserved_close_escalates_stalled_exit_hook(tmp_path, monkeypatch, reap):
     from nooa.tools import _bash_process
 

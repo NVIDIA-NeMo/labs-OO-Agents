@@ -129,6 +129,7 @@ class BashSession:
         self._started_on_loop: asyncio.AbstractEventLoop | None = None
         self._lock = asyncio.Lock()
         self._start_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
         self._lock_loop: asyncio.AbstractEventLoop | None = None
         # True once start() has fully finished (bash spawned, startup drained,
         # init command run). ``_started`` turns True earlier, mid-start.
@@ -441,6 +442,7 @@ class BashSession:
         elif self._lock_loop is not loop:
             self._lock = asyncio.Lock()
             self._start_lock = asyncio.Lock()
+            self._close_lock = asyncio.Lock()
             self._lock_loop = loop
 
     async def run(self, command: str, timeout: float = 30.0) -> tuple[str, str, int]:
@@ -1064,6 +1066,20 @@ class BashSession:
 
     async def _close(
         self, *, interrupt: bool, leave_foreground: bool, restarting: bool = False
+    ) -> bool | None:
+        self._ensure_lock_on_current_loop()
+        generation = self._start_count
+        async with self._close_lock:
+            # Another close may have finished and a new start may be in flight.
+            # An old closer must not touch its state or hand off its pipes.
+            if self._start_count != generation:
+                return False if leave_foreground else None
+            return await self._close_unlocked(
+                interrupt=interrupt, leave_foreground=leave_foreground, restarting=restarting
+            )
+
+    async def _close_unlocked(
+        self, *, interrupt: bool, leave_foreground: bool, restarting: bool
     ) -> bool | None:
         # Only an abandoned foreground can be transferred. A live runner (or
         # reset) still owns its control pipe and may restart Bash on timeout.
