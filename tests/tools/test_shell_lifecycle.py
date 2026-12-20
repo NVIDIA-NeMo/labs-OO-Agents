@@ -272,7 +272,7 @@ def test_preservation_kill_does_not_kill_process_group(monkeypatch):
 
 
 @pytest.mark.parametrize("current", [None, 121])
-async def test_close_refuses_missing_or_stale_root(monkeypatch, current):
+async def test_close_never_signals_missing_or_reused_root(monkeypatch, current):
     from unittest.mock import Mock
 
     import nooa.tools._bash_process as module
@@ -284,8 +284,14 @@ async def test_close_refuses_missing_or_stale_root(monkeypatch, current):
     monkeypatch.setattr(module.process_tree, "exited", lambda pid: False)
     killpg = Mock()
     monkeypatch.setattr(os, "killpg", killpg)
-    with pytest.raises(RuntimeError, match="ownership"):
+    monkeypatch.setattr(module.process_tree, "group_members", lambda pid: {})
+    if current is None:
+        with pytest.raises(RuntimeError, match="ownership"):
+            await owner.close()
+        assert owner.process is process
+    else:
+        # A different start time proves the original host exited; no group remains.
         await owner.close()
-    assert owner.process is process
+        assert owner.process is None
     killpg.assert_not_called()
     process.kill.assert_not_called()
