@@ -155,6 +155,8 @@ class BashSession:
         # Processes a timeout sent SIGTERM and has yet to SIGKILL. A cancel in between must not
         # lose them: a child may have outlived its parent, out of reach of a later snapshot.
         self._unkilled: dict[int, process_tree.ProcessIdentity] = {}
+        self._check_interrupted_group = False
+        self._started_without_services = False
         from nooa.tools.shell_lifecycle import shell_service_scope
 
         if scope := shell_service_scope.get():
@@ -195,8 +197,16 @@ class BashSession:
     def _begin_command(self, sentinel: str) -> None:
         # Capture ownership before Bash sees the command. jobs -p alone misses
         # disowned services; their future children belong to them too.
-        if self.keep_background_on_close and (root := self.running_process) is not None:
+        proc = self._process
+        self._started_without_services = False
+        if self.keep_background_on_close and proc is not None and (root := self.running_process):
+            # Earlier jobs can already be orphans in the original group.
+            members, owned = self._process_owner.group_snapshot(proc)
+            if owned:
+                members.pop(root[0], None)
+                self._background_pids.update(members)
             self._background_pids.update(process_tree.descendants(root))
+            self._started_without_services = owned and not self._background_pids
         self._outstanding_sentinel, self._outstanding_record = sentinel, []
 
     def _command_descendants(
@@ -794,16 +804,18 @@ class BashSession:
         timed_out = False
         while True:
             try:
-                raw = await asyncio.wait_for(ctrl.readline(), timeout=timeout)
+                async with asyncio.timeout(timeout):
+                    raw = await ctrl.readline()
             except TimeoutError:
                 timed_out = True
                 break
             if not raw:
-                self._sentinel_done(sentinel)  # bash is gone: nothing will send it
+                # No matching record. Bash may already be gone, but its group
+                # can outlive it; leave ownership outstanding for close/reset.
                 self._diagnose_death("control_fd_eof")
                 break  # EOF — bash died
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
-            if sentinel in line:
+            if sentinel == line:
                 # The whole record, also the lines a cancelled call read before recovery.
                 record = (
                     lines if sentinel != self._outstanding_sentinel else self._outstanding_record
@@ -854,7 +866,7 @@ class BashSession:
                     return False
                 if not raw:
                     return False
-                if sentinel in raw.decode("utf-8", errors="replace"):
+                if raw.rstrip(b"\n") == sentinel.encode():
                     # Now, not on return: a cancel in the escalation below must not leave it.
                     self._sentinel_done(sentinel)
                     return True
@@ -906,7 +918,8 @@ class BashSession:
             or proc.stdout is None
             or proc.stderr is None
         ):
-            self._outstanding_sentinel = None  # bash is gone: the next pre-check restarts it
+            # The next pre-check resets this owner. Keep its incomplete
+            # command visible to cleanup even if the leader is already gone.
             self._recovering = False
             return
         self._recovering = True
@@ -957,6 +970,7 @@ class BashSession:
                     pid: process_tree.process_identity(pid)
                     for pid in (int(line) for line in record[2:] if line.strip().isdigit())
                 }
+                self._process_owner.remember_jobs(self._background_pids)
 
     def _sentinel_done(self, sentinel: str) -> None:
         """``sentinel`` is no longer outstanding: it was read, or bash is gone."""
@@ -1015,6 +1029,25 @@ class BashSession:
 
         return release
 
+    async def _reconcile_completion(self, sentinel: str) -> None:
+        """Apply a queued completion before closing an abandoned call's control pipe."""
+        ctrl = self._control_reader
+        if ctrl is None:
+            return
+        # The runner has released the lock. Do not invoke timeout recovery or
+        # consume the pipe of a live runner. Bound the wait for a partial record.
+        try:
+            async with asyncio.timeout(_DRAIN_TIMEOUT):
+                while raw := await ctrl.readline():
+                    line = raw.decode("utf-8", errors="replace").rstrip("\n")
+                    if line == sentinel:
+                        self._apply_control_record(self._outstanding_record)
+                        self._sentinel_done(sentinel)
+                        break
+                    self._outstanding_record.append(line)
+        except TimeoutError:
+            pass
+
     async def close(
         self, *, interrupt: bool = False, leave_foreground: bool = False
     ) -> bool | None:
@@ -1029,6 +1062,14 @@ class BashSession:
         if leave_foreground and self.is_busy():
             raise RuntimeError("cannot transfer the foreground of a busy bash session")
         proc = self._process
+        self._ready = False
+        self._close_pending = True
+        if (
+            self.keep_background_on_close
+            and not (interrupt or leave_foreground or self._interrupt_pending or self.is_busy())
+            and self._outstanding_sentinel is not None
+        ):
+            await self._reconcile_completion(self._outstanding_sentinel)
         interrupt = (
             interrupt
             or self._interrupt_pending
@@ -1043,7 +1084,7 @@ class BashSession:
                     or (
                         self.keep_background_on_close
                         and proc is not None
-                        and not self._process_owner.replaced(proc)
+                        and (proc.returncode is not None or not self._process_owner.replaced(proc))
                     )
                 )
             )
@@ -1054,10 +1095,11 @@ class BashSession:
             and proc is not None
             and self._outstanding_sentinel
         ):
+            self._check_interrupted_group = True
+            self._process_owner.group_snapshot(proc)
+            self._background_pids.update(process_tree.descendants_of(self._background_pids))
             self._unkilled.update(self._command_descendants(proc))
         self._interrupt_pending = interrupt
-        self._close_pending = True
-        self._ready = False
         self._recovering = False
         if self._control_transport is not None:
             try:
@@ -1070,7 +1112,12 @@ class BashSession:
             # Stop Bash before its children so their exit cannot release its
             # command tail. Neither termination depends on output handoff.
             await self._process_owner.stop_foreground(proc)
-            if self._unkilled:
+            if self._check_interrupted_group:
+                # After Bash exits, ancestry may no longer distinguish services
+                # from children born during teardown. Only positively identified
+                # service roots and their observed subtrees can remain on success.
+                await self._finish_interrupted_group(proc)
+            elif self._unkilled:
                 await self._end_retained_targets()
         if self._command_pipes and not restarting:
             if not _drain_output_fds([reader.fileno() for reader in self._command_pipes]):
@@ -1086,8 +1133,41 @@ class BashSession:
         self._background_pids.clear()
         self._started = False
         self._started_on_loop = None
+        self._check_interrupted_group = False
         self._close_pending = self._interrupt_pending = False
         return handed_off if leave_foreground else None
+
+    async def _finish_interrupted_group(self, proc: asyncio.subprocess.Process) -> None:
+        """Finish identifiable foreground children, without guessing who started an orphan."""
+        try:
+            async with asyncio.timeout(_SIGKILL_GRACE):
+                while True:
+                    members, owned = self._process_owner.group_snapshot(proc)
+                    self._background_pids.update(process_tree.descendants_of(self._background_pids))
+                    if owned and self._started_without_services:
+                        # No pre-command services to account for. A surviving
+                        # witness proves the remaining group is the original one.
+                        self._unkilled.update(members)
+                    else:
+                        self._unkilled.update(
+                            process_tree.descendants_of(
+                                self._unkilled, exclude=self._background_pids
+                            )
+                        )
+                    if not self._unkilled:
+                        if all(
+                            self._background_pids.get(pid) == start
+                            for pid, start in members.items()
+                        ):
+                            return
+                        raise RuntimeError(
+                            f"unclassified survivors of interrupted bash group {proc.pid}; cleanup incomplete"
+                        )
+                    await self._end_retained_targets()
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"could not confirm exit of interrupted bash group {proc.pid}"
+            ) from exc
 
     async def _end_retained_targets(self) -> None:
         """Signal checked survivors and release each only when the old process is gone."""

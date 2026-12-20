@@ -51,13 +51,20 @@ the cleanup error, or logs it and adds a note to an existing invocation error
 without replacing it. A caller holding the scope can retry `await shells.aclose()`;
 otherwise the harness must tear down the remaining processes or sandbox.
 
-Except for a retained foreground or exec service, the shell exits. Detached
-readers drain inherited stdout and stderr, including Atom's per-command
-output pipes. Services do not have to redirect their output to stay alive.
+Except for a retained foreground or exec service, Bash exits before the session
+checks its stdout and stderr for remaining writers. If a service redirected
+both streams and no other writer remains, it does not need a detached reader.
+Pipes that still have writers, including Atom's retained per-command pipes,
+require an acknowledged reader. An explicit foreground transfer requires that
+handoff before it releases the running host. Services do not have to redirect
+their output to stay alive.
 Closing a busy Atom Shell directly stops the current command, including an `exec`
 replacement, but spares earlier background jobs under preservation.
-If a raw BashSession call is cancelled, ordinary close stops the outstanding foreground
-and spares earlier background jobs. On Linux with readable `/proc`, ordinary close also
+After a raw BashSession call is cancelled and joined, ordinary preservation close
+first checks for a matching completion on its control pipe. It combines that record
+with any lines read before cancellation: jobs from a completed command are
+services, not foreground cleanup targets. Otherwise it stops the outstanding
+foreground and spares earlier background jobs. On Linux with readable `/proc`, ordinary close also
 keeps a service that replaced bash with `exec`, even another bash running a service script.
 Resetting the shell
 (explicitly, after a timeout, or on an event-loop change) stops the outgoing
@@ -79,6 +86,23 @@ PID/start-time pairs even if TERM reparents a child. Each signal to a saved
 PID is preceded by an identity check; an unreadable or changed identity is
 skipped. A start-time check and signal are not atomic. Processes that escape
 discovery still need external harness cleanup.
+
+Checked close enumerates the original process group again after Bash exits or
+TERM grace expires. Bash itself or a previously observed member still in its
+private session must identify the group before close can target newly seen
+members. A completed command's same-group jobs can provide this evidence even
+when Bash exited before reset. A numeric group ID alone is never enough.
+
+Under preservation, close also distinguishes ownership from permission to stop
+a process. It records visible pre-command group members and service subtrees.
+If there were no earlier services, a verified remaining group belongs to the
+interrupted command. Otherwise close can stop checked foreground identities
+and their descendants, and spare checked services and their descendants. A
+survivor it cannot classify (for example, an orphan after its parent exits)
+causes a cleanup error rather than a signal or a success report. If no witness
+remains, retry may not help; the harness must provide independent teardown.
+These checks assume ordinary POSIX jobs and a readable process table. They do
+not contain detached processes or make a process-table snapshot atomic.
 
 A pipe transfer acknowledges that a detached reader registered its file descriptors,
 not that the service is listening or healthy. The BashSession keeps a duplicate command
