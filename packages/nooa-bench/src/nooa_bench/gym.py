@@ -648,10 +648,9 @@ class BenchAgentHarness:
         if tools is not None:
             self.agent.task_tools = tools
             tools.attach(self.agent)
-            setup_event(
+            setup.report_used(
                 "tool",
                 "task_tools",
-                "bound",
                 detail=f"{len(setup.tools)} tool(s): " + ", ".join(t.name for t in setup.tools),
             )
         for name, unused in (
@@ -679,7 +678,7 @@ class BenchAgentHarness:
         if servers:
             bind_mcp_servers(self.agent, servers)
             for name in servers:
-                setup_event("mcp_server", name, "bound", detail=f"self.{name}")
+                self.setup.report_used("mcp_server", name, detail=f"self.{name}")
         async with preserve_background_services() as shells:
             shells.adopt(self.agent.shell.session)
             # A skill's shell is the agent's too: a service started from it stays up for the

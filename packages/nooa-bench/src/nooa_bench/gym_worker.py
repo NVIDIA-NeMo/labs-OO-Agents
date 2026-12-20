@@ -83,9 +83,12 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   finished.
 * The result's ``runtime["setup"]`` is the set-up report of the episode: a JSON list of the
   events that code reported through ``nooa.setup_log.setup_event`` while the agent was built
-  and its tools were bound (constructor arguments given, tools and MCP servers bound, skills
-  loaded, and every skill that was skipped or replaced, with the reason). A harness reports its
-  own set-up decisions the same way. Read it first when a rollout scores lower than expected.
+  and its tools were bound. Constructor records name arguments and their source, not values.
+  A tool request is not evidence of installation: a binder or harness reports attachment where
+  it happens. Only instrumented code in the collecting context contributes (not a fresh session
+  context or remote host). Missing events do not prove absence. Skill failures use identifiers
+  and fixed reasons; detailed exceptions and paths belong in worker logs. Treat identifiers as
+  artifact-visible and never put secrets in event fields. The report is not a policy receipt.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to ``solve`` as ``attachments`` and shown to
   the model with the task; a plain agent whose turn method has no such parameter is refused.
@@ -550,7 +553,7 @@ async def _run_payload(
             bool(stop["signal"]) and not policy_failed and not tool_failed
         )
         unused = (
-            unused_task_parts(setup, setup_events)
+            unused_task_parts(setup)
             if setup is not None and to_be_graded and (episode.model_calls or not stop["signal"])
             else []
         )

@@ -110,7 +110,7 @@ async def test_the_default_harness_gives_a_plain_agent_what_the_task_brings():
         ("mcp_server", "docs", "connected"),
         ("mcp_server", "docs", "bound"),
     ]
-    assert unused_task_parts(setup, report) == []
+    assert unused_task_parts(setup) == []
 
 
 async def test_a_tool_calling_agent_gets_the_tools_and_mcp_tools_as_function_tools():
@@ -240,13 +240,11 @@ def test_skill_bindings_go_to_the_hosts_list_and_into_the_report():
     setup = TaskSetup(workdir="/w", skills_dir="/task/skills", _skill_bindings=bindings)
     record = {"source_folder": "/task/skills/pdf", "declared_name": "pdf", "binding": "pdf"}
     with collect_setup() as report:
-        assert unused_task_parts(setup, report) == [
-            "the task's skills (/task/skills) were not bound"
-        ]
+        assert unused_task_parts(setup) == ["the task's skills (/task/skills) were not bound"]
         setup.report_skill_bindings([record])
     assert bindings == [record] and setup.skill_bindings is bindings
     assert [(e["step"], e["item"], e["outcome"]) for e in report] == [("skill", "pdf", "bound")]
-    assert unused_task_parts(setup, report) == []
+    assert unused_task_parts(setup) == []
 
 
 def test_the_tools_skill_documents_each_tool_and_names_its_call_path():
@@ -265,17 +263,18 @@ def test_what_a_harness_did_not_use_is_named():
         mcp_servers={"my-docs": {}, "extra": {"required": False}},
         skills_dir="/task/skills",
     )
-    assert unused_task_parts(setup, []) == [
+    assert unused_task_parts(setup) == [
         "the task's tools (1 tool(s): lookup) were not bound",
         "the required MCP server 'my-docs' was not connected",
         "the task's skills (/task/skills) were not bound",
     ]
-    events = [
-        {"step": "tool", "item": "task_tools", "outcome": "given"},
-        {"step": "mcp_server", "item": "my_docs", "outcome": "connected"},
-        {"step": "skill", "item": "pdf", "outcome": "skipped"},
-    ]
-    assert unused_task_parts(setup, events) == ["the task's skills (/task/skills) were not bound"]
+    # What the harness tells the set-up counts, with or without a collected report: a line
+    # the log filtered out or a report that was cut must not fail a good run.
+    setup.report_used("tool", "task_tools", "given")
+    setup.report_used("mcp_server", "my_docs", "connected")
+    assert unused_task_parts(setup) == ["the task's skills (/task/skills) were not bound"]
+    with pytest.raises(ValueError, match="outcome must be one of"):
+        setup.report_used("tool", "task_tools", "skipped")
 
 
 class Good:

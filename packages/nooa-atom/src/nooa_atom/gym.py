@@ -482,14 +482,14 @@ class AtomHarness(Agent):
             if self.benchmark_guard is not None:
                 # They change what the rollout can do, so the receipt records their names.
                 self.benchmark_guard.record_inputs(gym_tools=names)
-            setup_event(
+            setup.report_used(
                 "tool",
                 _TASK_TOOLS,
                 "given",
                 detail=f"to the root session, {len(names)} tool(s): " + ", ".join(names),
             )
         for name in mcp_grants:
-            setup_event(
+            setup.report_used(
                 "mcp_server", name, "given", detail="to the root session, which connects it"
             )
         if setup.metadata:

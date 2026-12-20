@@ -23,11 +23,9 @@ from nooa.skill import Skill, TextSkill
 logger = logging.getLogger(__name__)
 
 
-def _report_skipped(entry: Any) -> None:
-    """Report a skill file or folder that was skipped, from inside the handler of its error."""
-    error = sys.exc_info()[1]
-    reason = f"{type(error).__name__}: {error}" if error is not None else "could not be loaded"
-    setup_event("skill", str(entry), "skipped", detail=reason, level=logging.WARNING)
+def _report_skipped(name: str, reason: str) -> None:
+    """Publish only a skill identifier and a fixed reason; worker logs hold the traceback."""
+    setup_event("skill", name, "skipped", detail=reason, level=logging.WARNING)
 
 
 ENTRY_POINT_GROUP = "nooa.skills"
@@ -80,7 +78,9 @@ def _package_search_paths(lib_dir: Path, top_package: str) -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 
-def skill_from_module(module: Any, module_name: str, source: str = "") -> "Skill | None":
+def skill_from_module(
+    module: Any, module_name: str, source: str = "", *, report_name: str | None = None
+) -> "Skill | None":
     """Extract a ``Skill`` instance from an already-imported module.
 
     Resolution order:
@@ -112,6 +112,8 @@ def skill_from_module(module: Any, module_name: str, source: str = "") -> "Skill
             reexported.append(obj)
     candidates = local + reexported
     if not candidates:
+        if report_name is not None:
+            _report_skipped(report_name, "module does not export a Skill")
         return None
     if len(candidates) > 1:
         picked = candidates[0]
@@ -133,6 +135,8 @@ def skill_from_module(module: Any, module_name: str, source: str = "") -> "Skill
             cls.__name__,
             exc_info=True,
         )
+        if report_name is not None:
+            _report_skipped(report_name, "skill constructor failed")
         return None
     except Exception:
         logger.warning(
@@ -141,6 +145,8 @@ def skill_from_module(module: Any, module_name: str, source: str = "") -> "Skill
             cls.__name__,
             exc_info=True,
         )
+        if report_name is not None:
+            _report_skipped(report_name, "skill constructor failed")
         return None
 
 
@@ -158,6 +164,7 @@ def _load_python_skill(
         spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:
             logger.warning("Skill file %s skipped: could not build import spec", path)
+            _report_skipped(path.name, "import spec unavailable")
             return None, None
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
@@ -168,10 +175,13 @@ def _load_python_skill(
             raise
     except Exception:
         logger.warning("Skill file %s skipped: import failed", path, exc_info=True)
+        _report_skipped(path.name, "module import failed")
         return None, None
 
     try:
-        skill = skill_from_module(module, module_name, source=f"Skill file {path}")
+        skill = skill_from_module(
+            module, module_name, source=f"Skill file {path}", report_name=path.name
+        )
         if skill is None:
             sys.modules.pop(module_name, None)
             return None, None
@@ -293,6 +303,7 @@ class SkillRegistry(Skill):
         try:
             eps = entry_points(group=ENTRY_POINT_GROUP)
         except Exception:
+            _report_skipped(ENTRY_POINT_GROUP, "entry point discovery failed")
             eps = []
         for ep in eps:
             self._discovered[ep.name] = _SkillEntry(
@@ -380,6 +391,7 @@ class SkillRegistry(Skill):
                     )
             except Exception:
                 logger.warning("Library %s skipped", lib_name, exc_info=True)
+                _report_skipped(lib_name, "package import or registration failed")
 
     @staticmethod
     def _read_skill_entry(lib_dir: "Path", lib_name: str) -> tuple[str, str | None]:
@@ -504,7 +516,7 @@ class SkillRegistry(Skill):
             self._sources[reg_name] = _SkillSource("text", entry.resolve())
         except Exception:
             logger.warning("TextSkill %s skipped", entry, exc_info=True)
-            _report_skipped(entry)
+            _report_skipped(entry.name, "text skill registration failed")
 
     def name_conflicts(self) -> list[str]:
         """One line per skill skipped because the agent already has its attribute name."""
@@ -558,7 +570,7 @@ class SkillRegistry(Skill):
             self._sources[reg_name] = _SkillSource("text", entry.resolve())
         except Exception:
             logger.warning("Text skill %s skipped", entry, exc_info=True)
-            _report_skipped(entry)
+            _report_skipped(entry.name, "text skill registration failed")
 
     def _register_python_skill(self, entry: "Path") -> None:
         """Register a Python skill from a .py file."""
@@ -591,7 +603,7 @@ class SkillRegistry(Skill):
             if module_name is not None:
                 sys.modules.pop(module_name, None)
             logger.warning("Python skill %s skipped", entry, exc_info=True)
-            _report_skipped(entry)
+            _report_skipped(entry.name, "Python skill registration failed")
 
     def _next_module_instance_key(self) -> str:
         """Return a unique key for a freshly loaded standalone skill module."""
@@ -627,6 +639,7 @@ class SkillRegistry(Skill):
                     skill = skill_cls
                 else:
                     logger.warning("Entry point %s did not resolve to a Skill", name)
+                    _report_skipped(name, "entry point did not resolve to a Skill")
                     continue
                 attr_name = name.split(".")[-1] if "." in name else name
                 attr_name = attr_name.replace("-", "_")
@@ -670,15 +683,9 @@ class SkillRegistry(Skill):
                 changed = True
                 logger.info("Loaded skill %s as self.%s", name, attr_name)
                 setup_event("skill", name, "loaded", detail=f"self.{attr_name}")
-            except Exception as error:
+            except Exception:
                 logger.warning("Failed to load skill %s", name, exc_info=True)
-                setup_event(
-                    "skill",
-                    name,
-                    "skipped",
-                    detail=f"{type(error).__name__}: {error}",
-                    level=logging.WARNING,
-                )
+                _report_skipped(name, "entry point load or attachment failed")
         if changed:
             self._refresh_host_commands()
 
@@ -830,6 +837,7 @@ class SkillRegistry(Skill):
             category = name.split(".")[0] if "." in name else ""
             self._discovered[name] = _SkillEntry(name=name, entry_point=None, category=category)
         self._refresh_host_commands()
+        setup_event("skill", name, "loaded", detail=f"self.{attr}")
 
     def _refresh_host_commands(self) -> None:
         """Notify an attached interactive host that loaded commands changed."""
