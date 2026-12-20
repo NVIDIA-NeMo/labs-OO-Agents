@@ -732,8 +732,9 @@ class HarnessBase:
 
     The steps 2 to 5 run once, also when ``solve`` is called again. ``close`` calls
     :meth:`close_agent` once and releases the skills the base class loaded; a second call
-    does nothing. When the turn failed or was cancelled and closing fails too, the closing
-    failure is logged and not raised, so the host sees the turn's own error.
+    does nothing. When the last turn failed or was cancelled and closing fails too, the
+    closing failure is logged and kept as ``cleanup_failure`` and not raised, so the host sees
+    the turn's own error and records that the clean-up is unconfirmed.
 
     The default of each step fits an agent that the default harness could run: the tools as
     ``agent.task_tools`` and as function tools in ``agent.extra_tools``, each server the host
@@ -763,7 +764,12 @@ class HarnessBase:
         self._closed = False
         self._bound = False
         self._bind_failure: BaseException | None = None
+        # Whether the last turn failed or was cancelled: only then is a failed close logged
+        # and not raised.
         self._turn_failed = False
+        # Set when closing failed after such a turn; the host records it with the episode
+        # (``runtime["cleanup_unconfirmed"]``), as it does for ``BenchAgentHarness``.
+        self.cleanup_failure: str | None = None
         # The task's skills, loaded here and bound when the turn starts. Each has a shell of
         # its own, which close() releases.
         self._task_skills: list[TextSkill] = []
@@ -942,11 +948,16 @@ class HarnessBase:
             # harness that exists can be closed by the host.
             await self._bind()
             if "attachments" in _keywords(self.run_turn):
-                return await self.run_turn(self.agent, task, attachments=list(attachments or ()))
-            return await self.run_turn(self.agent, task)
+                result = await self.run_turn(self.agent, task, attachments=list(attachments or ()))
+            else:
+                result = await self.run_turn(self.agent, task)
         except BaseException:
             self._turn_failed = True
             raise
+        # The last turn succeeded: an earlier failure (a refused attachment, say) must not
+        # make close() hide a failed release.
+        self._turn_failed = False
+        return result
 
     async def close(self) -> None:
         if self._closed:
@@ -954,11 +965,12 @@ class HarnessBase:
         self._closed = True
         try:
             await self._release()
-        except Exception:
+        except Exception as error:
             if not self._turn_failed:
                 raise
             # The turn's own failure (or its cancellation) is what the host must see; the
-            # failed release is logged beside it.
+            # failed release is kept for the episode and logged beside it.
+            self.cleanup_failure = f"{type(error).__name__}: {error}"
             logger.warning(
                 "closing %s after a failed turn failed", type(self).__name__, exc_info=True
             )

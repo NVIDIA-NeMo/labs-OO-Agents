@@ -629,6 +629,8 @@ async def test_the_base_class_closes_once_and_keeps_the_turns_own_error(caplog):
         caplog.clear()
         await harness.close()  # the turn's error is what the host reports; this one is logged
         assert "closing Breaks after a failed turn failed" in caplog.text
+        # Kept where the episode runner reads it (runtime["cleanup_unconfirmed"]).
+        assert harness.cleanup_failure == "OSError: the shell would not stop"
         await harness.close()
         assert harness.closing == 1
     # After a turn that succeeded, and when no turn ran, a failed close is the host's to see.
@@ -637,10 +639,40 @@ async def test_the_base_class_closes_once_and_keeps_the_turns_own_error(caplog):
     with pytest.raises(OSError, match="would not stop"):
         await harness.close()
     await harness.close()
-    assert harness.closing == 1
+    assert harness.closing == 1 and harness.cleanup_failure is None
+    # A turn that failed and a later one that succeeded: the last turn decides, so the
+    # failed close is raised and not hidden by the earlier failure.
+    harness = Breaks(None, TaskSetup(workdir="/w"))
+    with pytest.raises(ValueError):
+        await harness.solve("fail")
+    assert await harness.solve("go") == "fine"
+    with pytest.raises(OSError, match="would not stop"):
+        await harness.close()
+    assert harness.cleanup_failure is None
     unused = Breaks(None, TaskSetup(workdir="/w"))
     with pytest.raises(OSError):
         await unused.close()
+
+
+async def test_the_episode_says_that_a_base_class_harness_was_not_cleaned_up(caplog):
+    """A failed turn and a failed close: the episode keeps the turn's error and names the close."""
+    from nooa_bench.gym import run_gym_episode
+
+    class Breaks(Minimal):
+        async def run_turn(self, agent, task):
+            raise RuntimeError("the turn failed")
+
+        async def close_agent(self, agent):
+            raise OSError("the shell did not close")
+
+    with caplog.at_level("WARNING"):
+        episode = await run_gym_episode(
+            lambda llm, tools: Breaks(llm, TaskSetup(workdir="/w")),
+            lambda harness: harness.solve("anything"),
+            model_url="http://example.invalid/v1",
+        )
+    assert episode.stop_reason == "error" and "the turn failed" in episode.error
+    assert episode.runtime["cleanup_unconfirmed"] == "OSError: the shell did not close"
 
 
 async def test_the_base_class_refuses_attachments_before_anything_is_bound_or_connected():
