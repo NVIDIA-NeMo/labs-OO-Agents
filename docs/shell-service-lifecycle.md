@@ -42,6 +42,8 @@ provisional: its services transfer only when its own session closes. A kept
 worker can take another request, cancel a selected job or replace its selection
 with a new `TaskResult`. Gym verifies unrevoked child transfers before returning
 success, including transfers from one-shot workers already closed.
+A Shell's background processes (`await sh.run('cmd > cmd.log 2>&1 &')`) stay up
+without being named.
 
 Scope exit closes all owned Bash sessions through the existing preservation
 path, including after an exception or cancellation. Cancellation during scope

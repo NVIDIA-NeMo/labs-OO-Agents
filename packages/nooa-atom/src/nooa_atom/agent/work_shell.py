@@ -1272,10 +1272,8 @@ class Shell:
             # cannot resume the script when its foreground child dies. The shell itself
             # can be the timed-out program (exec); spare only earlier background jobs.
             targets.update(process_tree.descendants(bash, exclude=before))
-        try:
-            await session.stop_for_restart()
-        finally:
-            process_tree.signal_processes(targets, signal.SIGKILL)
+        await session.stop_for_restart()
+        process_tree.signal_processes(targets, signal.SIGKILL)
         if self._generation != generation:  # closed while that close ran
             return None
         cwd_note = self._fallback_cwd(session)

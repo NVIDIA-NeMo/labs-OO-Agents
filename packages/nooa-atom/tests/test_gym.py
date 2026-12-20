@@ -390,6 +390,7 @@ async def test_an_answer_refused_for_a_running_job_says_how_to_leave_it_running(
     # The model sees the refusal as quoted text, so the names are escaped there.
     assert "To finish and leave a job running" in str(llm.calls[1].messages)
     assert "leave_running=[" in str(llm.calls[1].messages)
+    assert "background processes stay up" in str(llm.calls[1].messages)
 
 
 def _finish(leave_running):

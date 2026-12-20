@@ -417,22 +417,26 @@ def test_bind_gym_tools_with_no_tools_changes_nothing():
 
 
 async def test_run_gym_episode_binds_tools_with_the_given_binder():
+    from nooa.setup_log import collect_setup
+
     log: list[dict] = []
     server, task, port = await _serve(_responses_app(log))
     bound: list = []
     try:
-        episode = await run_gym_episode(
-            lambda llm: ShellAgent(
-                llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
-            ),
-            lambda agent: agent.solve("say hi"),
-            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
-            tools=_two_tools([]),
-            bind_tools=lambda agent, tools: bound.append((agent, [t.name for t in tools])),
-        )
+        with collect_setup() as events:
+            episode = await run_gym_episode(
+                lambda llm: ShellAgent(
+                    llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
+                ),
+                lambda agent: agent.solve("say hi"),
+                model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+                tools=_two_tools([]),
+                bind_tools=lambda agent, tools: bound.append((agent, [t.name for t in tools])),
+            )
     finally:
         server.should_exit = True
         await task
+    assert [e["outcome"] for e in events if e["step"] == "tool"] == ["requested"]
     assert episode.stop_reason == "completed"
     assert bound and bound[0][1] == ["read_file", "ping"] and isinstance(bound[0][0], ShellAgent)
     assert episode.terminal_response_id == "resp_2"
@@ -1172,6 +1176,101 @@ async def test_worker_checkpoints_its_episode_on_sigterm(tmp_path):
     assert episode.runtime["stop_signal"] == "SIGTERM"
     assert [r.status_code for r in episode.model_calls] == [200, None]
     assert episode.runtime["python"] == sys.executable
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "busy_before_render",
+        "busy_at_publish",
+        "invalidated",
+        "invalidated_during_render",
+        "save_error",
+    ],
+)
+async def test_sigterm_skips_unavailable_checkpoint_and_still_cancels(tmp_path, monkeypatch, state):
+    """The deadline callback must return without the current publisher releasing its lock."""
+    import threading
+    from types import SimpleNamespace
+
+    from nooa_bench import gym_worker
+
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.update({sig: fn}))
+    monkeypatch.setattr(loop, "remove_signal_handler", callbacks.pop)
+    saving = threading.Lock()
+    monkeypatch.setattr(
+        gym_worker, "threading", SimpleNamespace(Lock=lambda: saving, Event=threading.Event)
+    )
+    held, release, expired = threading.Event(), threading.Event(), threading.Event()
+
+    def hold_lock():
+        with saving:
+            held.set()
+            if not release.wait(5):  # let even a regressed blocking acquire finish
+                expired.set()
+
+    publisher = threading.Thread(target=hold_lock)
+
+    def start_publisher():
+        publisher.start()
+        assert held.wait(5)
+
+    output = tmp_path / "result.json"
+    renders = []
+
+    ready = asyncio.Event()
+
+    async def episode(*args, checkpoint, discard_checkpoint, snapshot, **kwargs):
+        def render(reason):
+            renders.append(reason)
+            if state == "busy_at_publish":
+                start_publisher()
+            if state == "invalidated_during_render":
+                discard_checkpoint()
+            if state == "save_error":
+                raise OSError("receipt unavailable")
+            return GymEpisode([], [], [], [], None, reason)
+
+        checkpoint(GymEpisode([], [], [], [], None, "checkpoint"))
+        snapshot(render)
+        if state == "invalidated":
+            discard_checkpoint()
+        ready.set()
+        await asyncio.Future()  # propagate cancellation without a final save
+
+    monkeypatch.setattr(gym_worker, "run_gym_episode", episode)
+    run = asyncio.create_task(
+        gym_worker.run_payload(
+            {"agent": "nooa_bench.gym:ShellAgent", "model_url": "unused"}, output
+        )
+    )
+    try:
+        await asyncio.wait_for(ready.wait(), 5)
+        if state == "busy_before_render":
+            start_publisher()
+        callbacks[signal.SIGTERM]()
+        assert run.cancelling() and not expired.is_set()
+        if state in ("invalidated", "invalidated_during_render"):
+            assert not output.exists()
+        else:
+            assert GymEpisode.from_json(output.read_text()).stop_reason == "checkpoint"
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        # A skipped/failed deadline was not marked saved; cleanup removes the old checkpoint.
+        assert not output.exists() and not list(tmp_path.glob("*.tmp"))
+        assert renders == (
+            [] if state in ("invalidated", "busy_before_render") else ["timeout_exceeded"]
+        )
+    finally:
+        release.set()
+        if publisher.ident is not None:
+            publisher.join(5)
+            assert not publisher.is_alive()
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
 
 
 async def test_a_call_that_ends_after_the_stop_does_not_replace_the_deadline_result(
@@ -2883,6 +2982,9 @@ async def test_worker_hands_mcp_grants_to_an_agent_that_takes_them(tmp_path):
         tmp_path, "test_gym:GrantReporter", turn_method="report", mcp_servers=grants
     )
     assert json.loads(episode.return_value) == grants
+    assert [
+        e["detail"] for e in json.loads(episode.runtime["setup"]) if e["item"] == "mcp_servers"
+    ] == ["supplied by the worker"]
 
 
 async def test_worker_connects_mcp_grants_for_an_agent_that_does_not(tmp_path, mcp_urls):
@@ -3097,6 +3199,28 @@ class DiscardProbe(ShellAgent):
     async def old(self, task: str) -> str:
         return "unused"
 
+    async def fail(self, task: str) -> str:
+        raise RuntimeError("turn started and failed")
+
+
+async def test_worker_does_not_discard_after_the_turn_starts(tmp_path, monkeypatch):
+    from nooa_bench import gym_worker
+
+    DiscardProbe.discarded.clear()
+    monkeypatch.setattr(gym_worker, "_import", lambda path: DiscardProbe)
+    episode = await gym_worker.run_payload(
+        {
+            "task": "task",
+            "agent": "probe:DiscardProbe",
+            "turn_method": "fail",
+            "model_url": "http://127.0.0.1:1/v1",
+        },
+        tmp_path / "result.json",
+        handle_sigterm=False,
+    )
+    assert episode.stop_reason == "error" and "turn started and failed" in (episode.error or "")
+    assert not DiscardProbe.discarded
+
 
 async def test_an_agent_whose_turn_cannot_start_is_asked_to_discard_what_it_set_up(
     tmp_path, monkeypatch
@@ -3240,3 +3364,50 @@ async def test_bench_agent_harness_lets_a_model_failure_through(tmp_path):
     harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path))
     with pytest.raises(Exception, match="no scripted response"):
         await harness.solve("anything")
+
+
+async def test_the_result_carries_the_setup_report(tmp_path):
+    """What set-up decided is written into the result, so a rollout can be checked against it:
+    the constructor arguments the worker supplied and those of the run's own settings."""
+    episode, _ = await _completed_worker(
+        tmp_path,
+        "test_gym:RenamedTurnAgent",
+        turn_method="go",
+        agent_kwargs={"summarize_above": 100000},
+    )
+    report = json.loads(episode.runtime["setup"])
+    assert all(set(event) >= {"step", "item", "outcome", "level"} for event in report)
+    given = [(e["item"], e["detail"]) for e in report if e["step"] == "constructor"]
+    assert sorted(given) == [
+        ("llm", "supplied by the worker"),
+        ("run_command", "supplied by the worker"),
+        ("summarize_above", "from agent_kwargs"),
+    ]
+
+
+def test_final_constructor_arguments_have_exactly_one_source():
+    from nooa_bench.gym_worker import _constructor_kwargs
+
+    from nooa.setup_log import collect_setup
+
+    class Harness:
+        def __init__(self, workdir, **kwargs): ...
+
+    with collect_setup() as events:
+        kwargs = _constructor_kwargs(
+            Harness,
+            lambda _: None,
+            "default",
+            {"workdir": "override"},
+            worker_kwargs={"benchmark_policy_path": "private-path", "mcp_servers": {}},
+        )
+    assert kwargs == {
+        "workdir": "override",
+        "benchmark_policy_path": "private-path",
+        "mcp_servers": {},
+    }
+    assert [(e["item"], e["detail"]) for e in events] == [
+        ("workdir", "from agent_kwargs (overrides worker default)"),
+        ("benchmark_policy_path", "supplied by the worker"),
+        ("mcp_servers", "supplied by the worker"),
+    ]

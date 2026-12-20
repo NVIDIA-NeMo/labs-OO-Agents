@@ -652,7 +652,12 @@ def test_a_saved_skill_whose_name_is_taken_is_skipped_with_a_visible_line(tmp_pa
     assert agent.skills.name_conflicts() == expected
     status = agent.skills.status()
     assert all(line in status for line in expected)
-    warned = [r.getMessage() for r in caplog.records if "not loaded" in r.getMessage()]
+    # The registry's own lines: the set-up report repeats each one on the logger nooa.setup.
+    warned = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "nooa.skill_registry" and "not loaded" in r.getMessage()
+    ]
     assert len(warned) == 2
 
 

@@ -30,6 +30,7 @@ _agentdoc_hidden_names = {"_hidden"}
 with _hidden:
     import logging
     import os
+    from pathlib import Path
     from typing import TYPE_CHECKING, Annotated, Any
 
     from nooa import Agent, Context, no_trace, strategy
@@ -46,6 +47,15 @@ with _hidden:
 
     # The task text is rendered in full; other inputs keep the default bounds.
     _TaskDescription = Annotated[str, spec(max_string=None)]
+
+    def _mkdir_recording_folder(folder: Path) -> None:
+        """Create missing directories owner-only; leave existing permissions alone."""
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+        except FileNotFoundError:
+            # Path.mkdir(parents=True) applies the requested mode only to the leaf.
+            _mkdir_recording_folder(folder.parent)
+            folder.mkdir(mode=0o700, exist_ok=True)
 
     class _BenchView(CodeActV2View):
         """CodeActV2's view with concise class docs and no state or cell-state inventory.
@@ -150,7 +160,7 @@ class BenchAgent(
     Agent,
     llm=FakeLLMClient(),
     context={
-        "context_usage": Context(expr="self.context_stats.format() if self.context_stats else ''"),
+        "context_usage": Context(expr="self._context_usage()"),
     },
 ):
     """You are an autonomous software engineering agent.
@@ -174,25 +184,72 @@ class BenchAgent(
         working_dir: str | None = None,
         delegation_depth: int = 0,
         max_delegation_depth: int = 4,
+        sessions_dir: str | os.PathLike[str] | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(**({"llm": llm} if llm is not None else {}), **kwargs)
-        cwd = working_dir or next(
-            (d for d in ("/testbed", "/app") if os.path.isdir(d)), os.getcwd()
-        )
-        self._delegation_depth = delegation_depth
-        self._max_delegation_depth = max_delegation_depth
-        self._summarization = summarization or SummarizationConfig()
-        self._install_python_tools(cwd)
-        self.methodwriting = MethodWriting()
-        self.methodwriting.attach(self)
-        self.context_manager["python_cell_tools"] = Context(
-            doc(ShellTools, MethodWriting), prefix=True
-        )
-        self.context_manager["working_directory"] = Context(
-            expr="self._working_directory_context()"
-        )
-        install_summarizer(self._summarization, self)
+        # With sessions_dir the agent's event history is kept in a database file of its own in
+        # that folder; without it the history lives in memory and ends with the process. An
+        # agent this one delegates to gets a file of its own in the same folder.
+        session_storage = None
+        folder = None
+        if sessions_dir is not None:
+            if kwargs.get("storage") is not None:
+                raise ValueError("give sessions_dir or storage, not both")
+            from uuid import uuid4
+
+            from nooa.storage import SQLiteStorageManager
+
+            # Reconnects and delegated agents must not reinterpret a relative path after chdir.
+            folder = Path(sessions_dir).resolve()
+            _mkdir_recording_folder(folder)
+            database = folder / f"{uuid4().hex}.db"
+            # Reserve fresh inodes before opening storage: SQLite derives the rollback
+            # journal mode bits from the database. The manager retains its .lock inode.
+            database.touch(mode=0o600, exist_ok=False)
+            database.with_suffix(".lock").touch(mode=0o600, exist_ok=False)
+            # The rollback journal, as for Atom's session files: the folder may be copied out of
+            # a sandbox, and one closed file then holds everything.
+            session_storage = SQLiteStorageManager(
+                database, must_exist=True, journal_mode="delete", check_same_thread=False
+            )
+            kwargs["storage"] = session_storage
+        try:
+            super().__init__(**({"llm": llm} if llm is not None else {}), **kwargs)
+            self._sessions_dir = folder
+            self._session_storage = session_storage
+            cwd = working_dir or next(
+                (d for d in ("/testbed", "/app") if os.path.isdir(d)), os.getcwd()
+            )
+            self._delegation_depth = delegation_depth
+            self._max_delegation_depth = max_delegation_depth
+            self._summarization = summarization or SummarizationConfig()
+            self._install_python_tools(cwd)
+            self.methodwriting = MethodWriting()
+            self.methodwriting.attach(self)
+            self.context_manager["python_cell_tools"] = Context(
+                doc(ShellTools, MethodWriting), prefix=True
+            )
+            self.context_manager["working_directory"] = Context(
+                expr="self._working_directory_context()"
+            )
+            install_summarizer(self._summarization, self)
+        except BaseException:
+            if session_storage is not None:
+                session_storage.close()
+            raise
+
+    @no_trace
+    def _context_usage(self) -> str:
+        """Context window usage, with the pointers to the history and context APIs.
+
+        The first snapshot is taken before any model response, so no usage is measured yet.
+        It says so and still carries the pointers; under the append policy that snapshot stays
+        in the history, and an empty block there told the model nothing.
+        """
+        from nooa.context_blocks.models import ContextWindowStats
+
+        stats = self.context_stats or ContextWindowStats(context_blocks_count=0, events_count=0)
+        return stats.format()
 
     @no_trace
     def _working_directory_context(self) -> str:
@@ -222,10 +279,28 @@ class BenchAgent(
     @_hidden
     async def aclose(self) -> None:
         """Drain background summaries and close the shell, leaving the LLM to its owner."""
+        if self.event_manager.in_close_callback:
+            return  # Only the outer close may tear down resources used by later callbacks.
         try:
             await super().aclose()
         finally:
-            await self.shell.close()
+            try:
+                await self.shell.close()
+            finally:
+                self._close_session_storage()
+
+    @_hidden
+    @no_trace
+    def discard(self) -> None:
+        """Release this agent's recording when the Gym worker cannot start its turn."""
+        self._close_session_storage()
+
+    @no_trace
+    def _close_session_storage(self) -> None:
+        """Close only the database opened by this agent, at most once."""
+        storage, self._session_storage = self._session_storage, None
+        if storage is not None:
+            storage.close()
 
     async def _run_evaluation(self, task_input: dict) -> dict:
         """Entry point called by the Harbor runner."""
@@ -285,6 +360,7 @@ class BenchAgent(
             delegation_depth=self._delegation_depth + 1,
             max_delegation_depth=self._max_delegation_depth,
             summarization=self._summarization,
+            **({"sessions_dir": self._sessions_dir} if self._sessions_dir is not None else {}),
         )
         try:
             return await subagent._solve_task(str(objective), supplied_context=supplied_context)

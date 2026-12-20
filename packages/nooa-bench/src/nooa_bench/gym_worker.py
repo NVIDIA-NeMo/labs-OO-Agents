@@ -21,6 +21,15 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   required}``. An agent whose constructor names ``mcp_servers`` receives them and connects them
   its own way (Atom: ``self.<server>``). Any other agent gets each connected server as
   ``agent.<server>`` and, for a tool-calling loop, its tools as ``mcp__<server>__<tool>``.
+* The result's ``runtime["setup"]`` is the set-up report of the episode: a JSON list of the
+  events that code reported through ``nooa.setup_log.setup_event`` while the agent was built
+  and its tools were bound. Constructor records name arguments and their source, not values.
+  A tool request is not evidence of installation: a binder or harness reports attachment where
+  it happens. Only instrumented code with the collector contributes: Atom carries it into its
+  session factories, not into arbitrary fresh contexts or remote hosts. Missing events do not
+  prove absence. Skill failures use identifiers
+  and fixed reasons; detailed exceptions and paths belong in worker logs. Treat identifiers as
+  artifact-visible and never put secrets in event fields. The report is not a policy receipt.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to the turn method as ``attachments`` and shown
   to the model with the task; an agent whose turn method has no such parameter is refused.
@@ -52,9 +61,10 @@ When the sandbox supervisor stops the worker at the agent's time budget it sends
 SIGTERM and waits a short grace period before SIGKILL. The worker uses that window
 to stop the agent and write the episode it has so far with stop reason
 ``timeout_exceeded``, so Gym grades the sandbox state instead of failing the rollout.
-The checkpoint is written the moment the run is interrupted, before any cleanup, and
-only SIGTERM earns it: SIGINT or an internal cancellation leave no ``timeout_exceeded``
-result and stay failures. Gym cross-checks the stop reason against the supervisor's receipt.
+SIGTERM attempts a checkpoint before requesting cancellation. It skips the attempt if a
+rule has already invalidated the result, the policy guard is busy, or the publication lock
+is busy. Receipt and filesystem I/O can still stall until SIGKILL. SIGINT and
+internal cancellation leave no ``timeout_exceeded`` result and stay failures.
 
 The worker also writes the episode so far after every model call, without the request
 bodies, under the stop reason ``checkpoint``. A worker that is killed without warning
@@ -75,8 +85,9 @@ is not a result and carries no verdict, so it stays a ``checkpoint``; Gym grades
 unfinished run only when its supervisor stopped the worker at the budget, and its record
 shows that a policy applied and that no verdict was written. A checkpoint of a run that
 already broke a rule names the rules and is an error. It is saved when the rule is broken,
-and the checkpoint before it is removed first, so a worker killed meanwhile leaves no
-result that reads as a clean run.
+after attempting to remove the earlier checkpoint. A kill before removal or failed I/O
+can leave stale files. The host must validate the supervisor's stop evidence and applicable
+policy evidence before accepting a result; the result file alone cannot establish either.
 """
 
 from __future__ import annotations
@@ -90,12 +101,14 @@ import shlex
 import signal
 import socket
 import sys
+import threading
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from nooa.setup_log import collect_setup, setup_event
 from nooa.unifiedllm import HttpConfig, RetryConfig
 from nooa_bench.gym import (
     GymEpisode,
@@ -240,12 +253,29 @@ def _import(reference: str) -> Any:
 
 
 def _constructor_kwargs(
-    agent_cls: type, run_command: Callable[[str], Any], workdir: str, agent_kwargs: dict[str, Any]
+    agent_cls: type,
+    run_command: Callable[[str], Any],
+    workdir: str,
+    agent_kwargs: dict[str, Any],
+    *,
+    worker_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """``agent_kwargs`` verbatim, plus the worker-supplied values the constructor names explicitly."""
     params = inspect.signature(agent_cls).parameters
     supplied = {"run_command": run_command, "workdir": workdir, "working_dir": workdir}
-    return {**{k: v for k, v in supplied.items() if k in params}, **agent_kwargs}
+    given = {k: v for k, v in supplied.items() if k in params}
+    worker_kwargs = worker_kwargs or {}
+    kwargs = {**given, **agent_kwargs, **worker_kwargs}
+    for name in kwargs:
+        source = "supplied by the worker"
+        if name in agent_kwargs and name not in worker_kwargs:
+            source = (
+                "from agent_kwargs (overrides worker default)"
+                if name in given
+                else "from agent_kwargs"
+            )
+        setup_event("constructor", name, "given", detail=source)
+    return kwargs
 
 
 def _checkpoint_then_cancel(checkpoint: Callable[[], None], cancel: Callable[[], object]) -> None:
@@ -368,6 +398,30 @@ async def run_payload(
     ``allow_local_shell=True`` to say that this process is itself the place the task may act
     in (for example a server that runs inside the task sandbox, or a test).
     """
+    # What set-up decided (a skill that was skipped, the tools that were bound) is collected for
+    # this episode and written into its result as ``runtime["setup"]``.
+    with collect_setup() as setup_events:
+        return await _run_payload(
+            payload,
+            output_path,
+            setup_events,
+            run_command=run_command,
+            handle_sigterm=handle_sigterm,
+            exports=exports,
+            allow_local_shell=allow_local_shell,
+        )
+
+
+async def _run_payload(
+    payload: dict[str, Any],
+    output_path: Path,
+    setup_events: list[dict[str, str]],
+    *,
+    run_command: Callable[[str], Awaitable[str]] | None,
+    handle_sigterm: bool,
+    exports: bool,
+    allow_local_shell: bool,
+) -> GymEpisode:
     version = payload.get("payload_version")
     # A strict check: `True == 1` and `1.0 == 1` in Python, and neither names version 1. A payload
     # may leave the version out; one that states it, even as null, must state this version.
@@ -441,11 +495,12 @@ async def run_payload(
     # are sent only once every refusal below has had its say, and inside the running episode.
     worker_grants: dict[str, Any] = {}
     connected: dict[str, Any] = {}  # the MCP tools this worker connected, closed when it ends
+    worker_kwargs: dict[str, Any] = {}
     if mcp_grants:
         if "mcp_servers" in supplied:
             raise ValueError("mcp_servers is given by Gym's grants, not by agent_kwargs")
         if "mcp_servers" in inspect.signature(agent_cls).parameters:
-            supplied = {**supplied, "mcp_servers": mcp_grants}  # the agent's own way
+            worker_kwargs["mcp_servers"] = mcp_grants  # the agent's own way
         else:
             worker_grants = dict(mcp_grants)
     policy_required = (
@@ -468,11 +523,14 @@ async def run_payload(
         output_path.with_name(output_path.name + ".atom-policy.json") if policy_required else None
     )
     bind_tools = _import(payload["tool_binding"]) if payload.get("tool_binding") else bind_gym_tools
+    if policy_path is not None:
+        worker_kwargs["benchmark_policy_path"] = str(policy_path)
     kwargs = _constructor_kwargs(
         agent_cls,
         run_command,
         workdir,
-        {**supplied, **({"benchmark_policy_path": str(policy_path)} if policy_required else {})},
+        supplied,
+        worker_kwargs=worker_kwargs,
     )
 
     # Only the supervisor's SIGTERM (sent at the agent's time budget) makes a cancelled run a
@@ -487,27 +545,26 @@ async def run_payload(
     run = asyncio.current_task()
     assert run is not None
 
-    def write(episode, *, lean: bool = False) -> None:
+    def write(episode, *, lean: bool = False, deadline: bool = False) -> bool:
+        """Return True only after publishing. A deadline save never waits for the publication lock."""
         # A checkpoint is the work so far, not a result: it has no verdict yet, and Gym recognises
         # it by its stop reason when the worker was killed (at its time budget that is a gradable
         # stop). So it stays a checkpoint, unless a rule was already broken. Every other save is
         # a result and needs the verdict, except the stop at the time budget (below).
-        if episode.stop_reason == "checkpoint":
-            policy_failed = policy_required and bool(
-                episode.runtime.get("benchmark_policy_violations")
-            )
+        # A result that names a broken rule is an error whatever else it says, so it is never
+        # graded: not as a checkpoint, not as a stop at the budget, not with a passing verdict
+        # that was written before the rule was broken.
+        verdict = episode.runtime.get("benchmark_policy_verdict")
+        if _names_a_violation(episode):
+            policy_failed = True
+        elif episode.stop_reason == "checkpoint":
+            policy_failed = False
         elif episode.stop_reason == "timeout_exceeded" and stop["signal"]:
             # The supervisor's stop at the time budget cut the turn before the policy's final
-            # check. The episode keeps the stop only when no rule was broken up to it; this
-            # repeats that test, so a result that names a broken rule is never graded.
-            policy_failed = policy_required and (
-                episode.runtime.get("benchmark_policy_verdict") not in ("pass", "incomplete")
-                or bool(episode.runtime.get("benchmark_policy_violations"))
-            )
+            # check. The episode keeps the stop only when no rule was broken up to it.
+            policy_failed = policy_required and verdict not in ("pass", "incomplete")
         else:
-            policy_failed = (
-                policy_required and episode.runtime.get("benchmark_policy_verdict") != "pass"
-            )
+            policy_failed = policy_required and verdict != "pass"
         if policy_failed:
             episode.stop_reason, episode.return_value = "error", None
             codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"
@@ -549,6 +606,8 @@ async def run_payload(
             trace_env=trace_env,
             payload_version=str(PAYLOAD_VERSION),
             **({"model_call": model_call_applied} if model_call_applied else {}),
+            # What set-up decided, in order: one JSON list of events (see nooa.setup_log).
+            **({"setup": json.dumps(setup_events)} if setup_events else {}),
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
@@ -557,8 +616,18 @@ async def run_payload(
         tmp = output_path.with_name(f".{output_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
         keep_requests = not lean and not payload.get("omit_requests", False)
         try:
+            # Built and written before the lock is taken: a large result takes time, and a
+            # broken rule must not wait for it to remove what is on disk.
             tmp.write_text(episode.to_json(requests=keep_requests), encoding="utf-8")
-            tmp.replace(output_path)
+            if not saving.acquire(blocking=not deadline):
+                return False
+            try:
+                if rule_broken.is_set() and not _names_a_violation(episode):
+                    return False
+                tmp.replace(output_path)
+                return True
+            finally:
+                saving.release()
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -570,8 +639,12 @@ async def run_payload(
         # write refreshes it in full when the run winds down in time.
         def deadline_save() -> None:
             nonlocal deadline_saved
-            if render:
-                write(render[0]("timeout_exceeded"), lean=True)
+            # Rendering can update the policy receipt. Leave it alone once a violation
+            # has invalidated the result. A publisher can also arrive during rendering,
+            # so write() still checks validity and tries the lock at publication.
+            if not render or rule_broken.is_set() or saving.locked():
+                return
+            if write(render[0]("timeout_exceeded"), lean=True, deadline=True):
                 deadline_saved = True
 
         _checkpoint_then_cancel(deadline_save, run.cancel)
@@ -587,8 +660,9 @@ async def run_payload(
         )
 
     async def invoke(agent: Any) -> Any:
-        method = getattr(agent, turn_method)
         try:
+            method = getattr(agent, turn_method)
+            task = payload["task"]
             if task_media and not accepts_attachments(method):
                 raise ValueError(
                     f"the task carries {len(task_media)} image(s), but "
@@ -606,37 +680,67 @@ async def run_payload(
                 # now, so a name shared between the two grants is refused.
                 connected.update(await connect_mcp_servers(worker_grants))
                 bind_mcp_servers(agent, connected)
+                for server in connected:
+                    setup_event("mcp_server", server, "connected", detail="by the worker")
+            # Calling an async method binds its arguments; the turn only runs when awaited.
+            turn = method(task, attachments=attachments) if attachments else method(task)
+            if not inspect.isawaitable(turn):
+                raise TypeError(f"{payload['agent']}.{turn_method} must return an awaitable")
         except BaseException:
             # The turn never starts, so the agent's own end-of-turn cleanup never runs. A
             # harness that set something up at construction (Atom's session directory) is
             # asked to take it down.
-            discard = getattr(agent, "discard", None)
-            if callable(discard):
-                discard()
+            try:
+                discard = getattr(agent, "discard", None)
+                if callable(discard):
+                    discard()
+            except Exception as error:
+                # Keep the pre-turn failure (or cancellation) primary for the episode runner.
+                print(
+                    f"nooa_bench.gym_worker: discard failed: {type(error).__name__}: {error}",
+                    file=sys.stderr,
+                )
             raise
-        if not attachments:
-            return await method(payload["task"])
-        return await method(payload["task"], attachments=attachments)
+        return await turn
 
     def build(llm: Any) -> Any:
+        setup_event("constructor", "llm", "given", detail="supplied by the worker")
         return agent_cls(llm=llm, **kwargs)
 
     checkpointed = False
     deadline_saved = False  # the stop's own result reached the file
+    # Model code can break a rule on a thread of its own, while this thread saves. `saving` is
+    # held only while the result file is renamed into place or removed: never while another lock
+    # is taken, and never while a result is built or written to its staging file.
+    # `rule_broken` is set before the first rule is recorded; from then on `write` saves no
+    # result that does not name a violation, so a clean result cannot follow the removal.
+    saving = threading.Lock()
+    rule_broken = threading.Event()
+
+    def _names_a_violation(episode) -> bool:
+        return policy_required and bool(episode.runtime.get("benchmark_policy_violations"))
+
+    def discard_checkpoint() -> None:
+        rule_broken.set()
+        with saving:
+            output_path.unlink(missing_ok=True)
 
     def checkpoint(episode) -> None:
         nonlocal checkpointed
-        if stop["signal"]:
-            # The stop already wrote the deadline result, with the policy's verdict. A call that
-            # ends while the run winds down must not replace it with a save that carries none.
+        violated = _names_a_violation(episode)
+        if stop["signal"] and not violated:
+            # The deadline save has already been attempted. A call that ends while the run winds
+            # down must not replace it with a save that carries no verdict.
             return
-        if policy_required and episode.runtime.get("benchmark_policy_violations"):
-            # An earlier checkpoint knows nothing of the broken rule. It is removed before the
-            # new one is written, so a save that fails, or a kill before it lands, leaves no
+        if violated:
+            # What is on disk knows nothing of the broken rule: an earlier checkpoint, or the
+            # stop's own result when the rule was broken while the run wound down. It is removed
+            # before the new save, so a save that fails, or a kill before it lands, leaves no
             # result at all and never one that reads as a run that only ran out of time.
-            output_path.unlink(missing_ok=True)
-        write(episode, lean=True)
-        checkpointed = True
+            with saving:
+                output_path.unlink(missing_ok=True)
+        if write(episode, lean=True):
+            checkpointed = True
 
     loop = asyncio.get_running_loop()
     if handle_sigterm:
@@ -666,6 +770,7 @@ async def run_payload(
             # After every model call, without the request bodies: a worker that is killed
             # without warning still leaves the work so far in the result file.
             checkpoint=checkpoint,
+            discard_checkpoint=discard_checkpoint,
             policy_required=policy_required,
             policy_path=policy_path,
         )
@@ -689,7 +794,13 @@ async def run_payload(
             for server in connected.values():
                 release_tool(server)
     try:
-        write(episode)
+        if not write(episode):
+            # A rule was broken after the final render. Refresh the policy evidence from the
+            # guard's receipt, just as for the original result; keep the finished turn's data.
+            episode.runtime.update(render[0]("error").runtime)
+            if not write(episode):
+                # The other thread invalidated the result but has not recorded the rule yet.
+                raise RuntimeError("final policy receipt does not yet name the broken rule")
     except BaseException:
         if checkpointed and not deadline_saved:
             output_path.unlink(missing_ok=True)

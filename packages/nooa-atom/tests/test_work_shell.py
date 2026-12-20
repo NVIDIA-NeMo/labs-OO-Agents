@@ -1198,6 +1198,31 @@ async def test_interrupt_cleans_reparented_child_and_spares_service_tree(
                         os.kill(pid, 9)
 
 
+async def test_failed_restart_stop_does_not_signal_captured_descendants(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from nooa.tools import BashSession, process_tree
+
+    sh = Shell()
+    sh._user_usr1 = True  # force restart instead of an in-place interrupt
+    bash = (42, 100)
+    session = Mock(spec=BashSession)
+    session.keep_background_on_close = True
+    session.stop_for_restart = AsyncMock(side_effect=RuntimeError("stop not confirmed"))
+    monkeypatch.setattr(sh, "_running_bash", lambda session: bash)
+    descendants = Mock(return_value={43: 101})
+    signal_processes = Mock()
+    monkeypatch.setattr(process_tree, "descendants", descendants)
+    monkeypatch.setattr(process_tree, "signal_processes", signal_processes)
+
+    before = {41: 99}
+    inner = asyncio.get_running_loop().create_future()
+    with pytest.raises(RuntimeError, match="stop not confirmed"):
+        await sh._interrupt(inner, before, session, sh._generation)
+    descendants.assert_called_once_with(bash, exclude=before)
+    signal_processes.assert_not_called()
+
+
 @pytest.mark.parametrize("replace_bash", [False, True])
 async def test_scoped_forced_timeout_ends_foreground_only(tmp_path, replace_bash):
     from nooa.tools.shell_lifecycle import preserve_background_services
@@ -1364,7 +1389,8 @@ async def test_scoped_service_capture_keeps_its_reader_after_forced_restart(
 
     monkeypatch.setattr(_bash_session, "_drain_output_fds", record)
     async with preserve_background_services(), Shell(tmp_path) as sh:
-        # Keep a writer open without spawning transient children during cleanup.
+        # Keep a writer open without spawning transient children during cleanup:
+        # a polling ``sleep`` can be caught mid-cleanup as an unclassified survivor.
         os.mkfifo(tmp_path / "go")
         result = await sh.run(
             "trap ':' USR1; head -c 1100000 /dev/zero; "

@@ -498,7 +498,8 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
     may stay; the session closes them. Under a host's
     ``preserve_background_services()`` scope a ``TaskResult`` may name jobs in
     ``leave_running``: those are accepted and left running when the session
-    closes, and the refusal of any other running job names that field.
+    closes, and the refusal of any other running job names that field and
+    says that a Shell's background processes stay up.
     """
     if not isinstance(result, (Done, TaskResult)):
         return
@@ -511,10 +512,12 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
         names = ", ".join(repr(name) for name in live)
         finished = type(result).__name__
         # Closing the session cancels a job, which stops its command. Under a service scope
-        # the agent can name the jobs to keep: their commands are left to the host.
+        # the agent can name the jobs to keep (their commands are left to the host), and a
+        # Shell's background processes stay up.
         services = (
             " To finish and leave a job running, for a server that must still answer after "
-            f"you finish, name it: TaskResult(..., leave_running=[{names}])."
+            f"you finish, name it: TaskResult(..., leave_running=[{names}]). A Shell's "
+            "background processes stay up too: `await sh.run('cmd > cmd.log 2>&1 &')`."
             if keeps
             else ""
         )

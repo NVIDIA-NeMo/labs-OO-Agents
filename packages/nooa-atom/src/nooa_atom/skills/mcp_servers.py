@@ -60,6 +60,7 @@ from mcp.shared.exceptions import MCPError
 from nooa.agentdoc import spec
 from nooa.mcp import MCPManager, forget_tool, release_tool
 from nooa.mcp.tool import tool_retired
+from nooa.setup_log import setup_event
 from nooa_atom.skills.mcp_auth import (
     DEFAULT_REDIRECT_URI,
     AuthorizedHTTPClient,
@@ -977,6 +978,9 @@ class MCPServers:
         self._connected_requests[name] = request
         if activate:
             self._activated.add(name)
+        # Unbound (before bind()), the tool is recorded but no ``self.<name>`` exists yet.
+        detail = f"self.{attr_name(name)}" if self.agent is not None else None
+        setup_event("mcp_server", name, "connected", detail=detail)
 
     async def complete_sign_in(self, name: str, pasted: str) -> str:
         """Finish a waiting sign-in with the address the browser ended on.
