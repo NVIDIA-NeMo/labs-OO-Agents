@@ -1198,8 +1198,8 @@ class BashSession:
         except (OSError, RuntimeError):
             # Discovery failed, not the earlier identification of command targets.
             # Stop Bash first so ending its foreground cannot release its command tail.
+            await self._process_owner.stop_foreground(proc)
             if self._process_owner.retained:
-                await self._process_owner.stop_foreground(proc)
                 process_tree.signal_processes(self._process_owner.retained, signal.SIGKILL)
             raise
 
