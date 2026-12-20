@@ -1274,6 +1274,48 @@ async def test_direct_busy_close_stops_foreground_but_spares_prior_service(tmp_p
                         os.kill(pid, 9)
 
 
+@pytest.mark.parametrize("failed_pipe", ["command", "bash"])
+async def test_interrupt_stops_work_before_failed_output_transfer(
+    tmp_path, monkeypatch, failed_pipe
+):
+    from nooa.tools import _bash_process, _bash_session
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    async with preserve_background_services(), Shell(tmp_path) as sh:
+        # Keep the affected pipes open after Bash exits: there really is still
+        # a reader to transfer on retry, not just a saved error to discard.
+        if failed_pipe == "command":
+            bg = int((await sh.run("sleep 60 & echo $!")).stdout)
+        else:
+            await sh.run(":")
+            bg = int((await sh._session.run("sleep 60 & echo $!"))[0])
+        session = sh._session
+        host = session._process.pid
+        call = asyncio.create_task(sh.run("sh -c 'echo $$ > target; exec sleep 60'; touch tail"))
+        target = None
+        try:
+            target = await wait_pid(tmp_path / "target")
+            with monkeypatch.context() as patch:
+                module = _bash_session if failed_pipe == "command" else _bash_process
+                patch.setattr(module, "_drain_output_fds", lambda fds: False)
+                with pytest.raises(RuntimeError, match=f"transfer {failed_pipe} output pipes"):
+                    await sh.aclose()
+                assert not alive(host) and not alive(target) and not (tmp_path / "tail").exists()
+                assert alive(bg)
+                with pytest.raises(RuntimeError, match="retry close"):
+                    await session.start()
+                with pytest.raises(RuntimeError, match=f"transfer {failed_pipe} output pipes"):
+                    await sh.aclose()
+            await sh.aclose()
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            for pid in (bg, target):
+                if pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, 9)
+
+
 async def test_failed_close_keeps_session_and_blocks_new_commands(tmp_path, monkeypatch):
     from nooa.tools import process_tree
 
