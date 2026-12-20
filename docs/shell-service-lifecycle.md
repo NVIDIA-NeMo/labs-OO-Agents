@@ -35,6 +35,9 @@ sessions that closed successfully. If cleanup still fails, scope exit raises
 the cleanup error, or logs it and adds a note to an existing invocation error
 without replacing it. A caller holding the scope can retry `await shells.aclose()`;
 otherwise the harness must tear down the remaining processes or sandbox.
+Guarded Atom Gym episodes close the session registry first, then the shell scope,
+before finalizing their policy receipt. A terminal scope cleanup failure records
+`shell_scope_close_failed` and retains the harness-owned session directory for diagnosis.
 
 On ordinary close, Bash exits before the session checks its stdout and stderr
 for remaining writers. If a service redirected both streams and no other writer

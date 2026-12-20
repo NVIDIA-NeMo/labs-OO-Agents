@@ -695,6 +695,32 @@ async def test_next_command_cleans_job_started_as_leader_exits(tmp_path):
             os.close(host_fd)
 
 
+async def test_forced_close_retries_discovery_before_preserving_an_exec_host(
+    tmp_path, reap, monkeypatch
+):
+    async with BashSession(cwd=tmp_path, keep_background_on_close=True) as session:
+        host = session._process.pid
+        reap.append(host)
+        # The marker comes from the replacement shell, not the shell about to exec.
+        call = asyncio.create_task(session.run("exec sh -c 'echo $$ > ready; exec sleep 60'"))
+        try:
+            assert await wait_pid(tmp_path / "ready") == host
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+
+        def unavailable(proc):
+            raise OSError("group discovery unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session._process_owner, "group_snapshot", unavailable)
+            with pytest.raises(OSError, match="group discovery unavailable"):
+                await session.close(interrupt=True)
+        # An ordinary retry would transfer this exec host unless the force survived.
+        await session.close()
+        assert not _alive(host)
+
+
 async def test_group_escalation_refreshes_members_after_grace(monkeypatch):
     from unittest.mock import AsyncMock, Mock, call
 
