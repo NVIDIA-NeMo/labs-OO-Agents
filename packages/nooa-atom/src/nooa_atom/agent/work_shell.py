@@ -69,6 +69,7 @@ import shlex
 import signal
 import tempfile
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -79,7 +80,7 @@ from nooa.config import TruncationConfig, effective
 from nooa.overflow import OverflowDir
 from nooa.runtime.cell_deadline import deadline_cancel
 from nooa.snapshot import Text, TextStream, cut, render_output, render_python
-from nooa.tools import BashSession, drain_output_pipes, process_tree
+from nooa.tools import BashSession, process_tree
 from nooa_atom.agent.metrics import atom_metrics
 from nooa_atom.agent.work_manager import (
     _progress_sink,
@@ -204,25 +205,17 @@ class _Capture:
             self.stream.write(chunk)
 
     async def pump(
-        self, stream: asyncio.StreamReader, transport: asyncio.BaseTransport, keep_background: bool
+        self, stream: asyncio.StreamReader, release_at_eof: Callable[[], None] | None
     ) -> None:
         try:
             while chunk := await stream.read(_CHUNK_BYTES):
                 self.feed(chunk)
                 if self.progress is not None:
                     self.progress.feed(chunk)
+            if release_at_eof is not None:
+                release_at_eof()
             if self.progress is not None:
                 self.progress.feed(b"", final=True)
-        except asyncio.CancelledError:
-            # A background writer inherited this command FIFO, not bash's stdout/stderr.
-            # Hand off before Shell.close (or loop shutdown) closes our last reader.
-            if (
-                keep_background
-                and not transport.is_closing()
-                and not drain_output_pipes([transport])
-            ):
-                raise RuntimeError("could not transfer command output pipe") from None
-            raise
         except Exception:
             pass
 
@@ -886,7 +879,12 @@ class Shell:
                 opened.append(await _open_fifo(fifo))
                 write_fds.add(opened[-1][2])
             for capture, (reader, transport, _) in zip((out, err), opened, strict=True):
-                pump = capture.pump(reader, transport, session.keep_background_on_close)
+                release = (
+                    session.retain_output_pipe(transport)
+                    if session.keep_background_on_close
+                    else None
+                )
+                pump = capture.pump(reader, release)
                 pumps.append((asyncio.create_task(pump), transport, capture))
             statusfile = directory / f"{stem}.status"
             fifos.append(statusfile)  # removed with the FIFOs

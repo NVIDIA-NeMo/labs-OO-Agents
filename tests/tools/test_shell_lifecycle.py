@@ -168,33 +168,41 @@ def _alive(pid: int) -> bool:
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc to see what a pid runs")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replaces_bash", [True, False])
-async def test_a_command_that_replaced_bash_with_exec_is_kept_on_close(tmp_path, replaces_bash):
+async def test_scope_close_after_cancel_preserves_only_an_exec_replacement(tmp_path, replaces_bash):
     """`exec server` replaces bash with the server under bash's own process id. Ending the shell
     while keeping its processes used to kill that id, and with it the process to be kept."""
-    session = BashSession(cwd=tmp_path, keep_background_on_close=True)
-    await session.start()
-    pid = session._process.pid
-    command = ("exec " if replaces_bash else "") + "sleep 307"
-    call = asyncio.create_task(session.run(command, timeout=600))
-    kept: list[int] = []
+    session = BashSession(cwd=tmp_path)
+    cleanup = set()
     try:
-        async with asyncio.timeout(20):
-            while True:  # until the command runs: `sleep` is this pid (exec) or a child of it
-                kept = [p for p in (pid, *_children(pid)) if b"sleep" in _command_line(p)]
-                if kept:
-                    break
-                await asyncio.sleep(0.05)
-        call.cancel()
-        await asyncio.gather(call, return_exceptions=True)
-        await session.close()
-        # The command is still running either way.
-        assert all(_alive(p) and b"sleep" in _command_line(p) for p in kept)
+        async with preserve_background_services() as scope:
+            scope.adopt(session)
+            earlier = int((await session.run("sleep 307 & echo $!"))[0])
+            pid = session._process.pid
+            cleanup.update((pid, earlier))
+            command = ("exec " if replaces_bash else "") + "sleep 308"
+            call = asyncio.create_task(session.run(command, timeout=600))
+            try:
+                async with asyncio.timeout(10):
+                    while True:
+                        targets = [
+                            p
+                            for p in (pid, *_children(pid))
+                            if _command_line(p).split(b"\0")[:2] == [b"sleep", b"308"]
+                        ]
+                        if targets:
+                            break
+                        await asyncio.sleep(0.02)
+                cleanup.update(targets)
+            finally:
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+        assert _alive(earlier)
         if replaces_bash:
-            assert kept == [pid]  # it is the agent's program now, not bash, and was not killed
+            assert targets == [pid] and _alive(pid)
         else:
-            assert pid not in kept and not _alive(pid)  # bash itself is ended as before
+            assert pid not in targets and not any(_alive(p) for p in [pid, *targets])
     finally:
-        for process in {pid, *kept}:
+        for process in cleanup:
             with contextlib.suppress(OSError):
                 os.kill(process, signal.SIGKILL)
 

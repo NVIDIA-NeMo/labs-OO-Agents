@@ -41,8 +41,10 @@ detached reader drains inherited stdout and stderr, including Atom's per-command
 output pipes. Services do not have to redirect their output to stay alive.
 Closing a busy Atom Shell directly stops the current command, including an `exec`
 replacement, but spares earlier background jobs under preservation.
-On Linux with readable `/proc`, closing an abandoned BashSession also keeps a service that replaced
-bash with `exec`, even another bash running a service script. Resetting the shell
+If a raw BashSession call is cancelled, ordinary close stops the outstanding foreground
+and spares earlier background jobs. On Linux with readable `/proc`, ordinary close also
+keeps a service that replaced bash with `exec`, even another bash running a service script.
+Resetting the shell
 (explicitly, after a timeout, or on an event-loop change) stops the outgoing
 foreground instead; earlier background jobs are still spared. The services remain
 owned by the external harness, which must clean them up after verification or
@@ -62,7 +64,9 @@ skipped. A start-time check and signal are not atomic. Processes that escape
 discovery still need external harness cleanup.
 
 A pipe transfer acknowledges that a detached reader registered its file descriptors,
-not that the service is listening or healthy. If close cannot confirm termination
+not that the service is listening or healthy. The BashSession keeps a duplicate command
+FIFO reader until EOF or acknowledged transfer, so a failed transfer can be retried even
+after the Atom Shell and its capture pumps are gone. If close cannot confirm termination
 of an owned process, it reports an error; retry close before starting another shell.
 
 A forced reset (including cleanup of a failed or cancelled start) ends the

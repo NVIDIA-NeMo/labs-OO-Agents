@@ -1295,22 +1295,40 @@ async def test_failed_close_keeps_session_and_blocks_new_commands(tmp_path, monk
         await sh.aclose()
 
 
-async def test_failed_fifo_reader_is_reported_at_close(tmp_path, monkeypatch):
-    from nooa_atom.agent import work_shell
-
+async def test_scoped_command_capture_stays_with_its_pump_across_restart(tmp_path):
     from nooa.tools.shell_lifecycle import preserve_background_services
 
-    async with preserve_background_services():
-        sh = Shell(tmp_path)
-        bg = int((await sh.run("sleep 60 & echo $!")).stdout)
-        try:
-            monkeypatch.setattr(work_shell, "drain_output_pipes", lambda pipes: False)
-            with pytest.raises(RuntimeError, match="transfer command output"):
-                await sh.aclose()
-        finally:
+    async with preserve_background_services(), Shell(tmp_path) as sh:
+        assert (await sh.run("exit 5")).returncode == 5
+        # The command has opened its output FIFO before it discovers bash died.
+        assert (await sh.run("head -c 1048576 /dev/zero")).stdout == "\0" * 1048576
+
+
+async def test_scope_retries_failed_command_pipe_handoff_after_shell_close(tmp_path, monkeypatch):
+    from nooa.tools import _bash_process
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    bg = None
+    try:
+        async with preserve_background_services():
+            sh = Shell(tmp_path)
+            result = await sh.run(
+                "(while [ ! -f go ]; do sleep 0.02; done; "
+                "head -c 2097152 /dev/zero && head -c 2097152 /dev/zero >&2 && touch done) & echo $!"
+            )
+            bg = int(result.stdout)
+            with monkeypatch.context() as patch:
+                patch.setattr(_bash_process, "_DRAIN_SCRIPT", "raise SystemExit(1)")
+                with pytest.raises(RuntimeError, match="transfer command output pipes"):
+                    await sh.aclose()
+            del sh  # Retrying at scope exit uses only the adopted BashSession.
+        (tmp_path / "go").touch()
+        await until((tmp_path / "done").exists, timeout=4)
+    finally:
+        if bg is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(bg, 9)
-            await sh.aclose()
+            await until_dead(bg)
 
 
 async def test_inherited_preserve_scope_keeps_background_past_shell_close(tmp_path):

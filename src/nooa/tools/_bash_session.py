@@ -29,13 +29,14 @@ import os
 import secrets
 import signal
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import BinaryIO
 
 from nooa._bounded_text import cut_text
 from nooa._platform import require_posix
 from nooa.tools import process_tree
-from nooa.tools._bash_process import _BashProcess
+from nooa.tools._bash_process import _BashProcess, _drain_output_fds
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,7 @@ class BashSession:
         # True once start() has fully finished (bash spawned, startup drained,
         # init command run). ``_started`` turns True earlier, mid-start.
         self._ready = False
+        self._command_pipes: set[BinaryIO] = set()
         self._interrupt_pending = False  # retry a failed forced close as forced
         self._close_pending = False  # a failed close must be retried, not replaced by start()
         # The task currently inside _start_unlocked() (it holds _start_lock).
@@ -985,14 +987,36 @@ class BashSession:
         # command waits for it instead of spawning a second bash beside it.
         self._ensure_lock_on_current_loop()
         async with self._start_lock:
-            await self.close(interrupt=True)
+            # A pending command may already have opened its capture FIFOs, even if
+            # we discovered a dead bash before sending it. Its pump still owns the
+            # output across this restart; don't start a competing reader.
+            await self._close(interrupt=True, leave_foreground=False, restarting=True)
             self._cwd = cwd
             await self._start_unlocked()
+
+    def retain_output_pipe(self, transport: asyncio.BaseTransport) -> Callable[[], None]:
+        """Keep a command reader for handoff at close; call the release callback at EOF.
+
+        The duplicate stays usable even if the command pump and its loop have ended.
+        """
+        reader = os.fdopen(os.dup(transport.get_extra_info("pipe").fileno()), "rb", buffering=0)
+        self._command_pipes.add(reader)
+
+        def release() -> None:
+            self._command_pipes.discard(reader)
+            reader.close()
+
+        return release
 
     async def close(
         self, *, interrupt: bool = False, leave_foreground: bool = False
     ) -> bool | None:
         """Stop an active foreground; an explicit transfer reports adoption, not readiness."""
+        return await self._close(interrupt=interrupt, leave_foreground=leave_foreground)
+
+    async def _close(
+        self, *, interrupt: bool, leave_foreground: bool, restarting: bool = False
+    ) -> bool | None:
         proc = self._process
         interrupt = (
             interrupt
@@ -1000,8 +1024,17 @@ class BashSession:
             or bool(self._unkilled)
             or (
                 not leave_foreground
-                and self._lock.locked()
                 and self._outstanding_sentinel is not None
+                and (
+                    self._lock.locked()
+                    # Cancellation releases the run lock, not the foreground. Only an
+                    # abandoned exec replacement has legacy service semantics on close.
+                    or (
+                        self.keep_background_on_close
+                        and proc is not None
+                        and not self._process_owner.replaced(proc)
+                    )
+                )
             )
         )
         if (
@@ -1022,6 +1055,11 @@ class BashSession:
                 pass  # Transport may be bound to a dead loop (gl-212)
             self._control_transport = None
         self._control_reader = None
+        if self._command_pipes and not restarting:
+            if not _drain_output_fds([reader.fileno() for reader in self._command_pipes]):
+                raise RuntimeError("could not transfer command output pipes")
+            while self._command_pipes:
+                self._command_pipes.pop().close()
         # Stop bash first so its waiting command tail cannot run when a child dies.
         handed_off = await self._process_owner.close(
             interrupt=interrupt, leave_foreground=leave_foreground

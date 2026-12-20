@@ -108,7 +108,7 @@ class _BashProcess:
             return
         if self.keep_background:
             _spawn_output_drainer(process)
-            if not interrupt and self._replaced(process):
+            if not interrupt and self.replaced(process):
                 return
             self._kill_shell(process)
         else:
@@ -135,7 +135,7 @@ class _BashProcess:
             except OSError:
                 self._kill_shell(process)
 
-    def _replaced(self, process: asyncio.subprocess.Process) -> bool:
+    def replaced(self, process: asyncio.subprocess.Process) -> bool:
         """Whether ``process`` is no longer the bash that was started (it ran ``exec``)."""
         if self._maps is not None:
             with contextlib.suppress(OSError):
@@ -161,7 +161,7 @@ class _BashProcess:
                     if process.stdin is not None:
                         process.stdin.close()
                     handed_off = True
-                elif not interrupt and self._replaced(process):
+                elif not interrupt and self.replaced(process):
                     pass  # legacy preservation of an abandoned exec service
                 else:
                     self._kill_shell(process)
@@ -237,10 +237,18 @@ def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> bool:
 
 def drain_output_pipes(transports: Iterable[asyncio.BaseTransport]) -> bool:
     """Confirm that a detached reader registered every inherited FD (not service readiness)."""
+    try:
+        fds = [transport.get_extra_info("pipe").fileno() for transport in transports]
+    except Exception:
+        logger.warning("Could not get output pipe descriptors", exc_info=True)
+        return False
+    return _drain_output_fds(fds)
+
+
+def _drain_output_fds(fds: list[int]) -> bool:
     import selectors
 
     try:
-        fds = [transport.get_extra_info("pipe").fileno() for transport in transports]
         child = subprocess.Popen(
             [sys.executable, "-c", _DRAIN_SCRIPT, *map(str, fds)],
             pass_fds=fds,
