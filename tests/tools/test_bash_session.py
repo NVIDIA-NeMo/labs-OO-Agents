@@ -204,12 +204,13 @@ class TestPublicStateHelpers:
 
 def test_process_start_time_ignores_non_utf8_comm(monkeypatch):
     """A child may set a non-UTF-8 ``comm``; only the numeric field is decoded."""
-    from nooa.tools import _bash_session
+    from nooa.tools import process_tree
 
+    monkeypatch.setattr(process_tree, "_USE_PROCFS", True)
     fields = " ".join(str(n) for n in range(3, 25))  # field N holds "N"; 22 is start time
     record = b"123 (\xff\xfename) " + fields.encode()
-    monkeypatch.setattr(_bash_session.Path, "read_bytes", lambda self: record)
-    assert _bash_session._process_start_time(123) == "22"
+    monkeypatch.setattr(process_tree.Path, "read_bytes", lambda self: record)
+    assert process_tree.process_identity(123) == 22
 
 
 async def test_death_diagnostics_leave_out_the_command_text(session, caplog):

@@ -1110,3 +1110,54 @@ async def test_discard_after_solve_does_not_close_storage_twice(tmp_path, monkey
     harness.discard()
     await harness.agent.aclose()
     close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_type", [BenchAgent, RLMBenchAgent])
+async def test_the_first_context_snapshot_is_not_blank(agent_type, tmp_path):
+    """The first snapshot is taken before any model response, so no usage is measured. It
+    used to be an empty block, and under the append policy it stays in the history. It now
+    says that the first response is awaited and carries the pointers to the history and
+    context APIs; once a response has been counted, the block reports the usage."""
+    code = (
+        "return_result(TaskResult(solution_description='done', evidence='ran true', "
+        "how_to_verify='true'))"
+    )
+    llm = FakeLLMClient(
+        scripted_responses=[
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(id="call_1", name="python_cell", arguments=json.dumps({"code": code}))
+                ],
+                finish_reason="tool_calls",
+                assistant_message={"role": "assistant", "content": ""},
+            )
+        ]
+    )
+    agent = agent_type(llm=llm, working_dir=str(tmp_path))
+    try:
+        assert agent.context_stats is None
+        first = agent._context_usage()
+        assert first.startswith("Context: awaiting first model response")
+        assert "self.events.collapse" in first and "doc(self.context)" in first
+        await agent._solve_task("solve the supplied task")
+        rendered = "\n".join(str(m.get("content", "")) for m in llm.last_messages)
+        assert "Context: awaiting first model response" in rendered  # the first request
+        from nooa.context_blocks.models import ContextWindowStats
+
+        agent.runtime._last_context_stats = ContextWindowStats(
+            context_blocks_count=5,
+            events_count=12,
+            prompt_tokens=24000,
+            context_blocks_chars=10000,
+            events_chars=30000,
+            model_context_window=128000,
+            reserved_output_tokens=8000,
+        )
+        later = agent._context_usage()
+        assert "24,000 / 120,000 usable tokens" in later
+        assert "awaiting first model response" not in later
+    finally:
+        await agent.close()
