@@ -37,7 +37,7 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   What the task says is never overridden: ``agent_kwargs`` that name one of the three are
   refused when the task says something under that name, and are left as they are when it
   does not. The result's ``runtime`` names what the agent was given (``task_information``),
-  so a reader sees which rollouts used it. For Atom and BenchAgent, ``task_skill_bindings``
+  once construction starts, even if it then fails. For Atom and BenchAgent, ``task_skill_bindings``
   is a JSON array (in the string-valued runtime map) of source folders, declared names, and
   actual attribute names. Skills take free declared names first, then ``skill_<name>`` and
   numbered alternatives in source folder order; existing capabilities and grants keep theirs.
@@ -530,6 +530,7 @@ async def run_payload(
         else:
             worker_grants = dict(mcp_grants)
     task_information = _task_information(payload, agent_cls, supplied)
+    handed_off = ""
     supplied = {**supplied, **task_information}
     policy_required = (
         getattr(agent_cls, "benchmark_policy_required", False) is True
@@ -637,9 +638,7 @@ async def run_payload(
             trace_env=trace_env,
             payload_version=str(PAYLOAD_VERSION),
             **({"model_call": model_call_applied} if model_call_applied else {}),
-            **(
-                {"task_information": ",".join(sorted(task_information))} if task_information else {}
-            ),
+            **({"task_information": handed_off} if handed_off else {}),
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
@@ -711,6 +710,11 @@ async def run_payload(
             return await method(payload["task"])
         return await method(payload["task"], attachments=attachments)
 
+    def construct(**constructor_kwargs: Any) -> Any:
+        nonlocal handed_off
+        handed_off = ",".join(sorted(task_information))
+        return agent_cls(**constructor_kwargs)
+
     async def build(llm: Any) -> Any:
         if (
             kwargs.get("skills_dir") is not None
@@ -721,8 +725,8 @@ async def run_payload(
             path = Path(kwargs["skills_dir"])
             staged = await asyncio.to_thread(stage_task_skills, path)
             with use_staged_task_skills(path, staged):
-                return agent_cls(llm=llm, **kwargs)
-        return agent_cls(llm=llm, **kwargs)
+                return construct(llm=llm, **kwargs)
+        return construct(llm=llm, **kwargs)
 
     checkpointed = False
     deadline_saved = False  # the stop's own result reached the file

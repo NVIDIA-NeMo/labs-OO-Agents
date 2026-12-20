@@ -3284,6 +3284,49 @@ async def test_worker_hands_the_tasks_information_to_an_agent_that_names_it(tmp_
     assert episode.runtime["task_information"] == "skills_dir,task_context,task_metadata"
 
 
+@pytest.mark.parametrize("stage", [False, True], ids=["direct", "staged"])
+@pytest.mark.parametrize("fail", [False, True], ids=["completed", "constructor-error"])
+async def test_task_information_records_constructor_handoff(tmp_path, monkeypatch, stage, fail):
+    from nooa_bench import gym_worker
+
+    skills = tmp_path / "skills"
+    _skill_folder(skills, "guide", "A guide.")
+    given = []
+
+    class Harness:
+        _gym_stage_task_skills = stage
+
+        def __init__(self, llm, *, skills_dir, task_context):
+            given.append((skills_dir, task_context))
+            if fail:
+                raise ValueError("constructor refused")
+
+        async def solve(self, task):
+            return "ok"
+
+    monkeypatch.setattr(gym_worker, "_import", lambda name: Harness)
+    context = {"skills_dir": str(skills)}
+    output = tmp_path / "result.json"
+    episode = await gym_worker.run_payload(
+        {
+            "task": "read",
+            "agent": "probe:Harness",
+            "model_url": "http://127.0.0.1:1/v1",
+            "task_context": context,
+        },
+        output,
+        handle_sigterm=False,
+    )
+    assert given == [(str(skills), context)]
+    assert episode.stop_reason == ("error" if fail else "completed")
+    if fail:
+        assert "constructor refused" in episode.error
+    assert (
+        GymEpisode.from_json(output.read_text()).runtime["task_information"]
+        == "skills_dir,task_context"
+    )
+
+
 async def test_a_task_without_information_gives_empty_mappings_and_no_skills_dir(tmp_path):
     episode, _ = await _completed_worker(
         tmp_path, "test_gym:TaskInformationReporter", turn_method="report"
@@ -3683,7 +3726,7 @@ async def test_worker_can_checkpoint_while_task_skills_are_staging(tmp_path, mon
     import signal
     import threading
 
-    from nooa_bench.gym_worker import run_payload
+    from nooa_bench import gym_worker
 
     from nooa import task_skills
 
@@ -3701,8 +3744,19 @@ async def test_worker_can_checkpoint_while_task_skills_are_staging(tmp_path, mon
 
     monkeypatch.setattr(task_skills, "stage_task_skills", slow_stage)
     output = tmp_path / "result.json"
+    deadline_results = []
+    checkpoint_then_cancel = gym_worker._checkpoint_then_cancel
+
+    def capture_deadline(checkpoint, cancel):
+        def capture():
+            checkpoint()
+            deadline_results.append(GymEpisode.from_json(output.read_text()))
+
+        checkpoint_then_cancel(capture, cancel)
+
+    monkeypatch.setattr(gym_worker, "_checkpoint_then_cancel", capture_deadline)
     run = asyncio.create_task(
-        run_payload(
+        gym_worker.run_payload(
             {
                 "task": "read the guide",
                 "agent": "nooa_bench.gym:BenchAgentHarness",
@@ -3717,12 +3771,12 @@ async def test_worker_can_checkpoint_while_task_skills_are_staging(tmp_path, mon
             await entered.wait()
             os.kill(os.getpid(), signal.SIGTERM)
             episode = await run
-            assert (
-                episode.stop_reason
-                == GymEpisode.from_json(output.read_text()).stop_reason
-                == "timeout_exceeded"
-            )
-            assert not episode.model_calls and "task_skill_bindings" not in episode.runtime
+            assert episode.stop_reason == "timeout_exceeded"
+            assert len(deadline_results) == 1
+            for saved in [*deadline_results, GymEpisode.from_json(output.read_text())]:
+                assert saved.stop_reason == "timeout_exceeded" and not saved.model_calls
+                assert "task_skill_bindings" not in saved.runtime
+                assert "task_information" not in saved.runtime
     finally:
         release.set()
         if not run.done():

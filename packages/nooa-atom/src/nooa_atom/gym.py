@@ -289,7 +289,10 @@ async def _connect_mcp_grants(
 
 
 def _with_host_trust(
-    factory: Any, folders: frozenset[Path], task_root: Path | None, shells: BackgroundServiceScope
+    factory: Any,
+    folders: frozenset[Path],
+    task_root: Path | None,
+    shells: BackgroundServiceScope | None,
 ) -> Any:
     """``factory`` that first adopts the harness's workspace trust.
 
@@ -299,7 +302,8 @@ def _with_host_trust(
     """
 
     def build(options: SessionOptions, storage: Any) -> Any:
-        shells.enter_context()
+        if shells is not None:
+            shells.enter_context()
         adopt_host_trust(folders)
         if task_root is not None:
             # A task path can also be a configured or conventional workspace
@@ -650,6 +654,9 @@ class AtomHarness(Agent):
                 self.discard()
                 raise
         with trusted:
+            # Only task-skill runs transfer service cleanup to the external grader.
+            if self.task_skills_dir is None:
+                return await self._solve(task, None)
             async with preserve_background_services() as shells:
                 return await self._solve(task, shells)
 
@@ -668,7 +675,7 @@ class AtomHarness(Agent):
         return await root.prompt(task, media=self._attachments or None)
 
     @hidden
-    async def _solve(self, task: str, shells: BackgroundServiceScope) -> TaskResult:
+    async def _solve(self, task: str, shells: BackgroundServiceScope | None) -> TaskResult:
         guard = self.benchmark_guard
         if guard is None:
             return await self._solve_plain(task, shells)
@@ -704,7 +711,8 @@ class AtomHarness(Agent):
                     # Each loop starts in a fresh Context, after child preparation.
                     # Preserve the outer _ToolHooks invocation/header correlation.
                     def ready():
-                        shells.enter_context()
+                        if shells is not None:
+                            shells.enter_context()
                         set_hooks(compose_hooks(get_hooks(), outer_hooks, guard))
                         adopt_host_trust(outer_trust)
                         guard.ready(session)
@@ -795,7 +803,7 @@ class AtomHarness(Agent):
         return outcome.result
 
     @hidden
-    async def _solve_plain(self, task: str, shells: BackgroundServiceScope) -> TaskResult:
+    async def _solve_plain(self, task: str, shells: BackgroundServiceScope | None) -> TaskResult:
         """No benchmark policy: one Atom session, the harness hooks carried into its loops."""
         if self._used:
             raise RuntimeError("an AtomHarness runs one episode; construct another")
@@ -817,7 +825,8 @@ class AtomHarness(Agent):
                 # Atom starts each session loop in a fresh Context; carry the
                 # harness hooks (tool records, invocation ids) into it.
                 def ready():
-                    shells.enter_context()
+                    if shells is not None:
+                        shells.enter_context()
                     set_hooks(compose_hooks(get_hooks(), outer_hooks))
                     adopt_host_trust(outer_trust)
 

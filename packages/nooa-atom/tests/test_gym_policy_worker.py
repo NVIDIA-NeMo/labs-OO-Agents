@@ -1238,13 +1238,19 @@ async def test_invalid_task_skill_is_an_actionable_pre_turn_worker_error(
     await main(inputs, output)
     episode, _ = read(output)
     assert episode.stop_reason == "error" and not wire[1]
+    # Staging refuses malformed declarations before construction. A binding
+    # failure happens later, after the skills directory reached the harness.
+    assert episode.runtime.get("task_information") == (
+        "skills_dir" if problem == "unbound" else None
+    )
     assert str(root) in episode.error
     if problem != "empty":
         assert "guide" in episode.error
 
 
-async def test_guarded_turn_shell_service_survives_worker_result(tmp_path, wire):
-    """The root/child turn contexts are fresh; a Shell constructed there must be adopted."""
+@pytest.mark.parametrize("task_skills", [False, True])
+async def test_guarded_turn_shell_service_lifetime(tmp_path, wire, task_skills):
+    """Only a task-skill rollout preserves services for the external verifier."""
     import signal
     from contextlib import suppress
 
@@ -1263,17 +1269,22 @@ async def test_guarded_turn_shell_service_survives_worker_result(tmp_path, wire)
             service("Shell()", "root-pid")
             + "await self.jobs.launch(Subagent('worker').run('use guide'), name='worker')\n"
             + DONE,
-            service("Shell()", "child-pid") + service("self.guide.shell", "skill-pid") + DONE,
+            service("Shell()", "child-pid")
+            + (service("self.guide.shell", "skill-pid") if task_skills else "")
+            + DONE,
         ]
     )
-    _, inputs, output = payload(tmp_path, task_context={"skills_dir": str(guide.parent)})
-    paths = [tmp_path / name for name in ("root-pid", "child-pid", "skill-pid")]
+    context = {"skills_dir": str(guide.parent)} if task_skills else {}
+    _, inputs, output = payload(tmp_path, task_context=context)
+    paths = [tmp_path / "root-pid", tmp_path / "child-pid"]
+    if task_skills:
+        paths.append(tmp_path / "skill-pid")
     try:
         await main(inputs, output)
         episode, receipt = read(output)
         assert episode.stop_reason == "completed", episode.error
         assert receipt["verdict"] == "pass" and len(calls) == 2
-        assert all(alive(int(path.read_text())) for path in paths)
+        assert all(alive(int(path.read_text())) == task_skills for path in paths)
     finally:
         for path in paths:
             if path.is_file():
