@@ -14,6 +14,7 @@ from nooa_atom.agent.work_manager import WorkManager
 from nooa_atom.agent.work_shell import CommandResult, Shell, _rg_dir
 
 from nooa.runtime.channels import QueueManager
+from tests.process_liveness import alive
 
 
 @pytest.fixture
@@ -23,19 +24,6 @@ async def manager(tmp_path):
     manager = WorkManager(QueueManager().queue("jobs"), scratch=scratch)
     yield manager
     await manager.aclose()
-
-
-def alive(pid: int) -> bool:
-    """Whether ``pid`` is a live (non-zombie) process; safe if it exits meanwhile."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except (FileNotFoundError, ProcessLookupError):
-        return False  # exited (and was reaped) between the two checks
-    return "Z" not in stat.split()[2]
 
 
 async def until_dead(*pids: int, timeout: float = 10.0) -> None:
@@ -1183,6 +1171,41 @@ async def test_earlier_background_job_survives_timeout_and_cancel_until_close(tm
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(bg, 9)
+
+
+async def test_interrupt_cleans_reparented_child_and_spares_service_tree(
+    tmp_path, process_tree_backend
+):
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    async with preserve_background_services(), Shell(tmp_path) as sh:
+        service = int((await sh.run("(sleep 60 & echo $! > service-child; wait) & echo $!")).stdout)
+        await until(
+            lambda: (
+                (tmp_path / "service-child").exists()
+                and (tmp_path / "service-child").read_text().strip()
+            )
+        )
+        child = int((tmp_path / "service-child").read_text())
+        command = "sh -c '(trap \"\" TERM; echo ready > ready; exec sleep 60) & echo $! > target; wait'; touch tail"
+        call = asyncio.create_task(sh.run(command))
+        target = None
+        try:
+            await until(lambda: (tmp_path / "ready").exists())
+            target = int((tmp_path / "target").read_text())
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            await until_dead(target, timeout=2)
+            assert not (tmp_path / "tail").exists()
+            assert alive(service) and alive(child)
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            for pid in (service, child, target):
+                if pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, 9)
 
 
 @pytest.mark.parametrize("replace_bash", [False, True])
