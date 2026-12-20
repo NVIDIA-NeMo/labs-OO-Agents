@@ -80,10 +80,21 @@ async def preserve_background_services() -> AsyncIterator[BackgroundServiceScope
         raise
     finally:
         shell_service_scope.reset(token)
+        cleanup = asyncio.create_task(scope.aclose())
+        cancelled: asyncio.CancelledError | None = None
         try:
-            await scope.aclose()
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    if not cleanup.cancelled():
+                        cancelled = cancelled or exc
+            cleanup.result()
         except BaseException as exc:
-            if invocation_error is None:
+            primary = invocation_error if invocation_error is not None else cancelled
+            if primary is None:
                 raise
-            invocation_error.add_note(f"Shell scope cleanup also failed: {exc!r}")
+            primary.add_note(f"Shell scope cleanup also failed: {exc!r}")
             logger.warning("Shell scope cleanup failed during invocation failure", exc_info=True)
+        if invocation_error is None and cancelled is not None:
+            raise cancelled

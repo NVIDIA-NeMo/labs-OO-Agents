@@ -198,8 +198,16 @@ class BashSession:
         # Capture ownership before Bash sees the command. jobs -p alone misses
         # disowned services; their future children belong to them too.
         proc = self._process
+        if self.keep_background_on_close and proc is not None:
+            self._snapshot_services(proc)
+        else:
+            self._started_without_services = False
+        self._outstanding_sentinel, self._outstanding_record = sentinel, []
+
+    def _snapshot_services(self, proc: asyncio.subprocess.Process) -> None:
+        """Protect the services that preceded a command or an EXIT hook."""
         self._started_without_services = False
-        if self.keep_background_on_close and proc is not None and (root := self.running_process):
+        if root := self.running_process:
             # Earlier jobs can already be orphans in the original group.
             members, owned = self._process_owner.group_snapshot(proc)
             if owned:
@@ -207,7 +215,6 @@ class BashSession:
                 self._background_pids.update(members)
             self._background_pids.update(process_tree.descendants(root))
             self._started_without_services = owned and not self._background_pids
-        self._outstanding_sentinel, self._outstanding_record = sentinel, []
 
     def _command_descendants(
         self, proc: asyncio.subprocess.Process
@@ -1062,6 +1069,7 @@ class BashSession:
         if leave_foreground and self.is_busy():
             raise RuntimeError("cannot transfer the foreground of a busy bash session")
         proc = self._process
+        was_ready = self._ready
         self._ready = False
         self._close_pending = True
         if (
@@ -1089,12 +1097,28 @@ class BashSession:
                 )
             )
         )
+        if (
+            self.keep_background_on_close
+            and not (interrupt or leave_foreground or self.is_busy() or self._recovering)
+            and self._outstanding_sentinel is None
+            and was_ready
+            and self._started_on_loop is asyncio.get_running_loop()
+            and proc is not None
+            and self.running_process is not None
+            and not self._process_owner.replaced(proc)
+        ):
+            # EOF can start new foreground work in an EXIT trap. Protect prior
+            # services before sending it and retain forced cleanup across cancellation.
+            self._snapshot_services(proc)
+            self._interrupt_pending = self._check_interrupted_group = True
+            interrupt = not await self._process_owner.exit_on_eof(proc)
+            self._check_interrupted_group = interrupt
         self._interrupt_pending = interrupt
         if (
             self.keep_background_on_close
             and interrupt
             and proc is not None
-            and self._outstanding_sentinel
+            and (self._outstanding_sentinel or self._check_interrupted_group)
         ):
             self._check_interrupted_group = True
             self._process_owner.group_snapshot(proc)

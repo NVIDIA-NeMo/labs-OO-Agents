@@ -142,6 +142,51 @@ async def test_scope_reports_terminal_failure_without_replacing_invocation_error
     assert close.await_count == 2
 
 
+@pytest.mark.parametrize(
+    "original", [None, ValueError("invocation failed"), asyncio.CancelledError()]
+)
+@pytest.mark.parametrize("cleanup_failed", [False, True])
+async def test_scope_exit_joins_cleanup_despite_repeated_cancel(
+    monkeypatch, original, cleanup_failed
+):
+    closing, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def close():
+        closing.set()
+        await asyncio.wait_for(release.wait(), timeout=5)
+        finished.set()
+        if cleanup_failed:
+            raise RuntimeError("cleanup failed")
+
+    async def invoke():
+        async with preserve_background_services():
+            monkeypatch.setattr(BashSession(), "close", close)
+            if original is not None:
+                raise original
+
+    task = asyncio.create_task(invoke())
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=5)
+        for message in ("first cancellation", "second cancellation"):
+            task.cancel(message)
+            await asyncio.sleep(0)  # deliver each cancellation while close is blocked
+            assert not task.done()
+        release.set()
+        expected = type(original) if original is not None else asyncio.CancelledError
+        with pytest.raises(expected) as caught:
+            await asyncio.wait_for(task, timeout=5)
+        assert finished.is_set()
+        if original is not None:
+            assert caught.value is original
+        else:
+            assert caught.value.args == ("first cancellation",)
+        if cleanup_failed:
+            assert any("cleanup failed" in note for note in caught.value.__notes__)
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
+
+
 def _children(pid: int) -> list[int]:
     try:
         children = Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8")
