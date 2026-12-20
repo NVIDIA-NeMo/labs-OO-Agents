@@ -96,8 +96,9 @@ class Match:
 
     Pass any ``Match`` to ``self.shell.replace(match, new_text)``. Print it to
     view numbered lines. Slice with ``match[start:end]`` (1-indexed inclusive
-    line numbers) to narrow the region before replacing. ``resolved_path`` is
-    required so the anchor remains bound to that file if the shell cwd changes.
+    line numbers) to narrow the region before replacing. ``resolved_path`` names
+    the captured path independently of the shell cwd; only the staged Match
+    retains the file identity for a later edit.
     """
 
     def __init__(
@@ -1480,7 +1481,8 @@ class ShellTools(Skill):
 
         1. replace(match, new_text) — replace the Match's line region.
         2. replace(path, old, new)  — old must match exactly once in a regular file.
-           new="" deletes. The write checks that it selected the same file as the read.
+           new="" deletes. The read and write within this call check file identity;
+           the path carries no identity from a previous Match.
 
         Both forms rebuild the file, so both are capped at ``max_file_bytes``
         (8 MiB by default) and raise above it instead of loading the file.
@@ -1505,9 +1507,9 @@ class ShellTools(Skill):
                 raise ValueError(
                     "replace(match, old, new) is ambiguous and no file was changed. "
                     "A Match takes only the full replacement text for its entire line region: "
-                    "replace(match, new_text). For an old -> new substring replacement, use "
-                    "the path-string form replace(path, old, new); use match.resolved_path "
-                    "to keep the original file even if the shell directory changed. "
+                    "replace(match, new_text). Use this form for an identity-checked staged edit. "
+                    "For a substring replacement, use replace(path, old, new). Passing "
+                    "match.resolved_path keeps the pathname, not the captured file identity. "
                     "This guard prevents silently overwriting the whole matched region "
                     "(possibly the entire file) with the old text."
                 )
