@@ -800,6 +800,23 @@ async def test_group_number_without_matching_witness_never_authorizes_cleanup(mo
     send.assert_not_called()
 
 
+async def test_follow_up_command_runs_when_an_earlier_service_is_unidentifiable(
+    tmp_path, reap, monkeypatch
+):
+    session = BashSession(cwd=tmp_path, keep_background_on_close=True)
+    async with session:
+        earlier = await _start_job(session, "sleep 60 >/dev/null 2>&1")
+        reap.append(earlier)
+        # Bash is still identifiable; the service's start time is not readable.
+        snapshot = process_tree.group_members
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                process_tree, "group_members", lambda gid: {**snapshot(gid), earlier: None}
+            )
+            assert await session.run(f"kill -0 {earlier} && echo up") == ("up", "", 0)
+        assert _alive(earlier)
+
+
 async def test_interrupted_preservation_reports_unclassified_survivor(tmp_path, reap, monkeypatch):
     session = BashSession(cwd=tmp_path, keep_background_on_close=True)
     async with session:

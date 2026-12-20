@@ -213,17 +213,27 @@ class BashSession:
         # disowned services; their future children belong to them too.
         proc = self._process
         if self.keep_background_on_close and proc is not None:
-            self._snapshot_services(proc)
+            self._snapshot_services(proc, checked=False)
         else:
             self._started_without_services = False
         self._outstanding_sentinel, self._outstanding_record = sentinel, []
 
-    def _snapshot_services(self, proc: asyncio.subprocess.Process) -> None:
-        """Protect the services that preceded a command or an EXIT hook."""
+    def _snapshot_services(self, proc: asyncio.subprocess.Process, *, checked: bool = True) -> None:
+        """Protect the services that preceded a command or an EXIT hook.
+
+        Unless ``checked``, an unidentifiable group member does not stop the command:
+        only ancestry protects services then, and cleanup of an interrupt of that
+        command re-checks the group and fails closed.
+        """
         self._started_without_services = False
         if root := self.running_process:
             # Earlier jobs can already be orphans in the original group.
-            members, owned = self._process_owner.group_snapshot(proc)
+            try:
+                members, owned = self._process_owner.group_snapshot(proc)
+            except RuntimeError:
+                if checked:
+                    raise
+                members, owned = {}, False
             if owned:
                 members.pop(root[0], None)
                 self._background_pids.update(members)
