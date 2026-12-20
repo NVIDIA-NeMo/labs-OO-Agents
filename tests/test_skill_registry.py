@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for SkillRegistry — entry-point discovery, load, activate lifecycle."""
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from nooa.context_blocks import Context
+from nooa.setup_log import SETUP_LOGGER_NAME, collect_setup
 from nooa.skill import Skill
 from nooa.skill_registry import SkillRegistry
 
@@ -83,6 +85,63 @@ class TestDiscovery:
 
 
 class TestRegistration:
+    @pytest.mark.parametrize("owner", ["inactive", "direct"])
+    @pytest.mark.parametrize("attach_ok", [True, False])
+    def test_replacement_report_requires_successful_attach(self, registry, agent, owner, attach_ok):
+        if owner == "inactive":
+            registry.register("first.search", FakeSkill())
+            detail = "takes self.search from the inactive skill first.search"
+        else:
+            agent.search = object()
+            detail = "overwrites the agent's existing attribute search"
+
+        class Incoming(FakeSkill):
+            def attach(self, agent):
+                if not attach_ok:
+                    raise ValueError("attach failed")
+                super().attach(agent)
+
+        with collect_setup() as events:
+            if attach_ok:
+                registry.register("second.search", Incoming())
+            else:
+                with pytest.raises(ValueError, match="attach failed"):
+                    registry.register("second.search", Incoming())
+        assert [(e["outcome"], e["detail"]) for e in events] == (
+            [("replaced", detail), ("loaded", "self.search")] if attach_ok else []
+        )
+
+    def test_registering_an_already_assigned_skill_does_not_report_replacement(
+        self, registry, agent
+    ):
+        agent.search = FakeSkill()
+        with collect_setup() as events:
+            registry.register("first.search", agent.search)
+        assert [e["outcome"] for e in events] == ["loaded"]
+
+    @pytest.mark.parametrize("failure", ["filter", "handler"])
+    def test_setup_logger_failure_does_not_change_binding(self, registry, agent, failure, caplog):
+        def fail(record):
+            record.setup_event["outcome"] = "changed by logger"
+            raise ValueError("logging failed")
+
+        logger = logging.getLogger(SETUP_LOGGER_NAME)
+        handler = logging.Handler()
+        handler.emit = fail
+        if failure == "filter":
+            logger.addFilter(fail)
+        else:
+            logger.addHandler(handler)
+        try:
+            with caplog.at_level(logging.INFO, logger=SETUP_LOGGER_NAME), collect_setup() as events:
+                skill = FakeSkill()
+                registry.register("notes", skill)
+        finally:
+            logger.removeFilter(fail)
+            logger.removeHandler(handler)
+        assert agent.notes is skill and registry.loaded() == ["notes"]
+        assert [(e["item"], e["outcome"]) for e in events] == [("notes", "loaded")]
+
     @pytest.mark.parametrize("second", ["support.search", "research.search-tool"])
     def test_distinct_names_cannot_replace_active_skill(self, registry, agent, second):
         first_name = "research.search" if second == "support.search" else "research.search_tool"

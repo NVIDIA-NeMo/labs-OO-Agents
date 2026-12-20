@@ -726,14 +726,14 @@ class SkillRegistry(Skill):
         """Return the registry name that owns *attr*, if any."""
         return next((held for held, held_attr in self._attr_map.items() if held_attr == attr), None)
 
-    def _replace_inactive_owner(self, name: str, attr: str) -> bool:
+    def _replace_inactive_owner(self, name: str, attr: str) -> str | None:
         """Unload the inactive skill holding *attr* so *name* becomes its only owner.
 
-        Returns True when a different skill was unloaded.
+        Return the unloaded owner's name, if any.
         """
         owner = self._attr_owner(attr)
         if owner is None or owner == name:
-            return False
+            return None
         previous: Any = getattr(self._agent, attr, None)
         if previous is not None and getattr(previous, "_agent", None) is self._agent:
             detach = getattr(previous, "detach", None)
@@ -747,15 +747,7 @@ class SkillRegistry(Skill):
         self._loaded.discard(owner)
         del self._attr_map[owner]
         self._load_order.remove(owner)
-        logger.warning("Skill %s replaces inactive skill %s as agent attr '%s'", name, owner, attr)
-        setup_event(
-            "skill",
-            name,
-            "replaced",
-            detail=f"takes self.{attr} from the inactive skill {owner}",
-            level=logging.WARNING,
-        )
-        return True
+        return owner
 
     def register(
         self, name: str, skill_or_cls: "Skill | type[Skill] | None" = None, /, **kwargs
@@ -807,16 +799,12 @@ class SkillRegistry(Skill):
                 f"Cannot register skill {name!r}: it is attached to another agent and its "
                 "detach() is async; await skill.detach() first, or register a new instance"
             )
-        self._replace_inactive_owner(name, attr)
-        if hasattr(self._agent, attr) and attr not in set(self._attr_map.values()):
-            logger.warning("Skill %s overwrites existing agent attr '%s'", name, attr)
-            setup_event(
-                "skill",
-                name,
-                "replaced",
-                detail=f"overwrites the agent's existing attribute {attr}",
-                level=logging.WARNING,
-            )
+        owner = self._replace_inactive_owner(name, attr)
+        overwrites = (
+            owner is None
+            and name not in self._loaded
+            and getattr(self._agent, attr, skill) is not skill
+        )
         setattr(self._agent, attr, skill)
         if hasattr(skill, "attach"):
             if existing_agent is not None and existing_agent is not self._agent:
@@ -837,6 +825,26 @@ class SkillRegistry(Skill):
             category = name.split(".")[0] if "." in name else ""
             self._discovered[name] = _SkillEntry(name=name, entry_point=None, category=category)
         self._refresh_host_commands()
+        if owner is not None:
+            logger.warning(
+                "Skill %s replaces inactive skill %s as agent attr '%s'", name, owner, attr
+            )
+            setup_event(
+                "skill",
+                name,
+                "replaced",
+                detail=f"takes self.{attr} from the inactive skill {owner}",
+                level=logging.WARNING,
+            )
+        elif overwrites:
+            logger.warning("Skill %s overwrites existing agent attr '%s'", name, attr)
+            setup_event(
+                "skill",
+                name,
+                "replaced",
+                detail=f"overwrites the agent's existing attribute {attr}",
+                level=logging.WARNING,
+            )
         setup_event("skill", name, "loaded", detail=f"self.{attr}")
 
     def _refresh_host_commands(self) -> None:

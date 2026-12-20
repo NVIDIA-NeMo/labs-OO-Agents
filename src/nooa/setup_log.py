@@ -27,23 +27,24 @@ The logger propagates subject to host logging policy. Event fields are published
 (up to preview limits), not redacted: supply artifact-safe identifiers and reasons only.
 
 The collector belongs to the context it was started in (a context variable). asyncio tasks
-started inside it inherit it; a plain thread does not, unless its target runs in
-``contextvars.copy_context().run(...)``. Two set-ups in one process therefore keep their
-events apart.
+started inside it inherit it. Use :func:`with_setup_collector` to carry only the collector
+into a synchronous factory called in a fresh context. Two set-ups in one process therefore
+keep their events apart.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
 from threading import Lock
 
 from nooa.config import TruncationConfig, effective
 from nooa.snapshot import cut, render_output
 
-__all__ = ["SETUP_LOGGER_NAME", "collect_setup", "setup_event"]
+__all__ = ["SETUP_LOGGER_NAME", "collect_setup", "setup_event", "with_setup_collector"]
 
 SETUP_LOGGER_NAME = "nooa.setup"
 
@@ -119,7 +120,31 @@ def setup_event(
     arguments = (event["step"], event["item"], event["outcome"]) + (
         (event["detail"],) if detail else ()
     )
-    _logger.log(level, message, *arguments, extra={"setup_event": event})
+    try:
+        _logger.log(level, message, *arguments, extra={"setup_event": event.copy()})
+    except Exception:
+        # A host filter or handler can raise. Optional logging must not turn an
+        # installed skill/tool into a failed binding; the report already has it.
+        pass
+
+
+def with_setup_collector[**P, R](func: Callable[P, R]) -> Callable[P, R]:
+    """Wrap a synchronous factory to collect into the current report when called elsewhere.
+
+    Carry only the collector, not other context variables from the host. Its normal
+    lifetime still applies: calls after the collection block exits cannot append.
+    """
+    collector = _collector.get()
+
+    @wraps(func)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        token = _collector.set(collector)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _collector.reset(token)
+
+    return wrapped
 
 
 @contextmanager

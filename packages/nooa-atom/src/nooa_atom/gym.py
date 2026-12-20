@@ -37,7 +37,7 @@ from nooa.agentdoc import doc, hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
-from nooa.setup_log import setup_event
+from nooa.setup_log import setup_event, with_setup_collector
 from nooa.skill import TextSkill
 from nooa.task_skills import (
     TaskSkillError,
@@ -304,13 +304,14 @@ def _with_host_trust(
     task_root: Path | None,
     shells: BackgroundServiceScope | None,
 ) -> Any:
-    """``factory`` that first adopts the harness's workspace trust.
+    """``factory`` that first adopts the harness's set-up collector and workspace trust.
 
     The registry builds each agent in a fresh ``contextvars.Context``, so the
     trust ``solve`` holds would not reach the skills and settings the agent
     loads while it is built. Check the effective plugin roots in that same context.
     """
 
+    @with_setup_collector
     def build(options: SessionOptions, storage: Any) -> Any:
         if shells is not None:
             shells.enter_context()

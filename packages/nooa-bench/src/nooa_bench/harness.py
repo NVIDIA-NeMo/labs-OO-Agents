@@ -94,6 +94,19 @@ def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
     parameters = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
     lines = [tool.description.strip() or tool.name]
     fields = getattr(tool.parameters_model, "model_fields", None) or {}
+    if tool.parameters_model is None:
+        # A tool without a parameter model takes its schema from its callable; so does the
+        # method the agent's code sees.
+        try:
+            own = inspect.signature(tool.callable).parameters.values()
+        except (TypeError, ValueError):
+            own = ()
+        named = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        parameters += [
+            p.replace(kind=inspect.Parameter.KEYWORD_ONLY)
+            for p in own
+            if p.kind in named and p.name != "self"
+        ]
     if fields:
         lines += ["", "Args:"]
     for key, info in fields.items():
@@ -407,7 +420,7 @@ def bind_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -> No
     """
     if not tools:
         return
-    if hasattr(agent, attr) and not isinstance(getattr(agent, attr), Skill):
+    if hasattr(agent, attr):
         raise ValueError(
             f"cannot bind the task's tools as agent.{attr}: the agent already defines it"
         )
@@ -533,6 +546,8 @@ class DefaultHarness:
         # An agent whose constructor names ``mcp_servers`` connects the grants its own way: it
         # is handed them, and solve() connects nothing.
         self._agent_connects = "mcp_servers" in named and bool(setup.mcp_servers)
+        if setup.mcp_servers and "mcp_servers" in agent_kwargs:
+            raise ValueError("mcp_servers is given by the task's grants, not by the run's settings")
         if self._agent_connects:
             given["mcp_servers"] = dict(setup.mcp_servers)
             for name in setup.mcp_servers:
