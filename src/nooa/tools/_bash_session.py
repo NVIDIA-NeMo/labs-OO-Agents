@@ -1096,6 +1096,11 @@ class BashSession:
             await self._reconcile_completion(self._outstanding_sentinel)
         interrupt = (
             interrupt
+            # A default close on another loop has no graceful shutdown phase.
+            or (
+                not self.keep_background_on_close
+                and self._started_on_loop is not asyncio.get_running_loop()
+            )
             or self._process_owner.interrupted is not None
             or bool(self._process_owner.retained)
             or (
@@ -1146,7 +1151,7 @@ class BashSession:
             and (self._outstanding_sentinel or self._check_interrupted_group)
         ):
             self._check_interrupted_group = True
-            self._process_owner.group_snapshot(proc)
+            await self._interrupted_group_snapshot(proc)
             self._background_pids.update(process_tree.descendants_of(self._background_pids))
             self._process_owner.retained.update(self._command_descendants(proc))
         self._recovering = False
@@ -1185,12 +1190,25 @@ class BashSession:
         self._close_pending = False
         return handed_off if leave_foreground else None
 
+    async def _interrupted_group_snapshot(
+        self, proc: asyncio.subprocess.Process
+    ) -> tuple[dict[int, process_tree.ProcessIdentity], bool]:
+        try:
+            return self._process_owner.group_snapshot(proc)
+        except (OSError, RuntimeError):
+            # Discovery failed, not the earlier identification of command targets.
+            # Stop Bash first so ending its foreground cannot release its command tail.
+            if self._process_owner.retained:
+                await self._process_owner.stop_foreground(proc)
+                process_tree.signal_processes(self._process_owner.retained, signal.SIGKILL)
+            raise
+
     async def _finish_interrupted_group(self, proc: asyncio.subprocess.Process) -> None:
         """Finish identifiable foreground children, without guessing who started an orphan."""
         try:
             async with asyncio.timeout(_SIGKILL_GRACE):
                 while True:
-                    members, owned = self._process_owner.group_snapshot(proc)
+                    members, owned = await self._interrupted_group_snapshot(proc)
                     self._background_pids.update(process_tree.descendants_of(self._background_pids))
                     if owned and self._started_without_services:
                         # No pre-command services to account for. A surviving
