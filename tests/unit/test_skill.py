@@ -72,6 +72,25 @@ async def test_staged_companions_share_a_live_directory(skill_dir, no_procfs):
     assert closed.value.errno == errno.EBADF
 
 
+async def test_staged_shell_navigates_from_skill_folder(skill_dir, no_procfs):
+    from nooa.task_skills import stage_task_skills
+
+    (skill,) = stage_task_skills(skill_dir.parent).instantiate()
+    sub = skill_dir / "sub"
+    sub.mkdir()
+    try:
+        parent = await skill.shell.run("cd .. && pwd")
+        assert parent.success and parent.stdout.strip() == str(skill_dir.parent)
+        await skill.shell.close()
+        child = await skill.shell.run(f"cd {skill_dir.name}/sub && pwd")
+        assert child.success and child.stdout.strip() == str(sub)
+        await skill.shell.close()
+        restarted = await skill.shell.run("pwd && cd .. && pwd")
+        assert restarted.success and restarted.stdout.splitlines() == [str(sub), str(skill_dir)]
+    finally:
+        await skill.detach()
+
+
 async def test_staged_matches_track_selected_edition(skill_dir, no_procfs):
     from shutil import which
 

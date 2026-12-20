@@ -935,7 +935,7 @@ class ShellTools(Skill):
         super().__init__(**kwargs)
         self.default_timeout = float(default_timeout)
         self._directory = _directory
-        self.cwd = _directory.path if _directory else Path(cwd).resolve()
+        self.cwd = _directory.source if _directory else Path(cwd).resolve()
         # Ceiling for reads and replacements that need a whole file at once.
         # Ranged reads and anchor harvesting are bounded by construction and
         # are not limited by this. Raise it to work on files above the default.
