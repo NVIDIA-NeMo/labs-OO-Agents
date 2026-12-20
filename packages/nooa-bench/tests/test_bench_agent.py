@@ -1052,7 +1052,16 @@ def test_constructor_failure_releases_session_storage(tmp_path, monkeypatch, fai
 
 
 @pytest.mark.asyncio
-async def test_worker_closes_bench_storage_when_the_turn_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "agent,turn_method",
+    [
+        ("nooa_bench.gym:BenchAgentHarness", None),
+        ("nooa_bench.bench_agent:BenchAgent", "_solve_task"),  # run directly, as a plain agent
+    ],
+)
+async def test_worker_closes_bench_storage_when_the_turn_fails(
+    tmp_path, monkeypatch, agent, turn_method
+):
     """A turn that fails before any model call still ends with the host closing the harness,
     which releases the session database."""
     from nooa_bench.gym_worker import run_payload
@@ -1066,7 +1075,8 @@ async def test_worker_closes_bench_storage_when_the_turn_fails(tmp_path, monkeyp
     sessions = tmp_path / "sessions"
     episode = await run_payload(
         {
-            "agent": "nooa_bench.gym:BenchAgentHarness",
+            "agent": agent,
+            **({"turn_method": turn_method} if turn_method else {}),
             "agent_kwargs": {"sessions_dir": str(sessions)},
             "task": "task",
             "model_url": "http://127.0.0.1:1/v1",
@@ -1080,6 +1090,45 @@ async def test_worker_closes_bench_storage_when_the_turn_fails(tmp_path, monkeyp
     (database,) = sessions.glob("*.db")
     with SQLiteStorageManager(database, must_exist=True):
         pass  # An open manager would still hold the session lock.
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_and_a_failed_close_are_both_reported(tmp_path, monkeypatch, caplog):
+    """When the turn fails and closing the recording fails too, the episode keeps the turn's
+    error and the close failure is logged; neither hides the other."""
+    from nooa_bench.gym_worker import run_payload
+
+    from nooa.storage import SQLiteStorageManager
+
+    close = SQLiteStorageManager.close
+    attempts = 0
+
+    def failing_close(storage):
+        nonlocal attempts
+        attempts += 1
+        close(storage)
+        raise OSError("injected recording close failure")
+
+    async def refuse(self, task, **kwargs):
+        raise RuntimeError("the turn cannot start")
+
+    monkeypatch.setattr(SQLiteStorageManager, "close", failing_close)
+    monkeypatch.setattr(BenchAgent, "_solve_task", refuse)
+    with caplog.at_level("WARNING"):
+        episode = await run_payload(
+            {
+                "agent": "nooa_bench.gym:BenchAgentHarness",
+                "agent_kwargs": {"sessions_dir": str(tmp_path / "sessions")},
+                "task": "task",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+            },
+            tmp_path / "result.json",
+            handle_sigterm=False,
+        )
+    assert episode.stop_reason == "error" and "the turn cannot start" in (episode.error or "")
+    assert attempts == 1
+    assert "injected recording close failure" in caplog.text
 
 
 @pytest.mark.asyncio
