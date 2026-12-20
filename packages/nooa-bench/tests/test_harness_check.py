@@ -8,7 +8,9 @@ what the command itself does: its tool server, its grading, its options and exit
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -30,15 +32,22 @@ from nooa_bench.harness_check import (
     Outcome,
     Run,
     ToolServer,
+    credential_like,
+    credential_names,
+    empty_home,
     exit_code,
     grade,
     grade_close,
     grade_file,
     main,
     parse_setting,
+    plain_http_host,
     processes_in,
+    read_answer,
+    redact_results,
     refusal,
     run_cases,
+    scrub,
     write_png,
     write_skill,
 )
@@ -51,6 +60,22 @@ def _episode(stop_reason="completed", error=None, model_calls=2, setup=()):
         model_calls=[object()] * model_calls,
         runtime={"setup": json.dumps(list(setup))} if setup else {},
     )
+
+
+# A made-up value: no test may print a real key, also not in a failure message.
+FAKE_KEY = "fake-key-0123456789"
+
+
+@pytest.fixture
+def clean_environment(monkeypatch):
+    """The start-up check sees no credential-like name, whatever the developer's shell holds."""
+    for name in credential_names(os.environ):
+        monkeypatch.delenv(name)
+
+
+class _Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
 
 
 def _answer(workspace: Path, text: str) -> Path:
@@ -109,12 +134,59 @@ def test_the_answer_file_is_graded_from_the_workspace(tmp_path):
     )
     ok, seen = grade_file(_answer(tmp_path, "something else"), "word-1")
     assert not ok and seen == "answer.txt holds 'something else', not 'word-1'"
-    # A colour is right only when no other colour is named with it.
-    assert grade_file(_answer(tmp_path, "red"), "red", others=["green", "blue"])[0]
-    assert not grade_file(_answer(tmp_path, "red or blue"), "red", others=["green", "blue"])[0]
+    # The whole text is compared: the value among other text is not the answer.
+    assert grade_file(_answer(tmp_path, "red"), "red")[0]
+    for wrong in ("red or blue", "infrared", "not-word-1-extra", "the word is word-1", "word-1."):
+        for expected in ("red", "word-1"):
+            assert not grade_file(_answer(tmp_path, wrong), expected)[0], (wrong, expected)
     # A long wrong answer is cut with NOOA's own cut line, which says where the file is.
     ok, seen = grade_file(_answer(tmp_path, "x" * 5000), "word-1")
     assert not ok and "omitted" in seen and "case's workspace" in seen and len(seen) < 1000
+
+
+def test_an_answer_that_is_not_a_plain_small_file_fails_and_is_not_read(tmp_path):
+    """The agent wrote the workspace: what it left as answer.txt decides nothing the host reads."""
+    outside = tmp_path / "outside.txt"
+    outside.write_text("word-1 and a secret of the host", encoding="utf-8")
+    cases: dict[str, str] = {}
+    # A link to a file outside the case's folder, which holds the expected value.
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / "answer.txt").symlink_to(outside)
+    cases["linked"] = "is a symbolic link"
+    # A FIFO nobody writes to: reading it by path would wait for ever.
+    fifo = tmp_path / "fifo"
+    fifo.mkdir()
+    os.mkfifo(fifo / "answer.txt")
+    cases["fifo"] = "is not a regular file"
+    # A second name for a file elsewhere.
+    hard = tmp_path / "hard"
+    hard.mkdir()
+    os.link(outside, hard / "answer.txt")
+    cases["hard"] = "has another name"
+    # Far more than an answer; it starts with the expected value.
+    large = tmp_path / "large"
+    large.mkdir()
+    (large / "answer.txt").write_bytes(b"word-1" + b"x" * harness_check.MAX_ANSWER_BYTES)
+    cases["large"] = "is larger than"
+    # The workspace itself replaced by a link to a folder elsewhere.
+    elsewhere = _answer(tmp_path / "elsewhere", "word-1")
+    (tmp_path / "moved").symlink_to(elsewhere, target_is_directory=True)
+    cases["moved"] = "the workspace is no longer a plain folder"
+    for name, reason in cases.items():
+        text, problem = read_answer(tmp_path / name)
+        assert text is None and reason in problem, name
+        ok, seen = grade_file(tmp_path / name, "word-1")
+        assert not ok and reason in seen, name
+        assert "secret of the host" not in seen and "xxx" not in seen, name
+        outcome = grade("workspace", Run(episode=_episode()), tmp_path / name, "word-1")
+        assert outcome.status == FAIL and reason in outcome.observed, name
+    # At the bound a file is still read, and through one handle only.
+    exact = tmp_path / "exact"
+    exact.mkdir()
+    (exact / "answer.txt").write_bytes(b" " * (harness_check.MAX_ANSWER_BYTES - 6) + b"word-1")
+    assert grade_file(exact, "word-1")[0]
+    assert read_answer(tmp_path / "missing") == (None, None)
 
 
 def test_a_case_passes_only_when_the_host_saw_everything(tmp_path):
@@ -232,33 +304,226 @@ def test_the_exit_code_is_one_only_for_a_failed_case():
     assert exit_code([*ok, Outcome("d", FAIL, "")]) == 1
 
 
-def test_usage_errors_and_an_unreachable_model_exit_with_two(monkeypatch, capsys):
-    monkeypatch.setenv("NOOA_HARNESS_CHECK_API_KEY", "sk-secret-value")
+def test_a_name_is_credential_like_by_its_parts():
+    for name in (
+        "OPENAI_API_KEY",
+        "HF_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "nvidia_api_key",
+        "Github_Token",
+        "DB_PASSWORD",
+        "MYSQL_PASSWD",
+        "PGPASSWORD",
+        "HFTOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "KEY",
+        "MY_APIKEY",
+        "SSH_KEYS",
+        "NOOA_HARNESS_CHECK_API_KEY",
+        # NOOA reads model configuration, which can hold keys, through these.
+        "NEMO_OO_LLM_CONFIG",
+        "NEMO_OO_USER_DIR",
+    ):
+        assert credential_like(name), name
+    for name in (
+        "MONKEY",
+        "HOTKEY",
+        "KEYBOARD_LAYOUT",
+        "KEYMAP",
+        "SSH_AUTH_SOCK",
+        "PATH",
+        "HOME",
+        "PWD",
+        "OLDPWD",
+        "TOKENIZERS_PARALLELISM",
+        "SECRETARY",
+        "PASSPORT_ID",
+        "LESSKEYIN",
+        "",
+    ):
+        assert not credential_like(name), name
+
+
+def test_only_set_and_unacknowledged_names_are_reported_and_never_a_value():
+    environment = {
+        "PATH": "/bin",
+        "OPENAI_API_KEY": FAKE_KEY,
+        "HF_TOKEN": FAKE_KEY,
+        "EMPTY_TOKEN": "",  # set to nothing: no secret
+        "SORT_KEY": "name",
+    }
+    assert credential_names(environment) == ["HF_TOKEN", "OPENAI_API_KEY", "SORT_KEY"]
+    assert credential_names(environment, ["SORT_KEY", "HF_TOKEN"]) == ["OPENAI_API_KEY"]
+    assert credential_names({"PATH": "/bin"}) == []
+
+
+def test_plain_http_is_named_only_for_another_machine():
+    assert plain_http_host("http://model.example/v1") == "model.example"
+    assert plain_http_host("HTTP://10.0.0.7:8000/v1") == "10.0.0.7"
+    for url in (
+        "https://model.example/v1",
+        "http://127.0.0.1:8000/v1",
+        "http://127.8.9.1/v1",
+        "http://localhost:8000/v1",
+        "http://[::1]:8000/v1",
+    ):
+        assert plain_http_host(url) is None, url
+
+
+def test_the_command_refuses_an_environment_with_credential_like_names(
+    monkeypatch, capsys, clean_environment
+):
+    monkeypatch.setattr(harness_check, "run_cases", None)
+    monkeypatch.setattr(harness_check, "reach", None)  # refused before anything is contacted
+    monkeypatch.setattr("sys.stdin", io.StringIO(FAKE_KEY + "\n"))
+    monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("SORT_KEY", "by-name")
+    command = ["nooa_bench.gym:Missing", "--model-url", "https://model.invalid/v1"]
+    assert main([*command, "--api-key-stdin"]) == 2
+    output = capsys.readouterr()
+    assert "names look like credentials: OPENAI_API_KEY, SORT_KEY." in output.err
+    assert "Every command the agent runs inherits this environment" in output.err
+    assert "--allow-env NAME" in output.err
+    assert FAKE_KEY not in output.out + output.err and "by-name" not in output.err
+    assert "cannot import" not in output.err  # nothing was imported before the refusal
+    # One name acknowledged: the other still refuses.
+    assert main([*command, "--no-api-key", "--allow-env", "SORT_KEY"]) == 2
+    assert "credentials: OPENAI_API_KEY." in capsys.readouterr().err
+    # Both acknowledged: the command goes on (here to a class that does not exist).
+    allowed = ["--allow-env", "SORT_KEY", "--allow-env", "OPENAI_API_KEY"]
+    assert main([*command, "--no-api-key", *allowed]) == 2
+    assert "cannot import nooa_bench.gym:Missing" in capsys.readouterr().err
+    # The old variable is a credential-like name as any other, and is never read as the key.
+    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.delenv("SORT_KEY")
+    monkeypatch.setenv("NOOA_HARNESS_CHECK_API_KEY", FAKE_KEY)
+    assert main([*command, "--no-api-key"]) == 2
+    assert "credentials: NOOA_HARNESS_CHECK_API_KEY." in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main([*command, "--api-key-env", "NOOA_HARNESS_CHECK_API_KEY"])  # the flag is gone
+
+
+def test_usage_errors_and_an_unreachable_model_exit_with_two(
+    monkeypatch, capsys, clean_environment
+):
+    monkeypatch.setattr("sys.stdin", io.StringIO(FAKE_KEY + "\n"))
     with pytest.raises(SystemExit) as stopped:
         main(["nooa_bench.gym:ShellAgent"])  # no --model-url
     assert stopped.value.code == 2
     with pytest.raises(SystemExit) as stopped:
         main(["nooa_bench.gym:ShellAgent", "--model-url", "http://x", "--case", "unknown"])
     assert stopped.value.code == 2
-    assert main(["nooa_bench.gym:Missing", "--model-url", "http://127.0.0.1:1/v1"]) == 2
+    with pytest.raises(SystemExit) as stopped:  # one way to give the key, not two
+        main(["a:B", "--model-url", "http://x", "--api-key-stdin", "--no-api-key"])
+    assert stopped.value.code == 2
+    capsys.readouterr()
+    local = ["--model-url", "http://127.0.0.1:1/v1"]
+    assert main(["nooa_bench.gym:Missing", *local, "--no-api-key"]) == 2
     assert "cannot import nooa_bench.gym:Missing" in capsys.readouterr().err
-    assert main(["no-colon", "--model-url", "http://127.0.0.1:1/v1"]) == 2
+    assert main(["no-colon", *local, "--no-api-key"]) == 2
     # Nothing listens on port 1: said plainly, and no case is run.
     monkeypatch.setattr(harness_check, "run_cases", None)
-    assert main(["nooa_bench.gym:ShellAgent", "--model-url", "http://127.0.0.1:1/v1"]) == 2
+    assert main(["nooa_bench.gym:ShellAgent", *local, "--api-key-stdin"]) == 2
     output = capsys.readouterr()
     assert "the model endpoint cannot be reached, so nothing was checked" in output.err
-    assert "API key: from $NOOA_HARNESS_CHECK_API_KEY" in output.out
-    assert "sk-secret-value" not in output.out + output.err  # the key is never printed
+    assert "API key: read from standard input, held in memory only" in output.out
+    assert FAKE_KEY not in output.out + output.err  # the key is never printed
 
 
-def test_the_command_hands_its_options_to_the_cases_and_reports_a_failure(
-    monkeypatch, capsys, tmp_path
+def test_the_key_comes_from_stdin_or_a_prompt_and_never_from_the_environment(
+    monkeypatch, capsys, clean_environment
 ):
     seen: list[Options] = []
 
     async def cases(options, root, report):
         seen.append(options)
+        return []
+
+    monkeypatch.setattr(harness_check, "run_cases", cases)
+    monkeypatch.setattr(harness_check, "reach", lambda url: None)
+    prompts: list[str] = []
+
+    def prompt(text):
+        prompts.append(text)
+        return f" {FAKE_KEY}\n"
+
+    monkeypatch.setattr(harness_check.getpass, "getpass", prompt)
+    command = ["nooa_bench.gym:ShellAgent", "--model-url", "https://model.invalid/v1"]
+
+    # A pipe: the first line, without its line end; what follows is not the key.
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{FAKE_KEY}\r\nsecond line\n"))
+    assert main([*command, "--api-key-stdin"]) == 0
+    assert seen.pop().api_key == FAKE_KEY and prompts == []
+    assert "read from standard input" in capsys.readouterr().out
+    # A pipe that holds nothing.
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n"))
+    assert main([*command, "--api-key-stdin"]) == 2
+    assert "first line of standard input is empty" in capsys.readouterr().err
+    # No terminal and no flag: refused, and nothing is asked for or read.
+    monkeypatch.setattr("sys.stdin", io.StringIO(FAKE_KEY + "\n"))
+    assert main(command) == 2
+    error = capsys.readouterr().err
+    assert "standard input is not a terminal" in error and "--api-key-stdin" in error
+    assert "--no-api-key" in error and prompts == [] and seen == []
+    # A terminal: asked for without echo.
+    monkeypatch.setattr("sys.stdin", _Terminal())
+    assert main(command) == 0
+    assert seen.pop().api_key == FAKE_KEY and len(prompts) == 1 and "not echoed" in prompts[0]
+    assert "read from the terminal" in capsys.readouterr().out
+    monkeypatch.setattr(harness_check.getpass, "getpass", lambda text: "")
+    assert main(command) == 2
+    assert "no API key was entered" in capsys.readouterr().err
+    # No key at all, said explicitly: neither stdin nor the terminal is read.
+    monkeypatch.setattr("sys.stdin", None)
+    assert main([*command, "--no-api-key"]) == 0
+    assert seen.pop().api_key is None
+    assert "API key: none (--no-api-key)" in capsys.readouterr().out
+    # The key is in no text made from the options.
+    assert FAKE_KEY not in repr(Options(agent="a:B", model_url="u", api_key=FAKE_KEY))
+
+
+def test_the_key_is_not_sent_over_plain_http_to_another_machine_unasked(
+    monkeypatch, capsys, clean_environment
+):
+    seen: list[Options] = []
+
+    async def cases(options, root, report):
+        seen.append(options)
+        return []
+
+    monkeypatch.setattr(harness_check, "run_cases", cases)
+    monkeypatch.setattr(harness_check, "reach", lambda url: None)
+    command = ["nooa_bench.gym:ShellAgent", "--model-url", "http://model.invalid/v1"]
+    monkeypatch.setattr("sys.stdin", io.StringIO(FAKE_KEY + "\n"))
+    assert main([*command, "--api-key-stdin"]) == 2
+    error = capsys.readouterr().err
+    assert "refusing to send the API key to model.invalid over plain http://" in error
+    assert "--allow-plain-http" in error and seen == [] and FAKE_KEY not in error
+    # Said explicitly: it runs, with a warning.
+    monkeypatch.setattr("sys.stdin", io.StringIO(FAKE_KEY + "\n"))
+    assert main([*command, "--api-key-stdin", "--allow-plain-http"]) == 0
+    assert "warning: the API key is sent to model.invalid over plain http://" in (
+        capsys.readouterr().err
+    )
+    # No key, or this machine: nothing to protect.
+    assert main([*command, "--no-api-key"]) == 0
+    monkeypatch.setattr("sys.stdin", io.StringIO(FAKE_KEY + "\n"))
+    assert main([command[0], "--model-url", "http://127.0.0.1:9/v1", "--api-key-stdin"]) == 0
+    assert capsys.readouterr().err == "" and len(seen) == 3
+
+
+def test_the_command_hands_its_options_to_the_cases_and_reports_a_failure(
+    monkeypatch, capsys, tmp_path, clean_environment
+):
+    seen: list[Options] = []
+    homes: list[tuple[str, list[str], str | None]] = []
+
+    async def cases(options, root, report):
+        seen.append(options)
+        home = os.environ["HOME"]
+        homes.append((home, os.listdir(home), os.environ.get("XDG_CONFIG_HOME")))
+        assert root.is_absolute() and root.is_dir()
         outcomes = [
             Outcome("workspace", PASS, "answer.txt holds 'w'"),
             Outcome("tool", FAIL, "the tool was never called", ["stop_reason: completed"]),
@@ -270,46 +535,168 @@ def test_the_command_hands_its_options_to_the_cases_and_reports_a_failure(
 
     monkeypatch.setattr(harness_check, "run_cases", cases)
     monkeypatch.setattr(harness_check, "reach", lambda url: None)
-    monkeypatch.setenv("MY_KEY", "sk-secret-value")
-    code = main(
-        [
-            "nooa_bench.gym:ShellAgent",
-            "--model-url",
-            "http://model.invalid/v1",
-            "--model",
-            "m",
-            "--api-key-env",
-            "MY_KEY",
-            "--setting",
-            "summarize_above=1000",
-            "--case",
-            "tool",
-            "--case",
-            "workspace",
-            "--timeout",
-            "5",
-            "--max-model-calls",
-            "7",
-            "--images",
-            "--keep",
-            str(tmp_path / "kept"),
-        ]
-    )
-    assert code == 1
+    own_home = tmp_path / "own-home"
+    (own_home / ".config").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(own_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(own_home / ".config"))
+    monkeypatch.chdir(tmp_path)
+    command = [
+        "nooa_bench.gym:ShellAgent",
+        "--model-url",
+        "https://model.invalid/v1",
+        "--model",
+        "m",
+        "--api-key-stdin",
+        "--setting",
+        "summarize_above=1000",
+        "--case",
+        "tool",
+        "--case",
+        "workspace",
+        "--timeout",
+        "5",
+        "--max-model-calls",
+        "7",
+        "--images",
+        "--keep",
+        "kept",  # relative: the cases get an absolute folder all the same
+    ]
+    monkeypatch.setattr("sys.stdin", io.StringIO(FAKE_KEY + "\n"))
+    assert main(command) == 1
     (options,) = seen
     assert options.cases == ("workspace", "tool")  # in the command's own order
-    assert options.settings == {"summarize_above": 1000} and options.api_key == "sk-secret-value"
+    assert options.settings == {"summarize_above": 1000} and options.api_key == FAKE_KEY
     assert (options.model, options.timeout, options.max_model_calls, options.images) == (
         "m",
         5.0,
         7,
         True,
     )
+    assert options.keep == tmp_path / "kept"
     output = capsys.readouterr().out
     assert "FAIL    tool       the tool was never called\n        stop_reason: completed" in output
     assert "1 passed, 1 failed, 1 refused, 0 skipped" in output
-    assert "sk-secret-value" not in output
+    assert FAKE_KEY not in output
     assert [path.parent for path in (tmp_path / "kept").iterdir()] == [tmp_path / "kept"]
+    # The cases ran with an empty home of their own, which is gone, and the user's is back.
+    ((home, entries, xdg),) = homes
+    assert home != str(own_home) and entries == [] and xdg is None
+    assert "home: a fresh, empty folder for the agent" in output
+    assert not os.path.exists(home) and not (tmp_path / "kept" / Path(home).name).exists()
+    assert os.environ["HOME"] == str(own_home)
+    assert os.environ["XDG_CONFIG_HOME"] == str(own_home / ".config")
+    # --keep-home: the user's own, and the output says so.
+    monkeypatch.setattr("sys.stdin", io.StringIO(FAKE_KEY + "\n"))
+    assert main([*command, "--keep-home"]) == 1
+    assert homes[-1] == (str(own_home), [".config"], str(own_home / ".config"))
+    assert len(list((tmp_path / "kept").iterdir())) == 2  # each run keeps a folder of its own
+    assert "home: your own (--keep-home)" in capsys.readouterr().out
+
+
+def test_the_empty_home_is_restored_when_the_cases_fail(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    with pytest.raises(RuntimeError), empty_home() as home:
+        assert os.environ["HOME"] == str(home) and list(home.iterdir()) == []
+        assert "XDG_DATA_HOME" not in os.environ
+        raise RuntimeError("a case broke")
+    assert os.environ["HOME"] == str(tmp_path) and not home.exists()
+    assert os.environ["XDG_DATA_HOME"] == str(tmp_path / "data")
+    assert "XDG_CONFIG_HOME" not in os.environ
+
+
+def test_the_key_is_replaced_in_what_is_printed_and_in_a_kept_result(tmp_path):
+    assert scrub(f"401 for Bearer {FAKE_KEY}", FAKE_KEY) == "401 for Bearer [the API key]"
+    assert scrub("nothing", None) == "nothing" and scrub("nothing", FAKE_KEY) == "nothing"
+    home = tmp_path / "case"
+    (home / "work").mkdir(parents=True)
+    quoted = 'a"key\\with quotes'  # as JSON text its bytes differ from the key's own
+    for key in (FAKE_KEY, quoted):
+        (home / "result.json").write_text(json.dumps({"error": f"Bearer {key}"}))
+        (home / ".result.json.1.ab.tmp").write_text(f"partial {key}")
+        (home / "work" / "result.json").write_text(key)  # the agent's own file: not touched
+        (home / "other.txt").write_text(key)
+        assert redact_results(home, key) == [".result.json.1.ab.tmp", "result.json"]
+        assert json.loads((home / "result.json").read_text()) == {"error": "Bearer [the API key]"}
+        assert (home / ".result.json.1.ab.tmp").read_text() == "partial [the API key]"
+        assert (home / "work" / "result.json").read_text() == key
+        assert redact_results(home, key) == []  # nothing left to find
+    assert redact_results(home, None) == [] and redact_results(tmp_path / "missing", "k") == []
+    # A link in the place of the result is not followed, nor written through.
+    (home / "result.json").unlink()
+    (home / "result.json").symlink_to(home / "other.txt")
+    assert redact_results(home, quoted) == [] and (home / "other.txt").read_text() == quoted
+
+
+async def test_a_key_that_reached_a_result_or_an_error_is_not_kept_or_reported(
+    monkeypatch, tmp_path
+):
+    """Whatever put the key there: the kept result and the report do not hold it."""
+    from nooa_bench import gym_worker
+
+    async def leaking(payload, result, **kwargs):
+        assert payload["headers"] == {"Authorization": f"Bearer {FAKE_KEY}"}
+        result.write_text(json.dumps({"recorded": payload["headers"]}), encoding="utf-8")
+        raise RuntimeError(f"401 Unauthorized for Bearer {FAKE_KEY}")
+
+    monkeypatch.setattr(gym_worker, "run_payload", leaking)
+    options = Options(
+        agent="a:B", model_url="https://model.invalid/v1", api_key=FAKE_KEY, cases=("workspace",)
+    )
+    (outcome,) = await run_cases(options, tmp_path / "run")
+    assert outcome.status == FAIL
+    assert "401 Unauthorized for Bearer [the API key]" in outcome.observed
+    assert outcome.details == [
+        "the API key was in result.json and was replaced there: it has leaked"
+    ]
+    written = [path for path in (tmp_path / "run").rglob("*") if path.is_file()]
+    assert (tmp_path / "run" / "workspace" / "result.json") in written
+    assert not [path for path in written if FAKE_KEY.encode() in path.read_bytes()]
+    assert FAKE_KEY not in repr(outcome)
+
+
+def test_the_command_in_a_process_of_its_own_reads_the_key_from_a_pipe(tmp_path):
+    """The whole command, as it is called: the key goes in through a pipe and comes out nowhere."""
+    environment = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": os.pathsep.join(sys.path),
+        "HOME": str(tmp_path),
+    }
+    command = [
+        sys.executable,
+        "-m",
+        "nooa_bench.harness_check",
+        "nooa_bench.gym:ShellAgent",
+        "--model-url",
+        "http://127.0.0.1:1/v1",  # nothing listens there: no model is contacted
+    ]
+
+    def run(*flags, key_in_environment=False):
+        extra = {"MODEL_API_KEY": FAKE_KEY} if key_in_environment else {}
+        return subprocess.run(
+            [*command, *flags],
+            input=FAKE_KEY + "\n",
+            env={**environment, **extra},
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=110,
+        )
+
+    done = run("--api-key-stdin")
+    assert done.returncode == 2, done.stderr.replace(FAKE_KEY, "<key>")
+    assert "API key: read from standard input" in done.stdout
+    assert "cannot be reached" in done.stderr
+    assert FAKE_KEY not in done.stdout + done.stderr
+    # A pipe and no flag: refused, the pipe is not read as a key.
+    done = run()
+    assert done.returncode == 2 and "standard input is not a terminal" in done.stderr
+    # A credential-like variable in the process's own environment: refused by name.
+    done = run("--api-key-stdin", key_in_environment=True)
+    assert done.returncode == 2 and "credentials: MODEL_API_KEY." in done.stderr
+    assert FAKE_KEY not in done.stdout + done.stderr
+    assert not [path for path in tmp_path.rglob("*") if path.is_file()]  # nothing was written
 
 
 # --- the plumbing, end to end ---------------------------------------------------------------------
@@ -397,7 +784,7 @@ async def test_the_cases_run_through_the_worker_and_are_graded_from_the_host_sid
     options = Options(
         agent="nooa_bench.gym:ShellAgent",
         model_url="http://model.invalid/v1",
-        api_key="test-key",
+        api_key=FAKE_KEY,
         timeout=60,
     )
     reported: list[Outcome] = []
@@ -418,10 +805,16 @@ async def test_the_cases_run_through_the_worker_and_are_graded_from_the_host_sid
     assert "the task brings skills" in by_case["skill"].observed
     assert exit_code(outcomes) == 0
     # The key reaches the model as a header, and no file the command wrote holds it.
-    assert scripted_model and set(scripted_model) == {"Bearer test-key"}
+    assert scripted_model and set(scripted_model) == {f"Bearer {FAKE_KEY}"}
     written = [path for path in (tmp_path / "run").rglob("*") if path.is_file()]
     assert (tmp_path / "run" / "tool" / "result.json") in written
-    assert not [path for path in written if b"test-key" in path.read_bytes()]
+    assert not [path for path in written if FAKE_KEY.encode() in path.read_bytes()]
+    # The worker records each request's body and not its headers: nothing had to be replaced,
+    # and the recorded requests are there in full.
+    assert not [line for outcome in outcomes for line in outcome.details if "API key" in line]
+    recorded = json.loads((tmp_path / "run" / "tool" / "result.json").read_text())["model_calls"]
+    assert recorded and all(call["request"].get("input") for call in recorded)
+    assert not [call for call in recorded if "headers" in call or "headers" in call["request"]]
 
 
 async def test_a_harness_that_drops_the_tools_fails_the_tool_case(
