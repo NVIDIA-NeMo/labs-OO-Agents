@@ -271,8 +271,8 @@ class BashSession:
         the control reader ("readuntil() called while another coroutine is
         already waiting").
         """
-        if self._close_pending:
-            raise RuntimeError("bash cleanup is incomplete; retry close() before starting")
+        # A reset holds _start_lock across both close and restart. A caller that
+        # arrives during that close must wait, not report failed cleanup.
         if self._ready:
             return
         require_posix("The bash session (ShellTools, RepoTools, skills that run shell commands)")
