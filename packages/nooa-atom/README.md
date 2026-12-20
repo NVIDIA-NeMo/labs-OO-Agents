@@ -466,9 +466,10 @@ completed episode. Operational session IDs and job names are not display titles.
 The native Gym plumbing and typed iteration/retry stop classification are a separate
 harness prerequisite, not the persistence treatment itself. At SIGTERM the worker tries
 to publish a lean checkpoint, then requests cancellation even if the save failed. It skips
-the deadline snapshot after a policy violation invalidates the output and never waits for
-the output publication lock. This is not an I/O timeout: rendering, updating the receipt,
-or writing or renaming a file can still stall past the supervisor's grace period.
+the deadline snapshot after a policy violation invalidates the output, if another thread
+holds the policy guard when rendering begins, or if the output publication lock is busy.
+This is not an I/O timeout: rendering, updating the receipt, or writing or renaming a file
+can still stall past the supervisor's grace period.
 
 The host must corroborate a budget stop with its supervisor record and check the episode's
 policy evidence against the receipt for this run before accepting the output. An interrupted

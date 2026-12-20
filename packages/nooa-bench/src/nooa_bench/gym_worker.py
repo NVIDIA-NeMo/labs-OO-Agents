@@ -53,8 +53,8 @@ SIGTERM and waits a short grace period before SIGKILL. The worker uses that wind
 to stop the agent and write the episode it has so far with stop reason
 ``timeout_exceeded``, so Gym grades the sandbox state instead of failing the rollout.
 SIGTERM attempts a checkpoint before requesting cancellation. It skips the attempt if a
-rule has already invalidated the result or the publication lock is busy; it does not wait
-for that lock. Receipt and filesystem I/O can still stall until SIGKILL. SIGINT and
+rule has already invalidated the result, the policy guard is busy, or the publication lock
+is busy. Receipt and filesystem I/O can still stall until SIGKILL. SIGINT and
 internal cancellation leave no ``timeout_exceeded`` result and stay failures.
 
 The worker also writes the episode so far after every model call, without the request

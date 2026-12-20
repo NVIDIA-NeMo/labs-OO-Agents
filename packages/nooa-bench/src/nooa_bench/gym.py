@@ -1513,7 +1513,8 @@ async def run_gym_episode(
     ``snapshot`` is called once the run starts with a function that renders the episode so
     far under a given stop reason. A caller that must checkpoint on a deadline (the worker,
     inside the supervisor's TERM grace) renders and writes it synchronously, before the
-    cancelled agent's own cleanup gets to run.
+    cancelled agent's own cleanup gets to run. A ``timeout_exceeded`` snapshot raises
+    ``BlockingIOError`` if the policy guard is busy; the caller skips that save.
     ``checkpoint`` is called after every completed model call with the episode so far, under
     the stop reason ``checkpoint``. A caller that writes it down (the worker) leaves the work
     so far behind even if the process is killed without warning. Such an episode is not a
@@ -1653,8 +1654,17 @@ async def run_gym_episode(
                 episode.error = "benchmark policy/coverage verdict failed or incomplete"
         return episode
 
+    def render_snapshot(stop: str) -> GymEpisode:
+        guard = client._required_episode_policy
+        if stop == "timeout_exceeded" and guard is not None:
+            # Don't probe and release: the guard could become busy again before a receipt
+            # read, write or violation check. Release before the worker publishes the result.
+            with guard.deadline_snapshot():
+                return render(stop, error=interrupted)
+        return render(stop, error=interrupted)
+
     if snapshot is not None:
-        snapshot(lambda stop: render(stop, error=interrupted))
+        snapshot(render_snapshot)
     if checkpoint is not None:
         client._after_call = lambda: checkpoint(
             render(

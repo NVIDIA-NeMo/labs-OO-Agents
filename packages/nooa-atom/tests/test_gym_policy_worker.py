@@ -354,6 +354,70 @@ async def test_worker_sigterm_checkpoint_is_incomplete_until_final_coverage_and_
     assert not callbacks
 
 
+@pytest.mark.parametrize("late_violation", [False, True])
+async def test_sigterm_skips_a_busy_policy_guard(tmp_path, wire, monkeypatch, late_violation):
+    import signal
+    import threading
+
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.update({sig: fn}))
+    monkeypatch.setattr(loop, "remove_signal_handler", callbacks.pop)
+    requested = asyncio.Event()
+
+    class StalledCall(asyncio.Event):
+        async def wait(self):
+            loop.call_soon_threadsafe(requested.set)
+            return await super().wait()
+
+    scripts, _, clients = wire
+    scripts.extend(["print('working')", StalledCall()])
+    _, inputs, output = payload(tmp_path)
+    task = asyncio.create_task(main(inputs, output))
+    held, release, expired = threading.Event(), threading.Event(), threading.Event()
+
+    def hold_guard():
+        guard = clients[0]._required_episode_policy
+        with guard._lock:
+            held.set()
+            if not release.wait(5):  # unblock a regressed deadline render
+                expired.set()
+            if late_violation:
+                guard.violate("title_mutation")
+
+    holder = threading.Thread(target=hold_guard)
+    try:
+        await asyncio.wait_for(requested.wait(), 30)
+        holder.start()
+        assert held.wait(5)
+        before = output.read_bytes()
+        receipt_path = output.with_name(output.name + ".atom-policy.json")
+        before_receipt = receipt_path.read_bytes()
+        assert GymEpisode.from_json(before).stop_reason == "checkpoint"
+        callbacks[signal.SIGTERM]()
+        assert task.cancelling() and not expired.is_set()
+        assert output.read_bytes() == before  # no unverified timeout result
+        assert receipt_path.read_bytes() == before_receipt
+        release.set()
+        holder.join(5)
+        assert not holder.is_alive()
+        await task
+    finally:
+        release.set()
+        if holder.ident is not None:
+            holder.join(5)
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    episode, receipt = read(output)
+    assert receipt["phase"] == "final" and episode.runtime["stop_signal"] == "SIGTERM"
+    assert episode.stop_reason == ("error" if late_violation else "timeout_exceeded")
+    assert receipt["verdict"] == ("fail" if late_violation else "pass")
+    assert episode.runtime["benchmark_policy_violations"] == (
+        "title_mutation" if late_violation else ""
+    )
+
+
 @pytest.mark.parametrize("violation", [False, True])
 async def test_a_checkpoint_under_a_policy_stays_a_checkpoint_unless_a_rule_was_broken(
     tmp_path, wire, violation
