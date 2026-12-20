@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
+from nooa._pinned_directory import PinnedDirectory
 from nooa.skill import SkillFile, TextSkill, TextSkillDeclaration, _parse_frontmatter
 
 
@@ -77,6 +78,8 @@ class StagedTaskSkills:
         skills = []
         for declaration in self.declarations:
             try:
+                if declaration.directory is not None:
+                    declaration.directory.check_source()
                 skills.append(TextSkill._from_declaration(declaration))
             except (ValueError, OSError, TypeError) as error:
                 raise TaskSkillError(f"invalid task skill {declaration.path}: {error}") from error
@@ -171,6 +174,7 @@ def stage_task_skills(skills_dir: str | Path) -> StagedTaskSkills:
                                 meta["description"].strip(),
                                 body,
                                 tuple(sorted(files, key=lambda file: file.path)),
+                                PinnedDirectory(root / folder, fd),
                             )
                         )
                 except (ValueError, OSError, RecursionError) as error:
@@ -213,6 +217,6 @@ def load_task_skills(skills_dir: str | Path) -> dict[str, TextSkill]:
 def task_skill_records(bindings: Mapping[str, TextSkill]) -> list[dict[str, str]]:
     """Report source, declaration and verified binding without copying instruction text."""
     return [
-        {"source_folder": str(skill.source_dir), "declared_name": skill.id, "binding": name}
+        {"source_folder": str(skill._source_folder), "declared_name": skill.id, "binding": name}
         for name, skill in bindings.items()
     ]

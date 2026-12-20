@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 import yaml
 from pydantic import BaseModel
 
+from nooa._pinned_directory import PinnedDirectory
 from nooa.agentdoc import hidden
 from nooa.context_blocks.models import Context
 
@@ -536,6 +537,7 @@ class TextSkillDeclaration:
     description: str
     body: str
     files: tuple[SkillFile, ...]
+    directory: PinnedDirectory | None = None
 
 
 class TextSkill(Skill):
@@ -592,11 +594,12 @@ class TextSkill(Skill):
                 "__annotations__": {"shell": ShellTools, "files": list[SkillFile]},
             },
         )
-        self._skill_path = declaration.path
+        self._source_folder = declaration.path
+        self._skill_path = declaration.directory.path if declaration.directory else declaration.path
         self.id = id or skill_id
         self.description = description
         self.files = list(declaration.files)
-        self.shell = ShellTools(cwd=str(declaration.path))
+        self.shell = ShellTools(cwd=str(self._skill_path), _directory=declaration.directory)
         super().__init__()
 
     @property

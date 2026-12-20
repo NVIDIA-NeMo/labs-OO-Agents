@@ -604,7 +604,7 @@ class AtomHarness(Agent):
                     raise ValueError("attribute or catalog entry does not hold the skill")
             except Exception as error:
                 raise TaskSkillError(
-                    f"cannot bind task skill {skill.source_dir} as self.{attr}: {error}"
+                    f"cannot bind task skill {skill._source_folder} as self.{attr}: {error}"
                 ) from error
         agent.context["task_skills"] = Context(
             "Skills this task brings; read instructions with print(self.skills.doc('<name>')).\n"

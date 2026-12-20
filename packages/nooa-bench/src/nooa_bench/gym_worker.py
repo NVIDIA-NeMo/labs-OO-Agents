@@ -47,7 +47,9 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   declarations, also for timeouts/checkpoints. Missing evidence is not successful delivery.
   Stage physical skill folders and declaration files (no links); the manifest lists regular
   companion files. Declarations and manifests are bounded and fixed for the episode, not the
-  contents of companion files. YAML aliases are not supported in task frontmatter.
+  contents of companion files. Each staged skill keeps its directory open for its consumers;
+  its live source directory and shell use a Linux procfs descriptor path, while binding records
+  retain the original folder name. YAML aliases are not supported in task frontmatter.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to the turn method as ``attachments`` and shown
   to the model with the task; an agent whose turn method has no such parameter is refused.

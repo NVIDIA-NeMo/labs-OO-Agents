@@ -40,6 +40,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any
 
+from nooa._pinned_directory import PinnedDirectory
 from nooa.agentdoc import hidden, spec
 from nooa.errors.hints import RUN_COMMAND, has_own_hint, register_hint
 from nooa.skill import Skill
@@ -100,6 +101,7 @@ class Match:
         text: str,
         *,
         resolved_path: str | Path,
+        _directory: PinnedDirectory | None = None,
     ):
         self._path = path
         anchor = Path(resolved_path)
@@ -108,7 +110,8 @@ class Match:
             # which is not the shell cwd — so a relative anchor would silently
             # point at a different file. Fail loudly instead.
             raise ValueError(f"Match.resolved_path must be absolute, got {str(resolved_path)!r}")
-        self._resolved_path = str(anchor.resolve())
+        self._directory = _directory
+        self._resolved_path = str(_directory.resolve(anchor) if _directory else anchor.resolve())
         self._start = start
         self._end = end
         self._text = text
@@ -172,6 +175,7 @@ class Match:
                 stop,
                 text,
                 resolved_path=self._resolved_path,
+                _directory=self._directory,
             )
 
         raise TypeError(f"indices must be int or slice, not {type(key).__name__}")
@@ -896,6 +900,7 @@ class ShellTools(Skill):
         default_timeout: float = 30.0,
         keep_background_on_close: bool = False,
         max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+        _directory: PinnedDirectory | None = None,
         **kwargs: Any,
     ):
         if (
@@ -912,7 +917,8 @@ class ShellTools(Skill):
             raise ValueError("max_file_bytes must be a positive whole number of bytes")
         super().__init__(**kwargs)
         self.default_timeout = float(default_timeout)
-        self.cwd = Path(cwd).resolve()
+        self._directory = _directory
+        self.cwd = _directory.path if _directory else Path(cwd).resolve()
         # Ceiling for reads and replacements that need a whole file at once.
         # Ranged reads and anchor harvesting are bounded by construction and
         # are not limited by this. Raise it to work on files above the default.
@@ -925,6 +931,7 @@ class ShellTools(Skill):
         # ``keep_background_on_close`` lets background jobs outlive close().
         self._session: BashSession = BashSession(
             cwd=str(self.cwd),
+            _directory=_directory,
             init_command=init_command,
             keep_background_on_close=keep_background_on_close,
         )
@@ -956,7 +963,8 @@ class ShellTools(Skill):
 
     def _resolve_path(self, path: str) -> Path:
         """Resolve a file-operation path relative to cwd when not absolute."""
-        return (self.cwd / path).resolve()
+        candidate = self.cwd / path
+        return self._directory.resolve(candidate) if self._directory else candidate.resolve()
 
     async def run(
         self,
@@ -1270,6 +1278,7 @@ class ShellTools(Skill):
                     line_no,
                     line,
                     resolved_path=resolved,
+                    _directory=self._directory,
                 )
             )
         return out
@@ -1392,7 +1401,14 @@ class ShellTools(Skill):
             text, clamped_end = read_line_range(
                 resolved, start, end, max_line_chars=self.max_file_bytes
             )
-            return Match(str(path), start, clamped_end, text, resolved_path=resolved)
+            return Match(
+                str(path),
+                start,
+                clamped_end,
+                text,
+                resolved_path=resolved,
+                _directory=self._directory,
+            )
 
         content = read_whole_file_checked(
             resolved,
@@ -1404,7 +1420,9 @@ class ShellTools(Skill):
             ),
         )
         total = len(content.splitlines(keepends=True))
-        return Match(str(path), 1, total, content, resolved_path=resolved)
+        return Match(
+            str(path), 1, total, content, resolved_path=resolved, _directory=self._directory
+        )
 
     async def replace(
         self,

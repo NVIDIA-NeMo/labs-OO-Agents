@@ -641,7 +641,7 @@ def bind_task_skills(agent: Any, skills: Mapping[str, TextSkill]) -> None:
                 raise ValueError("attribute does not hold the skill")
         except Exception as error:
             raise TaskSkillError(
-                f"cannot bind task skill {skill.source_dir} as self.{attr}: {error}"
+                f"cannot bind task skill {skill._source_folder} as self.{attr}: {error}"
             ) from error
     agent.context_manager["task_skills"] = _task_skills_block(skills)
 

@@ -34,6 +34,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 from nooa._bounded_text import cut_text
+from nooa._pinned_directory import PinnedDirectory
 from nooa._platform import require_posix
 from nooa.tools._bash_process import _BashProcess
 
@@ -136,9 +137,11 @@ class BashSession:
         init_command: str | None = None,
         *,
         keep_background_on_close: bool = False,
+        _directory: PinnedDirectory | None = None,
     ) -> None:
         """Configure the working directory and optional command to run on each start."""
-        self._cwd = Path(cwd).resolve()
+        self._directory = _directory
+        self._cwd = _directory.path if _directory else Path(cwd).resolve()
         # Ends bash, however the session goes away; survives restarts.
         self._process_owner = _BashProcess(keep_background=keep_background_on_close)
         # PIDs of background jobs as of the last completed command.
@@ -188,7 +191,8 @@ class BashSession:
 
     @cwd.setter
     def cwd(self, value: str | Path) -> None:
-        self._cwd = Path(value).resolve()
+        path = Path(value)
+        self._cwd = self._directory.resolve(path) if self._directory else path.resolve()
 
     @property
     def keep_background_on_close(self) -> bool:
@@ -307,6 +311,9 @@ class BashSession:
     async def _start_bash(self) -> None:
         self._start_count += 1
         env = os.environ.copy()
+        if self._directory is not None and self._cwd.is_relative_to(self._directory.path):
+            # Keep the logical cwd anchored when bash reports it back after a command.
+            env["PWD"] = str(self._cwd)
         env["PS1"] = ""
         env["TERM"] = "dumb"
 

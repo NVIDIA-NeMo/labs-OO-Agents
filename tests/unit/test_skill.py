@@ -13,6 +13,47 @@ from nooa.agentdoc import doc
 from nooa.tools import ShellTools
 
 
+async def test_staged_companions_share_a_live_directory(skill_dir):
+    import gc
+
+    from nooa.task_skills import stage_task_skills, task_skill_records
+
+    companion = skill_dir / "guide.txt"
+    companion.write_text("first")
+    staged = stage_task_skills(skill_dir.parent)
+    (root,) = staged.instantiate()
+    (child,) = staged.instantiate()
+    handle = root.source_dir
+    try:
+        assert handle == child.source_dir and handle.samefile(skill_dir)
+        assert task_skill_records({"guide": root})[0]["source_folder"] == str(skill_dir)
+        assert (await root.shell.run("cat guide.txt")).stdout == "first"
+        companion.write_text("second")
+        match = await root.shell.read("guide.txt")
+        assert Path(match.resolved_path).parent == handle
+        assert (await child.shell.run("cat guide.txt")).stdout == match.text == "second"
+        await child.shell.replace(match, "third")
+        await root.shell.close()
+        assert (await root.shell.run("cat guide.txt")).stdout == "third"
+        assert root.shell.cwd == handle
+    finally:
+        await root.detach()
+        await child.detach()
+    del staged, root, child, match
+    gc.collect()
+    assert not handle.exists()
+
+
+def test_staged_binding_rejects_mismatched_identity(skill_dir, monkeypatch):
+    from nooa.task_skills import TaskSkillError, stage_task_skills
+
+    staged = stage_task_skills(skill_dir.parent)
+    # Model a filesystem reporting a different identity without mutating the tree.
+    monkeypatch.setattr(Path, "lstat", lambda path: path.parent.stat())
+    with pytest.raises(TaskSkillError, match="staged directory identity changed"):
+        staged.instantiate()
+
+
 def test_skill_metaclass_composes_with_abc():
     class AbstractSkill(Skill, ABC):
         @abstractmethod
