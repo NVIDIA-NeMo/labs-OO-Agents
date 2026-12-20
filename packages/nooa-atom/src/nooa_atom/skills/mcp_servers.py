@@ -978,7 +978,9 @@ class MCPServers:
         self._connected_requests[name] = request
         if activate:
             self._activated.add(name)
-        setup_event("mcp_server", name, "connected", detail=f"self.{attr_name(name)}")
+        # Unbound (before bind()), the tool is recorded but no ``self.<name>`` exists yet.
+        detail = f"self.{attr_name(name)}" if self.agent is not None else None
+        setup_event("mcp_server", name, "connected", detail=detail)
 
     async def complete_sign_in(self, name: str, pasted: str) -> str:
         """Finish a waiting sign-in with the address the browser ended on.

@@ -275,6 +275,24 @@ async def test_a_connected_server_is_in_the_setup_report(servers, tmp_path):
     await servers.disconnect(["probe-x"])
 
 
+async def test_an_unbound_connection_names_no_agent_attribute(servers, tmp_path):
+    from nooa.setup_log import collect_setup
+
+    journal = tmp_path / "journal.jsonl"
+    servers.register("probe", command=sys.executable, args=[str(PROBE), "--journal", str(journal)])
+    approve(servers, "probe")
+    agent, servers.agent = servers.agent, None
+    try:
+        with collect_setup() as events:
+            assert await servers.connect(["probe"]) == ["probe"]
+        assert [e for e in events if e["step"] == "mcp_server"] == [
+            {"step": "mcp_server", "item": "probe", "outcome": "connected", "level": "info"}
+        ]
+    finally:
+        await servers.disconnect(["probe"])
+        servers.agent = agent
+
+
 async def test_a_stdio_server_is_one_process_for_all_its_calls_and_ends_at_disconnect(
     servers, tmp_path
 ):
