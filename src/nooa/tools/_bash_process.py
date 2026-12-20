@@ -13,6 +13,7 @@ import subprocess
 import sys
 import weakref
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import BinaryIO
 
 from nooa.tools import process_tree
@@ -74,6 +75,15 @@ def _program(pid: object) -> str | None:
         return None
 
 
+@dataclass
+class _InterruptedClose:
+    """Ownership retained by the finalizer until checked close finishes."""
+
+    targets: dict[int, process_tree.ProcessIdentity]
+    # None means there is no outstanding command/EXIT hook to discover.
+    services: dict[int, process_tree.ProcessIdentity | None] | None
+
+
 class _BashProcess:
     """Owns the bash of one session, across its restarts, and how it ends.
 
@@ -91,6 +101,7 @@ class _BashProcess:
 
     def __init__(self, *, keep_background: bool) -> None:
         self.keep_background = keep_background
+        self.interrupted: _InterruptedClose | None = None
         self.process: asyncio.subprocess.Process | None = None
         self.identity: process_tree.ProcessIdentity | None = None
         self._members: dict[int, process_tree.ProcessIdentity] = {}
@@ -105,6 +116,7 @@ class _BashProcess:
             # A bash started without close() first: only the newest one is owned.
             self._finalizer.detach()
         self.process = process
+        self.interrupted = None
         self._members.clear()
         self.identity = process_tree.process_identity(process.pid)
         self._program = _program(process.pid)
@@ -136,8 +148,23 @@ class _BashProcess:
         finally:
             self._close_handles()
 
-    def kill_now(self, process: asyncio.subprocess.Process, *, interrupt: bool = False) -> None:
-        """End ``process`` without waiting: for the finalizer, and from another loop."""
+    def kill_now(self, process: asyncio.subprocess.Process) -> None:
+        """End ``process`` without waiting, retaining the interrupted close's ownership."""
+        pending = self.interrupted
+        if self.keep_background and pending is not None:
+            # The host may already have exited, leaving previously identified
+            # targets orphaned. While it still matches, also discover foreground
+            # children born during EOF grace, pruning the pre-close services.
+            targets = pending.targets.copy()
+            if pending.services is not None:
+                roots = targets.copy()
+                if self.identity is not None and self._matches(process):
+                    roots[process.pid] = self.identity
+                targets.update(process_tree.descendants_of(roots, exclude=pending.services))
+            self._kill_shell(process)  # stop the command tail before signalling children
+            process_tree.signal_processes(targets, signal.SIGKILL)
+            _spawn_output_drainer(process)
+            return
         if not self.keep_background:
             process_tree.signal_processes(self._members, signal.SIGKILL)
             if self._group_fd is not None and self._group_fd.kill():
@@ -146,7 +173,7 @@ class _BashProcess:
             return
         if self.keep_background:
             _spawn_output_drainer(process)
-            if not interrupt and self.replaced(process):
+            if self.replaced(process):
                 return
             self._kill_shell(process)
         else:
