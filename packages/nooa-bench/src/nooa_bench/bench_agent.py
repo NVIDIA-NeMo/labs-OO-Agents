@@ -30,6 +30,7 @@ _agentdoc_hidden_names = {"_hidden"}
 with _hidden:
     import logging
     import os
+    from pathlib import Path
     from typing import TYPE_CHECKING, Annotated, Any
 
     from nooa import Agent, Context, no_trace, strategy
@@ -46,6 +47,15 @@ with _hidden:
 
     # The task text is rendered in full; other inputs keep the default bounds.
     _TaskDescription = Annotated[str, spec(max_string=None)]
+
+    def _mkdir_recording_folder(folder: Path) -> None:
+        """Create missing directories owner-only; leave existing permissions alone."""
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+        except FileNotFoundError:
+            # Path.mkdir(parents=True) applies the requested mode only to the leaf.
+            _mkdir_recording_folder(folder.parent)
+            folder.mkdir(mode=0o700, exist_ok=True)
 
     class _BenchView(CodeActV2View):
         """CodeActV2's view with concise class docs and no state or cell-state inventory.
@@ -184,17 +194,21 @@ class BenchAgent(
         if sessions_dir is not None:
             if kwargs.get("storage") is not None:
                 raise ValueError("give sessions_dir or storage, not both")
-            from pathlib import Path
             from uuid import uuid4
 
             from nooa.storage import SQLiteStorageManager
 
             folder = Path(sessions_dir)
-            folder.mkdir(parents=True, exist_ok=True)
+            _mkdir_recording_folder(folder)
+            database = folder / f"{uuid4().hex}.db"
+            # Reserve fresh inodes before opening storage: SQLite derives the rollback
+            # journal mode bits from the database. The manager retains its .lock inode.
+            database.touch(mode=0o600, exist_ok=False)
+            database.with_suffix(".lock").touch(mode=0o600, exist_ok=False)
             # The rollback journal, as for Atom's session files: the folder may be copied out of
             # a sandbox, and one closed file then holds everything.
             session_storage = SQLiteStorageManager(
-                folder / f"{uuid4().hex}.db", journal_mode="delete", check_same_thread=False
+                database, must_exist=True, journal_mode="delete", check_same_thread=False
             )
             kwargs["storage"] = session_storage
         try:

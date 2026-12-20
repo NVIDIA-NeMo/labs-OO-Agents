@@ -772,6 +772,11 @@ def _acquire_session_lock(lock_path: str) -> int:
                 f"(owner pid unavailable — lock file {lock_path!r} is empty or unreadable)."
             )
         raise SessionAlreadyActiveError(msg, session_id=session_id, owner_pid=owner_pid) from None
+    except BaseException:
+        # An interrupted flock has not handed the descriptor to its caller.
+        with suppress(OSError):
+            os.close(fd)
+        raise
 
     # Holder now; replace any stale predecessor record with ours.
     try:
@@ -894,23 +899,24 @@ class SQLiteStorageManager:
         self._lock_fd: int | None = None
         self._closed = False
 
-        if self._db_path != ":memory:":
-            # Check before locking so a missing file (or directory) creates no
-            # stray lock file. mode=rw below still covers a delete after this.
-            if must_exist and not Path(self._db_path).exists():
-                raise sqlite3.OperationalError(f"unable to open database file: {self._db_path}")
-            lock_path = str(Path(self._db_path).with_suffix(".lock"))
-            self._lock_fd = _acquire_session_lock(lock_path)
-
         self._db_lock = threading.RLock()
-
         try:
+            if self._db_path != ":memory:":
+                # Check before locking so a missing file (or directory) creates no
+                # stray lock file. mode=rw below still covers a delete after this.
+                if must_exist and not Path(self._db_path).exists():
+                    raise sqlite3.OperationalError(f"unable to open database file: {self._db_path}")
+                lock_path = str(Path(self._db_path).with_suffix(".lock"))
+                self._lock_fd = _acquire_session_lock(lock_path)
+
             self._conn = self._open_connection()
             _ensure_schema(self._conn)
             self._backend = SQLiteEventBackend(self._conn, lock=self._db_lock)
             self._backend._on_io_error = self._reconnect
-        except Exception:
-            self.close()
+        except BaseException:
+            # Keep the construction error even if cleanup itself fails.
+            with suppress(BaseException):
+                self.close()
             raise
 
     def _open_connection(self) -> sqlite3.Connection:
@@ -920,6 +926,16 @@ class SQLiteStorageManager:
             conn = sqlite3.connect(uri, uri=True, check_same_thread=self._check_same_thread)
         else:
             conn = sqlite3.connect(self._db_path, check_same_thread=self._check_same_thread)
+        try:
+            self._configure_connection(conn)
+        except BaseException:
+            # The manager does not own this connection until we return it.
+            with suppress(BaseException):
+                conn.close()
+            raise
+        return conn
+
+    def _configure_connection(self, conn: sqlite3.Connection) -> None:
         # Retry up to 5 s on SQLITE_BUSY before raising, giving concurrent
         # readers time to release shared locks on virtiofs/FUSE mounts.
         conn.execute("PRAGMA busy_timeout=5000")
@@ -942,7 +958,6 @@ class SQLiteStorageManager:
         # malformed". FULL fsyncs before the commit is acknowledged, so an
         # interrupted write rolls back cleanly.
         conn.execute("PRAGMA synchronous=FULL")
-        return conn
 
     def _reconnect(self) -> None:
         """Close the current connection and open a fresh one.
