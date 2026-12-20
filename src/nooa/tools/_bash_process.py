@@ -181,6 +181,17 @@ class _BashProcess:
         now = _program(process.pid)
         return self._program is not None and now is not None and now != self._program
 
+    async def exit_on_eof(self, process: asyncio.subprocess.Process) -> bool:
+        """Give an idle Bash on this loop a bounded chance to run its EXIT trap."""
+        if process.stdin is not None and self._matches(process):
+            process.stdin.close()
+            try:
+                await self._confirm_exit(process)
+                return True
+            except RuntimeError:
+                pass  # Grace expired; the session still owns the trap's foreground.
+        return False
+
     async def stop_foreground(self, process: asyncio.subprocess.Process) -> None:
         """End Bash (including an exec replacement), retaining its pipes for handoff."""
         if not self._ended(process):
@@ -201,7 +212,11 @@ class _BashProcess:
             # Stop an ordinary idle shell before inspecting its pipes. When an
             # independent service redirected output, Bash was their last writer.
             # A selected foreground must instead keep its readers across transfer.
-            keep_host = not interrupt and (leave_foreground or self.replaced(process))
+            keep_host = (
+                not interrupt
+                and not self._ended(process)
+                and (leave_foreground or self.replaced(process))
+            )
             if not keep_host:
                 await self.stop_foreground(process)
                 await asyncio.sleep(0)  # let pipe transports observe EOF

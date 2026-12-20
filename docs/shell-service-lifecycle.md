@@ -29,9 +29,12 @@ to start a server in a Shell's background instead: closing the session
 cancels jobs, which stops their commands.
 
 Scope exit closes all owned Bash sessions through the existing preservation
-path, including after an exception or cancellation. If a session close raises
-an ordinary exception, the scope retries that session once. It releases only
-sessions that closed successfully. If cleanup still fails, scope exit raises
+path, including after an exception or cancellation. Cancellation during scope
+exit waits for all owned cleanup; repeated cancellation does not interrupt it.
+An existing invocation error takes precedence over cancellation during cleanup.
+If a session close raises an ordinary exception, the scope retries that session
+once. It releases only sessions that closed successfully. If cleanup still fails,
+scope exit raises
 the cleanup error, or logs it and adds a note to an existing invocation error
 without replacing it. A caller holding the scope can retry `await shells.aclose()`;
 otherwise the harness must tear down the remaining processes or sandbox.
@@ -39,10 +42,14 @@ Guarded Atom Gym episodes close the session registry first, then the shell scope
 before finalizing their policy receipt. A terminal scope cleanup failure records
 `shell_scope_close_failed` and retains the harness-owned session directory for diagnosis.
 
-On ordinary close, Bash exits before the session checks its stdout and stderr
-for remaining writers. If a service redirected both streams and no other writer
-remains, it does not need a detached reader. Pipes that still have writers,
-including Atom's retained per-command pipes, require an acknowledged reader.
+On ordinary close of an idle preserved shell on its original loop, Bash gets
+EOF and a bounded grace period to run its `EXIT` hook. If the hook stalls,
+close stops its foreground using the same identity checks as for an interrupted
+command. Busy foregrounds and forced resets do not receive this grace period.
+Bash exits before the session checks its stdout and stderr for remaining writers.
+A service that redirected both streams needs no detached reader if no other
+writer remains. Pipes that still have writers, including Atom's retained
+per-command pipes, require an acknowledged reader.
 An explicit foreground transfer requires that handoff *before* it releases
 the running host. Services do not have to redirect their output to stay alive.
 Closing a busy Atom Shell directly stops the current command, including an `exec`

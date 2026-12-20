@@ -779,6 +779,46 @@ async def test_interrupted_preservation_reports_unclassified_survivor(tmp_path, 
         await session.close()
 
 
+async def test_idle_preserved_close_runs_exit_hook(tmp_path):
+    async with BashSession(cwd=tmp_path, keep_background_on_close=True) as session:
+        assert (await session.run("trap 'echo exited > marker' EXIT"))[2] == 0
+    assert (tmp_path / "marker").read_text().strip() == "exited"
+
+
+async def test_idle_preserved_close_escalates_stalled_exit_hook(tmp_path, monkeypatch, reap):
+    from nooa.tools import _bash_process
+
+    monkeypatch.setattr(_bash_process, "_CLOSE_GRACE", 0.5)
+    async with asyncio.timeout(8), BashSession(cwd=tmp_path, keep_background_on_close=True) as s:
+        service = await _start_job(s, "sleep 60 >/dev/null 2>&1")
+        reap.append(service)
+        host = s._process.pid
+        await s.run("trap 'sleep 60 & echo $! > child; wait $!; touch tail' EXIT")
+        try:
+            await s.close()
+        finally:
+            if (tmp_path / "child").exists():
+                reap.append(int((tmp_path / "child").read_text()))
+        child = int((tmp_path / "child").read_text())
+        assert not _alive(host) and not _alive(child) and _alive(service)
+        assert not (tmp_path / "tail").exists()
+
+
+async def test_cancel_during_exit_hook_retries_as_forced_close(tmp_path, reap):
+    async with BashSession(cwd=tmp_path, keep_background_on_close=True) as session:
+        await session.run("trap 'sleep 60 & echo $! > child; wait $!; touch tail' EXIT")
+        closing = asyncio.create_task(session.close())
+        try:
+            child = await wait_pid(tmp_path / "child")
+            reap.append(child)
+        finally:
+            closing.cancel()
+            await asyncio.gather(closing, return_exceptions=True)
+        assert closing.cancelled()
+        await asyncio.wait_for(session.close(), timeout=8)
+        assert not _alive(child) and not (tmp_path / "tail").exists()
+
+
 async def test_idle_close_independent_service_needs_no_reader(tmp_path, reap, monkeypatch):
     from nooa.tools import _bash_process
 
