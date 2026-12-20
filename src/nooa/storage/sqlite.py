@@ -17,6 +17,7 @@ import threading
 import typing
 import uuid
 from collections.abc import Iterator
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -773,9 +774,15 @@ def _acquire_session_lock(lock_path: str) -> int:
         raise SessionAlreadyActiveError(msg, session_id=session_id, owner_pid=owner_pid) from None
 
     # Holder now; replace any stale predecessor record with ours.
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.ftruncate(fd, 0)
-    os.write(fd, _lock_owner_record())
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, _lock_owner_record())
+    except BaseException:
+        # No caller owns fd yet. Closing it drops the flock without replacing the inode.
+        with suppress(OSError):
+            os.close(fd)
+        raise
     return fd
 
 
