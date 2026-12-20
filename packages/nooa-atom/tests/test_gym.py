@@ -570,6 +570,59 @@ async def test_solve_names_the_incomplete_handoff(tmp_path, monkeypatch, guarded
                 os.kill(int(pidfile.read_text()), signal.SIGKILL)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="uses process groups for service teardown")
+@pytest.mark.parametrize("fault", ["stderr", "foreground"])
+async def test_rejected_handoff_stops_the_exec_foreground_but_keeps_earlier_service(
+    tmp_path, monkeypatch, fault
+):
+    import asyncio
+
+    from test_work_shell import until_dead
+
+    from nooa.tools import _bash_process, _bash_session
+    from tests.process_liveness import alive
+
+    # A transient reader acknowledgment failure rejects the transfer. The retry at
+    # ordinary close succeeds, so it must not release the exec replacement as a service.
+    if fault == "stderr":
+        drain = _bash_session._drain_output_fds
+
+        def refuse_once(fds):
+            monkeypatch.setattr(_bash_session, "_drain_output_fds", drain)
+            return False
+
+        monkeypatch.setattr(_bash_session, "_drain_output_fds", refuse_once)
+    else:
+        spawn = _bash_process._spawn_output_drainer
+
+        def refuse_once(proc):
+            monkeypatch.setattr(_bash_process, "_spawn_output_drainer", spawn)
+            return False
+
+        monkeypatch.setattr(_bash_process, "_spawn_output_drainer", refuse_once)
+    monkeypatch.chdir(tmp_path)
+    command = "echo $$ > server.pid; exec sleep 60"
+    start = (
+        "sh = Shell()\n"
+        "await sh.run('sleep 60 >/dev/null 2>&1 & echo $! > earlier.pid')\n"
+        f"self.jobs.launch(sh.run({command!r}), name='server')\n"
+    )
+    llm = CellLLM([python_cell(start + _finish(["server"]), "call-1")])
+    pids = []
+    try:
+        async with asyncio.timeout(45):
+            with pytest.raises(RuntimeError, match=r"handoff failed for 'server'"):
+                await _solve(AtomHarness(llm, workdir=tmp_path), "Start the service")
+            pids = [int((tmp_path / name).read_text()) for name in ("server.pid", "earlier.pid")]
+            server, earlier = pids
+            await until_dead(server, timeout=5)
+            assert alive(earlier)
+    finally:
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
 @pytest.mark.parametrize("guarded", [False, True], ids=["plain", "guarded"])
 @pytest.mark.parametrize("healthy", [True, False], ids=["transferred", "rejected"])
 async def test_one_shot_child_transfers_resource_command_before_gym_success(

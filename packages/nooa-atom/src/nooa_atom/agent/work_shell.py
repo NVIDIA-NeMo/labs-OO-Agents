@@ -1025,6 +1025,11 @@ class Shell:
                             receipt.transferred = await session.close(leave_foreground=True) is True
                         except Exception as exc:
                             receipt.error = str(exc)
+                            # Rejected: stop this foreground as an interrupt does, sparing
+                            # earlier services. A later ordinary close would release an exec
+                            # replacement as a service once a reader retry succeeds.
+                            with contextlib.suppress(Exception):
+                                await session.close(interrupt=True)
                             raise
                     raise
                 if await self._interrupt(inner, before, session, generation):

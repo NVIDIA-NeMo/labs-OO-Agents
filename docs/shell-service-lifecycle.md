@@ -33,6 +33,8 @@ need not add a sleep after launch. Before returning a result naming a job,
 Gym checks that the foreground was handed off and that detached readers took
 its output pipes. A missing transfer fails the solve and names the job. This
 checks the transfer at teardown, not whether the service stays up or is ready.
+A rejected transfer stops that command as an interrupt does (also an `exec`
+replacement of bash); background processes started earlier in the Shell stay up.
 A job that is not named is refused as before, and the refusal names the field.
 A name that is not a running job is refused too. Outside such a scope
 `leave_running` is refused, because jobs stop when the session closes.
