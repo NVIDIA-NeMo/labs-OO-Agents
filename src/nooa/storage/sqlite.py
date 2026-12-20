@@ -958,10 +958,10 @@ class SQLiteStorageManager:
             pass
         try:
             new_conn = self._open_connection()
-        except Exception:
-            # Reconnect failed — mark as closed so callers get a clear error
-            # rather than "cannot operate on a closed database".
+        except BaseException:
+            # The old connection is already closed; do not commit it in close().
             self._closed = True
+            self._release_lock()
             raise
         self._conn = new_conn
         self._backend._conn = self._conn
@@ -1076,11 +1076,15 @@ class SQLiteStorageManager:
                     finally:
                         conn.close()
         finally:
-            if self._lock_fd is not None:
-                # Blank the record before releasing, so a machine that cannot see
-                # the kernel lock reads "free" and not a stale owner.
-                if self._db_path != ":memory:":
-                    _blank_lock_if_ours(str(Path(self._db_path).with_suffix(".lock")))
+            self._release_lock()
+
+    def _release_lock(self) -> None:
+        if self._lock_fd is not None:
+            # Blank the record before releasing, so a machine that cannot see
+            # the kernel lock reads "free" and not a stale owner.
+            try:
+                _blank_lock_if_ours(str(Path(self._db_path).with_suffix(".lock")))
+            finally:
                 _release_session_lock(self._lock_fd)
                 self._lock_fd = None
 

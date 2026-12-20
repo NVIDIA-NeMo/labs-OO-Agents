@@ -250,6 +250,8 @@ class BenchAgent(
     @_hidden
     async def aclose(self) -> None:
         """Drain background summaries and close the shell, leaving the LLM to its owner."""
+        if self.event_manager.in_close_callback:
+            return  # Only the outer close may tear down resources used by later callbacks.
         try:
             await super().aclose()
         finally:
@@ -323,7 +325,7 @@ class BenchAgent(
             delegation_depth=self._delegation_depth + 1,
             max_delegation_depth=self._max_delegation_depth,
             summarization=self._summarization,
-            sessions_dir=self._sessions_dir,
+            **({"sessions_dir": self._sessions_dir} if self._sessions_dir is not None else {}),
         )
         try:
             return await subagent._solve_task(str(objective), supplied_context=supplied_context)

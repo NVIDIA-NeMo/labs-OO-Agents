@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -796,6 +797,72 @@ def test_bench_agents_enable_the_default_loop_guard():
 
 
 @pytest.mark.asyncio
+async def test_delegate_preserves_legacy_constructor(tmp_path):
+    class LegacyAgent(BenchAgent):
+        def __init__(
+            self, llm, *, working_dir, delegation_depth, max_delegation_depth, summarization
+        ):
+            super().__init__(
+                llm=llm,
+                working_dir=working_dir,
+                delegation_depth=delegation_depth,
+                max_delegation_depth=max_delegation_depth,
+                summarization=summarization,
+            )
+
+        async def _solve_task(self, description, supplied_context=None):
+            return self._delegation_depth
+
+    agent = LegacyAgent(
+        FakeLLMClient(),
+        working_dir=str(tmp_path),
+        delegation_depth=0,
+        max_delegation_depth=1,
+        summarization=None,
+    )
+    try:
+        assert await agent.delegate("check child") == 1
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_child_task", [False, True])
+async def test_reentrant_close_leaves_storage_open_for_cleanup(
+    tmp_path, monkeypatch, from_child_task
+):
+    from unittest.mock import Mock
+
+    from nooa.storage import SQLiteStorageManager
+
+    agent = BenchAgent(llm=FakeLLMClient(), sessions_dir=tmp_path)
+    storage = agent._session_storage
+    close = Mock(wraps=storage.close)
+    monkeypatch.setattr(storage, "close", close)
+
+    async def write():
+        storage.save_snapshot_json("{}", snapshot_id="from-cleanup")
+
+    reentered = False
+
+    async def reenter():
+        nonlocal reentered
+        if from_child_task:
+            await asyncio.create_task(agent.aclose())
+        else:
+            await agent.aclose()
+        reentered = True
+
+    agent.event_manager.on_close(write)
+    agent.event_manager.on_close(reenter)  # Callbacks run in reverse registration order.
+    await asyncio.wait_for(agent.aclose(), timeout=5)
+    assert reentered  # Callback exceptions are otherwise logged and swallowed.
+    close.assert_called_once_with()
+    with SQLiteStorageManager(storage.path, must_exist=True) as reopened:
+        assert reopened.get_latest_snapshot_id() == "from-cleanup"
+
+
+@pytest.mark.asyncio
 async def test_sessions_dir_keeps_the_event_history_in_a_database_file(tmp_path):
     """Without sessions_dir the history lives in memory and ends with the process. With it the
     agent writes its events to a database file of its own in that folder, so a run can be
@@ -821,13 +888,11 @@ async def test_sessions_dir_keeps_the_event_history_in_a_database_file(tmp_path)
     )
     sessions = tmp_path / "sessions"
     agent = BenchAgent(llm=llm, working_dir=str(tmp_path), sessions_dir=sessions)
-    child = BenchAgent(llm=FakeLLMClient(), working_dir=str(tmp_path), sessions_dir=sessions)
     try:
-        result = await agent._solve_task("solve the supplied task")
+        result = await agent.delegate("solve the supplied task")
         assert result.solution_description == "done"
     finally:
         await agent.close()
-        await child.close()
     files = sorted(sessions.glob("*.db"))
     assert len(files) == 2  # one per agent
     rows = []
