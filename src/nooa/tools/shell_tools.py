@@ -37,10 +37,17 @@ import re
 import shlex
 import time
 from collections.abc import AsyncIterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
-from nooa._pinned_directory import CapturedFile, FileIdentityChanged, PinnedDirectory
+from nooa._pinned_directory import (
+    CapturedFile,
+    FileIdentityChanged,
+    MatchPinLimitError,
+    PinnedDirectory,
+    select_file,
+)
 from nooa.agentdoc import hidden, spec
 from nooa.errors.hints import RUN_COMMAND, has_own_hint, register_hint
 from nooa.skill import Skill
@@ -979,6 +986,15 @@ class ShellTools(Skill):
     def _opener(self):
         return self._directory.opener if self._directory else None
 
+    @contextmanager
+    def _capture_read(self, resolved: Path):
+        if self._directory is None:
+            yield None, None
+        else:
+            with select_file(resolved, self._directory) as selected:
+                # Each read has its own offset, even for Matches sharing the same identity pin.
+                yield selected.retain(), selected.read_opener
+
     async def run(
         self,
         command: Annotated[str, spec(description="Shell command to execute")],
@@ -1010,7 +1026,8 @@ class ShellTools(Skill):
         If the command is a pure search (grep/rg/egrep, no mangling pipe or
         anchor-dropping flag), the result also carries .matches — a list of
         Match objects you can pass straight to replace(). The printed output is
-        always the exact bytes your command produced.
+        always the exact bytes your command produced. If staged Match handles run
+        out, .matches is None and .stderr explains how to retry.
 
         Args:
             command: Shell command to execute.
@@ -1034,7 +1051,11 @@ class ShellTools(Skill):
         # elsewhere gets none rather than anchors that could point at wrong files.
         _is_search = stdin is None and cwd is None and is_pure_search_command(command)
         if _is_search:
-            matches = await self._harvest_matches(command, stdout)
+            try:
+                matches = await self._harvest_matches(command, stdout)
+            except MatchPinLimitError as error:
+                diagnostic = f"No edit anchors: {error}, or narrow the search to fewer files."
+                stderr = f"{stderr}\n{diagnostic}" if stderr else diagnostic
 
         if matches:
             print(
@@ -1265,17 +1286,13 @@ class ShellTools(Skill):
         for mpath, line_nos in wanted.items():
             try:
                 resolved = self._resolve_path(mpath)
-                captured = self._directory.capture(resolved) if self._directory else None
-                file_cache[mpath] = (
-                    resolved,
-                    captured,
-                    read_specific_lines(
-                        resolved,
-                        line_nos,
-                        max_line_chars=self.max_file_bytes,
-                        opener=captured.read_opener if captured else None,
-                    ),
-                )
+                with self._capture_read(resolved) as (captured, opener):
+                    lines = read_specific_lines(
+                        resolved, line_nos, max_line_chars=self.max_file_bytes, opener=opener
+                    )
+                    file_cache[mpath] = resolved, captured, lines
+            except MatchPinLimitError:
+                raise  # Report why no anchors are attached without losing the search output.
             except (OSError, ValueError):
                 # Includes FileTooLargeError. Harvesting is fail-closed by
                 # design: no anchors is a supported outcome, a wrong anchor
@@ -1411,38 +1428,37 @@ class ShellTools(Skill):
 
         Raises:
             FileTooLargeError: Whole-file read over ``max_file_bytes``.
+            ValueError: Too many distinct staged file handles retained; release older Matches.
         """
         resolved = self._resolve_path(path)
-        captured = self._directory.capture(resolved) if self._directory else None
-        opener = captured.read_opener if captured else None
+        with self._capture_read(resolved) as (captured, opener):
+            if lines is not None:
+                start, end = lines
+                start = max(1, start)
+                text, clamped_end = read_line_range(
+                    resolved, start, end, max_line_chars=self.max_file_bytes, opener=opener
+                )
+                return Match(
+                    str(path),
+                    start,
+                    clamped_end,
+                    text,
+                    resolved_path=resolved,
+                    _file=captured,
+                )
 
-        if lines is not None:
-            start, end = lines
-            start = max(1, start)
-            text, clamped_end = read_line_range(
-                resolved, start, end, max_line_chars=self.max_file_bytes, opener=opener
+            content = read_whole_file_checked(
+                resolved,
+                self.max_file_bytes,
+                opener=opener,
+                hint=(
+                    "Read a region instead: read(path, lines=(start, end)). To allow "
+                    "whole-file reads this large, construct "
+                    "ShellTools(max_file_bytes=...)."
+                ),
             )
-            return Match(
-                str(path),
-                start,
-                clamped_end,
-                text,
-                resolved_path=resolved,
-                _file=captured,
-            )
-
-        content = read_whole_file_checked(
-            resolved,
-            self.max_file_bytes,
-            opener=opener,
-            hint=(
-                "Read a region instead: read(path, lines=(start, end)). To allow "
-                "whole-file reads this large, construct "
-                "ShellTools(max_file_bytes=...)."
-            ),
-        )
-        total = len(content.splitlines(keepends=True))
-        return Match(str(path), 1, total, content, resolved_path=resolved, _file=captured)
+            total = len(content.splitlines(keepends=True))
+            return Match(str(path), 1, total, content, resolved_path=resolved, _file=captured)
 
     async def replace(
         self,
@@ -1463,7 +1479,8 @@ class ShellTools(Skill):
         Edit a file — two forms:
 
         1. replace(match, new_text) — replace the Match's line region.
-        2. replace(path, old, new)  — old must match exactly once. new="" deletes.
+        2. replace(path, old, new)  — old must match exactly once in a regular file.
+           new="" deletes. The write checks that it selected the same file as the read.
 
         Both forms rebuild the file, so both are capped at ``max_file_bytes``
         (8 MiB by default) and raise above it instead of loading the file.
@@ -1569,25 +1586,30 @@ class ShellTools(Skill):
                 )
             old_text = old_or_new
             resolved = self._resolve_path(target)
-            opener = self._opener
-            content = read_whole_file_checked(
-                resolved, self.max_file_bytes, hint=_REPLACE_OVERSIZE_HINT, opener=opener
-            )
-
-            count = content.count(old_text)
-            if count == 0:
-                # The closest-region search is CPU work: run it off the event loop so
-                # jobs, Shells and children keep running while the hint is built.
-                message = await asyncio.to_thread(
-                    _not_found_replace_message, target, resolved, content, old_text, new
+            with select_file(resolved, self._directory, regular_only=True) as selected:
+                content = read_whole_file_checked(
+                    resolved,
+                    self.max_file_bytes,
+                    hint=_REPLACE_OVERSIZE_HINT,
+                    opener=selected.read_opener,
                 )
-                raise ValueError(message)
-            if count > 1:
-                raise ValueError(_ambiguous_replace_message(target, content, old_text, count))
 
-            new_content = content.replace(old_text, new, 1)
-            with open(resolved, "w", encoding="utf-8", opener=opener) as stream:
-                stream.write(new_content)
+                count = content.count(old_text)
+                if count == 0:
+                    # The closest-region search is CPU work: run it off the event loop so
+                    # jobs, Shells and children keep running while the hint is built.
+                    message = await asyncio.to_thread(
+                        _not_found_replace_message, target, resolved, content, old_text, new
+                    )
+                    raise ValueError(message)
+                if count > 1:
+                    raise ValueError(_ambiguous_replace_message(target, content, old_text, count))
+
+                new_content = content.replace(old_text, new, 1)
+                with open(
+                    resolved, "w", encoding="utf-8", opener=selected.checked_opener
+                ) as stream:
+                    stream.write(new_content)
 
             return FileWrite(
                 path=target,

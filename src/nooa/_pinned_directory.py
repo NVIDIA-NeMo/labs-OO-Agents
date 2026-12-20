@@ -6,7 +6,9 @@ import errno
 import os
 import stat
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 
 
 class PinnedDirectory:
@@ -48,9 +50,6 @@ class PinnedDirectory:
             return os.open(path.relative_to(self.path), flags, 0o666, dir_fd=self.fd)
         return os.open(path, flags, 0o666)
 
-    def capture(self, path: Path) -> "CapturedFile":
-        return CapturedFile(self, path)
-
     def mkdir_parents(self, path: Path) -> None:
         if not path.is_relative_to(self.path):
             path.mkdir(parents=True, exist_ok=True)
@@ -64,13 +63,39 @@ class PinnedDirectory:
                 pass  # The next mkdir/open will reject a non-directory component.
 
 
-class CapturedFile:
-    """One read-only file handle shared by a staged Match and its slices/search hits."""
+# Process-wide bound on descriptors retained by staged Match objects. Never evict a
+# live pin: its open descriptor prevents inode reuse until the last Match is gone.
+_MAX_MATCH_PINS = 32
+_pin_lock = Lock()
+_pins: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
-    def __init__(self, directory: PinnedDirectory, path: Path):
+
+class MatchPinLimitError(ValueError):
+    """A new Match would exceed the process-wide retained handle limit."""
+
+
+class CapturedFile:
+    """A selected descriptor and the directory that interprets its logical path."""
+
+    def __init__(self, directory: PinnedDirectory | None, fd: int):
         self.directory = directory
-        self._fd = directory.opener(str(path), os.O_RDONLY)
-        weakref.finalize(self, os.close, self._fd)
+        self._fd = fd
+
+    def retain(self) -> "CapturedFile":
+        selected = os.fstat(self._fd)
+        key = (self.directory, selected.st_dev, selected.st_ino)
+        with _pin_lock:
+            existing = _pins.get(key)
+            if existing is not None:
+                return existing
+            if len(_pins) >= _MAX_MATCH_PINS:
+                raise MatchPinLimitError(
+                    "Staged Match handle limit reached; release older Matches and retry"
+                )
+            pin = CapturedFile(self.directory, os.dup(self._fd))
+            weakref.finalize(pin, os.close, pin._fd)
+            _pins[key] = pin
+            return pin
 
     def read_opener(self, name: str, flags: int) -> int:
         # Only for the initial bounded read; it consumes the captured descriptor's offset.
@@ -80,7 +105,8 @@ class CapturedFile:
         # Open without waiting for a peer or modifying the selection before validation.
         open_flags = (flags & ~(os.O_CREAT | os.O_TRUNC)) | os.O_NONBLOCK | os.O_NOCTTY
         try:
-            fd = self.directory.opener(name, open_flags)
+            opener = self.directory.opener if self.directory else os.open
+            fd = opener(name, open_flags)
         except OSError as error:
             if error.errno in (errno.ENXIO, errno.EISDIR):
                 raise FileIdentityChanged(name) from error
@@ -101,5 +127,27 @@ class CapturedFile:
         return fd
 
 
+@contextmanager
+def select_file(path: Path, directory: PinnedDirectory | None, *, regular_only: bool = False):
+    """Hold the initial selection across a bounded read and checked write or Match capture."""
+    opener = directory.opener if directory else os.open
+    flags = os.O_RDONLY
+    if regular_only:
+        from nooa._platform import require_posix
+
+        require_posix("checked substring edits")
+        flags |= os.O_NONBLOCK | os.O_NOCTTY
+    fd = opener(str(path), flags)
+    try:
+        if regular_only and not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"Expected a regular file for substring replacement: {path}")
+        yield CapturedFile(directory, fd)
+    finally:
+        os.close(fd)
+
+
 class FileIdentityChanged(ValueError):
-    """The name used to open a captured companion now selects a different file."""
+    """The name used to open a captured file now selects a different file."""
+
+    def __init__(self, name: str):
+        super().__init__(f"File identity changed before edit: {name}")

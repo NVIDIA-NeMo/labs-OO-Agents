@@ -113,13 +113,14 @@ def test_staged_checked_open_flags_and_truncation(skill_dir, monkeypatch):
     import os
     from unittest.mock import Mock
 
-    from nooa._pinned_directory import FileIdentityChanged
+    from nooa._pinned_directory import FileIdentityChanged, select_file
     from nooa.task_skills import stage_task_skills
 
     directory = stage_task_skills(skill_dir.parent).declarations[0].directory
     path = skill_dir / "note.txt"
     path.write_text("original")
-    selected = directory.capture(path)
+    with select_file(path, directory) as original:
+        selected = original.retain()
     opener = Mock(wraps=directory.opener)
     monkeypatch.setattr(directory, "opener", opener)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -138,6 +139,100 @@ def test_staged_checked_open_flags_and_truncation(skill_dir, monkeypatch):
     with pytest.raises(FileIdentityChanged):
         selected.checked_opener(str(other), flags)
     assert other.read_text() == "keep"
+
+
+async def test_staged_substring_edit_checks_selected_regular_file(
+    skill_dir, no_procfs, monkeypatch
+):
+    import os
+    from unittest.mock import Mock
+
+    from nooa.task_skills import stage_task_skills
+
+    staged = stage_task_skills(skill_dir.parent)
+    directory = staged.declarations[0].directory
+    (skill,) = staged.instantiate()
+    path = skill_dir / "note.txt"
+    path.write_bytes("prefix café suffix\r\n".encode())
+    (skill_dir / "link").symlink_to(path.name)
+    opener = Mock(wraps=directory.opener)
+    monkeypatch.setattr(directory, "opener", opener)
+    try:
+        result = await skill.shell.replace("link", "café", "tea")
+        assert result.new_text == "tea"
+        assert path.read_bytes() == b"prefix tea suffix\n"
+        assert (skill_dir / "link").is_symlink()
+        read, write = [call.args[1] for call in opener.call_args_list]
+        assert read & os.O_NONBLOCK
+        assert write & os.O_WRONLY and not write & (os.O_CREAT | os.O_TRUNC)
+    finally:
+        await skill.detach()
+
+
+async def test_staged_matches_share_bounded_pins(skill_dir, monkeypatch):
+    import errno
+    import gc
+    import os
+
+    from nooa import _pinned_directory
+    from nooa.task_skills import stage_task_skills
+
+    # Exercise admission at a tiny mock budget, independent of the OS descriptor limit.
+    monkeypatch.setattr(_pinned_directory, "_MAX_MATCH_PINS", 1)
+    staged = stage_task_skills(skill_dir.parent)
+    (skill,) = staged.instantiate()
+    (other,) = stage_task_skills(skill_dir.parent).instantiate()
+    path = skill_dir / "note.txt"
+    path.write_text("first\nsecond\n")
+    try:
+        first = await skill.shell.read(path.name)
+        line = await skill.shell.read(path.name, (2, 2))
+        region = first[1:1]
+        pin_fd = first._file._fd
+        assert len(_pinned_directory._pins) == 1
+        assert first._file is line._file is region._file
+        assert first.text == path.read_text() and line.text == "second\n"
+        with pytest.raises(ValueError, match="release older Matches"):
+            await other.shell.read("SKILL.md")
+        await skill.shell.replace(region, "updated")
+        assert path.read_text() == "updated\nsecond\n"
+        del first, line, region
+        gc.collect()
+        with pytest.raises(OSError) as closed:
+            os.fstat(pin_fd)
+        assert closed.value.errno == errno.EBADF
+        assert len(_pinned_directory._pins) == 0
+        assert (await other.shell.read("SKILL.md")).text
+    finally:
+        await skill.detach()
+        await other.detach()
+
+
+async def test_staged_search_reports_pin_limit_without_losing_hits(skill_dir, monkeypatch):
+    from shutil import which
+
+    from nooa import _pinned_directory
+    from nooa.task_skills import stage_task_skills
+
+    if not which("rg") or not which("grep"):
+        pytest.skip("anchor harvesting requires grep and rg")
+    monkeypatch.setattr(_pinned_directory, "_MAX_MATCH_PINS", 2)
+    (skill,) = stage_task_skills(skill_dir.parent).instantiate()
+    for name in ("a.txt", "b.txt"):
+        (skill_dir / name).write_text("hit\n")
+    command = "grep -n hit a.txt b.txt"
+    try:
+        held = await skill.shell.read("SKILL.md")
+        result = await skill.shell.run(command)
+        assert result.success and result.stdout.splitlines() == ["a.txt:1:hit", "b.txt:1:hit"]
+        assert result.matches is None
+        assert "release older Matches" in result.stderr
+        del held
+        retry = await skill.shell.run(command)
+        assert retry.success and not retry.stderr
+        assert sorted(m.path for m in retry.matches) == ["a.txt", "b.txt"]
+    finally:
+        await skill.detach()
 
 
 async def test_staged_checked_open_reports_unavailable_selection(skill_dir, monkeypatch):
