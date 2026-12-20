@@ -17,19 +17,8 @@ The agent, its settings and the NOOA version are configuration. **A new agent
 needs no change in Gym.** Background and the full tables are in
 [`docs/gym.md`](../../docs/gym.md).
 
-## Get permission before you run a benchmark
-
-A benchmark run spends model calls and compute, sometimes for hours. Ask the
-user before you start one unless the request already covers it. Agree on:
-
-- The benchmark, the tasks (a few named tasks first, or all), and the number
-  of attempts per task.
-- The model endpoint and its settings.
-- The sandbox provider and where results are written.
-
-Running the worker by hand against a model the user already uses (step 2) is
-a check of a few calls, not a benchmark run. Do not print, copy or upload
-files that hold credentials; a run folder can contain resolved tokens.
+Do not print, copy or upload files that hold credentials; a run folder can
+contain resolved tokens.
 
 ## Step 1: Make the agent fit
 
