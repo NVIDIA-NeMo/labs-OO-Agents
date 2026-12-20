@@ -10,14 +10,17 @@ here imports Gym: the boundary with Gym is the worker process
 (``nooa_bench.gym_worker``) and its JSON payload and result.
 
 The agent is reached by configuration, not by inheritance: Gym names a class
-(``module:Class``) and a turn method, and the runner constructs the class with
-``llm=`` and awaits the method with the task text. The only things the runner
-injects beyond that are the model client and the environment's tools. Tools
-arrive as Gym function schemas and are translated into the NOOA interface by
-:func:`bind_gym_tools`: a Skill of async callables on the agent (``self.task_tools``)
-for CodeAct agents, and ``Tool`` objects on ``agent.extra_tools`` for agents
-that drive a function-calling loop. A harness may replace that translation with
-its own binder.
+(``module:Class``), which is a harness in the sense of :mod:`nooa_bench.harness` or a
+plain agent class that the default harness runs. :func:`run_gym_episode` builds it
+through a factory that receives the episode's model client and the environment's
+tools, awaits its turn and closes it. The tools arrive as Gym function schemas
+(:func:`resource_tools`) and reach the harness as ``Tool`` objects in its
+``TaskSetup``; a harness puts them on its agent its own way (a Skill of async
+callables as ``self.task_tools`` for a CodeAct agent, function tools on
+``agent.extra_tools`` for an agent that drives a tool-calling loop).
+
+This module holds two of the classes a run can name: ``BenchAgentHarness`` (a harness
+for ``BenchAgent``) and ``ShellAgent`` (a plain agent with one shell tool).
 """
 
 from __future__ import annotations
@@ -60,7 +63,7 @@ from nooa.errors import (
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.setup_log import setup_event
-from nooa.skill import Skill, TextSkill
+from nooa.skill import TextSkill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
 from nooa.task_skills import (
@@ -70,7 +73,8 @@ from nooa.task_skills import (
     task_skill_records,
 )
 from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
-from nooa_bench.harness import HARNESS_PROTOCOL, TaskSetup, ToolBinder
+from nooa_bench.harness import HARNESS_PROTOCOL, TaskSetup, ToolBinder, bind_mcp_servers
+from nooa_bench.harness import bind_tools as bind_gym_tools
 from nooa_bench.harness import tools_skill as gym_tools_skill
 
 __all__ = [
@@ -83,7 +87,6 @@ __all__ = [
     "ToolBinder",
     "ToolLoopStrategy",
     "bind_gym_tools",
-    "accepts_attachments",
     "bind_mcp_servers",
     "bind_task_skills",
     "connect_mcp_servers",
@@ -551,38 +554,6 @@ def _checkpointed(tool: Tool, checkpoint: Callable[[], None]) -> Tool:
     return replace(tool, callable=call)
 
 
-def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -> None:
-    """Default translation of Gym tools into the NOOA interface.
-
-    Attaches :func:`gym_tools_skill` as ``agent.<attr>`` so code-writing agents can call the
-    tools, and extends ``agent.extra_tools`` when the agent keeps a list of function tools for
-    a tool-calling loop. A harness that wants a different presentation (a different attribute,
-    a prompt block, another API) passes its own binder to :func:`run_gym_episode`.
-    """
-    if not tools:
-        return
-    # A harness that builds its task agent later (Atom's session agent) takes the skill itself.
-    take = getattr(agent, "bind_gym_skill", None)
-    if callable(take):
-        take(gym_tools_skill(tools, attr=attr), attr=attr)
-        return
-    if hasattr(agent, attr) and not isinstance(getattr(agent, attr), Skill):
-        raise ValueError(
-            f"cannot bind the task's tools as agent.{attr}: the agent already defines it"
-        )
-    skill = gym_tools_skill(tools, attr=attr)
-    setattr(agent, attr, skill)
-    skill.attach(agent)
-    extra = getattr(agent, "extra_tools", None)
-    if isinstance(extra, list):
-        # MCP grants may already be bound as function tools: a name can belong to one tool only.
-        taken = {tool.name for tool in extra}
-        clash = sorted(tool.name for tool in tools if tool.name in taken)
-        if clash:
-            raise ValueError(f"cannot bind the task's tools {clash}: a tool of that name exists")
-        extra.extend(tools)
-
-
 logger = logging.getLogger(__name__)
 
 
@@ -764,23 +735,6 @@ def load_task_media(entries: Iterable[Mapping[str, Any]] | None) -> list[Any]:
     return media
 
 
-def explicit_keywords(callable_: Callable[..., Any]) -> set[str]:
-    """Parameters that explicitly accept a keyword of their own name."""
-    return {
-        p.name
-        for p in inspect.signature(callable_).parameters.values()
-        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    }
-
-
-def accepts_attachments(method: Callable[..., Any]) -> bool:
-    """Whether an agent's entry point takes the task's media (an ``attachments`` parameter)."""
-    try:
-        return "attachments" in explicit_keywords(method)
-    except (TypeError, ValueError):
-        return False
-
-
 _SAMPLING_FIELDS = frozenset({"temperature", "top_p", "max_output_tokens", "reasoning"})
 
 
@@ -794,8 +748,6 @@ def _sampling_fields(sampling: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 _MCP_SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
-# What the OpenAI and Anthropic APIs accept for a function name.
-_FUNCTION_NAME_LIMIT = 64
 
 
 def is_stdio_mcp_grant(grant: Any) -> bool:
@@ -847,8 +799,9 @@ async def connect_mcp_servers(
     servers that would share an attribute are refused. A required server that does not
     connect raises; an optional one is left out with a warning.
 
-    For agents that have no way of their own to take MCP servers. An agent whose constructor
-    names ``mcp_servers`` (Atom's harness) is handed the grants instead; see the worker.
+    This is how the Gym worker connects grants for a harness that asks it to
+    (``TaskSetup.connect_mcp_servers``). A harness whose agent connects servers its own way
+    (Atom's) takes the grants from its set-up instead and never calls this.
 
     Each tool keeps one session open from its first call. The caller closes the tools when the
     episode ends (``nooa.mcp.close_tool`` or ``release_tool``); when this function raises, it
@@ -917,47 +870,6 @@ async def connect_mcp_servers(
                 reason,
             )
     return connected
-
-
-def bind_mcp_servers(agent: Any, servers: Mapping[str, Any]) -> None:
-    """Put connected MCP servers on ``agent`` as ``agent.<server>``, one method per tool.
-
-    An agent that keeps a list of function tools for a tool-calling loop (``extra_tools``) also
-    gets every tool as ``mcp__<server>__<tool>``, the name Claude Code, Codex and other
-    harnesses give an MCP tool, so two servers may offer tools of the same name. A name the
-    agent already uses is refused, not shadowed, and so is one longer than the 64 characters
-    model APIs accept for a function name.
-
-    An agent class that defines ``bind_mcp_servers(servers)`` itself is asked to do it, so a
-    harness that wraps the real agent (``BenchAgentHarness``) binds them on that agent.
-    """
-    own = getattr(type(agent), "bind_mcp_servers", None)
-    if callable(own):
-        # A harness around another agent puts the servers where the model's code runs.
-        own(agent, servers)
-        return
-    extra = getattr(agent, "extra_tools", None)
-    taken = {tool.name for tool in extra} if isinstance(extra, list) else set()
-    for attr, server in servers.items():
-        if hasattr(agent, attr):
-            raise ValueError(
-                f"cannot bind MCP server {attr!r} as agent.{attr}: the agent already defines it"
-            )
-        setattr(agent, attr, server)
-        if not isinstance(extra, list):
-            continue
-        for method in sorted(getattr(type(server), "_tool_method_names", ())):
-            call = getattr(server, method)
-            name = f"mcp__{attr}__{method}"
-            if name in taken:
-                raise ValueError(f"cannot bind MCP tool {name!r}: a tool of that name exists")
-            if len(name) > _FUNCTION_NAME_LIMIT:
-                raise ValueError(
-                    f"cannot bind MCP tool {name!r}: longer than {_FUNCTION_NAME_LIMIT} characters"
-                )
-            taken.add(name)
-            description = (call.__doc__ or method).strip()
-            extra.append(Tool(name=name, description=description, callable=call))
 
 
 class ToolLoopStrategy(GenerationStrategy):
@@ -1685,11 +1597,6 @@ async def _close(harness: Any) -> None:
         result = closing()
         if inspect.isawaitable(result):
             await result
-        return
-    # Not yet on the protocol: take down what was set up at construction (``discard()``).
-    discard = getattr(harness, "discard", None)
-    if callable(discard):
-        discard()
 
 
 async def run_gym_episode(
@@ -1818,11 +1725,6 @@ async def run_gym_episode(
         )
         if skill_bindings:
             episode.runtime["task_skill_bindings"] = json.dumps(skill_bindings)
-        else:
-            # A harness that is not on the protocol yet keeps its own records.
-            records = getattr(type(agent), "_gym_task_skill_records", None)
-            if callable(records) and (bindings := records(agent)):
-                episode.runtime["task_skill_bindings"] = json.dumps(bindings)
         if task_skill_error is not None:
             episode.runtime["task_skill_error"] = task_skill_error
         nonlocal gap_receipt

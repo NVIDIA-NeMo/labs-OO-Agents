@@ -152,6 +152,39 @@ async def test_a_plain_agent_gets_the_folders_and_the_timeout_it_names():
     assert harness.agent.given == (None, "/mine", 9.0)
 
 
+@pytest.mark.parametrize(
+    "name", ["workdir", "working_dir", "sessions_dir", "command_timeout_seconds"]
+)
+def test_only_a_parameter_the_constructor_names_receives_a_part_of_the_set_up(name):
+    """Nothing is guessed: a class that forwards ``**kwargs`` never sees what it did not ask for."""
+    import inspect
+
+    setup = TaskSetup(workdir="/w", sessions_dir="/s", command_timeout_seconds=5.0)
+    for kind in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.VAR_POSITIONAL,
+        inspect.Parameter.VAR_KEYWORD,
+    ):
+
+        class Recording:
+            def __init__(self, *args, **kwargs):
+                self.kwargs = kwargs
+
+            async def solve(self, task):
+                return task
+
+        Recording.__signature__ = inspect.Signature([inspect.Parameter(name, kind)])
+        supported = kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        given = DefaultHarness.for_agent(Recording)(None, setup, mine=1).agent.kwargs
+        assert given == ({"llm": None, "mine": 1} | ({name: given.get(name)} if supported else {}))
+        assert (name in given) is supported
+
+
 async def test_what_the_default_harness_does_not_use_is_reported_and_skills_are_refused():
     with collect_setup() as report:
         DefaultHarness.for_agent(Plain)(

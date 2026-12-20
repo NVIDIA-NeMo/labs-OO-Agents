@@ -1919,28 +1919,6 @@ async def test_worker_writes_nooa_artifacts_when_asked(tmp_path):
     assert list((artifacts / "traces").rglob("*.jsonl")), "trace spans not written"
 
 
-def test_constructor_kwargs_passes_only_what_the_class_names():
-    from nooa_bench.gym_worker import _constructor_kwargs
-
-    async def rc(command: str) -> str:
-        return command
-
-    class Forwarding(Agent):
-        def __init__(self, llm=None, *, working_dir: str = ".", **kwargs):
-            super().__init__(llm=llm, **kwargs)
-
-    class Shelling(Agent):
-        def __init__(self, llm=None, run_command=None, **_):
-            super().__init__(llm=llm)
-
-    assert _constructor_kwargs(Forwarding, rc, "/w", {"turn": 1}) == {
-        "working_dir": "/w",
-        "turn": 1,
-    }
-    assert _constructor_kwargs(Shelling, rc, "/w", {}) == {"run_command": rc}
-    assert _constructor_kwargs(Agent, rc, "/w", {}) == {}
-
-
 def test_trace_exporters_select_live_otlp_and_jsonl_spool(tmp_path):
     from nooa_bench.gym_worker import _trace_exporters
 
@@ -2734,39 +2712,6 @@ async def test_bench_agent_gets_granted_mcp_servers_on_the_agent_that_runs_the_c
             release_tool(server)
 
 
-async def test_a_callers_shell_is_not_silently_dropped_for_an_agent_with_its_own_shell(tmp_path):
-    """BenchAgent runs commands with its own local shell. A caller that hands over a shell into
-    the task sandbox would have it ignored, and the model's commands would run in the caller's
-    process: refused, unless the caller says its process is where the task may act."""
-    from nooa_bench import gym_worker
-
-    async def run_command(command: str) -> str:
-        return "[exit 0]"
-
-    payload = {
-        "task": "x",
-        "agent": "nooa_bench.gym:BenchAgentHarness",
-        "model_url": "http://127.0.0.1:1/v1",
-        "workdir": str(tmp_path),
-        "model_call": {"retries": 0},  # The refused connection is intentional.
-    }
-    with pytest.raises(ValueError, match="does not take run_command"):
-        await gym_worker.run_payload(
-            payload, tmp_path / "result.json", run_command=run_command, handle_sigterm=False
-        )
-    assert not (tmp_path / "result.json").exists()
-    # With the caller's word for it, the agent is built and the episode runs (and here fails at
-    # its first model call, which is refused: nothing listens on that port).
-    episode = await gym_worker.run_payload(
-        payload,
-        tmp_path / "result.json",
-        run_command=run_command,
-        handle_sigterm=False,
-        allow_local_shell=True,
-    )
-    assert episode.stop_reason != "completed" and (tmp_path / "result.json").exists()
-
-
 async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_path, monkeypatch):
     """A server that runs episodes in its own process must not have one episode's ATIF or trace
     settings stay on for the next: those are process-wide in NOOA."""
@@ -2888,16 +2833,41 @@ async def test_an_mcp_server_that_does_not_connect_fails_only_when_required():
     assert "secret" not in str(raised.value)  # the URL may carry a credential
 
 
-class GrantReporter(ShellAgent):
-    """Probe: an agent with its own way to take MCP servers is handed the grants, unconnected."""
+class GrantReporter:
+    """Probe harness: its agent has its own way to take MCP servers, so it takes the grants
+    from its set-up, unconnected, and says that it handed them on."""
 
-    def __init__(self, llm, *, mcp_servers=None, **kwargs):
-        super().__init__(llm, **kwargs)
-        self.granted = mcp_servers
+    harness_protocol = 1
 
-    async def report(self, task: str) -> str:
-        await self.solve(task)
+    def __init__(self, llm, setup):
+        from nooa.setup_log import setup_event
+
+        self.agent = ShellAgent(llm, workdir=setup.workdir)
+        self.granted = {name: dict(grant) for name, grant in setup.mcp_servers.items()}
+        for name in self.granted:
+            setup_event("mcp_server", name, "given", detail="to the agent, which connects it")
+
+    async def solve(self, task, attachments=None):
+        await self.agent.solve(task)
         return json.dumps(self.granted)
+
+    async def close(self):
+        await self.agent.aclose()
+
+
+class IgnoringHarness:
+    """A bad harness: it takes the set-up and uses nothing of it."""
+
+    harness_protocol = 1
+
+    def __init__(self, llm, setup):
+        self.agent = ShellAgent(llm, workdir=setup.workdir)
+
+    async def solve(self, task, attachments=None):
+        return await self.agent.solve(task)
+
+    async def close(self):
+        await self.agent.aclose()
 
 
 class ServerReporter(ShellAgent):
@@ -2910,10 +2880,22 @@ class ServerReporter(ShellAgent):
 
 async def test_worker_hands_mcp_grants_to_an_agent_that_takes_them(tmp_path):
     grants = {"docs": {"url": "http://127.0.0.1:1/mcp", "required": True}}
-    episode, _ = await _completed_worker(
-        tmp_path, "test_gym:GrantReporter", turn_method="report", mcp_servers=grants
-    )
+    episode, _ = await _completed_worker(tmp_path, "test_gym:GrantReporter", mcp_servers=grants)
+    assert episode.stop_reason == "completed", episode.error
     assert json.loads(episode.return_value) == grants
+
+
+async def test_a_harness_that_ignores_a_required_grant_fails_the_rollout(tmp_path):
+    """A grant that nobody connected is a different task: the result is an error that names it,
+    not a completed run with one line missing from the set-up report."""
+    grants = {
+        "docs": {"url": "http://127.0.0.1:1/mcp"},
+        "extra": {"url": "http://127.0.0.1:1/mcp", "required": False},
+    }
+    episode, _ = await _completed_worker(tmp_path, "test_gym:IgnoringHarness", mcp_servers=grants)
+    assert episode.stop_reason == "error" and episode.return_value is None
+    assert "the required MCP server 'docs' was not connected" in episode.error
+    assert "extra" not in episode.error  # an optional grant may go unused
 
 
 async def test_worker_connects_mcp_grants_for_an_agent_that_does_not(tmp_path, mcp_urls):
@@ -3121,18 +3103,22 @@ async def test_worker_refuses_a_task_with_images_for_a_run_that_declares_no_imag
 
 
 class DiscardProbe(ShellAgent):
-    """Probe: records that the worker asked it to take down what it set up."""
+    """Probe: records that the worker closed it, so it could take down what it set up."""
 
     discarded: list[str] = []
 
-    def discard(self) -> None:
+    async def aclose(self) -> None:
         type(self).discarded.append("discarded")
+        await super().aclose()
+
+    async def close(self) -> None:  # for an episode that is given this agent as its harness
+        await self.aclose()
 
     async def old(self, task: str) -> str:
         return "unused"
 
 
-async def test_an_agent_whose_turn_cannot_start_is_asked_to_discard_what_it_set_up(
+async def test_an_agent_whose_turn_cannot_start_is_closed_so_it_takes_down_what_it_set_up(
     tmp_path, monkeypatch
 ):
     from nooa_bench import gym_worker
@@ -3274,64 +3260,90 @@ async def test_bench_agent_harness_lets_a_model_failure_through(tmp_path):
         await harness.solve("anything")
 
 
-class TaskInformationReporter(ShellAgent):
-    """Probe: an agent that asks for the task's own information by name is handed it."""
+class TaskInformationReporter:
+    """Probe harness: answers with what its set-up says about the task, and with its settings."""
 
-    def __init__(self, llm, *, skills_dir=None, task_metadata=None, task_context=None, **kwargs):
-        super().__init__(llm, **kwargs)
+    harness_protocol = 1
+
+    def __init__(self, llm, setup, **settings):
+        self.agent = ShellAgent(llm, workdir=setup.workdir)
         self.given = {
-            "skills_dir": skills_dir,
-            "task_metadata": task_metadata,
-            "task_context": task_context,
+            "skills_dir": setup.skills_dir,
+            "task_metadata": dict(setup.metadata),
+            "task_context": dict(setup.context),
+            "settings": settings,
         }
+        if setup.skills_dir is not None:
+            # Stands for binding the task's skills: the host is told which ones.
+            setup.report_skill_bindings(
+                [
+                    {
+                        "source_folder": f"{setup.skills_dir}/guide",
+                        "declared_name": "guide",
+                        "binding": "guide",
+                    }
+                ]
+            )
 
-    async def report(self, task: str) -> str:
-        await self.solve(task)
+    async def solve(self, task, attachments=None):
+        await self.agent.solve(task)
         return json.dumps(self.given)
+
+    async def close(self):
+        await self.agent.aclose()
 
 
 async def test_worker_hands_the_tasks_information_to_an_agent_that_names_it(tmp_path):
-    """What a task says about itself reaches the agent whole, by constructor argument, so a
-    new use of it is a change in an agent and never in the worker or in Gym."""
+    """What a task says about itself reaches the harness whole, in its set-up, so a new use
+    of it is a change in a harness and never in the worker or in Gym."""
     skills = tmp_path / "skills"
-    skills.mkdir()
+    _skill_folder(skills, "guide", "A guide.")
     context = {"skills_dir": str(skills), "something_new": [1, 2]}
     metadata = {"category": "hard", "source": "row 7"}
     episode, _ = await _completed_worker(
         tmp_path,
         "test_gym:TaskInformationReporter",
-        turn_method="report",
         task_context=context,
         task_metadata=metadata,
     )
+    assert episode.stop_reason == "completed", episode.error
     assert json.loads(episode.return_value) == {
         "skills_dir": str(skills),
         "task_metadata": metadata,
         "task_context": context,
+        "settings": {},
     }
-    # The result says what the agent was given, so a reader sees which rollouts used it.
+    # The result says what the task brought, so a reader sees which rollouts had it.
     assert episode.runtime["task_information"] == "skills_dir,task_context,task_metadata"
+    assert json.loads(episode.runtime["task_skill_bindings"]) == [
+        {"source_folder": f"{skills}/guide", "declared_name": "guide", "binding": "guide"}
+    ]
 
 
-@pytest.mark.parametrize("stage", [False, True], ids=["direct", "staged"])
 @pytest.mark.parametrize("fail", [False, True], ids=["completed", "constructor-error"])
-async def test_task_information_records_constructor_handoff(tmp_path, monkeypatch, stage, fail):
+async def test_task_information_is_recorded_once_construction_starts(tmp_path, monkeypatch, fail):
     from nooa_bench import gym_worker
 
     skills = tmp_path / "skills"
-    _skill_folder(skills, "guide", "A guide.")
+    folder = _skill_folder(skills, "guide", "A guide.")
     given = []
 
     class Harness:
-        _gym_stage_task_skills = stage
+        harness_protocol = 1
 
-        def __init__(self, llm, *, skills_dir, task_context):
-            given.append((skills_dir, task_context))
+        def __init__(self, llm, setup):
+            given.append((setup.skills_dir, dict(setup.context)))
             if fail:
                 raise ValueError("constructor refused")
+            setup.report_skill_bindings(
+                [{"source_folder": str(folder), "declared_name": "guide", "binding": "guide"}]
+            )
 
-        async def solve(self, task):
+        async def solve(self, task, attachments=None):
             return "ok"
+
+        async def close(self):
+            pass
 
     monkeypatch.setattr(gym_worker, "_import", lambda name: Harness)
     context = {"skills_dir": str(skills)}
@@ -3347,7 +3359,7 @@ async def test_task_information_records_constructor_handoff(tmp_path, monkeypatc
         handle_sigterm=False,
     )
     assert given == [(str(skills), context)]
-    assert episode.stop_reason == ("error" if fail else "completed")
+    assert episode.stop_reason == ("error" if fail else "completed"), episode.error
     if fail:
         assert "constructor refused" in episode.error
     assert (
@@ -3357,17 +3369,17 @@ async def test_task_information_records_constructor_handoff(tmp_path, monkeypatc
 
 
 async def test_a_task_without_information_gives_empty_mappings_and_no_skills_dir(tmp_path):
-    episode, _ = await _completed_worker(
-        tmp_path, "test_gym:TaskInformationReporter", turn_method="report"
-    )
+    episode, _ = await _completed_worker(tmp_path, "test_gym:TaskInformationReporter")
     assert json.loads(episode.return_value) == {
         "skills_dir": None,
         "task_metadata": {},
         "task_context": {},
+        "settings": {},
     }
+    assert "task_information" not in episode.runtime
 
 
-async def test_an_agent_that_names_none_of_it_runs_as_before(tmp_path):
+async def test_a_plain_agent_runs_a_task_that_says_things_it_does_not_use(tmp_path):
     episode, _ = await _completed_worker(
         tmp_path,
         "test_gym:RenamedTurnAgent",
@@ -3376,7 +3388,10 @@ async def test_an_agent_that_names_none_of_it_runs_as_before(tmp_path):
         task_context={"mcp_servers": []},
     )
     assert episode.stop_reason == "completed"
-    assert "task_information" not in episode.runtime
+    # The result names what the task brought; the set-up report says the metadata was not used.
+    assert episode.runtime["task_information"] == "task_context,task_metadata"
+    skipped = [e for e in json.loads(episode.runtime["setup"]) if e["outcome"] == "skipped"]
+    assert [(e["step"], e["item"]) for e in skipped] == [("task", "metadata")]
 
 
 @pytest.mark.parametrize(
@@ -3384,7 +3399,7 @@ async def test_an_agent_that_names_none_of_it_runs_as_before(tmp_path):
     [
         (
             {"task_context": {"skills_dir": "/task/skills"}},
-            "the task brings skills .* takes no `skills_dir`",
+            "the task brings skills .* is a plain agent class",
         ),
         ({"task_context": {"skills_dir": "relative"}}, "skills_dir must be an absolute path"),
         ({"task_context": ["not", "an", "object"]}, "task_context must be an object"),
@@ -3400,12 +3415,22 @@ async def test_an_agent_that_names_none_of_it_runs_as_before(tmp_path):
             {"agent_kwargs": {"skills_dir": "/x"}, "task_context": {"skills_dir": "/task/skills"}},
             "skills_dir is given by the task",
         ),
+        ({"agent_kwargs": {"setup": 1}}, "setup is given by the worker"),
+        ({"agent_kwargs": {"llm": 1}}, "llm is given by the worker"),
+        (
+            {"agent_kwargs": {"benchmark_policy_path": "/x"}},
+            "benchmark_policy_path is worker-owned",
+        ),
+        (
+            {"agent_kwargs": {"mcp_servers": {}}, "mcp_servers": {"docs": {"url": "http://x/mcp"}}},
+            "mcp_servers is given by Gym's grants",
+        ),
     ],
 )
 async def test_task_information_the_worker_cannot_honour_is_refused_before_anything_runs(
     tmp_path, extra, message
 ):
-    """A task that brings skills needs an agent that takes them, as with a task's images:
+    """A task that brings skills needs a harness that binds them, as with a task's images:
     without them it would be a different task. And the information comes from the task only."""
     from nooa_bench import gym_worker
 
@@ -3422,6 +3447,55 @@ async def test_task_information_the_worker_cannot_honour_is_refused_before_anyth
             handle_sigterm=False,
         )
     assert not (tmp_path / "result.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"turn_method": "go"}, "turn_method must be absent or 'solve'"),
+        ({"tool_binding": "test_gym:record_binding"}, "tool_binding must be null"),
+    ],
+)
+async def test_a_harness_is_refused_a_turn_method_or_a_tool_binding(tmp_path, extra, message):
+    """Both are options of the default harness, for a plain agent class. A harness has one
+    turn, ``solve``, and binds the task's tools itself."""
+    from nooa_bench import gym_worker
+
+    payload = {
+        "task": "say hi",
+        "agent": "nooa_bench.gym:BenchAgentHarness",
+        "model_url": "http://127.0.0.1:1/v1",
+        "workdir": str(tmp_path),
+    }
+    with pytest.raises(ValueError, match=message):
+        await gym_worker.run_payload(
+            payload | extra, tmp_path / "result.json", handle_sigterm=False
+        )
+    assert not (tmp_path / "result.json").exists()
+
+
+async def test_a_class_that_claims_the_protocol_and_does_not_fulfil_it_is_refused(
+    tmp_path, monkeypatch
+):
+    from nooa_bench import gym_worker
+
+    class Half:
+        harness_protocol = 1
+
+        def __init__(self, llm, setup):
+            pass
+
+        async def solve(self, task):
+            return task
+
+    monkeypatch.setattr(gym_worker, "_import", lambda name: Half)
+    with pytest.raises(ValueError, match="no `close` method") as refusal:
+        await gym_worker.run_payload(
+            {"task": "x", "agent": "probe:Half", "model_url": "http://127.0.0.1:1/v1"},
+            tmp_path / "result.json",
+            handle_sigterm=False,
+        )
+    assert "takes no `attachments`" in str(refusal.value)
 
 
 def _skill_folder(root, name: str, description: str, body: str = "Do the thing."):
@@ -3530,16 +3604,16 @@ async def test_a_bench_agent_harness_whose_turn_never_ran_is_closed_by_close(tmp
 
 async def test_a_runs_own_setting_of_such_a_name_is_kept_when_the_task_says_nothing(tmp_path):
     """A run configured before the worker knew these names may use one for a setting of its
-    own. It keeps working as long as no task says anything under that name."""
+    own. It stays a setting as long as no task says anything under that name."""
     episode, _ = await _completed_worker(
         tmp_path,
         "test_gym:TaskInformationReporter",
-        turn_method="report",
         agent_kwargs={"skills_dir": "/opt/run-skills", "task_metadata": {"mine": 1}},
     )
     given = json.loads(episode.return_value)
-    assert given["skills_dir"] == "/opt/run-skills" and given["task_metadata"] == {"mine": 1}
-    assert episode.runtime["task_information"] == "task_context"
+    assert given["settings"] == {"skills_dir": "/opt/run-skills", "task_metadata": {"mine": 1}}
+    assert given["skills_dir"] is None and given["task_metadata"] == {}
+    assert "task_information" not in episode.runtime
 
 
 def _granting(servers):
@@ -3609,51 +3683,6 @@ async def test_a_task_skill_moves_to_a_name_no_grant_holds_whatever_the_order(tm
         await harness.solve("anything")
     assert harness.agent.docs is servers["docs"]
     assert harness.agent.skill_docs is servers["skill_docs"]
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "skills_dir",
-        "task_metadata",
-        "task_context",
-        "run_command",
-        "workdir",
-        "working_dir",
-        "mcp_servers",
-    ],
-)
-def test_only_explicit_keyword_parameters_receive_worker_inputs(name):
-    import inspect
-
-    from nooa_bench.gym import explicit_keywords
-    from nooa_bench.gym_worker import _constructor_kwargs, _task_information
-
-    class Harness:
-        pass
-
-    for kind in (
-        inspect.Parameter.POSITIONAL_ONLY,
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-        inspect.Parameter.VAR_POSITIONAL,
-        inspect.Parameter.VAR_KEYWORD,
-    ):
-        Harness.__signature__ = inspect.Signature([inspect.Parameter(name, kind)])
-        supported = kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-        assert (name in explicit_keywords(Harness)) is supported
-        if name in ("run_command", "workdir", "working_dir"):
-            assert (name in _constructor_kwargs(Harness, None, "/workspace", {})) is supported
-        if name in ("task_metadata", "task_context", "skills_dir"):
-            payload = {"task_context": {"skills_dir": "/skills"}} if name == "skills_dir" else {}
-            if name == "skills_dir" and not supported:
-                with pytest.raises(ValueError, match="takes no `skills_dir`"):
-                    _task_information(payload, Harness, {})
-            else:
-                assert (name in _task_information(payload, Harness, {})) is supported
 
 
 @pytest.mark.parametrize("agent_kind", ["atom", "bench"])
@@ -3897,6 +3926,6 @@ async def test_the_result_carries_the_setup_report(tmp_path):
     assert all(set(event) >= {"step", "item", "outcome", "level"} for event in report)
     given = {event["item"]: event["detail"] for event in report if event["step"] == "constructor"}
     assert given == {
-        "workdir": "supplied by the worker",
+        "workdir": "from the task's set-up",
         "summarize_above": "from agent_kwargs",
     }
