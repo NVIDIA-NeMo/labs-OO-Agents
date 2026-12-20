@@ -49,6 +49,7 @@ import httpx
 from pydantic import BaseModel
 
 from nooa import Agent, strategy
+from nooa import Context as Context  # still importable from here
 from nooa.agents.summarization import summary_fork_active
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent, ToolResult
 from nooa.errors import (
@@ -63,6 +64,7 @@ from nooa.errors import (
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.setup_log import setup_event
+from nooa.skill import TextSkill as TextSkill  # still importable from here
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
 from nooa.task_skills import (
@@ -78,6 +80,9 @@ from nooa_bench.harness import (
     ToolBinder,
     bind_mcp_servers,
     bind_task_skills,
+)
+from nooa_bench.harness import (
+    _task_skills_block as _task_skills_block,  # still importable from here
 )
 from nooa_bench.harness import bind_tools as bind_gym_tools
 from nooa_bench.harness import tools_skill as gym_tools_skill
