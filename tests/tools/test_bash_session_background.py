@@ -996,6 +996,78 @@ async def test_preserved_close_classifies_late_member_with_no_prior_services(mon
     send.assert_called_once_with({102: 110, 103: 120}, signal.SIGKILL)
 
 
+@pytest.mark.parametrize("after_stop", [False, True])
+async def test_preserved_close_signals_retained_on_inventory_failure(monkeypatch, after_stop):
+    from unittest.mock import Mock, call
+
+    session = BashSession(keep_background_on_close=True)
+    owner = session._process_owner
+    host = owner.process = Mock(pid=101, returncode=None)
+    owner.identity = 1
+    session._outstanding_sentinel = "pending"
+    session._background_pids = {102: 2}
+    owner.retained = {103: 3, 104: 4}
+    identities = {101: 1, 102: 2, 103: 3, 104: 44}  # service, command, reused PID
+    monkeypatch.setattr(process_tree, "process_identity", identities.get)
+    monkeypatch.setattr(process_tree, "exited", lambda pid: pid not in identities)
+    monkeypatch.setattr(process_tree, "_process_rows", lambda: [])
+    events = Mock()
+
+    def stop_host():
+        events.stop()
+        host.returncode = -signal.SIGKILL
+
+    host.kill.side_effect = stop_host
+    monkeypatch.setattr(os, "getsid", lambda _: host.pid)
+    monkeypatch.setattr(os, "kill", events.kill)
+    snapshots = Mock(side_effect=[{101: 1, 102: 2}, PermissionError("no inventory")])
+    if not after_stop:
+        snapshots.side_effect = [{101: 1, 102: 2, 105: None}]
+    monkeypatch.setattr(process_tree, "group_members", snapshots)
+    error, message = (
+        (PermissionError, "no inventory") if after_stop else (RuntimeError, "identify every member")
+    )
+    with pytest.raises(error, match=message):
+        await session.close()
+    assert events.mock_calls == [call.stop(), call.kill(103, signal.SIGKILL)]
+    assert owner.retained == {103: 3, 104: 4} and owner.process is host
+    assert session._close_pending and owner.interrupted.services == {102: 2}
+
+    # A later complete inventory can confirm exit without signalling the service.
+    del identities[103]
+    monkeypatch.setattr(process_tree, "group_members", lambda _: {102: 2})
+    host.stdout = host.stderr = None
+    await session.close()
+    assert not owner.retained and owner.process is None and not session._close_pending
+    assert events.mock_calls == [call.stop(), call.kill(103, signal.SIGKILL)]
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+async def test_default_close_initial_group_signal_depends_on_loop(monkeypatch, foreign):
+    from unittest.mock import Mock, call
+
+    session = BashSession()
+    owner = session._process_owner
+    host = owner.process = Mock(pid=101, returncode=None)
+    owner.identity = 1
+    session._started_on_loop = Mock() if foreign else asyncio.get_running_loop()
+    events = Mock()
+    monkeypatch.setattr(process_tree, "exited", lambda pid: False)
+    monkeypatch.setattr(process_tree, "process_identity", {101: 1}.get)
+    monkeypatch.setattr(process_tree, "group_members", events.scan)
+    events.scan.side_effect = [{101: 1}, {}]
+
+    def terminate(pgid, sig):
+        events.signal(pgid, sig)
+        host.returncode = -sig
+
+    monkeypatch.setattr(os, "killpg", terminate)
+    await session.close()
+    expected = signal.SIGKILL if foreign else signal.SIGTERM
+    assert events.mock_calls == [call.scan(101), call.signal(101, expected), call.scan(101)]
+    assert owner.process is None
+
+
 @pytest.mark.parametrize("still_restricted", [False, True])
 async def test_default_close_with_partial_group_metadata(monkeypatch, still_restricted):
     from unittest.mock import Mock, call
