@@ -368,13 +368,15 @@ class AtomHarness(Agent):
     folder and, under a benchmark policy, the path of the policy receipt. Everything else is
     a setting of the run and a keyword argument.
 
-    Under a benchmark policy the host reads three members, and no others: the class attribute
-    ``benchmark_policy_required``, the instance's ``benchmark_guard`` and
-    ``benchmark_policy_receipt()``.
+    Under a benchmark policy the host reads four members, and no others: the class attributes
+    ``benchmark_policy_required`` and ``benchmark_policy_gym_tools``, the instance's
+    ``benchmark_guard`` and ``benchmark_policy_receipt()``.
     """
 
     harness_protocol: Annotated[int, hidden] = 1
     benchmark_policy_required = True
+    # The policy accounts for the task's tools: the receipt records their names.
+    benchmark_policy_gym_tools = True
 
     def __init__(
         self,
