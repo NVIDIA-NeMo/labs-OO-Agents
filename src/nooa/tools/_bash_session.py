@@ -322,7 +322,7 @@ class BashSession:
         except BaseException:
             # A failed or cancelled start must not leave a half-started bash
             # behind: the next start() would replace self._process and orphan it.
-            await asyncio.shield(self.close(interrupt=True))
+            await asyncio.shield(self.stop_for_restart())
             raise
         finally:
             self._start_task = None
@@ -1015,12 +1015,13 @@ class BashSession:
         # command waits for it instead of spawning a second bash beside it.
         self._ensure_lock_on_current_loop()
         async with self._start_lock:
-            # A pending command may already have opened its capture FIFOs, even if
-            # we discovered a dead bash before sending it. Its pump still owns the
-            # output across this restart; don't start a competing reader.
-            await self._close(interrupt=True, leave_foreground=False, restarting=True)
+            await self.stop_for_restart()
             self._cwd = cwd
             await self._start_unlocked()
+
+    async def stop_for_restart(self) -> None:
+        """Interrupt the old bash, keeping command output with its capture pumps until close."""
+        await self._close(interrupt=True, leave_foreground=False, restarting=True)
 
     def retain_output_pipe(self, transport: asyncio.BaseTransport) -> Callable[[], None]:
         """Keep a command reader for handoff at close; call the release callback at EOF.

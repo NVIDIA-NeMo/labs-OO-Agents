@@ -1346,6 +1346,57 @@ async def test_scoped_command_capture_stays_with_its_pump_across_restart(tmp_pat
         assert (await sh.run("head -c 1048576 /dev/zero")).stdout == "\0" * 1048576
 
 
+@pytest.mark.parametrize("fail_restart", [False, True])
+async def test_scoped_service_capture_keeps_its_reader_after_forced_restart(
+    tmp_path, monkeypatch, fail_restart
+):
+    from nooa.tools import _bash_session
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    # Record real handoffs as well as checking bytes: a competing reader is a
+    # bug even if the scheduler happens to deliver every byte to Atom's pump.
+    handoffs = []
+    transfer = _bash_session._drain_output_fds
+
+    def record(fds):
+        handoffs.append(len(fds))
+        return transfer(fds)
+
+    monkeypatch.setattr(_bash_session, "_drain_output_fds", record)
+    async with preserve_background_services(), Shell(tmp_path) as sh:
+        # Name an overflow file while the service still owns a writer.
+        result = await sh.run(
+            "trap ':' USR1; head -c 1100000 /dev/zero; "
+            "(while [ ! -f go ]; do sleep 0.02; done; "
+            "head -c 1100000 /dev/zero; echo post-restart) & echo $! > writer"
+        )
+        writer = int((tmp_path / "writer").read_text())
+        try:
+            if fail_restart:
+
+                async def fail_start():
+                    raise RuntimeError("replacement start failed")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(sh._session, "_start_bash", fail_start)
+                    with pytest.raises(RuntimeError, match="replacement start failed"):
+                        await sh.run("sleep 60; touch tail", timeout=0.5)
+                assert (await sh.run("echo ready")).stdout == "ready\n"
+            else:
+                stopped = await sh.run("sleep 60; touch tail", timeout=0.5)
+                assert stopped.timed_out and "restarted" in stopped.stderr
+            assert not (tmp_path / "tail").exists()
+            (tmp_path / "go").touch()
+            await until(lambda: not sh._lingering)
+            captured = Path(result.stdout_path).read_bytes()
+            assert (handoffs, len(captured)) == ([], 2200000 + len(b"post-restart\n"))
+            assert captured.endswith(b"post-restart\n")
+        finally:
+            if alive(writer):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(writer, 9)
+
+
 async def test_scope_retries_failed_command_pipe_handoff_after_shell_close(tmp_path, monkeypatch):
     from nooa.tools import _bash_process
     from nooa.tools.shell_lifecycle import preserve_background_services
@@ -1396,11 +1447,11 @@ async def test_inherited_preserve_scope_keeps_background_past_shell_close(tmp_pa
 
 @pytest.fixture
 def gated_close(monkeypatch):
-    """Hold the first armed ``BashSession.close`` at a gate; record every bash started."""
+    """Hold the first armed ``BashSession._close`` at a gate; record every bash started."""
     from nooa.tools import BashSession
 
     state = {"armed": False, "entered": asyncio.Event(), "gate": asyncio.Event(), "spawned": []}
-    original_close, original_start = BashSession.close, BashSession.start
+    original_close, original_start = BashSession._close, BashSession.start
 
     async def close(self, **kwargs):
         if state["armed"]:
@@ -1413,7 +1464,7 @@ def gated_close(monkeypatch):
         await original_start(self)
         state["spawned"].append(self._process.pid)
 
-    monkeypatch.setattr(BashSession, "close", close)
+    monkeypatch.setattr(BashSession, "_close", close)
     monkeypatch.setattr(BashSession, "start", start)
     yield state
     state["gate"].set()  # only frees a broken run; cleanup never relies on it
