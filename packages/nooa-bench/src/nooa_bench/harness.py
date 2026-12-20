@@ -40,9 +40,11 @@ dropped is a different task, so it is never run in silence. The check reads what
 told the set-up, not the report: the report is a diagnostic, and a missing line in it proves
 nothing.
 
-A harness that runs under a benchmark policy (Atom) has three more members and no others:
+A harness that runs under a benchmark policy (Atom) has these further members and no others:
 the class attribute ``benchmark_policy_required = True``, the instance attribute
-``benchmark_guard`` and the method ``benchmark_policy_receipt()``.
+``benchmark_guard`` and the method ``benchmark_policy_receipt()``. To be handed a task's
+tools it also sets ``benchmark_policy_gym_tools = True``: its policy accounts for them. A
+host refuses the task for a policy harness without it, before the harness is built.
 """
 
 from __future__ import annotations

@@ -2806,6 +2806,53 @@ class PolicyOnlyAgent(ShellAgent):
     benchmark_policy_required = True
 
 
+class PolicyHarnessWithoutToolAdmission:
+    """Probe: a harness under a policy that does not say its policy accounts for task tools."""
+
+    harness_protocol = 1
+    benchmark_policy_required = True
+    built: list = []
+
+    def __init__(self, llm, setup, **settings):
+        type(self).built.append(setup.tools)
+        self.benchmark_guard = None
+
+    def benchmark_policy_receipt(self):
+        return {}
+
+    async def solve(self, task, attachments=None):
+        return "unused"
+
+    async def close(self):
+        pass
+
+
+async def test_a_policy_harness_must_opt_in_before_it_is_handed_the_tasks_tools(
+    tmp_path, monkeypatch
+):
+    """The tools are callable grants. A policy harness that has not declared that its policy
+    accounts for them is refused before it is built, so it never holds a callable."""
+    from nooa_bench import gym_worker
+
+    PolicyHarnessWithoutToolAdmission.built.clear()
+    monkeypatch.setattr(gym_worker, "_import", lambda path: PolicyHarnessWithoutToolAdmission)
+    output = tmp_path / "result.json"
+    with pytest.raises(ValueError, match="does not take Gym tools"):
+        await gym_worker.run_payload(
+            {
+                "task": "x",
+                "agent": "test_gym:PolicyHarnessWithoutToolAdmission",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+                "tool_access": {"base_url": "http://127.0.0.1:1", "headers": {}, "cookies": {}},
+            },
+            output,
+            handle_sigterm=False,
+        )
+    assert PolicyHarnessWithoutToolAdmission.built == [] and not output.exists()
+
+
 class PolicyAgentTakingGrants(PolicyOnlyAgent):
     """Probe: a plain agent class under a policy that takes the grants and connects them itself."""
 

@@ -486,6 +486,15 @@ async def _run_payload(
         # nothing of. A class under a policy takes the grants itself: a harness from its
         # set-up, a plain agent class through a constructor that names ``mcp_servers``.
         raise ValueError("this benchmark-policy harness does not take MCP servers")
+    if (
+        policy_required
+        and payload.get("tools")
+        and getattr(named, "benchmark_policy_gym_tools", False) is not True
+    ):
+        # Decided before anything is built: the tools are callable grants, and a verdict
+        # after the turn cannot undo a call. A class under a policy says that its policy
+        # accounts for the task's tools, or it is not handed them.
+        raise ValueError("this benchmark-policy harness does not take Gym tools")
     if payload.get("tools") and not payload.get("tool_access"):
         # No offered tool may be dropped silently: without the access they cannot be called.
         raise ValueError("Gym tools were offered without tool_access, so they cannot be bound")
