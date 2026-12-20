@@ -3097,6 +3097,28 @@ class DiscardProbe(ShellAgent):
     async def old(self, task: str) -> str:
         return "unused"
 
+    async def fail(self, task: str) -> str:
+        raise RuntimeError("turn started and failed")
+
+
+async def test_worker_does_not_discard_after_the_turn_starts(tmp_path, monkeypatch):
+    from nooa_bench import gym_worker
+
+    DiscardProbe.discarded.clear()
+    monkeypatch.setattr(gym_worker, "_import", lambda path: DiscardProbe)
+    episode = await gym_worker.run_payload(
+        {
+            "task": "task",
+            "agent": "probe:DiscardProbe",
+            "turn_method": "fail",
+            "model_url": "http://127.0.0.1:1/v1",
+        },
+        tmp_path / "result.json",
+        handle_sigterm=False,
+    )
+    assert episode.stop_reason == "error" and "turn started and failed" in (episode.error or "")
+    assert not DiscardProbe.discarded
+
 
 async def test_an_agent_whose_turn_cannot_start_is_asked_to_discard_what_it_set_up(
     tmp_path, monkeypatch

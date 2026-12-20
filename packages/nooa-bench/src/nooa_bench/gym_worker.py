@@ -609,6 +609,8 @@ async def run_payload(
                 bind_mcp_servers(agent, connected)
             # Calling an async method binds its arguments; the turn only runs when awaited.
             turn = method(task, attachments=attachments) if attachments else method(task)
+            if not inspect.isawaitable(turn):
+                raise TypeError(f"{payload['agent']}.{turn_method} must return an awaitable")
         except BaseException:
             # The turn never starts, so the agent's own end-of-turn cleanup never runs. A
             # harness that set something up at construction (Atom's session directory) is

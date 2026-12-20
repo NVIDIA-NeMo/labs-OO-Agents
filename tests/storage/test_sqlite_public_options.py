@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SQLiteStorageManager public options: save_snapshot_json, must_exist, journal_mode."""
 
+import errno
 import fcntl
 import json
 import os
@@ -171,6 +172,25 @@ def test_read_lock_owner_is_public_and_reads_the_owner_record(tmp_path):
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+@pytest.mark.parametrize("operation", ["lseek", "ftruncate", "write"])
+def test_lock_record_failure_closes_fd_and_allows_immediate_reopen(tmp_path, operation):
+    path = tmp_path / "s.db"
+    lock_path = path.with_suffix(".lock")
+    lock_path.touch()
+    inode = lock_path.stat().st_ino
+    error = OSError(errno.ENOSPC, "injected lock-record failure")
+    with mock.patch.object(sqlite_module.os, operation, side_effect=error) as failed:
+        with pytest.raises(OSError) as raised:
+            SQLiteStorageManager(path)
+    assert raised.value is error
+    assert lock_path.stat().st_ino == inode
+    with pytest.raises(OSError) as closed:
+        os.fstat(failed.call_args.args[0])
+    assert closed.value.errno == errno.EBADF
+    with SQLiteStorageManager(path) as storage:
+        storage.save_snapshot_json("{}")
 
 
 def test_delete_leaves_a_blank_lock_record(tmp_path):

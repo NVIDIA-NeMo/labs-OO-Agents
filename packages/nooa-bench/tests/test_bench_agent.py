@@ -880,7 +880,12 @@ def test_constructor_failure_releases_session_storage(tmp_path, monkeypatch, fai
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "turn_method,task,error",
-    [("missing", "task", "missing"), ("solve", None, "'task'"), ("agent", "task", "not callable")],
+    [
+        ("missing", "task", "missing"),
+        ("solve", None, "'task'"),
+        ("agent", "task", "not callable"),
+        ("bind_mcp_servers", {}, "must return an awaitable"),
+    ],
 )
 async def test_worker_discards_bench_storage_before_turn(tmp_path, turn_method, task, error):
     from nooa_bench.gym_worker import run_payload
