@@ -422,6 +422,7 @@ async def test_attach_detaches_an_earlier_finalizer():
     assert not first.alive
     assert owner._finalizer.alive
     owner._finalizer.detach()
+    owner._close_handles()
 
 
 async def test_drop_after_cancelled_close_ends_bash(tmp_path, reap, collected):
@@ -688,6 +689,59 @@ async def test_reset_after_leader_exit_uses_observed_job_as_group_witness(tmp_pa
         await session.reset()
         assert not _alive(child)
         assert int((await session.run("echo $$"))[0]) != old
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs Linux process group pidfds")
+async def test_next_command_cleans_job_started_as_leader_exits(tmp_path):
+    import ctypes
+
+    # Some Python builds omit pidfd wrappers even on a capable kernel.
+    libc = ctypes.CDLL(None)
+    if not hasattr(libc, "pidfd_open") or not hasattr(libc, "pidfd_send_signal"):
+        pytest.skip("libc lacks pidfd support")
+    async with BashSession(cwd=tmp_path) as session:
+        host_fd = libc.pidfd_open(session._process.pid, 0)
+        if host_fd < 0:
+            pytest.skip("pidfd_open unavailable")
+        try:
+            if libc.pidfd_send_signal(host_fd, 0, None, 4) != 0:  # PIDFD_SIGNAL_PROCESS_GROUP
+                pytest.skip("kernel lacks process group pidfd support")
+            await session.run("sleep 30 >/dev/null 2>&1 3>&- & echo $! > pid; exit")
+            child = await wait_pid(tmp_path / "pid")
+            assert _alive(child)
+            stdout, _, code = await session.run("echo recovered")
+            assert (stdout, code) == ("recovered", 0)
+            assert not _alive(child)
+        finally:
+            # Only the original group can receive this signal, even after Bash exits.
+            libc.pidfd_send_signal(host_fd, signal.SIGKILL, None, 4)
+            os.close(host_fd)
+
+
+async def test_forced_close_retries_discovery_before_preserving_an_exec_host(
+    tmp_path, reap, monkeypatch
+):
+    async with BashSession(cwd=tmp_path, keep_background_on_close=True) as session:
+        host = session._process.pid
+        reap.append(host)
+        # The marker comes from the replacement shell, not the shell about to exec.
+        call = asyncio.create_task(session.run("exec sh -c 'echo $$ > ready; exec sleep 60'"))
+        try:
+            assert await wait_pid(tmp_path / "ready") == host
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+
+        def unavailable(proc):
+            raise OSError("group discovery unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session._process_owner, "group_snapshot", unavailable)
+            with pytest.raises(OSError, match="group discovery unavailable"):
+                await session.close(interrupt=True)
+        # An ordinary retry would transfer this exec host unless the force survived.
+        await session.close()
+        assert not _alive(host)
 
 
 async def test_group_escalation_refreshes_members_after_grace(monkeypatch):

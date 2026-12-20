@@ -19,6 +19,7 @@ from nooa.tools import process_tree
 
 logger = logging.getLogger(__name__)
 
+_PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2  # Linux uapi (6.9+)
 _CLOSE_GRACE = 3.0  # Seconds close() waits for bash to exit before SIGKILL
 
 # Reads the inherited pipe fds (argv) until every writer has exited, so
@@ -40,6 +41,29 @@ with selectors.DefaultSelector() as selector:
             except BlockingIOError:
                 pass
 """
+
+
+class _GroupPidfd:
+    """Optional Linux handle for the original group, even after its leader is reaped."""
+
+    def __init__(self, pid: int) -> None:
+        # Portable Python builds can lack the pidfd wrappers even on capable
+        # kernels. Use the named libc functions, never raw syscall numbers.
+        import ctypes
+
+        libc = ctypes.CDLL(None)
+        self._send = libc.pidfd_send_signal
+        self._fd = libc.pidfd_open(pid, 0)
+        if self._fd < 0:
+            raise OSError("pidfd_open unavailable")
+
+    def kill(self) -> bool:
+        # Linux >= 6.9: the kernel resolves the process group via the struct
+        # pid pinned at open(), not via a possibly recycled numeric PGID.
+        return self._send(self._fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP) == 0
+
+    def close(self) -> None:
+        os.close(self._fd)
 
 
 def _program(pid: object) -> str | None:
@@ -72,6 +96,7 @@ class _BashProcess:
         self._members: dict[int, process_tree.ProcessIdentity] = {}
         self._finalizer: weakref.finalize[..., object] | None = None
         self._program: str | None = None  # fallback if the original address space is not readable
+        self._group_fd: _GroupPidfd | None = None
         self._maps: BinaryIO | None = None
 
     def attach(self, session: object, process: asyncio.subprocess.Process) -> None:
@@ -83,14 +108,24 @@ class _BashProcess:
         self._members.clear()
         self.identity = process_tree.process_identity(process.pid)
         self._program = _program(process.pid)
-        self._close_maps()
+        self._close_handles()
+        if sys.platform == "linux":
+            with contextlib.suppress(AttributeError, ImportError, OSError):
+                handle = _GroupPidfd(process.pid)
+                if self._matches(process):
+                    self._group_fd = handle
+                else:
+                    handle.close()
         # An open Linux maps file belongs to the address space at open(), not
         # to whatever this PID runs later. It reaches EOF after even a bash-to-bash exec.
         with contextlib.suppress(OSError, TypeError, ValueError):
             self._maps = open(f"/proc/{int(process.pid)}/maps", "rb", buffering=0)
         self._finalizer = weakref.finalize(session, self._on_drop, process)
 
-    def _close_maps(self) -> None:
+    def _close_handles(self) -> None:
+        if self._group_fd is not None:
+            self._group_fd.close()
+            self._group_fd = None
         if self._maps is not None:
             self._maps.close()
             self._maps = None
@@ -99,12 +134,14 @@ class _BashProcess:
         try:
             self.kill_now(process)
         finally:
-            self._close_maps()
+            self._close_handles()
 
     def kill_now(self, process: asyncio.subprocess.Process, *, interrupt: bool = False) -> None:
         """End ``process`` without waiting: for the finalizer, and from another loop."""
         if not self.keep_background:
             process_tree.signal_processes(self._members, signal.SIGKILL)
+            if self._group_fd is not None and self._group_fd.kill():
+                return
         if process.returncode is not None:
             return
         if self.keep_background:
@@ -181,7 +218,7 @@ class _BashProcess:
         if finalizer is not None:
             finalizer.detach()
         if self.process is process:
-            self._close_maps()
+            self._close_handles()
             self.process = self._finalizer = None
         return handed_off
 
@@ -268,11 +305,12 @@ class _BashProcess:
                     members, owned = self.group_snapshot(process)
                     if not members:
                         break
-                    if not owned:
+                    if owned:
+                        process_tree.signal_processes(members, signal.SIGKILL)
+                    elif self._group_fd is None or not self._group_fd.kill():
                         raise RuntimeError(
                             f"unverified survivors of bash group {process.pid}; cleanup incomplete"
                         )
-                    process_tree.signal_processes(members, signal.SIGKILL)
                     await asyncio.sleep(0.02)
         except TimeoutError as exc:
             raise RuntimeError(f"could not confirm exit of bash group {process.pid}") from exc

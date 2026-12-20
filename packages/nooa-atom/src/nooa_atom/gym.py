@@ -38,7 +38,11 @@ from nooa.agentdoc import doc, hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
-from nooa.tools.shell_lifecycle import preserve_background_services, shell_service_scope
+from nooa.tools.shell_lifecycle import (
+    BackgroundServiceScope,
+    preserve_background_services,
+    shell_service_scope,
+)
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.agent.work_shell import ShellOwner
@@ -596,8 +600,10 @@ class AtomHarness(Agent):
                 self.discard()
                 raise
         with trusted:
-            async with preserve_background_services():
-                return await self._solve(task)
+            if self.benchmark_guard is None:
+                async with preserve_background_services():
+                    return await self._solve_plain(task)
+            return await self._solve_guarded(task)
 
     @hidden
     async def episode(self, root: Any, task: str) -> Any:
@@ -614,10 +620,9 @@ class AtomHarness(Agent):
         return await root.prompt(task, media=self._attachments or None)
 
     @hidden
-    async def _solve(self, task: str) -> TaskResult:
+    async def _solve_guarded(self, task: str) -> TaskResult:
         guard = self.benchmark_guard
-        if guard is None:
-            return await self._solve_plain(task)
+        assert guard is not None
         if self._used:
             guard.refuse("harness_episode_reused")
         self._used = True
@@ -625,7 +630,7 @@ class AtomHarness(Agent):
         # Each session loop starts in a fresh Context: carry the workspace trust and the
         # shell service scope into it.
         outer_trust = host_trusted_folders()
-        services = shell_service_scope.get()
+        services = BackgroundServiceScope()
 
         harness = self
         children: list[tuple[str, ShellOwner]] = []
@@ -673,6 +678,28 @@ class AtomHarness(Agent):
             llm_factory=refuse_alias,
         )
         outcome, error = None, None
+
+        async def join_close(close, failure_code):
+            nonlocal error
+            cleanup = asyncio.create_task(close)
+            try:
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError as exc:
+                        # Caller cancellation must not interrupt either owner. A cancelled
+                        # cleanup task, on the other hand, failed: result() reports it below.
+                        if not cleanup.cancelled():
+                            error = error or exc
+                cleanup.result()
+            except BaseException as exc:
+                guard.violate(failure_code)
+                if error is None:
+                    error = exc
+                else:
+                    error.add_note(f"{failure_code}: {exc!r}")
+
+        token = shell_service_scope.set(services)
         try:
             if (
                 guard._client is not self.llm
@@ -686,23 +713,18 @@ class AtomHarness(Agent):
         except BaseException as exc:
             error = exc
         finally:
-            # Own teardown to completion even if the caller cancels again.
-            cleanup = asyncio.create_task(registry.close_all())
+            # Registry teardown still runs in the episode scope. Once it settles, restore
+            # the caller's scope and join the scope-only shells before sealing the receipt.
             try:
-                while not cleanup.done():
+                await join_close(registry.close_all(), "close_failed")
+                if error is None:
                     try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError as exc:
-                        error = error or exc
-                cleanup.result()
-            except BaseException as exc:
-                guard.violate("close_failed")
-                error = error or exc
-            if error is None:
-                try:
-                    _verify_handoff(root, outcome, children)
-                except BaseException as exc:
-                    error = exc
+                        _verify_handoff(root, outcome, children)
+                    except BaseException as exc:
+                        error = exc
+            finally:
+                shell_service_scope.reset(token)
+                await join_close(services.aclose(), "shell_scope_close_failed")
             try:
                 receipt = guard.finish(
                     registry,
@@ -732,6 +754,12 @@ class AtomHarness(Agent):
         if isinstance(error, asyncio.CancelledError):
             raise error
         if receipt["verdict"] != "pass":
+            # Scope exit used to propagate its own failure, or the preceding episode error.
+            # Keep that exception if scope cleanup was the only policy failure.
+            if error is not None and {v["code"] for v in receipt["violations"]} == {
+                "shell_scope_close_failed"
+            }:
+                raise error
             raise BenchmarkPolicyViolation("benchmark policy/coverage verdict failed") from error
         if error is not None:
             raise error

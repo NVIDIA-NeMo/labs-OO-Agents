@@ -1089,6 +1089,7 @@ class BashSession:
                 )
             )
         )
+        self._interrupt_pending = interrupt
         if (
             self.keep_background_on_close
             and interrupt
@@ -1099,7 +1100,6 @@ class BashSession:
             self._process_owner.group_snapshot(proc)
             self._background_pids.update(process_tree.descendants_of(self._background_pids))
             self._unkilled.update(self._command_descendants(proc))
-        self._interrupt_pending = interrupt
         self._recovering = False
         if self._control_transport is not None:
             try:
