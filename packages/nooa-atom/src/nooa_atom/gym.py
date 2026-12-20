@@ -16,6 +16,10 @@ Every model call, the root's and the children's, goes through the injected clien
 model server records all of them; alias lookups are refused so no other model can be reached.
 The instrumentation hooks active when ``solve`` is called are carried into each session loop,
 so a harness observer sees Atom's code executions and tool calls as it would any agent's.
+
+The episode runs in a ``preserve_background_services()`` scope (``nooa.tools.shell_lifecycle``),
+also carried into each session loop: closing a Shell ends its bash only, so a server the agent
+left running in the background is still up when the benchmark's tests run after ``solve``.
 """
 
 from __future__ import annotations
@@ -45,7 +49,11 @@ from nooa.task_skills import (
     task_declarations,
     task_skill_records,
 )
-from nooa.tools.shell_lifecycle import BackgroundServiceScope, preserve_background_services
+from nooa.tools.shell_lifecycle import (
+    BackgroundServiceScope,
+    preserve_background_services,
+    shell_service_scope,
+)
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
@@ -298,23 +306,20 @@ async def _connect_mcp_grants(
             setup_event("mcp_server", name, "skipped", detail=reason, level=logging.WARNING)
 
 
-def _with_host_trust(
-    factory: Any,
-    folders: frozenset[Path],
-    task_root: Path | None,
-    shells: BackgroundServiceScope | None,
+def _with_harness_context(
+    factory: Any, folders: frozenset[Path], services: Any, task_root: Path | None
 ) -> Any:
-    """``factory`` that first adopts the harness's set-up collector and workspace trust.
+    """``factory`` that first adopts the harness's set-up collector, workspace trust and shell
+    service scope.
 
     The registry builds each agent in a fresh ``contextvars.Context``, so the
     trust ``solve`` holds would not reach the skills and settings the agent
-    loads while it is built. Check the effective plugin roots in that same context.
+    loads while it is built, nor the scope the shells it builds (its workspace
+    shell, its text skills' shells). Check the effective plugin roots in that same context.
     """
 
     @with_setup_collector
     def build(options: SessionOptions, storage: Any) -> Any:
-        if shells is not None:
-            shells.enter_context()
         adopt_host_trust(folders)
         if task_root is not None:
             # A task path can also be a configured or conventional workspace
@@ -331,6 +336,7 @@ def _with_host_trust(
                     raise TaskSkillError(
                         f"task skills_dir {task_root} overlaps Atom plugin directory {root}; use separate directories"
                     )
+        shell_service_scope.set(services)
         return factory(options, storage)
 
     return build
@@ -712,11 +718,10 @@ class AtomHarness(Agent):
                 self._discard()
                 raise
         with trusted:
-            # Only task-skill runs transfer service cleanup to the external grader.
-            if self.task_skills_dir is None:
-                return await self._solve(task, None)
-            async with preserve_background_services() as shells:
-                return await self._solve(task, shells)
+            if self.benchmark_guard is None:
+                async with preserve_background_services():
+                    return await self._solve_plain(task)
+            return await self._solve_guarded(task)
 
     @hidden
     async def episode(self, root: Any, task: str) -> Any:
@@ -733,16 +738,17 @@ class AtomHarness(Agent):
         return await root.prompt(task, media=self._attachments or None)
 
     @hidden
-    async def _solve(self, task: str, shells: BackgroundServiceScope | None) -> TaskResult:
+    async def _solve_guarded(self, task: str) -> TaskResult:
         guard = self.benchmark_guard
-        if guard is None:
-            return await self._solve_plain(task, shells)
+        assert guard is not None
         if self._used:
             guard.refuse("harness_episode_reused")
         self._used = True
         outer_hooks = get_hooks()
-        # Each session loop starts in a fresh Context: carry the workspace trust into it.
+        # Each session loop starts in a fresh Context: carry the workspace trust and the
+        # shell service scope into it.
         outer_trust = host_trusted_folders()
+        services = BackgroundServiceScope()
 
         harness = self
 
@@ -769,10 +775,9 @@ class AtomHarness(Agent):
                     # Each loop starts in a fresh Context, after child preparation.
                     # Preserve the outer _ToolHooks invocation/header correlation.
                     def ready():
-                        if shells is not None:
-                            shells.enter_context()
                         set_hooks(compose_hooks(get_hooks(), outer_hooks, guard))
                         adopt_host_trust(outer_trust)
+                        shell_service_scope.set(services)
                         guard.ready(session)
 
                     session.add_loop_context_hook(ready)
@@ -787,12 +792,34 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=_with_host_trust(
-                create_session_agent, outer_trust, self.task_skills_dir, shells
+            agent_factory=_with_harness_context(
+                create_session_agent, outer_trust, services, self.task_skills_dir
             ),
             llm_factory=refuse_alias,
         )
         outcome, error = None, None
+
+        async def join_close(close, failure_code):
+            nonlocal error
+            cleanup = asyncio.create_task(close)
+            try:
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError as exc:
+                        # Caller cancellation must not interrupt either owner. A cancelled
+                        # cleanup task, on the other hand, failed: result() reports it below.
+                        if not cleanup.cancelled():
+                            error = error or exc
+                cleanup.result()
+            except BaseException as exc:
+                guard.violate(failure_code)
+                if error is None:
+                    error = exc
+                else:
+                    error.add_note(f"{failure_code}: {exc!r}")
+
+        token = shell_service_scope.set(services)
         try:
             if (
                 guard._client is not self.llm
@@ -806,18 +833,13 @@ class AtomHarness(Agent):
         except BaseException as exc:
             error = exc
         finally:
-            # Own teardown to completion even if the caller cancels again.
-            cleanup = asyncio.create_task(registry.close_all())
+            # Registry teardown still runs in the episode scope. Once it settles, restore
+            # the caller's scope and join the scope-only shells before sealing the receipt.
             try:
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError as exc:
-                        error = error or exc
-                cleanup.result()
-            except BaseException as exc:
-                guard.violate("close_failed")
-                error = error or exc
+                await join_close(registry.close_all(), "close_failed")
+            finally:
+                shell_service_scope.reset(token)
+                await join_close(services.aclose(), "shell_scope_close_failed")
             try:
                 receipt = guard.finish(
                     registry,
@@ -847,6 +869,12 @@ class AtomHarness(Agent):
         if isinstance(error, asyncio.CancelledError):
             raise error
         if receipt["verdict"] != "pass":
+            # Scope exit used to propagate its own failure, or the preceding episode error.
+            # Keep that exception if scope cleanup was the only policy failure.
+            if error is not None and {v["code"] for v in receipt["violations"]} == {
+                "shell_scope_close_failed"
+            }:
+                raise error
             raise BenchmarkPolicyViolation("benchmark policy/coverage verdict failed") from error
         if error is not None:
             raise error
@@ -861,14 +889,16 @@ class AtomHarness(Agent):
         return outcome.result
 
     @hidden
-    async def _solve_plain(self, task: str, shells: BackgroundServiceScope | None) -> TaskResult:
+    async def _solve_plain(self, task: str) -> TaskResult:
         """No benchmark policy: one Atom session, the harness hooks carried into its loops."""
         if self._used:
             raise RuntimeError("an AtomHarness runs one episode; construct another")
         self._used = True
         outer_hooks = get_hooks()
-        # Each session loop starts in a fresh Context: carry the workspace trust into it.
+        # Each session loop starts in a fresh Context: carry the workspace trust and the
+        # shell service scope into it.
         outer_trust = host_trusted_folders()
+        services = shell_service_scope.get()
 
         harness = self
 
@@ -883,10 +913,9 @@ class AtomHarness(Agent):
                 # Atom starts each session loop in a fresh Context; carry the
                 # harness hooks (tool records, invocation ids) into it.
                 def ready():
-                    if shells is not None:
-                        shells.enter_context()
                     set_hooks(compose_hooks(get_hooks(), outer_hooks))
                     adopt_host_trust(outer_trust)
+                    shell_service_scope.set(services)
 
                 session.add_loop_context_hook(ready)
                 return session
@@ -896,8 +925,8 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=_with_host_trust(
-                create_session_agent, outer_trust, self.task_skills_dir, shells
+            agent_factory=_with_harness_context(
+                create_session_agent, outer_trust, services, self.task_skills_dir
             ),
             llm_factory=refuse_alias,
         )

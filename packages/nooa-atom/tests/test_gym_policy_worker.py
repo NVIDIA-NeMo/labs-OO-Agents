@@ -1290,7 +1290,8 @@ async def test_invalid_task_skill_is_an_actionable_pre_turn_worker_error(
 @pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs Linux procfs")
 @pytest.mark.parametrize("task_skills", [False, True])
 async def test_guarded_turn_shell_service_lifetime(tmp_path, wire, task_skills):
-    """Only a task-skill rollout preserves services for the external verifier."""
+    """A rollout leaves the services its shells started running for the external verifier,
+    with or without task skills: the root's shell, a child's and a skill's own."""
     import signal
     from contextlib import suppress
 
@@ -1324,7 +1325,7 @@ async def test_guarded_turn_shell_service_lifetime(tmp_path, wire, task_skills):
         episode, receipt = read(output)
         assert episode.stop_reason == "completed", episode.error
         assert receipt["verdict"] == "pass" and len(calls) == 2
-        assert all(alive(int(path.read_text())) == task_skills for path in paths)
+        assert all(alive(int(path.read_text())) for path in paths)
     finally:
         for path in paths:
             if path.is_file():

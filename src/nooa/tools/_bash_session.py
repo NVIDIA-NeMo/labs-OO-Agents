@@ -30,13 +30,15 @@ import secrets
 import signal
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import BinaryIO
 
 from nooa._bounded_text import cut_text
 from nooa._pinned_directory import PinnedDirectory
 from nooa._platform import require_posix
-from nooa.tools._bash_process import _BashProcess
+from nooa.tools import process_tree
+from nooa.tools._bash_process import _BashProcess, _drain_output_fds, _InterruptedClose
 
 logger = logging.getLogger(__name__)
 
@@ -70,23 +72,6 @@ async def _drain_remaining(
             yield index, chunk
 
 
-def _signal_processes(targets: dict[int, str | None], sig: int) -> bool:
-    """Send ``sig`` to ``targets`` (PID to start time), descendants first; True if any got it.
-
-    On Linux a PID whose start time no longer matches is skipped: it is another process now.
-    """
-    killed_any = False
-    for pid, identity in reversed(list(targets.items())):
-        if sys.platform == "linux" and (identity is None or _process_start_time(pid) != identity):
-            continue
-        try:
-            os.kill(pid, sig)
-            killed_any = True
-        except (ProcessLookupError, OSError):
-            pass
-    return killed_any
-
-
 def _bounded(text: str) -> str:
     """``text`` cut to ``capture.max_shell_output``: its head and tail around ``render_output``'s line.
 
@@ -100,14 +85,6 @@ def _bounded(text: str) -> str:
     from nooa.config.truncation_config import TruncationConfig
 
     return cut_text(text, effective(TruncationConfig).capture.max_shell_output)
-
-
-def _process_start_time(pid: int) -> str | None:
-    """Linux process identity, so escalation cannot signal a reused PID."""
-    try:
-        return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19].decode("ascii")
-    except (OSError, IndexError):
-        return None
 
 
 class BashSession:
@@ -144,8 +121,8 @@ class BashSession:
         self._cwd = _directory.source if _directory else Path(cwd).resolve()
         # Ends bash, however the session goes away; survives restarts.
         self._process_owner = _BashProcess(keep_background=keep_background_on_close)
-        # PIDs of background jobs as of the last completed command.
-        self._background_pids: frozenset[int] = frozenset()
+        # The last jobs -p record, plus pre-command descendants when preserving services.
+        self._background_pids: dict[int, process_tree.ProcessIdentity | None] = {}
         # Optional shell snippet run once every time the session (re)starts —
         # before any user command — to set up the environment (e.g. activating a
         # conda env). Re-run on reset() because a fresh bash loses prior env.
@@ -156,10 +133,13 @@ class BashSession:
         self._started_on_loop: asyncio.AbstractEventLoop | None = None
         self._lock = asyncio.Lock()
         self._start_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
         self._lock_loop: asyncio.AbstractEventLoop | None = None
         # True once start() has fully finished (bash spawned, startup drained,
         # init command run). ``_started`` turns True earlier, mid-start.
         self._ready = False
+        self._command_pipes: set[BinaryIO] = set()
+        self._close_pending = False  # a failed close must be retried, not replaced by start()
         # The task currently inside _start_unlocked() (it holds _start_lock).
         self._start_task: asyncio.Task[object] | None = None
         self._last_successful_command: float | None = None
@@ -176,12 +156,11 @@ class BashSession:
         # cancelled, maybe after the command answered but before its leftover processes were
         # killed and its output dropped. Neither can be redone, so the next call resets.
         self._recovering = False
-        # Processes a timeout sent SIGTERM and has yet to SIGKILL. A cancel in between must not
-        # lose them: a child may have outlived its parent, out of reach of a later snapshot.
-        self._unkilled: dict[int, str | None] = {}
-        from nooa.tools.shell_lifecycle import _current_scope
+        self._check_interrupted_group = False
+        self._started_without_services = False
+        from nooa.tools.shell_lifecycle import shell_service_scope
 
-        if scope := _current_scope.get():
+        if scope := shell_service_scope.get():
             scope.adopt(self)
 
     @property
@@ -207,6 +186,44 @@ class BashSession:
     def _process(self) -> asyncio.subprocess.Process | None:
         """The running bash, if any (held by ``_process_owner``)."""
         return self._process_owner.process
+
+    @property
+    def running_process(self) -> tuple[int, process_tree.ProcessIdentity] | None:
+        """The shell PID and start time, if they still identify this session's process."""
+        proc = self._process
+        identity = self._process_owner.identity
+        if proc is None or proc.returncode is not None or identity is None:
+            return None
+        return (proc.pid, identity) if process_tree.process_identity(proc.pid) == identity else None
+
+    def _begin_command(self, sentinel: str) -> None:
+        # Capture ownership before Bash sees the command. jobs -p alone misses
+        # disowned services; their future children belong to them too.
+        proc = self._process
+        if self.keep_background_on_close and proc is not None:
+            self._snapshot_services(proc)
+        else:
+            self._started_without_services = False
+        self._outstanding_sentinel, self._outstanding_record = sentinel, []
+
+    def _snapshot_services(self, proc: asyncio.subprocess.Process) -> None:
+        """Protect the services that preceded a command or an EXIT hook."""
+        self._started_without_services = False
+        if root := self.running_process:
+            # Earlier jobs can already be orphans in the original group.
+            members, owned = self._process_owner.group_snapshot(proc)
+            if owned:
+                members.pop(root[0], None)
+                self._background_pids.update(members)
+            self._background_pids.update(process_tree.descendants(root))
+            self._started_without_services = owned and not self._background_pids
+
+    def _command_descendants(
+        self, proc: asyncio.subprocess.Process
+    ) -> dict[int, process_tree.ProcessIdentity]:
+        if self._process is not proc or (root := self.running_process) is None:
+            return {}
+        return process_tree.descendants(root, exclude=self._background_pids)
 
     async def __aenter__(self) -> "BashSession":
         """Support ``async with BashSession() as session:`` usage."""
@@ -280,6 +297,8 @@ class BashSession:
         the control reader ("readuntil() called while another coroutine is
         already waiting").
         """
+        # A reset holds _start_lock across both close and restart. A caller that
+        # arrives during that close must wait, not report failed cleanup.
         if self._ready:
             return
         require_posix("The bash session (ShellTools, RepoTools, skills that run shell commands)")
@@ -289,6 +308,8 @@ class BashSession:
             # wait here until it has finished, then return without a second bash.
             if self._ready:
                 return
+            if self._close_pending:
+                raise RuntimeError("bash cleanup is incomplete; retry close() before starting")
             await self._start_unlocked()
 
     def _in_own_start(self) -> bool:
@@ -303,7 +324,7 @@ class BashSession:
         except BaseException:
             # A failed or cancelled start must not leave a half-started bash
             # behind: the next start() would replace self._process and orphan it.
-            await asyncio.shield(self.close())
+            await asyncio.shield(self.stop_for_restart())
             raise
         finally:
             self._start_task = None
@@ -444,6 +465,7 @@ class BashSession:
         elif self._lock_loop is not loop:
             self._lock = asyncio.Lock()
             self._start_lock = asyncio.Lock()
+            self._close_lock = asyncio.Lock()
             self._lock_loop = loop
 
     async def run(self, command: str, timeout: float = 30.0) -> tuple[str, str, int]:
@@ -612,7 +634,7 @@ class BashSession:
 
         try:
             # Before the write: a cancel in drain() still leaves this command to the next call.
-            self._outstanding_sentinel, self._outstanding_record = sentinel, []
+            self._begin_command(sentinel)
             proc.stdin.write(script.encode())
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
@@ -624,7 +646,7 @@ class BashSession:
                 raise RuntimeError("Bash session failed to restart") from None
             try:
                 # reset() cleared it
-                self._outstanding_sentinel, self._outstanding_record = sentinel, []
+                self._begin_command(sentinel)
                 proc.stdin.write(script.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError, OSError) as e2:
@@ -736,7 +758,7 @@ class BashSession:
 
         try:
             # Before the write: a cancel in drain() still leaves this command to the next call.
-            self._outstanding_sentinel, self._outstanding_record = sentinel, []
+            self._begin_command(sentinel)
             proc.stdin.write(script.encode())
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
@@ -749,7 +771,7 @@ class BashSession:
                 raise RuntimeError("Bash session failed to restart") from e
             try:
                 # reset() cleared it
-                self._outstanding_sentinel, self._outstanding_record = sentinel, []
+                self._begin_command(sentinel)
                 proc.stdin.write(script.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError, OSError) as e2:
@@ -814,16 +836,18 @@ class BashSession:
         timed_out = False
         while True:
             try:
-                raw = await asyncio.wait_for(ctrl.readline(), timeout=timeout)
+                async with asyncio.timeout(timeout):
+                    raw = await ctrl.readline()
             except TimeoutError:
                 timed_out = True
                 break
             if not raw:
-                self._sentinel_done(sentinel)  # bash is gone: nothing will send it
+                # No matching record. Bash may already be gone, but its group
+                # can outlive it; leave ownership outstanding for close/reset.
                 self._diagnose_death("control_fd_eof")
                 break  # EOF — bash died
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
-            if sentinel in line:
+            if sentinel == line:
                 # The whole record, also the lines a cancelled call read before recovery.
                 record = (
                     lines if sentinel != self._outstanding_sentinel else self._outstanding_record
@@ -874,81 +898,22 @@ class BashSession:
                     return False
                 if not raw:
                     return False
-                if sentinel in raw.decode("utf-8", errors="replace"):
+                if raw.rstrip(b"\n") == sentinel.encode():
                     # Now, not on return: a cancel in the escalation below must not leave it.
                     self._sentinel_done(sentinel)
                     return True
 
-        async def snapshot_children() -> dict[int, str | None]:
-            try:
-                children: dict[int, list[tuple[int, str | None]]] = {}
-                if sys.platform == "linux":
-                    # Minimal benchmark images often have /proc but no procps.
-                    # Read PPID and start time from the same stat record.
-                    for entry in Path("/proc").iterdir():
-                        if not entry.name.isdecimal():
-                            continue
-                        try:
-                            # Bytes: a process name may hold non-UTF-8 bytes.
-                            stat = (entry / "stat").read_bytes()
-                            fields = stat.rsplit(b")", 1)[1].split()
-                            parent, identity = int(fields[1]), fields[19].decode("ascii")
-                        except (OSError, IndexError, ValueError):
-                            # Processes may exit between enumeration and read.
-                            continue
-                        children.setdefault(parent, []).append((int(entry.name), identity))
-                else:
-                    process_list = await asyncio.create_subprocess_exec(
-                        "ps",
-                        "-eo",
-                        "pid=,ppid=",
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    try:
-                        stdout, _ = await asyncio.wait_for(process_list.communicate(), timeout=2.0)
-                    except TimeoutError:
-                        process_list.kill()
-                        await process_list.communicate()
-                        raise
-                    if process_list.returncode:
-                        raise OSError(f"ps exited with status {process_list.returncode}")
-                    for line in stdout.decode().splitlines():
-                        pid, parent = map(int, line.split())
-                        children.setdefault(parent, []).append((pid, None))
-                descendants: dict[int, str | None] = {}
-                pending = list(children.get(proc.pid, []))
-                while pending:
-                    pid, identity = pending.pop()
-                    if pid in self._background_pids or pid in descendants:
-                        continue
-                    descendants[pid] = identity
-                    pending.extend(children.get(pid, []))
-                return descendants
-            except (TimeoutError, OSError, ValueError) as error:
-                logger.warning(
-                    "Could not snapshot command descendants for timeout cleanup (%s): %s",
-                    type(error).__name__,
-                    error,
-                )
-                return {}
-
-        targets = await snapshot_children()
-        # Kept for the next call if a cancel interrupts the escalation. Only on Linux, where
-        # the start time shows whether a PID still names the same process by then.
-        self._unkilled = targets if sys.platform == "linux" else {}
-        if not _signal_processes(targets, signal.SIGTERM):
+        targets = self._command_descendants(proc)
+        # Keep checked targets even if TERM orphans them before the next snapshot.
+        self._process_owner.retained.update(targets)
+        if not process_tree.signal_processes(targets, signal.SIGTERM):
             # A shell builtin may be waiting without any command children.
-            try:
-                os.kill(proc.pid, signal.SIGINT)
-            except (ProcessLookupError, OSError):
-                pass
+            process_tree.signal_processes({proc.pid: self._process_owner.identity}, signal.SIGINT)
         recovered = await try_drain(_SIGTERM_GRACE)
-        # Refresh reachable descendants, but retain orphaned original targets.
-        for pid, identity in (await snapshot_children()).items():
-            targets.setdefault(pid, identity)
-        _signal_processes(targets, signal.SIGKILL)
-        self._unkilled = {}
+        # Only retain orphaned targets whose identities can be checked after the grace.
+        fresh = self._command_descendants(proc)
+        self._process_owner.retained.update(fresh)
+        await self._process_owner.end_retained_targets(_SIGKILL_GRACE)
         if recovered:
             return True
         if await try_drain(_SIGKILL_GRACE):
@@ -957,9 +922,8 @@ class BashSession:
 
     async def _finish_abandoned_command(self) -> None:
         """Before a command: end what a cancelled call, or a cancelled recovery, left behind."""
-        if self._unkilled:
-            _signal_processes(self._unkilled, signal.SIGKILL)
-            self._unkilled = {}
+        if self._process_owner.retained:
+            await self._process_owner.end_retained_targets(_SIGKILL_GRACE)
         if self._outstanding_sentinel is not None:
             await self._recover_abandoned_command()
         elif self._recovering:
@@ -986,7 +950,8 @@ class BashSession:
             or proc.stdout is None
             or proc.stderr is None
         ):
-            self._outstanding_sentinel = None  # bash is gone: the next pre-check restarts it
+            # The next pre-check resets this owner. Keep its incomplete
+            # command visible to cleanup even if the leader is already gone.
             self._recovering = False
             return
         self._recovering = True
@@ -1033,9 +998,11 @@ class BashSession:
         ):
             self._cwd = Path(record[1].strip())
             if jobs:
-                self._background_pids = frozenset(
-                    int(line) for line in record[2:] if line.strip().isdigit()
-                )
+                self._background_pids = {
+                    pid: process_tree.process_identity(pid)
+                    for pid in (int(line) for line in record[2:] if line.strip().isdigit())
+                }
+                self._process_owner.remember_jobs(self._background_pids)
 
     def _sentinel_done(self, sentinel: str) -> None:
         """``sentinel`` is no longer outstanding: it was read, or bash is gone."""
@@ -1058,14 +1025,13 @@ class BashSession:
         await self.reset()
 
     async def reset(self) -> None:
-        """Kill the current session and start a fresh one, preserving cwd."""
+        """Stop the outgoing foreground and start a fresh session in the same cwd."""
         cwd = self._cwd
         if self._in_own_start():
             # Bash was lost while starting (startup drain or the init command).
             # This task already holds _start_lock, and a restart here would skip
             # the init, so fail this start(); the next call starts afresh.
-            await self.close()
-            self._cwd = cwd
+            # _start_unlocked() cleans up the failed start.
             raise RuntimeError(
                 "bash stopped while starting (startup or the shell init command); "
                 "the session was not started"
@@ -1074,19 +1040,147 @@ class BashSession:
         # command waits for it instead of spawning a second bash beside it.
         self._ensure_lock_on_current_loop()
         async with self._start_lock:
-            await self.close()
+            await self.stop_for_restart()
             self._cwd = cwd
             await self._start_unlocked()
 
-    async def close(self) -> None:
-        """Terminate the bash session cleanly."""
-        # A cancelled escalation's targets are the abandoned command's own processes, not
-        # background jobs: kill them now, as the next call would, even with keep_background.
-        # They stay recorded: one whose identity could not be read is retried by that call.
-        if self._unkilled:
-            _signal_processes(self._unkilled, signal.SIGKILL)
-        # Whatever ran, this session's sentinel is no longer awaited.
-        self._outstanding_sentinel = None
+    async def stop_for_restart(self) -> None:
+        """Interrupt the old bash, keeping command output with its capture pumps until close."""
+        await self._close(interrupt=True, leave_foreground=False, restarting=True)
+
+    def retain_output_pipe(self, transport: asyncio.BaseTransport) -> Callable[[], None]:
+        """Keep a command reader for handoff at close; call the release callback at EOF.
+
+        The duplicate stays usable even if the command pump and its loop have ended.
+        """
+        reader = os.fdopen(os.dup(transport.get_extra_info("pipe").fileno()), "rb", buffering=0)
+        self._command_pipes.add(reader)
+
+        def release() -> None:
+            self._command_pipes.discard(reader)
+            reader.close()
+
+        return release
+
+    async def _reconcile_completion(self, sentinel: str) -> None:
+        """Apply a queued completion before closing an abandoned call's control pipe."""
+        ctrl = self._control_reader
+        if ctrl is None:
+            return
+        # The runner has released the lock. Do not invoke timeout recovery or
+        # consume the pipe of a live runner. Bound the wait for a partial record.
+        try:
+            async with asyncio.timeout(_DRAIN_TIMEOUT):
+                while raw := await ctrl.readline():
+                    line = raw.decode("utf-8", errors="replace").rstrip("\n")
+                    if line == sentinel:
+                        self._apply_control_record(self._outstanding_record)
+                        self._sentinel_done(sentinel)
+                        break
+                    self._outstanding_record.append(line)
+        except TimeoutError:
+            pass
+
+    async def close(
+        self, *, interrupt: bool = False, leave_foreground: bool = False
+    ) -> bool | None:
+        """Stop an active foreground; an explicit transfer reports adoption, not readiness."""
+        return await self._close(interrupt=interrupt, leave_foreground=leave_foreground)
+
+    async def _close(
+        self, *, interrupt: bool, leave_foreground: bool, restarting: bool = False
+    ) -> bool | None:
+        self._ensure_lock_on_current_loop()
+        generation = self._start_count
+        async with self._close_lock:
+            # Another close may have finished and a new start may be in flight.
+            # An old closer must not touch its state or hand off its pipes.
+            if self._start_count != generation:
+                return False if leave_foreground else None
+            return await self._close_unlocked(
+                interrupt=interrupt, leave_foreground=leave_foreground, restarting=restarting
+            )
+
+    async def _close_unlocked(
+        self, *, interrupt: bool, leave_foreground: bool, restarting: bool
+    ) -> bool | None:
+        # Only an abandoned foreground can be transferred. A live runner (or
+        # reset) still owns its control pipe and may restart Bash on timeout.
+        if leave_foreground and self.is_busy():
+            raise RuntimeError("cannot transfer the foreground of a busy bash session")
+        proc = self._process
+        was_ready = self._ready
+        self._ready = False
+        self._close_pending = True
+        if (
+            self.keep_background_on_close
+            and self._started_on_loop is asyncio.get_running_loop()
+            and not (
+                interrupt or leave_foreground or self._process_owner.interrupted or self.is_busy()
+            )
+            and self._outstanding_sentinel is not None
+        ):
+            await self._reconcile_completion(self._outstanding_sentinel)
+        interrupt = (
+            interrupt
+            # A default close on another loop has no graceful shutdown phase.
+            or (
+                not self.keep_background_on_close
+                and self._started_on_loop is not asyncio.get_running_loop()
+            )
+            or self._process_owner.interrupted is not None
+            or bool(self._process_owner.retained)
+            or (
+                not leave_foreground
+                and self._outstanding_sentinel is not None
+                and (
+                    self._lock.locked()
+                    # Cancellation releases the run lock, not the foreground. Only an
+                    # abandoned exec replacement has legacy service semantics on close.
+                    or (
+                        self.keep_background_on_close
+                        and proc is not None
+                        and (proc.returncode is not None or not self._process_owner.replaced(proc))
+                    )
+                )
+            )
+        )
+        if (
+            self.keep_background_on_close
+            and not (interrupt or leave_foreground or self.is_busy() or self._recovering)
+            and self._outstanding_sentinel is None
+            and was_ready
+            and self._started_on_loop is asyncio.get_running_loop()
+            and proc is not None
+            and self.running_process is not None
+            and not self._process_owner.replaced(proc)
+        ):
+            # EOF can start new foreground work in an EXIT trap. Protect prior
+            # services before sending it and retain forced cleanup across cancellation.
+            self._snapshot_services(proc)
+            self._check_interrupted_group = True
+            self._process_owner.interrupted = _InterruptedClose(self._background_pids)
+            interrupt = not await self._process_owner.exit_on_eof(proc)
+            self._check_interrupted_group = interrupt
+        if interrupt:
+            services = (
+                self._background_pids
+                if self._outstanding_sentinel or self._check_interrupted_group
+                else None
+            )
+            self._process_owner.interrupted = _InterruptedClose(services)
+        else:
+            self._process_owner.interrupted = None
+        if (
+            self.keep_background_on_close
+            and interrupt
+            and proc is not None
+            and (self._outstanding_sentinel or self._check_interrupted_group)
+        ):
+            self._check_interrupted_group = True
+            await self._interrupted_group_snapshot(proc)
+            self._background_pids.update(process_tree.descendants_of(self._background_pids))
+            self._process_owner.retained.update(self._command_descendants(proc))
         self._recovering = False
         if self._control_transport is not None:
             try:
@@ -1095,12 +1189,75 @@ class BashSession:
                 pass  # Transport may be bound to a dead loop (gl-212)
             self._control_transport = None
         self._control_reader = None
-
-        await self._process_owner.close()
-        self._background_pids = frozenset()
+        if interrupt and self.keep_background_on_close and proc is not None:
+            # Stop Bash before its children so their exit cannot release its
+            # command tail. Neither termination depends on output handoff.
+            await self._process_owner.stop_foreground(proc)
+            if self._check_interrupted_group:
+                # After Bash exits, ancestry may no longer distinguish services
+                # from children born during teardown. Only positively identified
+                # service roots and their observed subtrees can remain on success.
+                await self._finish_interrupted_group(proc)
+            elif self._process_owner.retained:
+                await self._process_owner.end_retained_targets(_SIGKILL_GRACE)
+        if self._command_pipes and not restarting:
+            if not _drain_output_fds([reader.fileno() for reader in self._command_pipes]):
+                raise RuntimeError("could not transfer command output pipes")
+            while self._command_pipes:
+                self._command_pipes.pop().close()
+        handed_off = await self._process_owner.close(
+            interrupt=interrupt, leave_foreground=leave_foreground
+        )
+        self._outstanding_sentinel = None
+        self._background_pids.clear()
         self._started = False
-        self._ready = False
         self._started_on_loop = None
-        # Locks are not replaced here: close() runs inside run() during a reset,
-        # and a fresh lock would let a queued caller bypass the holder. A loop
-        # change is handled by _ensure_lock_on_current_loop().
+        self._check_interrupted_group = False
+        self._process_owner.interrupted = None
+        self._close_pending = False
+        return handed_off if leave_foreground else None
+
+    async def _interrupted_group_snapshot(
+        self, proc: asyncio.subprocess.Process
+    ) -> tuple[dict[int, process_tree.ProcessIdentity], bool]:
+        try:
+            return self._process_owner.group_snapshot(proc)
+        except (OSError, RuntimeError):
+            # Discovery failed, not the earlier identification of command targets.
+            # Stop Bash first so ending its foreground cannot release its command tail.
+            await self._process_owner.stop_foreground(proc)
+            if self._process_owner.retained:
+                process_tree.signal_processes(self._process_owner.retained, signal.SIGKILL)
+            raise
+
+    async def _finish_interrupted_group(self, proc: asyncio.subprocess.Process) -> None:
+        """Finish identifiable foreground children, without guessing who started an orphan."""
+        try:
+            async with asyncio.timeout(_SIGKILL_GRACE):
+                while True:
+                    members, owned = await self._interrupted_group_snapshot(proc)
+                    self._background_pids.update(process_tree.descendants_of(self._background_pids))
+                    if owned and self._started_without_services:
+                        # No pre-command services to account for. A surviving
+                        # witness proves the remaining group is the original one.
+                        self._process_owner.retained.update(members)
+                    else:
+                        self._process_owner.retained.update(
+                            process_tree.descendants_of(
+                                self._process_owner.retained, exclude=self._background_pids
+                            )
+                        )
+                    if not self._process_owner.retained:
+                        if all(
+                            self._background_pids.get(pid) == start
+                            for pid, start in members.items()
+                        ):
+                            return
+                        raise RuntimeError(
+                            f"unclassified survivors of interrupted bash group {proc.pid}; cleanup incomplete"
+                        )
+                    await self._process_owner.end_retained_targets(_SIGKILL_GRACE)
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"could not confirm exit of interrupted bash group {proc.pid}"
+            ) from exc
