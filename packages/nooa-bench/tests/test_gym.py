@@ -2809,9 +2809,11 @@ class PolicyOnlyAgent(ShellAgent):
 class PolicyAgentTakingGrants(PolicyOnlyAgent):
     """Probe: a plain agent class under a policy that takes the grants and connects them itself."""
 
+    received: list[dict] = []
+
     def __init__(self, llm, mcp_servers=None, **kwargs):
         super().__init__(llm, **kwargs)
-        self.granted = dict(mcp_servers or {})
+        type(self).received.append(dict(mcp_servers or {}))
 
 
 async def test_a_policy_agent_that_takes_the_grants_itself_is_not_refused_for_them(
@@ -2821,29 +2823,33 @@ async def test_a_policy_agent_that_takes_the_grants_itself_is_not_refused_for_th
     that names ``mcp_servers`` and connects the grants where its policy sees them."""
     from nooa_bench import gym_worker
 
-    async def never(grants):
-        raise AssertionError("the worker connected an MCP grant under a policy")
+    connector_calls: list = []
 
-    monkeypatch.setattr(gym_worker, "connect_mcp_servers", never)
+    async def connector(grants):
+        connector_calls.append(grants)
+        return {}
+
+    grants = {"docs": {"url": "http://127.0.0.1:1/mcp"}}
+    PolicyAgentTakingGrants.received.clear()
+    monkeypatch.setattr(gym_worker, "connect_mcp_servers", connector)
     monkeypatch.setattr(gym_worker, "_import", lambda path: PolicyAgentTakingGrants)
-    output = tmp_path / "result.json"
     try:
-        episode = await gym_worker.run_payload(
+        await gym_worker.run_payload(
             {
                 "task": "x",
                 "agent": "test_gym:PolicyAgentTakingGrants",
                 "model_url": "http://127.0.0.1:1/v1",
                 "workdir": str(tmp_path),
-                "mcp_servers": {"docs": {"url": "http://127.0.0.1:1/mcp"}},
+                "mcp_servers": grants,
             },
-            output,
+            tmp_path / "result.json",
             handle_sigterm=False,
         )
-        said = episode.error or ""
-    except Exception as error:  # the probe has no guard, so the run ends for that reason
-        said = str(error)
-    assert "does not take MCP servers" not in said
-    assert "MCP grant" not in said
+    except Exception:
+        pass  # the probe has no policy guard, so the run ends for that reason once it is built
+    # The constructor was reached and received the grants as supplied; the worker connected none.
+    assert PolicyAgentTakingGrants.received == [grants]
+    assert connector_calls == []
 
 
 async def test_mcp_server_names_that_collide_are_refused(mcp_urls):
