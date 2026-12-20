@@ -36,6 +36,7 @@ from nooa_bench.gym import (
     resource_tools,
     run_gym_episode,
 )
+from nooa_bench.harness import TaskSetup
 
 from nooa import Agent, strategy
 from nooa.errors import (
@@ -2706,15 +2707,26 @@ async def test_bench_agent_gets_granted_mcp_servers_on_the_agent_that_runs_the_c
 ):
     from nooa_bench.gym import BenchAgentHarness
 
-    harness = BenchAgentHarness(FakeLLMClient([]), workdir=str(tmp_path))
-    servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
+    from nooa.mcp import release_tool
+
+    setup = TaskSetup(
+        workdir=str(tmp_path),
+        mcp_servers={"docs": {"url": mcp_urls["docs"]}},
+        _connect=connect_mcp_servers,
+    )
+    harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), setup)
     try:
-        bind_mcp_servers(harness, servers)
+        assert setup.connected_mcp_servers == {}  # connected when the turn starts
+        with pytest.raises(Exception, match="no scripted response"):
+            await harness.solve("anything")
+        servers = setup.connected_mcp_servers
         # The model's code runs on the inner agent, so the server has to be there.
         assert harness.agent.docs is servers["docs"]
         assert not hasattr(harness, "docs")
     finally:
-        await harness.agent.aclose()
+        await harness.close()
+        for server in setup.connected_mcp_servers.values():
+            release_tool(server)
 
 
 async def test_a_callers_shell_is_not_silently_dropped_for_an_agent_with_its_own_shell(tmp_path):
@@ -3202,7 +3214,7 @@ async def test_bench_agent_harness_returns_the_structured_result_with_its_exact_
         "value='<FINAL_ANSWER>42</FINAL_ANSWER>'))"
     )
     llm = FakeLLMClient([_tool_turn("python_cell", code=code)])
-    harness = BenchAgentHarness(llm, workdir=str(tmp_path))
+    harness = BenchAgentHarness(llm, TaskSetup(workdir=str(tmp_path)))
     result = await harness.solve("What is 12 + 30? Finish with <FINAL_ANSWER>value</FINAL_ANSWER>.")
     assert result.value == "<FINAL_ANSWER>42</FINAL_ANSWER>"
     assert result.solution_description == "added the two figures"
@@ -3219,7 +3231,7 @@ async def test_bench_agent_harness_shows_the_tasks_images_with_the_task(tmp_path
         "how_to_verify='look again', value='KIWI'))"
     )
     llm = FakeLLMClient([_tool_turn("python_cell", code=code)], media_inputs=media_inputs)
-    harness = BenchAgentHarness(llm, workdir=str(tmp_path))
+    harness = BenchAgentHarness(llm, TaskSetup(workdir=str(tmp_path)))
     images = load_task_media([_task_image(tmp_path)])
     result = await harness.solve("What does the picture say?", attachments=images)
     assert result.value == "KIWI"
@@ -3256,7 +3268,9 @@ def test_bench_agent_without_images_gets_the_same_first_cell_as_before():
 async def test_bench_agent_harness_lets_a_model_failure_through(tmp_path):
     from nooa_bench.gym import BenchAgentHarness
 
-    harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path))
+    harness = BenchAgentHarness(
+        FakeLLMClient([], strict_exhaustion=True), TaskSetup(workdir=str(tmp_path))
+    )
     with pytest.raises(Exception, match="no scripted response"):
         await harness.solve("anything")
 
@@ -3435,9 +3449,15 @@ async def test_bench_agent_harness_puts_the_tasks_skills_on_the_agent(tmp_path):
     _skill_folder(skills, "charts", "Draw charts.")
     (skills / "notes").mkdir()  # no SKILL.md: not a skill
     llm = FakeLLMClient([], strict_exhaustion=True)
-    harness = BenchAgentHarness(llm, workdir=str(tmp_path), skills_dir=str(skills))
+    setup = TaskSetup(workdir=str(tmp_path), skills_dir=str(skills))
+    harness = BenchAgentHarness(llm, setup)
     agent = harness.agent
     assert sorted(harness._task_skills) == ["charts", "pdf_forms"]
+    # The host is told which skills are bound, and under which names.
+    assert [(r["declared_name"], r["binding"]) for r in setup.skill_bindings] == [
+        ("charts", "charts"),
+        ("pdf-forms", "pdf_forms"),
+    ]
     assert agent.pdf_forms.description == "Fill in PDF forms."
     assert "Use the fill tool." in doc(agent.pdf_forms)
     block = agent.context_manager["task_skills"]
@@ -3459,7 +3479,8 @@ def test_bench_agent_harness_refuses_a_skills_dir_it_cannot_load(tmp_path, make)
         skills.mkdir()
     with pytest.raises(ValueError, match="skills_dir"):
         BenchAgentHarness(
-            FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path), skills_dir=str(skills)
+            FakeLLMClient([], strict_exhaustion=True),
+            TaskSetup(workdir=str(tmp_path), skills_dir=str(skills)),
         )
 
 
@@ -3470,7 +3491,8 @@ async def test_every_task_skill_is_closed_when_closing_one_fails(tmp_path):
     _skill_folder(skills, "alpha", "First.")
     _skill_folder(skills, "beta", "Second.")
     harness = BenchAgentHarness(
-        FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path), skills_dir=str(skills)
+        FakeLLMClient([], strict_exhaustion=True),
+        TaskSetup(workdir=str(tmp_path), skills_dir=str(skills)),
     )
     closed: list[str] = []
 
@@ -3486,6 +3508,28 @@ async def test_every_task_skill_is_closed_when_closing_one_fails(tmp_path):
     with pytest.raises(RuntimeError, match="alpha did not close"):
         await harness.solve("anything")
     assert closed == ["alpha", "beta"]
+    await harness.close()  # the turn closed them: nothing is closed twice
+    assert closed == ["alpha", "beta"]
+
+
+async def test_a_bench_agent_harness_whose_turn_never_ran_is_closed_by_close(tmp_path):
+    from nooa_bench.gym import BenchAgentHarness
+
+    skills = tmp_path / "skills"
+    _skill_folder(skills, "alpha", "First.")
+    harness = BenchAgentHarness(
+        FakeLLMClient([], strict_exhaustion=True),
+        TaskSetup(workdir=str(tmp_path), skills_dir=str(skills)),
+    )
+    closed: list[str] = []
+
+    async def recording_detach():
+        closed.append("alpha")
+
+    harness._task_skills["alpha"].detach = recording_detach
+    await harness.close()
+    await harness.close()  # safe to call again
+    assert closed == ["alpha"]
 
 
 async def test_a_runs_own_setting_of_such_a_name_is_kept_when_the_task_says_nothing(tmp_path):
@@ -3502,25 +3546,43 @@ async def test_a_runs_own_setting_of_such_a_name_is_kept_when_the_task_says_noth
     assert episode.runtime["task_information"] == "task_context"
 
 
-def test_a_task_skill_gives_its_name_to_a_tool_gym_grants_under_the_same_name(tmp_path):
-    """The task's skills are bound first. A granted tool or MCP server of the same name keeps
-    that name, and the skill moves aside, so both stay usable."""
+def _granting(servers):
+    """A host's way to connect MCP grants that hands out ``servers``, for a TaskSetup."""
+
+    async def connect(grants):
+        return {name.replace("-", "_"): servers[name] for name in grants}
+
+    return connect
+
+
+async def test_a_task_skill_gives_its_name_to_a_tool_gym_grants_under_the_same_name(tmp_path):
+    """A granted tool or MCP server keeps its name, and a task skill of the same name moves
+    aside, so both stay usable."""
     from nooa_bench.gym import BenchAgentHarness
 
-    from nooa.skill import Skill
+    from nooa.skill import TextSkill
 
     skills = tmp_path / "skills"
     _skill_folder(skills, "task-tools", "A skill that happens to be called task-tools.")
     _skill_folder(skills, "docs", "A skill called docs.")
-    harness = BenchAgentHarness(
-        FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path), skills_dir=str(skills)
+    server = object()
+    setup = TaskSetup(
+        workdir=str(tmp_path),
+        skills_dir=str(skills),
+        tools=_two_tools([]),
+        mcp_servers={"docs": {"url": "http://docs.invalid/mcp"}},
+        _connect=_granting({"docs": server}),
     )
-    task_skill, docs_skill = harness.agent.task_tools, harness.agent.docs
-    granted, server = Skill(content="The tools Gym grants."), object()
-    harness.bind_gym_skill(granted)
-    harness.bind_mcp_servers({"docs": server})
-    assert harness.agent.task_tools is granted and harness.agent.skill_task_tools is task_skill
-    assert harness.agent.docs is server and harness.agent.skill_docs is docs_skill
+    harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), setup)
+    with pytest.raises(Exception, match="no scripted response"):
+        await harness.solve("anything")  # the servers are connected when the turn starts
+    assert await harness.agent.task_tools.ping() == "pong"
+    assert isinstance(harness.agent.skill_task_tools, TextSkill)
+    assert harness.agent.docs is server and isinstance(harness.agent.skill_docs, TextSkill)
+    assert [(r["declared_name"], r["binding"]) for r in setup.skill_bindings] == [
+        ("docs", "skill_docs"),
+        ("task-tools", "skill_task_tools"),
+    ]
     block = harness.agent.context_manager["task_skills"]
     text = block.value if hasattr(block, "value") else str(block)
     assert "- self.skill_task_tools:" in text and "- self.skill_docs:" in text
@@ -3528,23 +3590,29 @@ def test_a_task_skill_gives_its_name_to_a_tool_gym_grants_under_the_same_name(tm
 
 
 @pytest.mark.parametrize("order", [("skill_docs", "docs"), ("docs", "skill_docs")])
-def test_a_task_skill_moves_to_a_name_no_grant_holds_whatever_the_order(tmp_path, order):
+async def test_a_task_skill_moves_to_a_name_no_grant_holds_whatever_the_order(tmp_path, order):
     """A grant may be called like the name a skill would move to. The skill takes a name that
     none of the grants holds, so every server is bound in either order."""
     from nooa_bench.gym import BenchAgentHarness
 
+    from nooa.skill import TextSkill
+
     skills = tmp_path / "skills"
     _skill_folder(skills, "docs", "A skill called docs.")
-    harness = BenchAgentHarness(
-        FakeLLMClient([], strict_exhaustion=True), workdir=str(tmp_path), skills_dir=str(skills)
-    )
-    skill = harness.agent.docs
     servers = {name: object() for name in order}
-    harness.bind_mcp_servers(servers)
+    setup = TaskSetup(
+        workdir=str(tmp_path),
+        skills_dir=str(skills),
+        mcp_servers={name: {"url": f"http://{name}.invalid/mcp"} for name in order},
+        _connect=_granting(servers),
+    )
+    harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), setup)
+    assert isinstance(harness.agent.skill_docs_2, TextSkill)
+    assert list(harness._task_skills) == ["skill_docs_2"]
+    with pytest.raises(Exception, match="no scripted response"):
+        await harness.solve("anything")
     assert harness.agent.docs is servers["docs"]
     assert harness.agent.skill_docs is servers["skill_docs"]
-    assert harness.agent.skill_docs_2 is skill
-    assert list(harness._task_skills) == ["skill_docs_2"]
 
 
 @pytest.mark.parametrize(
@@ -3623,7 +3691,11 @@ async def test_task_skill_binding_parity_and_runtime(tmp_path, monkeypatch, agen
     granted, server = Skill(content="Resources tools."), object()
 
     def check(agent):
-        assert agent.task_tools is granted and agent.docs is server
+        if agent_kind == "atom":
+            assert agent.task_tools is granted
+        else:
+            assert type(agent.task_tools).__name__ == "TaskTools"
+        assert agent.docs is server
         for i, attr in enumerate(expected):
             assert f"Read guide {i}." in doc(getattr(agent, attr))
             assert attr in str(agent.context_manager["task_skills"])
@@ -3652,25 +3724,45 @@ async def test_task_skill_binding_parity_and_runtime(tmp_path, monkeypatch, agen
         monkeypatch.setattr("nooa_atom.gym._connect_mcp_grants", connect)
         kwargs = {"mcp_servers": {"docs": {"url": "https://example.invalid"}}}
     else:
+        from nooa_bench.bench_agent import BenchAgent
+
         Harness = BenchAgentHarness
         kwargs = {}
 
+        async def checked_turn(self, task):
+            # The servers are connected and bound when the turn starts.
+            check(self)
+
+        monkeypatch.setattr(BenchAgent, "_solve_task", checked_turn)
+
     async def invoke(harness):
-        harness.bind_gym_skill(granted)
         if agent_kind == "atom":
+            harness.bind_gym_skill(granted)
             await harness.solve("Use the guides.")
         else:
-            harness.bind_mcp_servers({"docs": server})
-            check(harness.agent)
-            await harness.agent.aclose()
-            for skill in harness._task_skills.values():
-                await skill.detach()
+            await harness.solve("Use the guides.")
         return "ok"
 
+    bindings: list = []
+
+    def factory(llm, tools):
+        if agent_kind == "atom":
+            return Harness(llm, workdir=str(tmp_path), skills_dir=skills, **kwargs)
+        setup = TaskSetup(
+            workdir=str(tmp_path),
+            skills_dir=str(skills),
+            tools=_two_tools([]),
+            mcp_servers={"docs": {"url": "https://example.invalid"}},
+            _connect=_granting({"docs": server}),
+            _skill_bindings=bindings,
+        )
+        return Harness(llm, setup)
+
     episode = await run_gym_episode(
-        lambda llm, tools: Harness(llm, workdir=str(tmp_path), skills_dir=skills, **kwargs),
+        factory,
         invoke,
         model_url="http://example.invalid/v1",
+        skill_bindings=bindings,
     )
     assert episode.stop_reason == "completed", episode.error
     assert json.loads(episode.runtime["task_skill_bindings"]) == [
@@ -3700,7 +3792,9 @@ async def test_bench_task_skill_error_names_the_folder_before_the_turn(
 
         monkeypatch.setattr(BenchAgent, "__setattr__", skip_task_skill)
     episode = await run_gym_episode(
-        lambda llm, tools: BenchAgentHarness(llm, workdir=str(tmp_path), skills_dir=tmp_path),
+        lambda llm, tools: BenchAgentHarness(
+            llm, TaskSetup(workdir=str(tmp_path), skills_dir=str(tmp_path))
+        ),
         lambda agent: pytest.fail("turn must not start"),
         model_url="http://example.invalid/v1",
     )

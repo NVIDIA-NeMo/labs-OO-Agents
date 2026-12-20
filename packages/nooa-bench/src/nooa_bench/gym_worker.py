@@ -133,7 +133,6 @@ from typing import Any
 from nooa.setup_log import collect_setup, setup_event
 from nooa.unifiedllm import HttpConfig, RetryConfig
 from nooa_bench.gym import (
-    BenchAgentHarness,
     GymEpisode,
     accepts_attachments,
     bind_gym_tools,
@@ -145,6 +144,7 @@ from nooa_bench.gym import (
     resource_tools,
     run_gym_episode,
 )
+from nooa_bench.harness import TaskSetup, check_harness, is_harness, unused_task_parts
 
 
 def _kill_process_group(process: asyncio.subprocess.Process) -> None:
@@ -343,6 +343,60 @@ def _task_information(
     return given
 
 
+def _task_objects(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The payload's ``task_context`` and ``task_metadata``, each an object (empty when absent)."""
+    given: list[dict[str, Any]] = []
+    for name in ("task_context", "task_metadata"):
+        # Only an absent key or null stands for "none": an empty list, 0 or "" is a malformed
+        # payload and is refused like any other value that is not an object.
+        value = payload.get(name)
+        if value is None:
+            value = {}
+        if not isinstance(value, dict):
+            raise ValueError(f"{name} must be an object, got {type(value).__name__}")
+        given.append(value)
+    return given[0], given[1]
+
+
+# Names a run's ``agent_kwargs`` may never use: the worker gives these itself.
+_WORKER_ARGUMENTS = ("llm", "setup")
+
+
+def _harness_settings(
+    payload: dict[str, Any], context: dict[str, Any], metadata: dict[str, Any]
+) -> tuple[dict[str, Any], str | None, str | None]:
+    """The run's own settings for a harness, the task's skills folder and the session folder.
+
+    What the task says is never overridden by the run's settings: ``agent_kwargs`` that name
+    ``skills_dir``, ``task_metadata``, ``task_context`` or ``mcp_servers`` are refused when
+    the task says something under that name. ``sessions_dir`` is a run setting that belongs
+    to the set-up, so it is taken out of the settings and returned.
+    """
+    settings = dict(payload.get("agent_kwargs") or {})
+    skills_dir = context.get("skills_dir")
+    from_task = {
+        "skills_dir": skills_dir is not None,
+        "task_metadata": bool(metadata),
+        "task_context": bool(context),
+    }
+    for name, said in from_task.items():
+        if name in settings and said:
+            raise ValueError(f"{name} is given by the task, not by agent_kwargs")
+    if "mcp_servers" in settings and payload.get("mcp_servers"):
+        raise ValueError("mcp_servers is given by Gym's grants, not by agent_kwargs")
+    for name in _WORKER_ARGUMENTS:
+        if name in settings:
+            raise ValueError(f"{name} is given by the worker, not by agent_kwargs")
+    if "benchmark_policy_path" in settings:
+        raise ValueError("benchmark_policy_path is worker-owned, not an agent_kwargs override")
+    if skills_dir is not None and (
+        not isinstance(skills_dir, str) or not skills_dir.startswith("/")
+    ):
+        raise ValueError("the task's skills_dir must be an absolute path")
+    sessions_dir = settings.pop("sessions_dir", None)
+    return settings, skills_dir, None if sessions_dir is None else str(sessions_dir)
+
+
 def _checkpoint_then_cancel(checkpoint: Callable[[], None], cancel: Callable[[], object]) -> None:
     """Write the deadline checkpoint, then cancel the run; the cancel happens even if the write fails.
 
@@ -497,6 +551,9 @@ async def _run_payload(
         )
     trace_env = ",".join(sorted(name for name in os.environ if name.startswith(("OTLP_", "OTEL_"))))
     agent_cls = _import(payload["agent"])
+    # A class on the harness protocol (nooa_bench.harness) takes a TaskSetup; any other class
+    # is still constructed the earlier way, from its constructor's argument names.
+    protocol = is_harness(agent_cls)
     turn_method = payload.get("turn_method") or "solve"
     workdir = payload.get("workdir") or str(Path.cwd())
     shell_timeout = float(payload.get("shell_timeout_seconds") or 180)
@@ -556,6 +613,35 @@ async def _run_payload(
     supplied = payload.get("agent_kwargs") or {}
     # MCP servers granted to the rollout, known to the agent by the server's own name.
     mcp_grants = payload.get("mcp_servers") or {}
+    policy_required = (
+        getattr(agent_cls, "benchmark_policy_required", False) is True
+        or "benchmark_policy" in supplied
+    )
+    task_context, task_metadata = _task_objects(payload)
+    settings: dict[str, Any] = {}
+    skills_dir: str | None = None
+    sessions_dir: str | None = None
+    # The harness's set-up, once it is built, and the skill bindings the harness reports into
+    # it. The list is this worker's: it is read whenever the episode is rendered.
+    setup: TaskSetup | None = None
+    skill_bindings: list[dict[str, str]] = []
+    if protocol:
+        if policy_required and payload.get("tool_binding") is not None:
+            raise ValueError("a benchmark-policy harness requires tool_binding=null")
+        if turn_method != "solve":
+            raise ValueError(
+                f"{payload['agent']} is a harness and its turn is `solve`: turn_method must be "
+                f"absent or 'solve', got {turn_method!r}"
+            )
+        if payload.get("tool_binding") is not None:
+            raise ValueError(
+                f"{payload['agent']} is a harness and binds the task's tools itself: "
+                "tool_binding must be null"
+            )
+        problems = check_harness(agent_cls)
+        if problems:
+            raise ValueError("; ".join(problems))
+        settings, skills_dir, sessions_dir = _harness_settings(payload, task_context, task_metadata)
     # The grants this worker connects itself. Nothing is connected here: a grant's headers
     # are sent only once every refusal below has had its say, and inside the running episode.
     worker_grants: dict[str, Any] = {}
@@ -567,20 +653,29 @@ async def _run_payload(
             supplied = {**supplied, "mcp_servers": mcp_grants}  # the agent's own way
         else:
             worker_grants = dict(mcp_grants)
-    task_information = _task_information(payload, agent_cls, supplied)
+    if protocol:
+        # The task's own information the set-up hands over, by name, for the result.
+        task_information: dict[str, Any] = {
+            name: True
+            for name, said in (
+                ("skills_dir", skills_dir is not None),
+                ("task_metadata", bool(task_metadata)),
+                ("task_context", bool(task_context)),
+            )
+            if said
+        }
+        worker_grants = {}
+    else:
+        task_information = _task_information(payload, agent_cls, supplied)
+        supplied = {**supplied, **task_information}
     handed_off = ""
-    supplied = {**supplied, **task_information}
-    policy_required = (
-        getattr(agent_cls, "benchmark_policy_required", False) is True
-        or "benchmark_policy" in supplied
-    )
     if policy_required and worker_grants:
         raise ValueError("this benchmark-policy harness does not take MCP servers")
     if policy_required and payload.get("tool_binding") is not None:
         raise ValueError("a benchmark-policy harness requires tool_binding=null")
     if policy_required and payload.get("tools"):
         # Under a policy no offered tool may be dropped silently: bind them all or refuse.
-        if getattr(agent_cls, "benchmark_policy_gym_tools", False) is not True:
+        if not protocol and getattr(agent_cls, "benchmark_policy_gym_tools", False) is not True:
             raise ValueError("this benchmark-policy harness does not take Gym tools")
         if not payload.get("tool_access"):
             raise ValueError("Gym tools were offered without tool_access, so they cannot be bound")
@@ -590,11 +685,18 @@ async def _run_payload(
         output_path.with_name(output_path.name + ".atom-policy.json") if policy_required else None
     )
     bind_tools = _import(payload["tool_binding"]) if payload.get("tool_binding") else bind_gym_tools
-    kwargs = _constructor_kwargs(
-        agent_cls,
-        run_command,
-        workdir,
-        {**supplied, **({"benchmark_policy_path": str(policy_path)} if policy_required else {})},
+    kwargs = (
+        {}
+        if protocol
+        else _constructor_kwargs(
+            agent_cls,
+            run_command,
+            workdir,
+            {
+                **supplied,
+                **({"benchmark_policy_path": str(policy_path)} if policy_required else {}),
+            },
+        )
     )
 
     # Only the supervisor's SIGTERM (sent at the agent's time budget) makes a cancelled run a
@@ -654,11 +756,30 @@ async def _run_payload(
                     f"{len(tool_failures)} call(s) to the task's tools failed on the server's "
                     f"side: {episode.runtime['tool_failures']}"
                 )
+        # What the task brought and the harness did not use: its tools, a required MCP server,
+        # its skills. Without them the run was a different task, so it is not one to grade.
+        # The set-up is over once the turn ended by itself or a model call was made; a stop
+        # that cut the set-up short stays a stop.
+        unused = (
+            unused_task_parts(setup, setup_events)
+            if setup is not None
+            and episode.stop_reason != "error"
+            and (episode.model_calls or not stop["signal"])
+            else []
+        )
+        if unused:
+            episode.stop_reason, episode.return_value = "error", None
+            episode.error = (
+                "the harness did not use what the task brought: "
+                + "; ".join(unused)
+                + ". Running without it would be a different task"
+            )
         if (
             stop["signal"]
             and episode.stop_reason != "timeout_exceeded"
             and not policy_failed
             and not tool_failed
+            and not unused
             and not episode.runtime.get("task_skill_error")
         ):
             # The run wound down after the stop as something else (the agent swallowed the
@@ -716,6 +837,46 @@ async def _run_payload(
             "list 'image'; running it without them would be a different task"
         )
 
+    async def solve(harness: Any) -> Any:
+        # Read here, inside the running episode and off the event loop: the stop handler is
+        # installed and can run during the read, so a stop that lands while a large image
+        # is read still leaves a `timeout_exceeded` result.
+        attachments = await asyncio.to_thread(load_task_media, task_media)
+        if not attachments:
+            return await harness.solve(payload["task"])
+        return await harness.solve(payload["task"], attachments=attachments)
+
+    async def build_harness(llm: Any, wrapped_tools: list[Any]) -> Any:
+        nonlocal handed_off, setup
+        from nooa.task_skills import stage_task_skills, use_staged_task_skills
+
+        # The skills folder is read off the event loop, so a stop during a slow read still
+        # leaves a result; the harness's constructor then finds the declarations staged.
+        staged = (
+            await asyncio.to_thread(stage_task_skills, Path(skills_dir))
+            if skills_dir is not None
+            else None
+        )
+        timeout = payload.get("shell_timeout_seconds")
+        setup = TaskSetup(
+            workdir=workdir,
+            tools=tuple(wrapped_tools),
+            mcp_servers=mcp_grants,
+            skills_dir=skills_dir,
+            metadata=task_metadata,
+            context=task_context,
+            sessions_dir=sessions_dir,
+            policy_receipt_path=str(policy_path) if policy_path is not None else None,
+            command_timeout_seconds=float(timeout) if timeout else None,
+            _connect=connect_mcp_servers,
+            _skill_bindings=skill_bindings,
+        )
+        handed_off = ",".join(sorted(task_information))
+        if staged is None:
+            return agent_cls(llm, setup, **settings)
+        with use_staged_task_skills(Path(skills_dir), staged):
+            return agent_cls(llm, setup, **settings)
+
     async def invoke(agent: Any) -> Any:
         method = getattr(agent, turn_method)
         try:
@@ -734,8 +895,6 @@ async def _run_payload(
                 # the episode can be rendered, so a stop that lands during a slow discovery
                 # still leaves a `timeout_exceeded` result. The task's own tools are bound by
                 # now, so a name shared between the two grants is refused.
-                if isinstance(agent, BenchAgentHarness):
-                    agent._reserve_grants(name.replace("-", "_") for name in worker_grants)
                 connected.update(await connect_mcp_servers(worker_grants))
                 bind_mcp_servers(agent, connected)
                 for server in connected:
@@ -809,8 +968,8 @@ async def _run_payload(
         loop.add_signal_handler(signal.SIGTERM, on_sigterm)
     try:
         episode = await run_gym_episode(
-            build,
-            invoke,
+            build_harness if protocol else build,
+            solve if protocol else invoke,
             model_url=payload["model_url"],
             model_name=payload.get("model_name", "gym-policy"),
             max_policy_calls=payload.get("max_policy_calls"),
@@ -833,6 +992,7 @@ async def _run_payload(
             checkpoint=checkpoint,
             policy_required=policy_required,
             policy_path=policy_path,
+            skill_bindings=skill_bindings,
         )
     except BaseException:
         # The run ends here without a final result (SIGINT, an internal cancellation, a failure
@@ -848,6 +1008,8 @@ async def _run_payload(
         # A granted MCP tool keeps a session open. Close them without waiting: the result is
         # still to be written, perhaps inside a stop's short grace period, and a caller that
         # runs several episodes in one process must not collect their sessions.
+        if setup is not None:
+            connected.update(setup.connected_mcp_servers)
         if connected:
             from nooa.mcp import release_tool  # the optional MCP extra, present once one connected
 

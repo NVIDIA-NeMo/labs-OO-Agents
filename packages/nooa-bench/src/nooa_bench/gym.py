@@ -56,6 +56,7 @@ from nooa.errors import (
 )
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
+from nooa.setup_log import setup_event
 from nooa.skill import Skill, TextSkill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
@@ -66,7 +67,7 @@ from nooa.task_skills import (
     task_skill_records,
 )
 from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
-from nooa_bench.harness import ToolBinder
+from nooa_bench.harness import HARNESS_PROTOCOL, TaskSetup, ToolBinder
 from nooa_bench.harness import tools_skill as gym_tools_skill
 
 __all__ = [
@@ -623,65 +624,66 @@ class BenchAgentHarness:
     A task's images (``attachments``) are passed to the agent as its ``supplied_context``
     argument; its first cell shows them with the task.
 
-    ``skills_dir`` is the folder of skills a task brings (see :func:`load_task_skills`). Each
-    skill is put on the agent and named in its context.
+    The task's skills folder (``setup.skills_dir``, see :func:`load_task_skills`) is loaded and
+    each skill is put on the agent and named in its context. The task's tools are bound as
+    ``self.task_tools`` and each granted MCP server as ``self.<server>``, on the agent that
+    runs the model's code. A tool or a server keeps its name; a skill of the same name moves
+    aside (``skill_<name>``), so both stay usable.
     """
 
-    _gym_stage_task_skills = True
+    harness_protocol = HARNESS_PROTOCOL
 
-    def __init__(
-        self,
-        llm: Any,
-        *,
-        workdir: str | None = None,
-        skills_dir: str | Path | None = None,
-        **bench_agent_kwargs: Any,
-    ) -> None:
+    def __init__(self, llm: Any, setup: TaskSetup, **bench_agent_kwargs: Any) -> None:
         from nooa_bench.bench_agent import BenchAgent
 
         # Read before the agent exists: a task whose skills cannot be loaded starts nothing.
-        task_skills = load_task_skills(skills_dir) if skills_dir is not None else {}
-        self.agent = BenchAgent(llm=llm, working_dir=workdir, **bench_agent_kwargs)
-        self._task_skills = allocate_task_skills(task_skills.values(), dir(self.agent))
+        task_skills = load_task_skills(setup.skills_dir) if setup.skills_dir is not None else {}
+        self.setup = setup
+        self._closed = False
+        self.agent = BenchAgent(llm=llm, working_dir=setup.workdir, **bench_agent_kwargs)
+        setup_event("workspace", "working_dir", "given", detail=setup.workdir)
+        tools = setup.tools_skill()
+        if tools is not None and hasattr(self.agent, "task_tools"):
+            raise ValueError(
+                "cannot bind the task's tools as self.task_tools: BenchAgent already defines it"
+            )
+        # Every name a grant will take is known now, so each skill gets its final name at once.
+        granted = {name.replace("-", "_") for name in setup.mcp_servers}
+        if tools is not None:
+            granted.add("task_tools")
+        self._task_skills = allocate_task_skills(task_skills.values(), {*dir(self.agent), *granted})
         if self._task_skills:
             bind_task_skills(self.agent, self._task_skills)
-        self._reserved_grants: set[str] = set()
-
-    def _reserve_grants(self, names: Iterable[str]) -> None:
-        """Reallocate from declarations, not previous aliases, as Gym grants arrive."""
-        self._reserved_grants.update(names)
-        if self._reserved_grants.isdisjoint(self._task_skills):
-            return
-        for attr in self._task_skills:
-            delattr(self.agent, attr)
-        rebound = allocate_task_skills(
-            self._task_skills.values(), {*dir(self.agent), *self._reserved_grants}
-        )
-        self._task_skills = {}
-        bind_task_skills(self.agent, rebound)
-        self._task_skills = rebound
-
-    def _gym_task_skill_records(self) -> list[dict[str, str]]:
-        return task_skill_records(self._task_skills)
-
-    def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
-        """Put the environment's tools on the BenchAgent, where its code can call them."""
-        self._reserve_grants([attr])
-        if hasattr(self.agent, attr):
-            raise ValueError(
-                f"cannot bind the task's tools as self.{attr}: BenchAgent already defines it"
+            setup.report_skill_bindings(task_skill_records(self._task_skills))
+        if tools is not None:
+            self.agent.task_tools = tools
+            tools.attach(self.agent)
+            setup_event(
+                "tool",
+                "task_tools",
+                "bound",
+                detail=f"{len(setup.tools)} tool(s): " + ", ".join(t.name for t in setup.tools),
             )
-        setattr(self.agent, attr, skill)
-        skill.attach(self.agent)
-
-    def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
-        """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
-        self._reserve_grants(servers)
-        bind_mcp_servers(self.agent, servers)
+        for name, unused in (("metadata", setup.metadata), ("sessions_dir", setup.sessions_dir)):
+            if unused:
+                setup_event(
+                    "task",
+                    name,
+                    "skipped",
+                    detail="BenchAgent does not use it",
+                    level=logging.WARNING,
+                )
 
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         from nooa.tools.shell_lifecycle import preserve_background_services
 
+        # Connected here, inside the running task: a stop that lands during a slow discovery
+        # still leaves a result. The host closes the servers it connected.
+        servers = await self.setup.connect_mcp_servers()
+        if servers:
+            bind_mcp_servers(self.agent, servers)
+            for name in servers:
+                setup_event("mcp_server", name, "bound", detail=f"self.{name}")
         async with preserve_background_services() as shells:
             shells.adopt(self.agent.shell.session)
             # A skill's shell is the agent's too: a service started from it stays up for the
@@ -694,21 +696,35 @@ class BenchAgentHarness:
                 # No images: the same call, and the same first request, as before.
                 return await self.agent._solve_task(task)
             finally:
+                # Inside the scope above, so that services the agent left running on purpose
+                # stay up. close() then finds nothing left to do.
+                self._closed = True
+                await self._release()
+
+    async def _release(self) -> None:
+        """Close the agent's shell and the shell of each of the task's skills."""
+        try:
+            await self.agent.aclose()
+        finally:
+            # Each of the task's skills has a shell of its own in its folder. Every one
+            # is closed, also when closing another failed; the first failure is raised.
+            failures: list[BaseException] = []
+            for skill in self._task_skills.values():
                 try:
-                    await self.agent.aclose()
-                finally:
-                    # Each of the task's skills has a shell of its own in its folder. Every one
-                    # is closed, also when closing another failed; the first failure is raised.
-                    failures: list[BaseException] = []
-                    for skill in self._task_skills.values():
-                        try:
-                            closing = skill.detach()
-                            if inspect.isawaitable(closing):
-                                await closing
-                        except Exception as error:
-                            failures.append(error)
-                    if failures:
-                        raise failures[0]
+                    closing = skill.detach()
+                    if inspect.isawaitable(closing):
+                        await closing
+                except Exception as error:
+                    failures.append(error)
+            if failures:
+                raise failures[0]
+
+    async def close(self) -> None:
+        """Close what ``solve`` did not: the shells of a harness whose turn never ran."""
+        if self._closed:
+            return
+        self._closed = True
+        await self._release()
 
 
 # A safety bound on one file a task brings in, not a limit on text a model reads. The same bound
@@ -1563,6 +1579,7 @@ async def run_gym_episode(
     checkpoint: Callable[[GymEpisode], None] | None = None,
     policy_required: bool = False,
     policy_path: str | Path | None = None,
+    skill_bindings: list[dict[str, str]] | None = None,
 ) -> GymEpisode:
     """Run one NOOA agent activation against a Gym model server and return the evidence.
 
@@ -1593,6 +1610,9 @@ async def run_gym_episode(
     the stop reason ``checkpoint``. A caller that writes it down (the worker) leaves the work
     so far behind even if the process is killed without warning. Such an episode is not a
     finished one: whoever reads it decides what the end of the process means.
+    ``skill_bindings`` is the host's list of the task skills the harness bound
+    (``TaskSetup.skill_bindings``). It is read each time the episode is rendered, also for a
+    checkpoint or a stop, and written as ``runtime["task_skill_bindings"]`` when it holds any.
     """
     model_calls: list[ModelCallRecord] = []
     tool_calls: list[ToolCallRecord] = []
@@ -1661,9 +1681,13 @@ async def run_gym_episode(
             terminal_response_id=terminal_response_id,
             compactions=compactions,
         )
-        records = getattr(type(agent), "_gym_task_skill_records", None)
-        if callable(records) and (bindings := records(agent)):
-            episode.runtime["task_skill_bindings"] = json.dumps(bindings)
+        if skill_bindings:
+            episode.runtime["task_skill_bindings"] = json.dumps(skill_bindings)
+        else:
+            # A harness that is not on the protocol yet keeps its own records.
+            records = getattr(type(agent), "_gym_task_skill_records", None)
+            if callable(records) and (bindings := records(agent)):
+                episode.runtime["task_skill_bindings"] = json.dumps(bindings)
         if task_skill_error is not None:
             episode.runtime["task_skill_error"] = task_skill_error
         nonlocal gap_receipt
