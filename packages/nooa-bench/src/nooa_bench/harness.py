@@ -608,7 +608,11 @@ class DefaultHarness:
         if self._closed:
             return
         self._closed = True
+        # An agent releases what it started in ``aclose()``. One that has only ``discard()``
+        # (the earlier name for taking down what the constructor set up) is asked that way.
         closing = getattr(self.agent, "aclose", None)
+        if not callable(closing):
+            closing = getattr(self.agent, "discard", None)
         if callable(closing):
             result = closing()
             if inspect.isawaitable(result):

@@ -732,8 +732,11 @@ class AtomHarness(Agent):
         session, for example inputs that a benchmark delivers one at a time: each
         ``await root.prompt(text)`` admits the text on ``user_messages`` and waits for the
         turn that takes it. The session, its Python state, the task's tools and the policy
-        guard stay the same for every message. ``solve`` requires the returned outcome to
-        be a ``TaskResult``, or ``Done`` carrying one.
+        guard stay the same for every message.
+
+        Return what the last ``root.prompt`` returned: a ``Done`` that carries a
+        ``TaskResult``. ``solve`` refuses anything else, a bare ``TaskResult`` included, with
+        "Atom ended without a TaskResult".
         """
         return await root.prompt(task, media=self._attachments or None)
 

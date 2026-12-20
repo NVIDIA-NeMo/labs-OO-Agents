@@ -402,3 +402,22 @@ async def test_callers_that_overlap_share_one_connection():
     assert attempts == [["docs"]]
     assert first["docs"] is second["docs"] is setup.connected_mcp_servers["docs"]
     assert len(setup.connected_mcp_servers) == 1
+
+
+async def test_a_plain_agent_with_only_discard_is_released_when_its_turn_never_ran():
+    released: list[str] = []
+
+    class OnlyDiscard:
+        def __init__(self, llm):
+            pass
+
+        async def solve(self, task):
+            return task
+
+        def discard(self):
+            released.append("discarded")
+
+    harness = DefaultHarness.for_agent(OnlyDiscard)(None, TaskSetup(workdir="/w"))
+    await harness.close()
+    await harness.close()
+    assert released == ["discarded"]
