@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for SQLiteStorageManager reconnect-on-IOERR behavior."""
 
+import errno
+import os
 import sqlite3
 
 import pytest
@@ -40,6 +42,22 @@ class TestReconnect:
         # New connection should work
         row = storage._conn.execute("SELECT COUNT(*) FROM events").fetchone()
         assert row[0] >= 0
+
+    def test_failed_reconnect_releases_session_lock(self, storage, tmp_db, monkeypatch):
+        fd = storage._lock_fd
+
+        def fail_open():
+            raise sqlite3.OperationalError("injected reconnect failure")
+
+        monkeypatch.setattr(storage, "_open_connection", fail_open)
+        with pytest.raises(sqlite3.OperationalError, match="injected reconnect failure"):
+            storage._reconnect()
+        with pytest.raises(OSError) as closed:
+            os.fstat(fd)
+        assert closed.value.errno == errno.EBADF
+        with SQLiteStorageManager(tmp_db, must_exist=True) as reopened:
+            storage.close()  # Idempotent; the new owner is unaffected.
+            reopened.save_snapshot_json("{}")
 
     def test_reconnect_preserves_data(self, storage):
         """Data stored before reconnect should be readable after."""
