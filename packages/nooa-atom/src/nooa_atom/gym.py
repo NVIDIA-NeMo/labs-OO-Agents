@@ -283,7 +283,6 @@ async def _connect_mcp_grants(
             connected = await servers.connect([name], activate=True)
             if name not in connected and name not in servers.connected():
                 raise RuntimeError("it was not connected")
-            setup_event("mcp_server", name, "connected", detail="by the Atom session")
         except Exception as exc:
             # MCPServers' own messages for connection failures are redacted; anything
             # else is reduced to its type so a header value cannot leak.
