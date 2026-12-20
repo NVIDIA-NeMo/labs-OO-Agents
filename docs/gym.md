@@ -175,7 +175,8 @@ command therefore runs the agent's own loop with a real model on trivial
 tasks, and grades from the host's side:
 
 ```sh
-export NOOA_HARNESS_CHECK_API_KEY=...   # never as an argument
+# Read the key without echoing it, so it is in neither the shell history nor an argument.
+read -rs NOOA_HARNESS_CHECK_API_KEY && export NOOA_HARNESS_CHECK_API_KEY
 uv run python -m nooa_bench.harness_check my_package.gym:MyHarness \
   --model-url https://my-endpoint/v1 --model my-model --images
 ```
@@ -190,9 +191,11 @@ uv run python -m nooa_bench.harness_check my_package.gym:MyHarness \
 | `close` | none | no process is left in any case's folder |
 
 Each case prints `PASS`, `FAIL`, `REFUSED` or `SKIP` with what the host saw. A
-failure says which half failed: "the tool was called, the file is wrong"
-points at the agent or the model; "the tool was never called" points at the
-harness. `--setting key=value` passes the class's own settings, `--case`
+failure says which half failed. "The tool was called, the file is wrong"
+points at the agent or the model. "The tool was never called" has two possible
+causes: the harness did not give the agent the tool, or the model did not use
+it. The set-up report printed with the failure tells them apart: it shows
+whether the tool was bound. `--setting key=value` passes the class's own settings, `--case`
 selects cases, `--keep DIR` keeps the workspaces. The exit code is 0 when no
 case failed.
 
