@@ -844,3 +844,157 @@ async def test_the_first_context_snapshot_is_not_blank(agent_type, tmp_path):
         assert "awaiting first model response" not in later
     finally:
         await agent.close()
+
+
+async def test_sessions_dir_keeps_the_event_history_in_a_database_file(tmp_path):
+    """Without sessions_dir the history lives in memory and ends with the process. With it the
+    agent writes its events to a database file of its own in that folder, so a run can be
+    inspected afterwards; an agent it delegates to gets its own file there."""
+    import sqlite3
+
+    code = (
+        "return_result(TaskResult(solution_description='done', evidence='ran true', "
+        "how_to_verify='true'))"
+    )
+    llm = FakeLLMClient(
+        scripted_responses=[
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[
+                    ToolCall(id="call_1", name="python_cell", arguments=json.dumps({"code": code}))
+                ],
+                finish_reason="tool_calls",
+                assistant_message={"role": "assistant", "content": ""},
+            )
+        ]
+    )
+    sessions = tmp_path / "sessions"
+    agent = BenchAgent(llm=llm, working_dir=str(tmp_path), sessions_dir=sessions)
+    child = BenchAgent(llm=FakeLLMClient(), working_dir=str(tmp_path), sessions_dir=sessions)
+    try:
+        result = await agent._solve_task("solve the supplied task")
+        assert result.solution_description == "done"
+    finally:
+        await agent.close()
+        await child.close()
+    files = sorted(sessions.glob("*.db"))
+    assert len(files) == 2  # one per agent
+    rows = []
+    for file in files:
+        with sqlite3.connect(file) as connection:
+            tables = [name for (name,) in connection.execute("select name from sqlite_master")]
+            events = next(name for name in tables if "event" in name)
+            rows.append(connection.execute(f"select count(*) from {events}").fetchone()[0])
+    assert sorted(rows)[0] == 0 and sorted(rows)[1] > 0  # the agent that ran wrote its history
+    # A closed database is one file, with the manager's lock file beside it: no journal or
+    # write-ahead files that a copy of the folder would have to carry.
+    assert {path.suffix for path in sessions.iterdir()} == {".db", ".lock"}
+
+
+def test_sessions_dir_and_storage_together_are_refused(tmp_path):
+    from nooa.storage import InMemoryStorageManager
+
+    with pytest.raises(ValueError, match="sessions_dir or storage"):
+        BenchAgent(
+            llm=FakeLLMClient(),
+            working_dir=str(tmp_path),
+            sessions_dir=tmp_path / "sessions",
+            storage=InMemoryStorageManager(),
+        )
+    assert not (tmp_path / "sessions").exists()
+
+
+@pytest.mark.parametrize("failure", ["base", "summarizer"])
+def test_constructor_failure_releases_session_storage(tmp_path, monkeypatch, failure):
+    from nooa.storage import SQLiteStorageManager
+
+    def fail(*args):
+        raise RuntimeError("cannot install summarizer")
+
+    if failure == "base":
+        kwargs = {"unknown_argument": True}
+        error = pytest.raises(TypeError, match="unknown_argument")
+    else:
+        kwargs = {}
+        monkeypatch.setattr(bench_agent_module, "install_summarizer", fail)
+        error = pytest.raises(RuntimeError, match="cannot install summarizer")
+    with error:
+        BenchAgent(sessions_dir=tmp_path, **kwargs)
+
+    (database,) = tmp_path.glob("*.db")
+    with SQLiteStorageManager(database, must_exist=True):
+        pass  # An open manager would still hold the session lock.
+
+
+@pytest.mark.asyncio
+async def test_worker_closes_bench_storage_when_the_turn_fails(tmp_path, monkeypatch):
+    """A turn that fails before any model call still ends with the host closing the harness,
+    which releases the session database."""
+    from nooa_bench.gym_worker import run_payload
+
+    from nooa.storage import SQLiteStorageManager
+
+    async def refuse(self, task, **kwargs):
+        raise RuntimeError("the turn cannot start")
+
+    monkeypatch.setattr(BenchAgent, "_solve_task", refuse)
+    sessions = tmp_path / "sessions"
+    episode = await run_payload(
+        {
+            "agent": "nooa_bench.gym:BenchAgentHarness",
+            "agent_kwargs": {"sessions_dir": str(sessions)},
+            "task": "task",
+            "model_url": "http://127.0.0.1:1/v1",
+            "workdir": str(tmp_path),
+        },
+        tmp_path / "result.json",
+        handle_sigterm=False,
+    )
+    assert episode.stop_reason == "error" and "the turn cannot start" in (episode.error or "")
+    assert not episode.model_calls
+    (database,) = sessions.glob("*.db")
+    with SQLiteStorageManager(database, must_exist=True):
+        pass  # An open manager would still hold the session lock.
+
+
+@pytest.mark.asyncio
+async def test_caller_storage_survives_failure_and_close(tmp_path):
+    from nooa_bench.gym import BenchAgentHarness
+    from nooa_bench.harness import TaskSetup
+
+    from nooa.storage import SQLiteStorageManager
+
+    with SQLiteStorageManager(tmp_path / "caller.db") as storage:
+        with pytest.raises(TypeError, match="unknown_argument"):
+            BenchAgent(storage=storage, unknown_argument=True)
+        harness = BenchAgentHarness(
+            FakeLLMClient(), TaskSetup(workdir=str(tmp_path)), storage=storage
+        )
+        await harness.close()
+        await harness.close()
+        assert storage.get_latest_snapshot_id() is None
+
+
+@pytest.mark.asyncio
+async def test_close_after_solve_does_not_close_storage_twice(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from nooa_bench.gym import BenchAgentHarness
+    from nooa_bench.harness import TaskSetup
+
+    harness = BenchAgentHarness(
+        FakeLLMClient(), TaskSetup(workdir=str(tmp_path), sessions_dir=str(tmp_path / "s"))
+    )
+    storage = harness.agent._session_storage
+    close = Mock(wraps=storage.close)
+    monkeypatch.setattr(storage, "close", close)
+
+    async def solve(task):
+        return task
+
+    monkeypatch.setattr(harness.agent, "_solve_task", solve)
+    assert await harness.solve("ok") == "ok"
+    close.assert_called_once_with()
+    await harness.close()
+    close.assert_called_once_with()

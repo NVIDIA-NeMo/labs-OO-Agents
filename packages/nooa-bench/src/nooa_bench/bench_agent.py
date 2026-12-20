@@ -174,25 +174,53 @@ class BenchAgent(
         working_dir: str | None = None,
         delegation_depth: int = 0,
         max_delegation_depth: int = 4,
+        sessions_dir: str | os.PathLike[str] | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(**({"llm": llm} if llm is not None else {}), **kwargs)
-        cwd = working_dir or next(
-            (d for d in ("/testbed", "/app") if os.path.isdir(d)), os.getcwd()
-        )
-        self._delegation_depth = delegation_depth
-        self._max_delegation_depth = max_delegation_depth
-        self._summarization = summarization or SummarizationConfig()
-        self._install_python_tools(cwd)
-        self.methodwriting = MethodWriting()
-        self.methodwriting.attach(self)
-        self.context_manager["python_cell_tools"] = Context(
-            doc(ShellTools, MethodWriting), prefix=True
-        )
-        self.context_manager["working_directory"] = Context(
-            expr="self._working_directory_context()"
-        )
-        install_summarizer(self._summarization, self)
+        # With sessions_dir the agent's event history is kept in a database file of its own in
+        # that folder; without it the history lives in memory and ends with the process. An
+        # agent this one delegates to gets a file of its own in the same folder.
+        session_storage = None
+        if sessions_dir is not None:
+            if kwargs.get("storage") is not None:
+                raise ValueError("give sessions_dir or storage, not both")
+            from pathlib import Path
+            from uuid import uuid4
+
+            from nooa.storage import SQLiteStorageManager
+
+            folder = Path(sessions_dir)
+            folder.mkdir(parents=True, exist_ok=True)
+            # The rollback journal, as for Atom's session files: the folder may be copied out of
+            # a sandbox, and one closed file then holds everything.
+            session_storage = SQLiteStorageManager(
+                folder / f"{uuid4().hex}.db", journal_mode="delete", check_same_thread=False
+            )
+            kwargs["storage"] = session_storage
+        try:
+            super().__init__(**({"llm": llm} if llm is not None else {}), **kwargs)
+            self._sessions_dir = sessions_dir
+            self._session_storage = session_storage
+            cwd = working_dir or next(
+                (d for d in ("/testbed", "/app") if os.path.isdir(d)), os.getcwd()
+            )
+            self._delegation_depth = delegation_depth
+            self._max_delegation_depth = max_delegation_depth
+            self._summarization = summarization or SummarizationConfig()
+            self._install_python_tools(cwd)
+            self.methodwriting = MethodWriting()
+            self.methodwriting.attach(self)
+            self.context_manager["python_cell_tools"] = Context(
+                doc(ShellTools, MethodWriting), prefix=True
+            )
+            self.context_manager["working_directory"] = Context(
+                expr="self._working_directory_context()"
+            )
+            install_summarizer(self._summarization, self)
+        except BaseException:
+            if session_storage is not None:
+                session_storage.close()
+            raise
 
     @no_trace
     def _context_usage(self) -> str:
@@ -238,7 +266,17 @@ class BenchAgent(
         try:
             await super().aclose()
         finally:
-            await self.shell.close()
+            try:
+                await self.shell.close()
+            finally:
+                self._close_session_storage()
+
+    @no_trace
+    def _close_session_storage(self) -> None:
+        """Close only the database opened by this agent, at most once."""
+        storage, self._session_storage = self._session_storage, None
+        if storage is not None:
+            storage.close()
 
     async def _run_evaluation(self, task_input: dict) -> dict:
         """Entry point called by the Harbor runner."""
@@ -298,6 +336,7 @@ class BenchAgent(
             delegation_depth=self._delegation_depth + 1,
             max_delegation_depth=self._max_delegation_depth,
             summarization=self._summarization,
+            sessions_dir=self._sessions_dir,
         )
         try:
             return await subagent._solve_task(str(objective), supplied_context=supplied_context)

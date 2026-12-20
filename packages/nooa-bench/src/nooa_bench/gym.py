@@ -603,6 +603,10 @@ class BenchAgentHarness:
     ``self.task_tools`` and each granted MCP server as ``self.<server>``, on the agent that
     runs the model's code. A tool or a server keeps its name; a skill of the same name moves
     aside (``skill_<name>``), so both stay usable.
+
+    The folder for session records (``setup.sessions_dir``) is given to the agent: the event
+    history of the agent, and of each agent it delegates to, is kept there as one database
+    file each. A host that wants them after the run names a folder it copies out.
     """
 
     harness_protocol = HARNESS_PROTOCOL
@@ -617,8 +621,15 @@ class BenchAgentHarness:
         self._loaded_task_skills = task_skills
         self._task_skills: dict[str, Any] = {}
         self._prepared = False
-        self.agent = BenchAgent(llm=llm, working_dir=setup.workdir, **bench_agent_kwargs)
+        self.agent = BenchAgent(
+            llm=llm,
+            working_dir=setup.workdir,
+            sessions_dir=setup.sessions_dir,
+            **bench_agent_kwargs,
+        )
         setup_event("workspace", "working_dir", "given", detail=setup.workdir)
+        if setup.sessions_dir is not None:
+            setup_event("task", "sessions_dir", "given", detail=setup.sessions_dir)
 
     def _prepare(self) -> None:
         """Bind what the task brings, once, when the turn starts.
@@ -654,15 +665,14 @@ class BenchAgentHarness:
                 "bound",
                 detail=f"{len(setup.tools)} tool(s): " + ", ".join(t.name for t in setup.tools),
             )
-        for name, unused in (("metadata", setup.metadata), ("sessions_dir", setup.sessions_dir)):
-            if unused:
-                setup_event(
-                    "task",
-                    name,
-                    "skipped",
-                    detail="BenchAgent does not use it",
-                    level=logging.WARNING,
-                )
+        if setup.metadata:
+            setup_event(
+                "task",
+                "metadata",
+                "skipped",
+                detail="BenchAgent does not use it",
+                level=logging.WARNING,
+            )
 
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         from nooa.tools.shell_lifecycle import preserve_background_services
@@ -676,12 +686,8 @@ class BenchAgentHarness:
             for name in servers:
                 setup_event("mcp_server", name, "bound", detail=f"self.{name}")
         async with preserve_background_services() as shells:
-            shells.adopt(self.agent.shell.session)
-            # A skill's shell is the agent's too: a service started from it stays up for the
-            # verifier like one started from the agent's own shell.
-            for skill in self._task_skills.values():
-                shells.adopt(skill.shell.session)
             try:
+                shells.adopt(self.agent.shell.session)
                 if attachments:
                     return await self.agent._solve_task(task, supplied_context=list(attachments))
                 # No images: the same call, and the same first request, as before.
