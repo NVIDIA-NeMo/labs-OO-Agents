@@ -175,18 +175,20 @@ def test_preservation_kill_does_not_kill_process_group(monkeypatch):
 
 
 @pytest.mark.parametrize("current", [None, 121])
-async def test_group_escalation_rechecks_shell_identity(monkeypatch, current):
-    from unittest.mock import AsyncMock, Mock
+async def test_close_refuses_missing_or_stale_root(monkeypatch, current):
+    from unittest.mock import Mock
 
     import nooa.tools._bash_process as module
 
     owner = BashSession()._process_owner
-    process = Mock(pid=101, returncode=None)
-    process.wait = AsyncMock(side_effect=TimeoutError)
+    process = owner.process = Mock(pid=101, returncode=None)
     owner.identity = 120
-    monkeypatch.setattr(module.process_tree, "process_identity", Mock(side_effect=[120, current]))
+    monkeypatch.setattr(module.process_tree, "process_identity", lambda pid: current)
+    monkeypatch.setattr(module.process_tree, "exited", lambda pid: False)
     killpg = Mock()
     monkeypatch.setattr(os, "killpg", killpg)
-    await owner._close_group(process)
-    killpg.assert_called_once_with(101, signal.SIGTERM)
+    with pytest.raises(RuntimeError, match="ownership"):
+        await owner.close()
+    assert owner.process is process
+    killpg.assert_not_called()
     process.kill.assert_not_called()

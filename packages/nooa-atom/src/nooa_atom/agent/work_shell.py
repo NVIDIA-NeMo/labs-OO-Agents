@@ -216,8 +216,12 @@ class _Capture:
         except asyncio.CancelledError:
             # A background writer inherited this command FIFO, not bash's stdout/stderr.
             # Hand off before Shell.close (or loop shutdown) closes our last reader.
-            if keep_background and not transport.is_closing():
-                drain_output_pipes([transport])
+            if (
+                keep_background
+                and not transport.is_closing()
+                and not drain_output_pipes([transport])
+            ):
+                raise RuntimeError("could not transfer command output pipe") from None
             raise
         except Exception:
             pass
@@ -764,34 +768,47 @@ class Shell:
             own_dir, self._own_dir = self._own_dir, None
             overflow, self._overflow = self._overflow, None
             closing = self._closing = asyncio.ensure_future(
-                self._cleanup(start, session, pumps, own_dir, overflow)
+                self._cleanup(
+                    start, session, pumps, own_dir, overflow, interrupt=self._busy_task is not None
+                )
             )
         await asyncio.shield(closing)
 
-    @staticmethod
     async def _cleanup(
+        self,
         start: asyncio.Task[int] | None,
         session: BashSession | None,
         pumps: set[asyncio.Task[None]],
         own_dir: tempfile.TemporaryDirectory[str] | None,
-        overflow: OverflowDir | None = None,
+        overflow: OverflowDir | None,
+        *,
+        interrupt: bool,
     ) -> None:
         for pump in pumps:
             pump.cancel()
-        await asyncio.gather(*pumps, return_exceptions=True)
+        pump_results = await asyncio.gather(*pumps, return_exceptions=True)
         if overflow is not None:
             overflow.close()
         if start is not None:
             await asyncio.gather(start, return_exceptions=True)  # it closes what it started
         if session is not None:
-            await session.close()
+            try:
+                await session.close(interrupt=interrupt)
+            except BaseException:
+                self._session = session  # retain the owner for aclose() to retry
+                raise
         if own_dir is not None:
             own_dir.cleanup()
+        for result in pump_results:
+            if isinstance(result, Exception):
+                raise result
 
     async def _closed(self) -> None:
         """Wait for a close under way to finish (its outcome is the closers')."""
-        while (closing := self._closing) is not None and not closing.done():
-            await asyncio.wait({closing})
+        while (closing := self._closing) is not None:
+            await asyncio.shield(closing)  # propagate a failed cleanup; never start beside it
+            if closing is self._closing:
+                return
 
     @staticmethod
     async def _bash_pid(session: BashSession) -> int:

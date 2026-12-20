@@ -132,6 +132,8 @@ class BashSession:
         # True once start() has fully finished (bash spawned, startup drained,
         # init command run). ``_started`` turns True earlier, mid-start.
         self._ready = False
+        self._interrupt_pending = False  # retry a failed forced close as forced
+        self._close_pending = False  # a failed close must be retried, not replaced by start()
         # The task currently inside _start_unlocked() (it holds _start_lock).
         self._start_task: asyncio.Task[object] | None = None
         self._last_successful_command: float | None = None
@@ -267,6 +269,8 @@ class BashSession:
         the control reader ("readuntil() called while another coroutine is
         already waiting").
         """
+        if self._close_pending:
+            raise RuntimeError("bash cleanup is incomplete; retry close() before starting")
         if self._ready:
             return
         require_posix("The bash session (ShellTools, RepoTools, skills that run shell commands)")
@@ -290,7 +294,7 @@ class BashSession:
         except BaseException:
             # A failed or cancelled start must not leave a half-started bash
             # behind: the next start() would replace self._process and orphan it.
-            await asyncio.shield(self._close_for_reset())
+            await asyncio.shield(self.close(interrupt=True))
             raise
         finally:
             self._start_task = None
@@ -853,8 +857,8 @@ class BashSession:
         recovered = await try_drain(_SIGTERM_GRACE)
         # Only retain orphaned targets whose identities can be checked after the grace.
         fresh = self._command_descendants(proc)
-        process_tree.signal_processes(self._unkilled | fresh, signal.SIGKILL)
-        self._unkilled = {}
+        self._unkilled.update(fresh)
+        await self._end_retained_targets()
         if recovered:
             return True
         if await try_drain(_SIGKILL_GRACE):
@@ -864,8 +868,7 @@ class BashSession:
     async def _finish_abandoned_command(self) -> None:
         """Before a command: end what a cancelled call, or a cancelled recovery, left behind."""
         if self._unkilled:
-            process_tree.signal_processes(self._unkilled, signal.SIGKILL)
-            self._unkilled = {}
+            await self._end_retained_targets()
         if self._outstanding_sentinel is not None:
             await self._recover_abandoned_command()
         elif self._recovering:
@@ -964,23 +967,6 @@ class BashSession:
             pass
         await self.reset()
 
-    async def _close_for_reset(self) -> None:
-        # Snapshot before killing bash: its children may immediately be reparented.
-        # An idle session has no outstanding command, only background jobs to keep.
-        proc = self._process
-        targets = {}
-        if (
-            self.keep_background_on_close
-            and self._outstanding_sentinel
-            and proc is not None
-            and proc.returncode is None
-        ):
-            targets = self._command_descendants(proc)
-        try:
-            await self.close(interrupt=True)
-        finally:
-            process_tree.signal_processes(targets, signal.SIGKILL)
-
     async def reset(self) -> None:
         """Stop the outgoing foreground and start a fresh session in the same cwd."""
         cwd = self._cwd
@@ -997,14 +983,35 @@ class BashSession:
         # command waits for it instead of spawning a second bash beside it.
         self._ensure_lock_on_current_loop()
         async with self._start_lock:
-            await self._close_for_reset()
+            await self.close(interrupt=True)
             self._cwd = cwd
             await self._start_unlocked()
 
-    async def close(self, *, interrupt: bool = False) -> None:
-        """End the session. A forced interrupt stops the foreground program even after exec."""
-        # Whatever ran, this session's sentinel is no longer awaited.
-        self._outstanding_sentinel = None
+    async def close(
+        self, *, interrupt: bool = False, leave_foreground: bool = False
+    ) -> bool | None:
+        """Stop an active foreground; an explicit transfer reports adoption, not readiness."""
+        proc = self._process
+        interrupt = (
+            interrupt
+            or self._interrupt_pending
+            or bool(self._unkilled)
+            or (
+                not leave_foreground
+                and self._lock.locked()
+                and self._outstanding_sentinel is not None
+            )
+        )
+        if (
+            self.keep_background_on_close
+            and interrupt
+            and proc is not None
+            and self._outstanding_sentinel
+        ):
+            self._unkilled.update(self._command_descendants(proc))
+        self._interrupt_pending = interrupt
+        self._close_pending = True
+        self._ready = False
         self._recovering = False
         if self._control_transport is not None:
             try:
@@ -1013,16 +1020,32 @@ class BashSession:
                 pass  # Transport may be bound to a dead loop (gl-212)
             self._control_transport = None
         self._control_reader = None
-
-        # Stop bash before killing retained command children: its waiting command tail
-        # must not resume. Keep the snapshot for the next call if identity is unreadable.
-        await self._process_owner.close(interrupt=interrupt or bool(self._unkilled))
+        # Stop bash first so its waiting command tail cannot run when a child dies.
+        handed_off = await self._process_owner.close(
+            interrupt=interrupt, leave_foreground=leave_foreground
+        )
         if self._unkilled:
-            process_tree.signal_processes(self._unkilled, signal.SIGKILL)
-        self._background_pids = {}
+            await self._end_retained_targets()
+        self._outstanding_sentinel = None
+        self._background_pids.clear()
         self._started = False
-        self._ready = False
         self._started_on_loop = None
-        # Locks are not replaced here: close() runs inside run() during a reset,
-        # and a fresh lock would let a queued caller bypass the holder. A loop
-        # change is handled by _ensure_lock_on_current_loop().
+        self._close_pending = self._interrupt_pending = False
+        return handed_off if leave_foreground else None
+
+    async def _end_retained_targets(self) -> None:
+        """Signal checked survivors and release each only when the old process is gone."""
+        process_tree.signal_processes(self._unkilled, signal.SIGKILL)
+        try:
+            async with asyncio.timeout(_SIGKILL_GRACE):
+                while self._unkilled:
+                    for pid, started in list(self._unkilled.items()):
+                        now = process_tree.process_identity(pid)
+                        if (now is not None and now != started) or process_tree.exited(pid):
+                            del self._unkilled[pid]
+                    if self._unkilled:
+                        await asyncio.sleep(0.02)
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"could not confirm exit of command processes {list(self._unkilled)}"
+            ) from exc

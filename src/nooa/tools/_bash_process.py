@@ -23,18 +23,23 @@ _CLOSE_GRACE = 3.0  # Seconds close() waits for bash to exit before SIGKILL
 
 # Reads the inherited pipe fds (argv) until every writer has exited, so
 # background jobs never write into a pipe without a reader after close().
-# The fds stay non-blocking (shared with asyncio), hence select().
-_DRAIN_SCRIPT = (
-    "import os, select, sys\n"
-    "fds = [int(a) for a in sys.argv[1:]]\n"
-    "while fds:\n"
-    "    for fd in select.select(fds, [], [])[0]:\n"
-    "        try:\n"
-    "            if not os.read(fd, 65536):\n"
-    "                fds.remove(fd)\n"
-    "        except BlockingIOError:\n"
-    "            pass\n"
-)
+# Register every fd before acknowledging adoption; stdout is only the startup receipt.
+_DRAIN_SCRIPT = """\
+import os, selectors, sys
+with selectors.DefaultSelector() as selector:
+    for arg in sys.argv[1:]:
+        selector.register(int(arg), selectors.EVENT_READ)
+    os.write(1, b'R')
+    os.close(1)
+    while selector.get_map():
+        for key, _ in selector.select():
+            try:
+                if not os.read(key.fd, 65536):
+                    selector.unregister(key.fd)
+                    os.close(key.fd)
+            except BlockingIOError:
+                pass
+"""
 
 
 def _program(pid: object) -> str | None:
@@ -64,7 +69,7 @@ class _BashProcess:
         self.keep_background = keep_background
         self.process: asyncio.subprocess.Process | None = None
         self.identity: process_tree.ProcessIdentity | None = None
-        self._loop: asyncio.AbstractEventLoop | None = None
+        self._members: dict[int, process_tree.ProcessIdentity] = {}
         self._finalizer: weakref.finalize[..., object] | None = None
         self._program: str | None = None  # fallback if the original address space is not readable
         self._maps: BinaryIO | None = None
@@ -82,7 +87,6 @@ class _BashProcess:
         # to whatever this PID runs later. It reaches EOF after even a bash-to-bash exec.
         with contextlib.suppress(OSError, TypeError, ValueError):
             self._maps = open(f"/proc/{int(process.pid)}/maps", "rb", buffering=0)
-        self._loop = asyncio.get_running_loop()
         self._finalizer = weakref.finalize(session, self._on_drop, process)
 
     def _close_maps(self) -> None:
@@ -98,6 +102,8 @@ class _BashProcess:
 
     def kill_now(self, process: asyncio.subprocess.Process, *, interrupt: bool = False) -> None:
         """End ``process`` without waiting: for the finalizer, and from another loop."""
+        if not self.keep_background:
+            process_tree.signal_processes(self._members, signal.SIGKILL)
         if process.returncode is not None:
             return
         if self.keep_background:
@@ -137,88 +143,123 @@ class _BashProcess:
         now = _program(process.pid)
         return self._program is not None and now is not None and now != self._program
 
-    async def close(self, *, interrupt: bool = False) -> None:
-        """End bash; on a forced interrupt, stop even a foreground program that replaced it."""
+    async def close(self, *, interrupt: bool = False, leave_foreground: bool = False) -> bool:
+        """Release ownership only after checked termination or an explicit pipe handoff."""
         process, finalizer = self.process, self._finalizer
         if process is None:
-            return
-        if process.returncode is None:
-            if self._loop is not asyncio.get_running_loop():
-                # Cross-loop (gl-212): transport is dead, just kill immediately.
-                self.kill_now(process, interrupt=interrupt)
-            elif self.keep_background:
-                await self._close_keeping_background(process, interrupt=interrupt)
-            elif interrupt:
-                # A reset must not let a TERM handler (or a waiting bash) run the tail.
-                self.kill_now(process, interrupt=True)
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(process.wait(), timeout=_CLOSE_GRACE)
-            else:
-                await self._close_group(process)
-        # Only now: if this close() is cancelled above, a drop still ends bash.
+            return False
+        handed_off = False
+        if self.keep_background:
+            if process.returncode is None:
+                if not self._matches(process) and not self._ended(process):
+                    raise RuntimeError(f"could not confirm ownership of bash {process.pid}")
+                if not _spawn_output_drainer(process):
+                    raise RuntimeError("could not transfer bash output pipes")
+                if leave_foreground and not interrupt:
+                    if not self._matches(process):
+                        raise RuntimeError("could not confirm foreground ownership for transfer")
+                    if process.stdin is not None:
+                        process.stdin.close()
+                    handed_off = True
+                elif not interrupt and self._replaced(process):
+                    pass  # legacy preservation of an abandoned exec service
+                else:
+                    self._kill_shell(process)
+                    await self._confirm_exit(process)
+        else:
+            await self._close_group(process, interrupt=interrupt)
         if finalizer is not None:
             finalizer.detach()
-        if self.process is process:  # not restarted meanwhile
+        if self.process is process:
             self._close_maps()
-            self.process = self._loop = self._finalizer = None
+            self.process = self._finalizer = None
+        return handed_off
 
-    async def _close_group(self, process: asyncio.subprocess.Process) -> None:
-        """SIGTERM the process group, wait, then SIGKILL it on timeout."""
-        self._signal_group(process, signal.SIGTERM)
+    def _ended(self, process: asyncio.subprocess.Process) -> bool:
+        return process.returncode is not None or process_tree.exited(process.pid)
+
+    async def _confirm_exit(self, process: asyncio.subprocess.Process) -> None:
+        # process.wait() can block on inherited pipes even after bash exits. The
+        # transport may also be on a closed loop, with a stale returncode.
         try:
-            await asyncio.wait_for(process.wait(), timeout=_CLOSE_GRACE)
-        except TimeoutError:
-            self._signal_group(process, signal.SIGKILL)
+            async with asyncio.timeout(_CLOSE_GRACE):
+                while not self._ended(process):
+                    await asyncio.sleep(0.02)
+        except TimeoutError as exc:
+            raise RuntimeError(f"could not confirm exit of owned bash {process.pid}") from exc
 
-    async def _close_keeping_background(
-        self, process: asyncio.subprocess.Process, *, interrupt: bool
+    async def _close_group(
+        self, process: asyncio.subprocess.Process, *, interrupt: bool = False
     ) -> None:
-        """End bash only; its background jobs keep running with drained output."""
-        _spawn_output_drainer(process)
-        if not interrupt and process.stdin is not None:
-            # A non-interactive bash exits at EOF without signalling its jobs.
+        """Signal the group while its leader is owned; escalate checked survivors individually."""
+        if not self._ended(process) and not self._matches(process):
+            raise RuntimeError(f"could not confirm ownership of bash {process.pid}")
+        members = process_tree.group_members(process.pid)
+        if self._matches(process):
+            self._members.update(members)
+            self._signal_group(process, signal.SIGKILL if interrupt else signal.SIGTERM)
+        if not interrupt and not self._ended(process):
             try:
-                process.stdin.close()
-                await asyncio.wait_for(process.wait(), timeout=_CLOSE_GRACE)
-                return
-            except (TimeoutError, OSError):
-                pass
-        if not interrupt and self._replaced(process):
-            # Not bash any more: a command replaced it with `exec`, and that program is what the
-            # caller asked to keep. It is left running; nothing here waits for it.
-            return
-        self._kill_shell(process)
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(process.wait(), timeout=_CLOSE_GRACE)
+                await self._confirm_exit(process)
+            except RuntimeError:
+                pass  # the shell itself ignored TERM
+        # Only escalate identities captured while the leader vouched for its group.
+        # An unknown survivor (or a recycled PGID) is reported, never signalled.
+        process_tree.signal_processes(self._members, signal.SIGKILL)
+        await self._confirm_exit(process)
+        try:
+            async with asyncio.timeout(_CLOSE_GRACE):
+                while process_tree.group_members(process.pid):
+                    await asyncio.sleep(0.02)
+        except TimeoutError as exc:
+            raise RuntimeError(f"could not confirm exit of bash group {process.pid}") from exc
+        self._members.clear()
 
 
 def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> bool:
     """Keep reading bash's stdout/stderr pipes in a detached process.
 
     Background jobs inherit these pipes; once this process exits they would get
-    EPIPE/SIGPIPE on their next write. Best-effort: failures are only logged.
+    EPIPE/SIGPIPE on their next write. Return whether the readers were adopted.
     """
     try:
         transport = proc._transport  # type: ignore[attr-defined]
-        return drain_output_pipes(transport.get_pipe_transport(fd) for fd in (1, 2))
+        pipes = [
+            transport.get_pipe_transport(fd)
+            for fd, stream in ((1, proc.stdout), (2, proc.stderr))
+            if stream is not None and not stream.at_eof()
+        ]
+        return not pipes or drain_output_pipes(pipes)
     except Exception:
         logger.warning("Could not get bash's output pipes", exc_info=True)
         return False
 
 
 def drain_output_pipes(transports: Iterable[asyncio.BaseTransport]) -> bool:
-    """Return whether a detached reader was successfully spawned with all the pipe FDs."""
+    """Confirm that a detached reader registered every inherited FD (not service readiness)."""
+    import selectors
+
     try:
         fds = [transport.get_extra_info("pipe").fileno() for transport in transports]
-        subprocess.Popen(
+        child = subprocess.Popen(
             [sys.executable, "-c", _DRAIN_SCRIPT, *map(str, fds)],
             pass_fds=fds,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        assert child.stdout is not None
+        try:
+            with child.stdout, selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                if selector.select(timeout=_CLOSE_GRACE) and child.stdout.read(1) == b"R":
+                    return True
+                raise RuntimeError("detached reader did not acknowledge its pipes")
+        except BaseException:
+            child.kill()
+            child.wait(timeout=_CLOSE_GRACE)
+            raise
     except Exception:
         logger.warning("Could not start the background-output drainer", exc_info=True)
         return False
-    return True

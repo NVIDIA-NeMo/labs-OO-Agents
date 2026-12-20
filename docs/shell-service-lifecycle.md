@@ -32,7 +32,9 @@ Scope exit closes all owned Bash sessions through the existing preservation
 path, including after an exception or cancellation. The shell exits and a
 detached reader drains inherited stdout and stderr, including Atom's per-command
 output pipes. Services do not have to redirect their output to stay alive.
-On Linux with readable `/proc`, normal close also keeps a service that replaced
+Closing a busy Atom Shell directly stops the current command, including an `exec`
+replacement, but spares earlier background jobs under preservation.
+On Linux with readable `/proc`, closing an abandoned BashSession also keeps a service that replaced
 bash with `exec`, even another bash running a service script. Resetting the shell
 (explicitly, after a timeout, or on an event-loop change) stops the outgoing
 foreground instead; earlier background jobs are still spared. The services remain
@@ -51,6 +53,10 @@ PID/start-time pairs even if TERM reparents a child. Each signal to a saved
 PID is preceded by an identity check; an unreadable or changed identity is
 skipped. A start-time check and signal are not atomic. Processes that escape
 discovery still need external harness cleanup.
+
+A pipe transfer acknowledges that a detached reader registered its file descriptors,
+not that the service is listening or healthy. If close cannot confirm termination
+of an owned process, it reports an error; retry close before starting another shell.
 
 A forced reset (including cleanup of a failed or cancelled start) ends the
 shell before killing any retained foreground children, so the outgoing shell
