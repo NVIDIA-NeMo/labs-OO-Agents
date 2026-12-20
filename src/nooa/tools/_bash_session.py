@@ -403,6 +403,8 @@ class BashSession:
         process.stdin.write(f"echo {sentinel} >&3\n".encode())
         await process.stdin.drain()
         await self._read_control_until(sentinel, timeout=5.0)
+        # Bash has answered: record it as the shell this session owns (not its launcher).
+        self._process_owner.confirm_started(process)
 
         # Run the one-time init command (env setup) before any user command.
         # If bash is lost while starting (startup drain or init), reset() raises
