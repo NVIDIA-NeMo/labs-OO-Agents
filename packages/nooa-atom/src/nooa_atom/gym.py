@@ -22,7 +22,7 @@ import keyword
 import logging
 import re
 import shutil
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import mkdtemp
@@ -38,9 +38,10 @@ from nooa.skill import TextSkill
 from nooa.task_skills import (
     TaskSkillError,
     allocate_task_skills,
-    load_task_skills,
+    task_declarations,
     task_skill_records,
 )
+from nooa.tools.shell_lifecycle import BackgroundServiceScope, preserve_background_services
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
@@ -287,7 +288,9 @@ async def _connect_mcp_grants(
             )
 
 
-def _with_host_trust(factory: Any, folders: frozenset[Path], task_root: Path | None) -> Any:
+def _with_host_trust(
+    factory: Any, folders: frozenset[Path], task_root: Path | None, shells: BackgroundServiceScope
+) -> Any:
     """``factory`` that first adopts the harness's workspace trust.
 
     The registry builds each agent in a fresh ``contextvars.Context``, so the
@@ -296,6 +299,7 @@ def _with_host_trust(factory: Any, folders: frozenset[Path], task_root: Path | N
     """
 
     def build(options: SessionOptions, storage: Any) -> Any:
+        shells.enter_context()
         adopt_host_trust(folders)
         if task_root is not None:
             # A task path can also be a configured or conventional workspace
@@ -338,6 +342,7 @@ class AtomHarness(Agent):
     agent class; it makes no model calls itself and exposes no methods to a model.
     """
 
+    _gym_stage_task_skills = True
     benchmark_policy_required = True
     # The environment's tools reach Atom's session agent as a skill, and the receipt names them.
     benchmark_policy_gym_tools = True
@@ -372,12 +377,13 @@ class AtomHarness(Agent):
         mcp_grants = _parse_mcp_grants(mcp_servers)
         workspace = Path(workdir or Path.cwd()).resolve()
         parsed_skills_dirs = _parse_additional_skills_dirs(additional_skills_dirs, workspace)
+        declarations = None
         task_skills_dir: Path | None = None
         if skills_dir is not None:
             if not isinstance(skills_dir, (str, Path)) or not Path(skills_dir).is_absolute():
                 raise TaskSkillError("skills_dir must be an absolute path")
-            task_skills_dir = Path(skills_dir).resolve()
-        task_skills = load_task_skills(task_skills_dir) if task_skills_dir is not None else {}
+            declarations = task_declarations(skills_dir)
+            task_skills_dir = declarations.root
         super().__init__(llm=llm)
         unknown = [key for key in extra if key.startswith(("experimental_", "benchmark_"))]
         # The benchmark policy guard is opt-in: any benchmark key (or a receipt path)
@@ -454,7 +460,7 @@ class AtomHarness(Agent):
         self.additional_skills_dirs: tuple[Path, ...] = parsed_skills_dirs
         # The folder of skills the task itself brings; each must be loaded (see _prepare_root).
         self.task_skills_dir: Path | None = task_skills_dir
-        self._task_skills = task_skills
+        self._task_declarations = declarations
         self._task_skill_records: list[dict[str, str]] = []
         # Session records (<id>.db) live under sessions_dir. A directory the harness created for
         # one rollout is removed after solve(); a caller-supplied one is left alone.
@@ -514,8 +520,8 @@ class AtomHarness(Agent):
         and nothing else. Without this a worker that calls ``self.task_tools`` fails with an
         attribute error and no word on why.
         """
-        if self.task_skills_dir is not None:
-            self._bind_task_text(session._agent, load_task_skills(self.task_skills_dir))
+        if self._task_declarations is not None:
+            self._bind_task_text(session._agent, self._task_declarations.instantiate())
         if self._gym_skill is None:
             return
         _, attr = self._gym_skill
@@ -568,20 +574,22 @@ class AtomHarness(Agent):
                     prefix=True,
                 )
         await _connect_mcp_grants(session, self._mcp_grants)
-        if self._task_skills:
-            self._task_skill_records = self._bind_task_text(session._agent, self._task_skills)
+        if self._task_declarations is not None:
+            self._task_skill_records = self._bind_task_text(
+                session._agent, self._task_declarations.instantiate()
+            )
 
     @hidden
     def _gym_task_skill_records(self) -> list[dict[str, str]]:
         return self._task_skill_records
 
     @hidden
-    def _bind_task_text(self, agent: Any, skills: Mapping[str, TextSkill]) -> list[dict[str, str]]:
+    def _bind_task_text(self, agent: Any, skills: Iterable[TextSkill]) -> list[dict[str, str]]:
         reserved = {name.replace("-", "_") for name in self._mcp_grants}
         if self._gym_skill is not None:
             reserved.add(self._gym_skill[1])
         reserved.update(entry.name for entry in agent.skills.entries())
-        bindings = allocate_task_skills(skills.values(), {*dir(agent), *reserved})
+        bindings = allocate_task_skills(skills, {*dir(agent), *reserved})
         for attr, skill in bindings.items():
             try:
                 agent.skills.registry.register(f"cmd.{attr}", skill)
@@ -642,7 +650,8 @@ class AtomHarness(Agent):
                 self.discard()
                 raise
         with trusted:
-            return await self._solve(task)
+            async with preserve_background_services() as shells:
+                return await self._solve(task, shells)
 
     @hidden
     async def episode(self, root: Any, task: str) -> Any:
@@ -659,10 +668,10 @@ class AtomHarness(Agent):
         return await root.prompt(task, media=self._attachments or None)
 
     @hidden
-    async def _solve(self, task: str) -> TaskResult:
+    async def _solve(self, task: str, shells: BackgroundServiceScope) -> TaskResult:
         guard = self.benchmark_guard
         if guard is None:
-            return await self._solve_plain(task)
+            return await self._solve_plain(task, shells)
         if self._used:
             guard.refuse("harness_episode_reused")
         self._used = True
@@ -695,6 +704,7 @@ class AtomHarness(Agent):
                     # Each loop starts in a fresh Context, after child preparation.
                     # Preserve the outer _ToolHooks invocation/header correlation.
                     def ready():
+                        shells.enter_context()
                         set_hooks(compose_hooks(get_hooks(), outer_hooks, guard))
                         adopt_host_trust(outer_trust)
                         guard.ready(session)
@@ -711,7 +721,9 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=_with_host_trust(create_session_agent, outer_trust, self.task_skills_dir),
+            agent_factory=_with_host_trust(
+                create_session_agent, outer_trust, self.task_skills_dir, shells
+            ),
             llm_factory=refuse_alias,
         )
         outcome, error = None, None
@@ -783,7 +795,7 @@ class AtomHarness(Agent):
         return outcome.result
 
     @hidden
-    async def _solve_plain(self, task: str) -> TaskResult:
+    async def _solve_plain(self, task: str, shells: BackgroundServiceScope) -> TaskResult:
         """No benchmark policy: one Atom session, the harness hooks carried into its loops."""
         if self._used:
             raise RuntimeError("an AtomHarness runs one episode; construct another")
@@ -805,6 +817,7 @@ class AtomHarness(Agent):
                 # Atom starts each session loop in a fresh Context; carry the
                 # harness hooks (tool records, invocation ids) into it.
                 def ready():
+                    shells.enter_context()
                     set_hooks(compose_hooks(get_hooks(), outer_hooks))
                     adopt_host_trust(outer_trust)
 
@@ -816,7 +829,9 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=_with_host_trust(create_session_agent, outer_trust, self.task_skills_dir),
+            agent_factory=_with_host_trust(
+                create_session_agent, outer_trust, self.task_skills_dir, shells
+            ),
             llm_factory=refuse_alias,
         )
         try:

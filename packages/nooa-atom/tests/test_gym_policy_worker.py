@@ -1241,3 +1241,41 @@ async def test_invalid_task_skill_is_an_actionable_pre_turn_worker_error(
     assert str(root) in episode.error
     if problem != "empty":
         assert "guide" in episode.error
+
+
+async def test_guarded_turn_shell_service_survives_worker_result(tmp_path, wire):
+    """The root/child turn contexts are fresh; a Shell constructed there must be adopted."""
+    import signal
+    from contextlib import suppress
+
+    from test_work_shell import alive
+
+    guide = tmp_path / "skills" / "guide"
+    guide.mkdir(parents=True)
+    (guide / "SKILL.md").write_text("---\nname: guide\ndescription: A guide\n---\nInstructions.")
+    scripts, calls, *_ = wire
+
+    def service(shell, label):
+        return f"await {shell}.run('sleep 60 & echo $! > {tmp_path / label}')\n"
+
+    scripts.extend(
+        [
+            service("Shell()", "root-pid")
+            + "await self.jobs.launch(Subagent('worker').run('use guide'), name='worker')\n"
+            + DONE,
+            service("Shell()", "child-pid") + service("self.guide.shell", "skill-pid") + DONE,
+        ]
+    )
+    _, inputs, output = payload(tmp_path, task_context={"skills_dir": str(guide.parent)})
+    paths = [tmp_path / name for name in ("root-pid", "child-pid", "skill-pid")]
+    try:
+        await main(inputs, output)
+        episode, receipt = read(output)
+        assert episode.stop_reason == "completed", episode.error
+        assert receipt["verdict"] == "pass" and len(calls) == 2
+        assert all(alive(int(path.read_text())) for path in paths)
+    finally:
+        for path in paths:
+            if path.is_file():
+                with suppress(ProcessLookupError):
+                    os.kill(int(path.read_text()), signal.SIGTERM)

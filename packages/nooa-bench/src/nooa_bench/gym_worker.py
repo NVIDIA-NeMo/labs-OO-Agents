@@ -41,6 +41,13 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   is a JSON array (in the string-valued runtime map) of source folders, declared names, and
   actual attribute names. Skills take free declared names first, then ``skill_<name>`` and
   numbered alternatives in source folder order; existing capabilities and grants keep theirs.
+  ``task_information`` alone is not proof the skills were bound, and ``payload_version=1``
+  does not distinguish older workers. To grade a task requiring structured skills, check
+  ``skills_dir`` in ``task_information`` and match ``task_skill_bindings`` against all expected
+  declarations, also for timeouts/checkpoints. Missing evidence is not successful delivery.
+  Stage physical skill folders and declaration files (no links); the manifest lists regular
+  companion files. Declarations and manifests are bounded and fixed for the episode, not the
+  contents of companion files. YAML aliases are not supported in task frontmatter.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to the turn method as ``attachments`` and shown
   to the model with the task; an agent whose turn method has no such parameter is refused.
@@ -704,7 +711,17 @@ async def run_payload(
             return await method(payload["task"])
         return await method(payload["task"], attachments=attachments)
 
-    def build(llm: Any) -> Any:
+    async def build(llm: Any) -> Any:
+        if (
+            kwargs.get("skills_dir") is not None
+            and getattr(agent_cls, "_gym_stage_task_skills", False) is True
+        ):
+            from nooa.task_skills import stage_task_skills, use_staged_task_skills
+
+            path = Path(kwargs["skills_dir"])
+            staged = await asyncio.to_thread(stage_task_skills, path)
+            with use_staged_task_skills(path, staged):
+                return agent_cls(llm=llm, **kwargs)
         return agent_cls(llm=llm, **kwargs)
 
     checkpointed = False

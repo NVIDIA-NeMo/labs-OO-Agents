@@ -674,6 +674,8 @@ class BenchAgentHarness:
     skill is put on the agent and named in its context.
     """
 
+    _gym_stage_task_skills = True
+
     def __init__(
         self,
         llm: Any,
@@ -1598,6 +1600,7 @@ async def run_gym_episode(
 ) -> GymEpisode:
     """Run one NOOA agent activation against a Gym model server and return the evidence.
 
+    ``agent_factory`` may be async to stage task inputs after the deadline renderer is ready.
     ``tools`` are the environment's tools (see :func:`resource_tools`); ``bind_tools`` puts them
     on the freshly constructed agent, by default as a Skill plus function tools
     (:func:`bind_gym_tools`).
@@ -1779,6 +1782,8 @@ async def run_gym_episode(
         tools = [_checkpointed(tool, client._after_call) for tool in tools or ()]
     try:
         agent = agent_factory(client)
+        if inspect.isawaitable(agent):
+            agent = await agent
         try:
             required = policy_required or getattr(agent, "benchmark_policy_required", False) is True
             if required:

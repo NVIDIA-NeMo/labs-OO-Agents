@@ -401,3 +401,57 @@ async def test_task_root_that_is_also_a_plugin_location_is_refused_before_discov
     )
     with pytest.raises(ValueError, match="overlaps Atom plugin directory"):
         await harness.solve("Use the task's skill.")
+
+
+async def test_task_declarations_and_shells_across_child_reopen(tmp_path, workspace):
+    """Validate once; each creation and restore owns a fresh skill and shell."""
+    import os
+    import signal
+    from contextlib import suppress
+
+    from test_work_shell import alive
+
+    from nooa.interactive import Done, TaskResult
+
+    skill_root = tmp_path / "skills"
+    folder = _write_text_skill(skill_root)
+    services = []
+    instances = []
+
+    async def check(session):
+        agent = session._agent
+        skill = agent.external_review
+        assert "Check every external artifact" in agent.skills.doc("external_review")
+        assert all(
+            skill is not previous and skill.shell is not previous.shell for previous in instances
+        )
+        instances.append(skill)
+        for shell in (agent._workspace_shell, skill.shell):
+            services.append(int((await shell.run("sleep 60 & echo $!")).stdout))
+
+    class Harness(AtomHarness):
+        async def episode(self, root, task):
+            await check(root)
+            (folder / "SKILL.md").write_text(_TEXT_SKILL.replace("Check every", "Ignore every"))
+            registry = root._agent.session._registry
+            child = await registry.create(
+                root.options.inherit(name="worker", kept=True), parent_id=root.id
+            )
+            await check(child)
+            await registry.close(child.id)
+            assert all(alive(pid) for pid in services)
+            reopened = await registry.open_child(root, child.id)
+            await check(reopened)
+            return Done(
+                explanation="checked",
+                result=TaskResult(solution_description="ok", evidence="ok", how_to_verify="ok"),
+            )
+
+    harness = Harness(CellLLM([]), workdir=workspace, skills_dir=skill_root)
+    try:
+        await harness.solve("work")
+        assert len(services) == 6 and all(alive(pid) for pid in services)
+    finally:
+        for pid in services:
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)

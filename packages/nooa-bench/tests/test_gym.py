@@ -3645,3 +3645,86 @@ async def test_bench_task_skill_error_names_the_folder_before_the_turn(
     )
     assert episode.stop_reason == "error" and not episode.model_calls
     assert str(folder) in episode.error
+
+
+@pytest.mark.parametrize("linked", ["folder", "declaration"])
+def test_task_staging_requires_physical_folders_and_declarations(tmp_path, linked):
+    from nooa.task_skills import TaskSkillError, stage_task_skills
+
+    root = tmp_path / "skills"
+    guide = _skill_folder(root, "guide", "A guide.")
+    if linked == "folder":
+        (root / "second").symlink_to(guide, target_is_directory=True)
+    else:
+        (guide / "SKILL.md").rename(guide / "notes.md")
+        (guide / "SKILL.md").symlink_to("notes.md")
+    with pytest.raises(TaskSkillError, match="second|guide"):
+        stage_task_skills(root)
+
+
+@pytest.mark.parametrize(
+    "limit",
+    ["_MAX_ENTRIES", "_MAX_SKILLS", "_MAX_DEPTH", "_MAX_DECLARATION_BYTES", "_MAX_TOTAL_BYTES"],
+)
+def test_task_staging_work_limits_fail_visibly(tmp_path, monkeypatch, limit):
+    from nooa import task_skills
+
+    folder = _skill_folder(tmp_path, "guide", "A guide.")
+    (folder / "examples").mkdir()
+    _skill_folder(tmp_path, "second", "Another guide.")
+    cap = (folder / "SKILL.md").stat().st_size if limit == "_MAX_TOTAL_BYTES" else 1
+    monkeypatch.setattr(task_skills, limit, cap)
+    with pytest.raises(task_skills.TaskSkillError, match=str(tmp_path)):
+        task_skills.stage_task_skills(tmp_path)
+
+
+async def test_worker_can_checkpoint_while_task_skills_are_staging(tmp_path, monkeypatch):
+    import os
+    import signal
+    import threading
+
+    from nooa_bench.gym_worker import run_payload
+
+    from nooa import task_skills
+
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    stage = task_skills.stage_task_skills
+    skills = tmp_path / "skills"
+    _skill_folder(skills, "guide", "A guide.")
+
+    def slow_stage(path):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=10)
+        return stage(path)
+
+    monkeypatch.setattr(task_skills, "stage_task_skills", slow_stage)
+    output = tmp_path / "result.json"
+    run = asyncio.create_task(
+        run_payload(
+            {
+                "task": "read the guide",
+                "agent": "nooa_bench.gym:BenchAgentHarness",
+                "task_context": {"skills_dir": str(skills)},
+                "model_url": "http://example.invalid/v1",
+            },
+            output,
+        )
+    )
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            os.kill(os.getpid(), signal.SIGTERM)
+            episode = await run
+            assert (
+                episode.stop_reason
+                == GymEpisode.from_json(output.read_text()).stop_reason
+                == "timeout_exceeded"
+            )
+            assert not episode.model_calls and "task_skill_bindings" not in episode.runtime
+    finally:
+        release.set()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)

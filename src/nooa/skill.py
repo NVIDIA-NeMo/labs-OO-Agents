@@ -153,6 +153,11 @@ def _parse_frontmatter(content: str, *, strict: bool = False) -> tuple[dict[str,
 
     # --- Fast path: strict YAML ---
     try:
+        if strict:
+            # YAML aliases can expand a tiny declaration into unbounded work when a
+            # merge key is constructed. Task declarations need no alias expansion.
+            if any(isinstance(event, yaml.AliasEvent) for event in yaml.parse(fm_text)):
+                raise ValueError("YAML aliases are not supported in task skill declarations")
         meta = yaml.safe_load(fm_text) or {}
         if not isinstance(meta, dict):
             raise ValueError("SKILL.md frontmatter must be a YAML mapping")
@@ -176,6 +181,8 @@ def _parse_frontmatter(content: str, *, strict: bool = False) -> tuple[dict[str,
         for key in ("name", "description"):
             if not isinstance(meta.get(key), str) or not meta[key].strip():
                 raise ValueError(f"SKILL.md requires a non-empty string {key!r}")
+
+        return meta, body  # only name and description are used for a task skill
 
     # Coerce any top-level list values to strings (e.g. argument-hint: [label])
     for key, val in meta.items():
@@ -520,6 +527,17 @@ class Skill:
         return source_path
 
 
+@dataclass(frozen=True, slots=True)
+class TextSkillDeclaration:
+    """Validated instructions and manifest, independent of any session or shell."""
+
+    path: Path
+    name: str
+    description: str
+    body: str
+    files: tuple[SkillFile, ...]
+
+
 class TextSkill(Skill):
     """Skill loaded from a SKILL.md directory.
 
@@ -527,8 +545,8 @@ class TextSkill(Skill):
     ``SKILL.md`` description and body, so ``doc()`` shows the instructions and
     ``isinstance(skill, TextSkill)`` holds. It has ``id``, ``description``, a
     ``files`` manifest and a ``shell`` that starts in the skill root. ``strict=True``
-    requires valid YAML with a nonempty name and description, and uses the declared
-    name rather than the directory name as the default id (for task-supplied skills).
+    uses the declared name and requires valid, alias-free YAML with a nonempty name
+    and description. Task-supplied skill trees are staged before instantiation.
     """
 
     id: str
@@ -536,10 +554,6 @@ class TextSkill(Skill):
     files: list[SkillFile]
 
     def __init__(self, *, path: Path | str, id: str | None = None, strict: bool = False) -> None:
-        # Import lazily: ShellTools itself subclasses Skill, so importing it at
-        # module initialization time would create a circular import.
-        from nooa.tools.shell_tools import ShellTools
-
         skill_path = Path(path).resolve()
         if strict:
             declaration = _find_skill_md(skill_path)
@@ -549,6 +563,25 @@ class TextSkill(Skill):
             skill_id, description = meta["name"].strip(), meta["description"].strip()
         else:
             skill_id, description, body = _parse_skill_md(skill_path)
+        self._initialize(
+            TextSkillDeclaration(
+                skill_path, skill_id, description, body, tuple(_discover_skill_files(skill_path))
+            ),
+            id,
+        )
+
+    @classmethod
+    def _from_declaration(cls, declaration: TextSkillDeclaration) -> "TextSkill":
+        skill = cls.__new__(cls)
+        skill._initialize(declaration, None)
+        return skill
+
+    def _initialize(self, declaration: TextSkillDeclaration, id: str | None) -> None:
+        # Import lazily: ShellTools itself subclasses Skill, so importing it at
+        # module initialization time would create a circular import.
+        from nooa.tools.shell_tools import ShellTools
+
+        skill_id, description, body = declaration.name, declaration.description, declaration.body
         class_name = "".join(word.capitalize() for word in skill_id.split("-"))
         self.__class__ = type(  # pyright: ignore[reportAttributeAccessIssue]
             class_name,
@@ -559,11 +592,11 @@ class TextSkill(Skill):
                 "__annotations__": {"shell": ShellTools, "files": list[SkillFile]},
             },
         )
-        self._skill_path = skill_path
+        self._skill_path = declaration.path
         self.id = id or skill_id
         self.description = description
-        self.files = _discover_skill_files(skill_path)
-        self.shell = ShellTools(cwd=str(skill_path))
+        self.files = list(declaration.files)
+        self.shell = ShellTools(cwd=str(declaration.path))
         super().__init__()
 
     @property
