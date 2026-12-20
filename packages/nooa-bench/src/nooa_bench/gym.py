@@ -1490,6 +1490,7 @@ async def run_gym_episode(
     interrupt: Callable[[], str | None] | None = None,
     snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
     checkpoint: Callable[[GymEpisode], None] | None = None,
+    discard_checkpoint: Callable[[], None] | None = None,
     policy_required: bool = False,
     policy_path: str | Path | None = None,
 ) -> GymEpisode:
@@ -1512,7 +1513,8 @@ async def run_gym_episode(
     ``snapshot`` is called once the run starts with a function that renders the episode so
     far under a given stop reason. A caller that must checkpoint on a deadline (the worker,
     inside the supervisor's TERM grace) renders and writes it synchronously, before the
-    cancelled agent's own cleanup gets to run.
+    cancelled agent's own cleanup gets to run. A ``timeout_exceeded`` snapshot raises
+    ``BlockingIOError`` if the policy guard is busy; the caller skips that save.
     ``checkpoint`` is called after every completed model call with the episode so far, under
     the stop reason ``checkpoint``. A caller that writes it down (the worker) leaves the work
     so far behind even if the process is killed without warning. Such an episode is not a
@@ -1652,8 +1654,17 @@ async def run_gym_episode(
                 episode.error = "benchmark policy/coverage verdict failed or incomplete"
         return episode
 
+    def render_snapshot(stop: str) -> GymEpisode:
+        guard = client._required_episode_policy
+        if stop == "timeout_exceeded" and guard is not None:
+            # Don't probe and release: the guard could become busy again before a receipt
+            # read, write or violation check. Release before the worker publishes the result.
+            with guard.deadline_snapshot():
+                return render(stop, error=interrupted)
+        return render(stop, error=interrupted)
+
     if snapshot is not None:
-        snapshot(lambda stop: render(stop, error=interrupted))
+        snapshot(render_snapshot)
     if checkpoint is not None:
         client._after_call = lambda: checkpoint(
             render(
@@ -1685,6 +1696,19 @@ async def run_gym_episode(
                     record, save = guard.violate, client._after_call
 
                     def violate_then_checkpoint(*args: Any, **kwargs: Any) -> Any:
+                        # What is saved so far knows nothing of this rule. It goes before the
+                        # rule is recorded: a worker killed between the record and the save then
+                        # leaves no result, and never one that reads as a clean run. From here
+                        # on the caller must save no result without the rule (model code may
+                        # break one on a thread of its own, while the caller saves).
+                        if discard_checkpoint is not None:
+                            try:
+                                discard_checkpoint()
+                            except Exception:
+                                logger.warning(
+                                    "The earlier episode checkpoint could not be removed",
+                                    exc_info=True,
+                                )
                         try:
                             return record(*args, **kwargs)
                         finally:

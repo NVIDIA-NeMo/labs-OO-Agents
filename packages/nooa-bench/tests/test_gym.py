@@ -1174,6 +1174,101 @@ async def test_worker_checkpoints_its_episode_on_sigterm(tmp_path):
     assert episode.runtime["python"] == sys.executable
 
 
+@pytest.mark.parametrize(
+    "state",
+    [
+        "busy_before_render",
+        "busy_at_publish",
+        "invalidated",
+        "invalidated_during_render",
+        "save_error",
+    ],
+)
+async def test_sigterm_skips_unavailable_checkpoint_and_still_cancels(tmp_path, monkeypatch, state):
+    """The deadline callback must return without the current publisher releasing its lock."""
+    import threading
+    from types import SimpleNamespace
+
+    from nooa_bench import gym_worker
+
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.update({sig: fn}))
+    monkeypatch.setattr(loop, "remove_signal_handler", callbacks.pop)
+    saving = threading.Lock()
+    monkeypatch.setattr(
+        gym_worker, "threading", SimpleNamespace(Lock=lambda: saving, Event=threading.Event)
+    )
+    held, release, expired = threading.Event(), threading.Event(), threading.Event()
+
+    def hold_lock():
+        with saving:
+            held.set()
+            if not release.wait(5):  # let even a regressed blocking acquire finish
+                expired.set()
+
+    publisher = threading.Thread(target=hold_lock)
+
+    def start_publisher():
+        publisher.start()
+        assert held.wait(5)
+
+    output = tmp_path / "result.json"
+    renders = []
+
+    ready = asyncio.Event()
+
+    async def episode(*args, checkpoint, discard_checkpoint, snapshot, **kwargs):
+        def render(reason):
+            renders.append(reason)
+            if state == "busy_at_publish":
+                start_publisher()
+            if state == "invalidated_during_render":
+                discard_checkpoint()
+            if state == "save_error":
+                raise OSError("receipt unavailable")
+            return GymEpisode([], [], [], [], None, reason)
+
+        checkpoint(GymEpisode([], [], [], [], None, "checkpoint"))
+        snapshot(render)
+        if state == "invalidated":
+            discard_checkpoint()
+        ready.set()
+        await asyncio.Future()  # propagate cancellation without a final save
+
+    monkeypatch.setattr(gym_worker, "run_gym_episode", episode)
+    run = asyncio.create_task(
+        gym_worker.run_payload(
+            {"agent": "nooa_bench.gym:ShellAgent", "model_url": "unused"}, output
+        )
+    )
+    try:
+        await asyncio.wait_for(ready.wait(), 5)
+        if state == "busy_before_render":
+            start_publisher()
+        callbacks[signal.SIGTERM]()
+        assert run.cancelling() and not expired.is_set()
+        if state in ("invalidated", "invalidated_during_render"):
+            assert not output.exists()
+        else:
+            assert GymEpisode.from_json(output.read_text()).stop_reason == "checkpoint"
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        # A skipped/failed deadline was not marked saved; cleanup removes the old checkpoint.
+        assert not output.exists() and not list(tmp_path.glob("*.tmp"))
+        assert renders == (
+            [] if state in ("invalidated", "busy_before_render") else ["timeout_exceeded"]
+        )
+    finally:
+        release.set()
+        if publisher.ident is not None:
+            publisher.join(5)
+            assert not publisher.is_alive()
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+
 async def test_a_call_that_ends_after_the_stop_does_not_replace_the_deadline_result(
     tmp_path, monkeypatch
 ):
