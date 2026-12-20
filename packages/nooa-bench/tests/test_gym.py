@@ -53,6 +53,22 @@ from nooa.unifiedllm.cache_policy import CacheBoundary
 TRAIN = {"prompt_token_ids": [1, 2], "generation_token_ids": [3], "generation_log_probs": [-0.5]}
 
 
+class FakeShell(ShellAgent):
+    """A ShellAgent whose shell tool is a test double.
+
+    For tests that are about the episode, the records or the tool loop and not about the
+    shell: ``run_command`` answers for the shell, and no process is started.
+    """
+
+    def __init__(self, llm, run_command, **kwargs):
+        super().__init__(llm, **kwargs)
+        self._run_command = run_command
+
+    async def shell(self, command: str) -> str:
+        """Run a shell command in the task workspace and return its combined output."""
+        return await self._run_command(command)
+
+
 # --- ToolLoopStrategy -------------------------------------------------------------------------
 
 
@@ -252,7 +268,7 @@ async def test_an_agent_called_twice_ends_at_its_second_turn():
 
     try:
         episode = await run_gym_episode(
-            lambda llm, tools: ShellAgent(
+            lambda llm, tools: FakeShell(
                 llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
             ),
             two_turns,
@@ -395,7 +411,7 @@ async def test_gym_tools_skill_documents_and_calls_each_tool():
 async def test_bind_gym_tools_attaches_a_skill_and_extends_function_tools():
     from nooa.agentdoc import doc
 
-    agent = ShellAgent(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
+    agent = FakeShell(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
     tools = _two_tools([])
     bind_gym_tools(agent, tools)
     assert "task_tools: TaskTools" in doc(agent)  # a CodeAct cell discovers it through doc(self)
@@ -407,14 +423,14 @@ async def test_bind_gym_tools_attaches_a_skill_and_extends_function_tools():
 
 
 def test_bind_gym_tools_refuses_to_shadow_an_agent_attribute():
-    agent = ShellAgent(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
+    agent = FakeShell(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
     agent.task_tools = "mine"
     with pytest.raises(ValueError, match="already defines"):
         bind_gym_tools(agent, _two_tools([]))
 
 
 def test_bind_gym_tools_with_no_tools_changes_nothing():
-    agent = ShellAgent(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
+    agent = FakeShell(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
     bind_gym_tools(agent, [])
     assert not hasattr(agent, "task_tools") and agent.extra_tools == []
 
@@ -425,7 +441,7 @@ async def test_run_gym_episode_hands_the_tools_to_the_harness_factory():
     bound: list = []
 
     def factory(llm, tools):
-        agent = ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]"))
+        agent = FakeShell(llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]"))
         bound.append((agent, [t.name for t in tools]))
         return agent
 
@@ -523,7 +539,7 @@ async def test_run_gym_episode_records_wire_and_tools():
 
     try:
         episode = await run_gym_episode(
-            lambda llm, tools: ShellAgent(llm=llm, run_command=run_command),
+            lambda llm, tools: FakeShell(llm=llm, run_command=run_command),
             lambda agent: agent.solve("say hi"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             max_policy_calls=5,
@@ -562,7 +578,7 @@ async def test_declared_sampling_settings_are_sent_on_every_policy_call():
     }
     try:
         episode = await run_gym_episode(
-            lambda llm, tools: ShellAgent(
+            lambda llm, tools: FakeShell(
                 llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
             ),
             lambda agent: agent.solve("task"),
@@ -584,7 +600,7 @@ async def test_no_sampling_field_is_sent_unless_declared_and_unknown_ones_are_re
 
     def run(sampling):
         return run_gym_episode(
-            lambda llm, tools: ShellAgent(
+            lambda llm, tools: FakeShell(
                 llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
             ),
             lambda agent: agent.solve("task"),
@@ -634,7 +650,7 @@ async def test_run_gym_episode_policy_budget_is_a_gradable_stop():
     server, task, port = await _serve(_responses_app(log))
     try:
         episode = await run_gym_episode(
-            lambda llm, tools: ShellAgent(
+            lambda llm, tools: FakeShell(
                 llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
             ),
             lambda agent: agent.solve("say hi"),
@@ -773,7 +789,7 @@ async def _second_request_types(replay_reasoning: bool) -> tuple[list[str], GymE
 
     try:
         episode = await run_gym_episode(
-            lambda llm, tools: ShellAgent(llm=llm, run_command=run_command),
+            lambda llm, tools: FakeShell(llm=llm, run_command=run_command),
             lambda agent: agent.solve("say hi"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             max_policy_calls=5,
@@ -944,7 +960,7 @@ async def test_an_interrupted_episode_keeps_its_records_when_asked():
     try:
         run = asyncio.create_task(
             run_gym_episode(
-                lambda llm, tools: ShellAgent(
+                lambda llm, tools: FakeShell(
                     llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
                 ),
                 lambda agent: agent.solve("say hi"),
@@ -983,7 +999,7 @@ async def test_an_interrupted_episode_propagates_the_cancellation_by_default():
     try:
         run = asyncio.create_task(
             run_gym_episode(
-                lambda llm, tools: ShellAgent(
+                lambda llm, tools: FakeShell(
                     llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
                 ),
                 lambda agent: agent.solve("say hi"),
@@ -1032,7 +1048,7 @@ async def test_the_episode_is_checkpointed_after_every_task_tool_call():
         # The factory receives the tools wrapped: a call to one is followed by a checkpoint.
         lambda llm, tools: (
             bound.extend(tools)
-            or ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok"))
+            or FakeShell(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok"))
         ),
         turn,
         model_url="http://127.0.0.1:1/v1",
@@ -1055,7 +1071,7 @@ async def test_the_episode_is_checkpointed_after_every_model_call():
     seen: list[tuple[str, int, object]] = []
     try:
         episode = await run_gym_episode(
-            lambda llm, tools: ShellAgent(
+            lambda llm, tools: FakeShell(
                 llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
             ),
             lambda agent: agent.solve("say hi"),
@@ -1466,7 +1482,7 @@ async def test_an_interrupt_that_declines_lets_the_cancellation_propagate():
     try:
         run = asyncio.create_task(
             run_gym_episode(
-                lambda llm, tools: ShellAgent(
+                lambda llm, tools: FakeShell(
                     llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
                 ),
                 lambda agent: agent.solve("say hi"),
@@ -1787,7 +1803,7 @@ async def test_the_episode_client_gets_the_callers_retry_and_timeout_settings():
         episode = await run_gym_episode(
             lambda llm, tools: (
                 clients.append(llm)
-                or ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok"))
+                or FakeShell(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok"))
             ),
             lambda agent: agent.solve("say hi"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
@@ -1978,7 +1994,7 @@ async def _assert_exits(pid: int, *, deadline: float = 10.0) -> None:
 
 
 async def test_a_cancelled_local_shell_command_kills_its_whole_process_group(tmp_path):
-    from nooa_bench.gym_worker import _local_shell
+    from nooa_bench.gym import _local_shell
 
     pidfile = tmp_path / "descendant.pid"
     call = asyncio.ensure_future(
@@ -1992,7 +2008,7 @@ async def test_a_cancelled_local_shell_command_kills_its_whole_process_group(tmp
 
 
 async def test_a_timed_out_local_shell_command_kills_its_whole_process_group(tmp_path):
-    from nooa_bench.gym_worker import _local_shell
+    from nooa_bench.gym import _local_shell
 
     pidfile = tmp_path / "descendant.pid"
     with pytest.raises(RuntimeError, match="timed out"):
@@ -2005,7 +2021,7 @@ async def test_a_timed_out_local_shell_command_kills_its_whole_process_group(tmp
 @pytest.mark.parametrize("stop", ["timeout", "cancel"])
 async def test_stopping_a_command_does_not_wait_for_its_unread_output(tmp_path, stop):
     """Output nobody reads any more (the reader pauses when full) must not block the reaping."""
-    from nooa_bench.gym_worker import _local_shell
+    from nooa_bench.gym import _local_shell
 
     call = asyncio.ensure_future(
         _local_shell("yes", cwd=str(tmp_path), timeout=0.5 if stop == "timeout" else 30)
@@ -2024,7 +2040,7 @@ async def test_stopping_a_command_does_not_wait_for_its_unread_output(tmp_path, 
 
 async def test_stopping_a_command_does_not_wait_for_a_process_outside_its_group(tmp_path):
     """A process that left the session (so the group kill misses it) may keep the output open."""
-    from nooa_bench.gym_worker import _local_shell
+    from nooa_bench.gym import _local_shell
 
     pidfile = tmp_path / "escaped.pid"
     escape = (
@@ -2044,7 +2060,7 @@ async def test_stopping_a_command_does_not_wait_for_a_process_outside_its_group(
 
 async def test_a_command_cancelled_while_it_starts_is_stopped_too(tmp_path, monkeypatch):
     """Cancelled after the fork but before the start returns: the group is still killed."""
-    from nooa_bench import gym_worker
+    from nooa_bench import gym
 
     pidfile = tmp_path / "descendant.pid"
     real = asyncio.create_subprocess_shell
@@ -2056,11 +2072,9 @@ async def test_a_command_cancelled_while_it_starts_is_stopped_too(tmp_path, monk
         await asyncio.sleep(1)  # the window: process running, start not returned yet
         return process
 
-    monkeypatch.setattr(gym_worker.asyncio, "create_subprocess_shell", slow_start)
+    monkeypatch.setattr(gym.asyncio, "create_subprocess_shell", slow_start)
     call = asyncio.ensure_future(
-        gym_worker._local_shell(
-            _OUTLIVES_THE_SHELL.format(pidfile=pidfile), cwd=str(tmp_path), timeout=30
-        )
+        gym._local_shell(_OUTLIVES_THE_SHELL.format(pidfile=pidfile), cwd=str(tmp_path), timeout=30)
     )
     await started.wait()
     pid = await _pid_from(pidfile)
@@ -2070,8 +2084,25 @@ async def test_a_command_cancelled_while_it_starts_is_stopped_too(tmp_path, monk
     await _assert_exits(pid)
 
 
+async def test_shell_agent_runs_commands_in_a_shell_of_its_own_in_the_workdir(tmp_path):
+    """No shell is handed in: the agent opens its own where the task lives."""
+    llm = FakeLLMClient(
+        [
+            _tool_turn("shell", command="pwd; echo made > note.txt"),
+            _tool_turn("shell", command="sleep 30"),
+            LLMResponse(content="done"),
+        ]
+    )
+    agent = ShellAgent(llm, workdir=str(tmp_path), command_timeout_seconds=0.5)
+    assert await agent.solve("task") == "done"
+    assert (tmp_path / "note.txt").read_text() == "made\n"
+    ran, timed_out = (str(e.result.content) for e in agent.events.query(type="ToolCallEvent"))
+    assert str(tmp_path) in ran and "[exit 0]" in ran
+    assert "command timed out after 0.5s" in timed_out  # the model is told, and the loop goes on
+
+
 async def test_a_local_shell_command_that_finishes_returns_its_output(tmp_path):
-    from nooa_bench.gym_worker import _local_shell
+    from nooa_bench.gym import _local_shell
 
     assert await _local_shell("echo hi", cwd=str(tmp_path), timeout=10) == "hi\n[exit 0]"
     with pytest.raises(RuntimeError, match=r"\[exit 3\]"):
@@ -2585,30 +2616,6 @@ async def test_a_stdio_mcp_server_that_does_not_start_fails_only_when_required(t
     assert missing not in str(raised.value)
 
 
-async def test_a_stdio_mcp_grant_is_refused_where_this_process_is_not_the_sandbox(
-    tmp_path, stdio_grant
-):
-    """An embedded caller gives a shell into the sandbox. A server started here would run on the
-    caller's host, with its files and environment: the same hazard as an agent's own shell."""
-    from nooa_bench import gym_worker
-
-    payload = {
-        "task": "x",
-        "agent": "nooa_bench.gym:ShellAgent",
-        "model_url": "http://127.0.0.1:1/v1",
-        "workdir": str(tmp_path),
-        "mcp_servers": {"task-counter": stdio_grant},
-    }
-    with pytest.raises(ValueError, match="started as local commands"):
-        await gym_worker.run_payload(
-            payload,
-            tmp_path / "result.json",
-            run_command=lambda c: asyncio.sleep(0, result="ok"),
-            handle_sigterm=False,
-        )
-    assert not (tmp_path / "result.json").exists()
-
-
 def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -2652,9 +2659,7 @@ def mcp_urls(tmp_path, monkeypatch):
 
 
 def _shell_agent(llm=None) -> ShellAgent:
-    return ShellAgent(
-        llm=llm or FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x")
-    )
+    return FakeShell(llm=llm or FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
 
 
 def _text(reply) -> str:
@@ -2774,9 +2779,6 @@ async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_p
     log: list[dict] = []
     server, task, port = await _serve(_final_message_app(log))
 
-    async def run_command(command: str) -> str:
-        return "[exit 0]"
-
     def payload(name: str) -> dict:
         return {
             "task": "say hi",
@@ -2789,10 +2791,10 @@ async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_p
         }
 
     try:
-        # With the caller's shell, and with the worker's default local shell: neither says that
-        # the process is one episode, so neither turns the exports on. Two in a row.
+        # A caller of run_payload has not said that the process is one episode, so the
+        # exports stay off. Two in a row.
         first = await gym_worker.run_payload(
-            payload("a"), tmp_path / "a.json", run_command=run_command, handle_sigterm=False
+            payload("a"), tmp_path / "a.json", handle_sigterm=False
         )
         reused = payload("b") | {"cookies": {"session": "caller"}}
         second = await gym_worker.run_payload(reused, tmp_path / "b.json", handle_sigterm=False)
@@ -2889,8 +2891,8 @@ async def test_an_mcp_server_that_does_not_connect_fails_only_when_required():
 class GrantReporter(ShellAgent):
     """Probe: an agent with its own way to take MCP servers is handed the grants, unconnected."""
 
-    def __init__(self, llm, run_command, *, mcp_servers=None, **kwargs):
-        super().__init__(llm, run_command, **kwargs)
+    def __init__(self, llm, *, mcp_servers=None, **kwargs):
+        super().__init__(llm, **kwargs)
         self.granted = mcp_servers
 
     async def report(self, task: str) -> str:
@@ -2954,7 +2956,6 @@ async def test_the_worker_closes_the_mcp_servers_it_connected(tmp_path, mcp_urls
                 "mcp_servers": {"docs": {"url": mcp_urls["docs"]}},
             },
             tmp_path / "result.json",
-            run_command=lambda c: asyncio.sleep(0, result="ok"),
             handle_sigterm=False,
         )
     finally:
@@ -3016,7 +3017,7 @@ async def test_a_tasks_images_are_in_the_first_request_with_the_task(tmp_path, m
     images = load_task_media([_task_image(tmp_path), _task_image(tmp_path, "second.png")])
     try:
         episode = await run_gym_episode(
-            lambda llm, tools: ShellAgent(
+            lambda llm, tools: FakeShell(
                 llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
             ),
             lambda agent: agent.solve("What does the screenshot show?", attachments=images),
@@ -3045,7 +3046,7 @@ async def test_a_task_without_images_reads_as_it_did_before(tmp_path):
     server, task, port = await _serve(_responses_app(log))
     try:
         await run_gym_episode(
-            lambda llm, tools: ShellAgent(
+            lambda llm, tools: FakeShell(
                 llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
             ),
             lambda agent: agent.solve("say hi"),
@@ -3168,9 +3169,7 @@ async def test_a_harness_whose_turn_fails_before_it_starts_is_closed_once():
         raise ValueError("the turn could not start")
 
     episode = await run_gym_episode(
-        lambda llm, tools: DiscardProbe(
-            llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
-        ),
+        lambda llm, tools: DiscardProbe(llm=llm),
         refused,
         model_url="http://127.0.0.1:1/v1",
     )
@@ -3278,10 +3277,8 @@ async def test_bench_agent_harness_lets_a_model_failure_through(tmp_path):
 class TaskInformationReporter(ShellAgent):
     """Probe: an agent that asks for the task's own information by name is handed it."""
 
-    def __init__(
-        self, llm, run_command, *, skills_dir=None, task_metadata=None, task_context=None, **kwargs
-    ):
-        super().__init__(llm, run_command, **kwargs)
+    def __init__(self, llm, *, skills_dir=None, task_metadata=None, task_context=None, **kwargs):
+        super().__init__(llm, **kwargs)
         self.given = {
             "skills_dir": skills_dir,
             "task_metadata": task_metadata,
@@ -3422,7 +3419,6 @@ async def test_task_information_the_worker_cannot_honour_is_refused_before_anyth
                 **extra,
             },
             tmp_path / "result.json",
-            run_command=lambda c: asyncio.sleep(0, result="ok"),
             handle_sigterm=False,
         )
     assert not (tmp_path / "result.json").exists()
@@ -3901,6 +3897,6 @@ async def test_the_result_carries_the_setup_report(tmp_path):
     assert all(set(event) >= {"step", "item", "outcome", "level"} for event in report)
     given = {event["item"]: event["detail"] for event in report if event["step"] == "constructor"}
     assert given == {
-        "run_command": "supplied by the worker",
+        "workdir": "supplied by the worker",
         "summarize_above": "from agent_kwargs",
     }
