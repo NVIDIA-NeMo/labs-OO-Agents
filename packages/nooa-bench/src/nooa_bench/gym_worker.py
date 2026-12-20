@@ -660,8 +660,9 @@ async def _run_payload(
         )
 
     async def invoke(agent: Any) -> Any:
-        method = getattr(agent, turn_method)
         try:
+            method = getattr(agent, turn_method)
+            task = payload["task"]
             if task_media and not accepts_attachments(method):
                 raise ValueError(
                     f"the task carries {len(task_media)} image(s), but "
@@ -681,17 +682,26 @@ async def _run_payload(
                 bind_mcp_servers(agent, connected)
                 for server in connected:
                     setup_event("mcp_server", server, "connected", detail="by the worker")
+            # Calling an async method binds its arguments; the turn only runs when awaited.
+            turn = method(task, attachments=attachments) if attachments else method(task)
+            if not inspect.isawaitable(turn):
+                raise TypeError(f"{payload['agent']}.{turn_method} must return an awaitable")
         except BaseException:
             # The turn never starts, so the agent's own end-of-turn cleanup never runs. A
             # harness that set something up at construction (Atom's session directory) is
             # asked to take it down.
-            discard = getattr(agent, "discard", None)
-            if callable(discard):
-                discard()
+            try:
+                discard = getattr(agent, "discard", None)
+                if callable(discard):
+                    discard()
+            except Exception as error:
+                # Keep the pre-turn failure (or cancellation) primary for the episode runner.
+                print(
+                    f"nooa_bench.gym_worker: discard failed: {type(error).__name__}: {error}",
+                    file=sys.stderr,
+                )
             raise
-        if not attachments:
-            return await method(payload["task"])
-        return await method(payload["task"], attachments=attachments)
+        return await turn
 
     def build(llm: Any) -> Any:
         setup_event("constructor", "llm", "given", detail="supplied by the worker")
