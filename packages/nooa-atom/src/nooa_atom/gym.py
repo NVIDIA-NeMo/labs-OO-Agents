@@ -482,19 +482,28 @@ class AtomHarness(Agent):
             if self.benchmark_guard is not None:
                 # They change what the rollout can do, so the receipt records their names.
                 self.benchmark_guard.record_inputs(gym_tools=names)
-            setup_event(
+            setup.report_used(
                 "tool",
                 _TASK_TOOLS,
                 "given",
                 detail=f"to the root session, {len(names)} tool(s): " + ", ".join(names),
             )
         for name in mcp_grants:
-            setup_event(
+            setup.report_used(
                 "mcp_server", name, "given", detail="to the root session, which connects it"
             )
         if setup.metadata:
             setup_event(
                 "task", "metadata", "skipped", detail="Atom does not use it", level=logging.WARNING
+            )
+        if setup.command_timeout_seconds is not None:
+            # Atom's shell takes a timeout for each command, which the model sets.
+            setup_event(
+                "task",
+                "command_timeout_seconds",
+                "skipped",
+                detail="Atom does not use it",
+                level=logging.WARNING,
             )
         # How the task's tools are shown to the model: "prefix" spells their API out in the
         # prompt; "skill" only names the skill, and the model looks the API up when it needs it.

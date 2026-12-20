@@ -4,8 +4,14 @@
 
 import asyncio
 import logging
+from contextvars import copy_context
 
+import pytest
+
+from nooa.config import TruncationConfig
+from nooa.config.effective import _current_truncation_config_var
 from nooa.setup_log import SETUP_LOGGER_NAME, collect_setup, setup_event
+from nooa.snapshot import cut, render_output
 
 
 def test_events_inside_the_block_are_collected_in_order_with_the_same_fields():
@@ -89,6 +95,45 @@ def test_a_report_names_things_and_does_not_carry_their_content():
         setup_event("skill", "big", "skipped", detail="line one\nline two " + "x" * 2000)
         for number in range(600):
             setup_event("skill", f"s{number}", "loaded")
-    assert "\n" not in events[0]["detail"] and len(events[0]["detail"]) <= 300
+    assert events[0]["detail"] == render_output(
+        cut("line one line two " + "x" * 2000, head=300, tail=0)
+    ).replace("\n", " ")
     # A set-up that loops does not grow the report without end; the report says it was cut.
     assert len(events) == 501 and events[-1]["outcome"] == "cut"
+
+
+@pytest.mark.parametrize("first_out", [0, 1])
+def test_overlapping_contexts_and_late_children(first_out):
+    logger = logging.getLogger(SETUP_LOGGER_NAME)
+    before = logger.level
+    logger.setLevel(logging.ERROR)
+    try:
+        contexts = [copy_context(), copy_context()]
+        blocks = [collect_setup(), collect_setup()]
+        events = [ctx.run(block.__enter__) for ctx, block in zip(contexts, blocks, strict=True)]
+        late = contexts[first_out].copy()
+        other = 1 - first_out
+        contexts[first_out].run(blocks[first_out].__exit__, None, None, None)
+        late.run(setup_event, "tool", "late", "requested")
+        contexts[other].run(setup_event, "tool", "live", "requested")
+        contexts[other].run(blocks[other].__exit__, None, None, None)
+        assert events[first_out] == []
+        assert [e["item"] for e in events[other]] == ["live"]
+        assert logger.level == logging.ERROR
+    finally:
+        logger.setLevel(before)
+
+
+def test_limits_are_read_at_emission_and_cut_only_once():
+    with collect_setup() as events:
+        token = _current_truncation_config_var.set(
+            TruncationConfig(setup_report_events=1, setup_field_chars=2)
+        )
+        try:
+            setup_event("s", "abc", "ok")
+            setup_event("s", "abc", "ok")
+        finally:
+            _current_truncation_config_var.reset(token)
+        setup_event("s", "abc", "ok")
+    assert events[0]["item"] == render_output(cut("abc", head=2, tail=0)).replace("\n", " ")
+    assert [e["outcome"] for e in events] == ["ok", "cut"]

@@ -162,6 +162,10 @@ async def test_worker_actual_constructor_to_session_and_wire_map(tmp_path, wire)
     episode, receipt = read(output)
     assert episode.stop_reason == "completed" and receipt["verdict"] == "pass"
     assert episode.return_value["report"] == "accepted"
+    # The receipt's path is the worker's and travels in the set-up, not as a constructor argument.
+    assert not [
+        e for e in json.loads(episode.runtime["setup"]) if e["item"] == "benchmark_policy_path"
+    ]
     assert len(calls) == len(episode.model_calls) == 1
     [session] = receipt["sessions"]
     assert session["runtime_namespace"] == "session" and session["runtime_reflection"] is False

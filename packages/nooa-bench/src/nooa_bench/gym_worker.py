@@ -83,9 +83,12 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   finished.
 * The result's ``runtime["setup"]`` is the set-up report of the episode: a JSON list of the
   events that code reported through ``nooa.setup_log.setup_event`` while the agent was built
-  and its tools were bound (constructor arguments given, tools and MCP servers bound, skills
-  loaded, and every skill that was skipped or replaced, with the reason). A harness reports its
-  own set-up decisions the same way. Read it first when a rollout scores lower than expected.
+  and its tools were bound. Constructor records name arguments and their source, not values.
+  A tool request is not evidence of installation: a binder or harness reports attachment where
+  it happens. Only instrumented code in the collecting context contributes (not a fresh session
+  context or remote host). Missing events do not prove absence. Skill failures use identifiers
+  and fixed reasons; detailed exceptions and paths belong in worker logs. Treat identifiers as
+  artifact-visible and never put secrets in event fields. The report is not a policy receipt.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to ``solve`` as ``attachments`` and shown to
   the model with the task; a plain agent whose turn method has no such parameter is refused.
@@ -546,20 +549,25 @@ async def _run_payload(
         # its skills. Without them the run was a different task, so it is not one to grade.
         # The set-up is over once the turn ended by itself or a model call was made; a stop
         # that cut the set-up short stays a stop.
+        # An error that a stop would turn into a gradable timeout below is checked too: the
+        # stop must not hide a part that was dropped.
+        to_be_graded = episode.stop_reason != "error" or (
+            bool(stop["signal"]) and not policy_failed and not tool_failed
+        )
         unused = (
-            unused_task_parts(setup, setup_events)
-            if setup is not None
-            and episode.stop_reason != "error"
-            and (episode.model_calls or not stop["signal"])
+            unused_task_parts(setup)
+            if setup is not None and to_be_graded and (episode.model_calls or not stop["signal"])
             else []
         )
         if unused:
-            episode.stop_reason, episode.return_value = "error", None
-            episode.error = (
+            message = (
                 "the harness did not use what the task brought: "
                 + "; ".join(unused)
                 + ". Running without it would be a different task"
             )
+            if episode.stop_reason == "error" and episode.error:
+                message = f"{episode.error}; {message}"  # the teardown's own error stays first
+            episode.stop_reason, episode.return_value, episode.error = "error", None, message
         if (
             stop["signal"]
             and episode.stop_reason != "timeout_exceeded"

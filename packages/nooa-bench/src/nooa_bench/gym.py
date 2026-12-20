@@ -659,20 +659,24 @@ class BenchAgentHarness:
         if tools is not None:
             self.agent.task_tools = tools
             tools.attach(self.agent)
-            setup_event(
+            setup.report_used(
                 "tool",
                 "task_tools",
-                "bound",
                 detail=f"{len(setup.tools)} tool(s): " + ", ".join(t.name for t in setup.tools),
             )
-        if setup.metadata:
-            setup_event(
-                "task",
-                "metadata",
-                "skipped",
-                detail="BenchAgent does not use it",
-                level=logging.WARNING,
-            )
+        for name, unused in (
+            ("metadata", setup.metadata),
+            # BenchAgent's shell has its own timeouts, which the model sets for each command.
+            ("command_timeout_seconds", setup.command_timeout_seconds),
+        ):
+            if unused:
+                setup_event(
+                    "task",
+                    name,
+                    "skipped",
+                    detail="BenchAgent does not use it",
+                    level=logging.WARNING,
+                )
 
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         from nooa.tools.shell_lifecycle import preserve_background_services
@@ -684,7 +688,7 @@ class BenchAgentHarness:
         if servers:
             bind_mcp_servers(self.agent, servers)
             for name in servers:
-                setup_event("mcp_server", name, "bound", detail=f"self.{name}")
+                self.setup.report_used("mcp_server", name, detail=f"self.{name}")
         async with preserve_background_services() as shells:
             try:
                 shells.adopt(self.agent.shell.session)
@@ -1198,7 +1202,9 @@ async def _uncancellable(future: asyncio.Future[Any]) -> Any:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
             if future.done():
-                raise  # the future itself was cancelled (or raised CancelledError)
+                if future.cancelled() or future.exception() is not None:
+                    raise  # the future itself was cancelled or failed
+                return future.result()  # it finished before this cancellation arrived
 
 
 async def _stop(process: asyncio.subprocess.Process, output: asyncio.ReadTransport) -> None:
@@ -1242,11 +1248,11 @@ async def _start(
     try:
         return await asyncio.shield(starting)
     except asyncio.CancelledError:
-        if starting.done():
-            raise
+        # Also when the start has just succeeded: a started command is stopped before the
+        # cancellation goes on.
         try:
             process = await _uncancellable(starting)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             raise asyncio.CancelledError from None  # it never started: nothing to stop
         await _stop(process, output)
         raise

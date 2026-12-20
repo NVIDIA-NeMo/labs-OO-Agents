@@ -23,7 +23,6 @@ from nooa_bench import gym_worker
 from nooa_bench.gym import BenchAgentHarness, ShellAgent, _RecordingClient
 from nooa_bench.harness import DefaultHarness, TaskSetup, check_harness, is_harness
 
-from nooa.setup_log import setup_event
 from nooa.unifiedllm import FakeLLMClient, LLMResponse, Tool, ToolCall
 
 _RESULT = (
@@ -406,9 +405,9 @@ class Accounting(Dropping):
     def __init__(self, llm: Any, setup: TaskSetup) -> None:
         super().__init__(llm, setup)
         if setup.tools:
-            setup_event("tool", "task_tools", "bound", detail="for the test")
+            setup.report_used("tool", "task_tools", detail="for the test")
         for name in setup.mcp_servers:
-            setup_event("mcp_server", name, "given", detail="for the test")
+            setup.report_used("mcp_server", name, "given", detail="for the test")
         if setup.skills_dir is not None:
             setup.report_skill_bindings(
                 [

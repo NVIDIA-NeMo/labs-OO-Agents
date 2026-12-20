@@ -30,11 +30,15 @@ There is no separate step that binds tools, and no shell is handed in. The task'
 MCP grants are in the :class:`TaskSetup`, and an agent opens its own shell in
 ``setup.workdir``: the harness runs on the machine the task lives on.
 
-A harness takes from the :class:`TaskSetup` what its agent can use, and says what it did with
-each part through :func:`nooa.setup_log.setup_event`. The host then reads the report:
-:func:`unused_task_parts` names the tools, the required MCP servers and the skills folder that
-no event accounts for, and a host fails the run for them. A task whose tools were dropped is a
-different task, so it is never run in silence.
+A harness takes from the :class:`TaskSetup` what its agent can use, and tells the set-up what
+it used: :meth:`TaskSetup.report_used` for the tools and each MCP server,
+:meth:`TaskSetup.report_skill_bindings` for the skills. Each call is also a set-up event
+(:func:`nooa.setup_log.setup_event`), so the run's set-up report shows it. The host then asks
+:func:`unused_task_parts`, which names the tools, the required MCP servers and the skills
+folder the harness did not say it used, and fails the run for them. A task whose tools were
+dropped is a different task, so it is never run in silence. The check reads what the harness
+told the set-up, not the report: the report is a diagnostic, and a missing line in it proves
+nothing.
 
 A harness that runs under a benchmark policy (Atom) has three more members and no others:
 the class attribute ``benchmark_policy_required = True``, the instance attribute
@@ -74,6 +78,10 @@ ToolBinder = Callable[[Any, list[Tool]], None]
 
 # What the OpenAI and Anthropic APIs accept for a function name.
 _FUNCTION_NAME_LIMIT = 64
+
+
+# The outcomes that say a part of the task is in use.
+_USED = frozenset({"bound", "connected", "given"})
 
 
 def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
@@ -161,7 +169,9 @@ class TaskSetup:
         without one. The host owns the path and reads the receipt from it.
     ``command_timeout_seconds``
         How long one shell command of the agent may run, or ``None`` for the agent's own
-        default.
+        default. A run's own setting of that name comes first. A harness whose agent has no
+        such limit (its shell takes a timeout for each command) reports the value as
+        ``skipped``; it never applies it in part.
 
     The two fields with a leading underscore belong to the host: how it connects a granted
     MCP server, and its list of the skill bindings the harness reported. A harness calls the
@@ -184,9 +194,27 @@ class TaskSetup:
     # The servers this set-up connected, once it has: connect_mcp_servers() answers from here.
     _connected: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
     _state: dict[str, bool] = field(default_factory=dict, init=False, repr=False, compare=False)
+    # What a harness said it used, as (step, item). The host's check reads this, not the log.
+    _used: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tools", tuple(self.tools))
+
+    def report_used(
+        self, step: str, item: str, outcome: str = "bound", *, detail: str | None = None
+    ) -> None:
+        """Tell the host that a part of the task is in use, and report it as a set-up event.
+
+        ``step`` is ``"tool"`` for the task's tools or ``"mcp_server"`` for a granted server
+        (``item`` is then the server's name); ``outcome`` is ``"bound"``, ``"connected"`` or
+        ``"given"`` (handed to the agent, which connects it its own way). The host's check for
+        dropped parts (:func:`unused_task_parts`) reads what was told here. It does not read
+        the set-up report, which is a diagnostic: bounded, and filtered by logging settings.
+        """
+        if outcome not in _USED:
+            raise ValueError(f"outcome must be one of {sorted(_USED)}, got {outcome!r}")
+        self._used.add((step, item))
+        setup_event(step, item, outcome, detail=detail)
 
     def tools_skill(self, attr: str = "task_tools") -> Skill | None:
         """The task's tools as one Skill with a method per tool; ``None`` when there are none.
@@ -213,7 +241,7 @@ class TaskSetup:
         self._connected.update(servers)
         self._state["connected"] = True
         for name in servers:
-            setup_event("mcp_server", name, "connected", detail="by the host")
+            self.report_used("mcp_server", name, "connected", detail="by the host")
         return dict(self._connected)
 
     @property
@@ -342,24 +370,21 @@ def check_harness(harness: Any) -> list[str]:
     return problems
 
 
-_USED = frozenset({"bound", "connected", "given"})
+def unused_task_parts(setup: TaskSetup) -> list[str]:
+    """What the task brought and the harness did not say it used; empty when all is used.
 
+    A host calls this once the harness has been set up and fails the run for every entry:
 
-def unused_task_parts(setup: TaskSetup, events: Iterable[Mapping[str, str]]) -> list[str]:
-    """What the task brought and the set-up report does not account for; empty when all is used.
-
-    ``events`` is the set-up report of the run (see :func:`nooa.setup_log.collect_setup`). A
-    host calls this once the harness has been set up and fails the run for every entry:
-
-    * the task's tools, when no ``tool`` event says ``bound`` or ``given``;
-    * each required MCP server, when no ``mcp_server`` event with its name says ``connected``,
-      ``bound`` or ``given`` (``given``: the harness handed the grant to its agent);
+    * the task's tools, when the harness reported no ``tool`` as used;
+    * each required MCP server, when the harness reported no ``mcp_server`` of its name as
+      connected, bound or given (``given``: the harness handed the grant to its agent);
     * the skills folder, when the harness reported no binding
       (:meth:`TaskSetup.report_skill_bindings`).
+
+    It reads what the harness told the set-up (:meth:`TaskSetup.report_used`), never the
+    set-up report: a log line that was filtered or cut must not fail a good run.
     """
-    used = {
-        (event.get("step"), event.get("item")) for event in events if event.get("outcome") in _USED
-    }
+    used = setup._used
     problems: list[str] = []
     if setup.tools and not any(step == "tool" for step, _ in used):
         problems.append(f"the task's tools ({_describe(setup.tools)}) were not bound")
@@ -445,7 +470,9 @@ class DefaultHarness:
     * the task's tools as ``agent.task_tools`` and, for an agent that keeps ``extra_tools``
       for a tool-calling loop, as function tools (:func:`bind_tools`);
     * each granted MCP server, connected when the turn starts, as ``agent.<server>`` and its
-      tools as ``mcp__<server>__<tool>`` in ``extra_tools`` (:func:`bind_mcp_servers`);
+      tools as ``mcp__<server>__<tool>`` in ``extra_tools`` (:func:`bind_mcp_servers`); an
+      agent whose constructor names ``mcp_servers`` is handed the grants instead and connects
+      them its own way;
     * the task's skills are refused: binding skills is an agent family's own business, so a
       task that brings them needs a harness written for that agent;
     * metadata is not used, nor a session folder the agent does not name; the report says so.
@@ -503,6 +530,13 @@ class DefaultHarness:
             for name, value in offered.items()
             if name in named and value is not None and name not in agent_kwargs
         }
+        # An agent whose constructor names ``mcp_servers`` connects the grants its own way: it
+        # is handed them, and solve() connects nothing.
+        self._agent_connects = "mcp_servers" in named and bool(setup.mcp_servers)
+        if self._agent_connects:
+            given["mcp_servers"] = dict(setup.mcp_servers)
+            for name in setup.mcp_servers:
+                setup.report_used("mcp_server", name, "given", detail="to the agent's constructor")
         for name in given:
             setup_event("constructor", name, "given", detail="from the task's set-up")
         for name in agent_kwargs:
@@ -539,12 +573,12 @@ class DefaultHarness:
             self._prepared = True
             if self.setup.tools:
                 (type(self).tool_binder or bind_tools)(self.agent, list(self.setup.tools))
-                setup_event("tool", "task_tools", "bound", detail=_describe(self.setup.tools))
-        servers = await self.setup.connect_mcp_servers()
+                self.setup.report_used("tool", "task_tools", detail=_describe(self.setup.tools))
+        servers = {} if self._agent_connects else await self.setup.connect_mcp_servers()
         if servers:
             bind_mcp_servers(self.agent, servers)
             for name in servers:
-                setup_event("mcp_server", name, "bound", detail=f"agent.{name}")
+                self.setup.report_used("mcp_server", name, detail=f"agent.{name}")
         if attachments:
             return await method(task, attachments=attachments)
         return await method(task)

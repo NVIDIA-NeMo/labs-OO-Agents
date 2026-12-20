@@ -2935,12 +2935,10 @@ class GrantReporter:
     harness_protocol = 1
 
     def __init__(self, llm, setup):
-        from nooa.setup_log import setup_event
-
         self.agent = ShellAgent(llm, workdir=setup.workdir)
         self.granted = {name: dict(grant) for name, grant in setup.mcp_servers.items()}
         for name in self.granted:
-            setup_event("mcp_server", name, "given", detail="to the agent, which connects it")
+            setup.report_used("mcp_server", name, "given", detail="to the agent, which connects it")
 
     async def solve(self, task, attachments=None):
         await self.agent.solve(task)
@@ -2978,6 +2976,11 @@ async def test_worker_hands_mcp_grants_to_an_agent_that_takes_them(tmp_path):
     episode, _ = await _completed_worker(tmp_path, "test_gym:GrantReporter", mcp_servers=grants)
     assert episode.stop_reason == "completed", episode.error
     assert json.loads(episode.return_value) == grants
+    assert [
+        e["outcome"]
+        for e in json.loads(episode.runtime["setup"])
+        if (e["step"], e["item"]) == ("mcp_server", "docs")
+    ] == ["given"]
 
 
 async def test_a_harness_that_ignores_a_required_grant_fails_the_rollout(tmp_path):

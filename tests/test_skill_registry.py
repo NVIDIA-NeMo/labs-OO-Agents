@@ -614,3 +614,62 @@ def test_a_skipped_and_a_loaded_skill_are_in_the_setup_report():
         "level": "info",
         "detail": "self.other",
     }
+
+
+def test_discovery_artifact_has_one_safe_outcome_per_candidate(tmp_path, registry, caplog):
+    from nooa.setup_log import collect_setup
+
+    (tmp_path / "a.py").write_text("def broken(:")
+    (tmp_path / "b.py").write_text("value = 1")
+    (tmp_path / "c.py").write_text(
+        "from nooa.skill import Skill\nclass C(Skill):\n def __init__(self): raise ValueError('synthetic-private-value')"
+    )
+    (tmp_path / "d.py").write_text("from nooa.skill import Skill\nclass D(Skill): pass")
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "SKILL.md").write_text(
+        "---\nname: notes\ndescription: sample\n---\nSynthetic instructions"
+    )
+    (tmp_path / "missing_package").mkdir()
+    (tmp_path / "missing_package" / "pyproject.toml").write_text("")
+    with collect_setup() as events:
+        registry.discover_skills_dirs([tmp_path])
+        registry.register("explicit", FakeSkill())
+        with patch("importlib.util.spec_from_file_location", return_value=None):
+            registry._register_python_skill(tmp_path / "nospec.py")
+    assert [(e["item"], e["outcome"]) for e in events] == [
+        ("missing_package", "skipped"),
+        ("a.py", "skipped"),
+        ("b.py", "skipped"),
+        ("c.py", "skipped"),
+        ("ext.d", "loaded"),
+        ("cmd.notes", "loaded"),
+        ("explicit", "loaded"),
+        ("nospec.py", "skipped"),
+    ]
+    assert "synthetic-private-value" in caplog.text
+    assert "synthetic-private-value" not in str(events) and str(tmp_path) not in str(events)
+    registry.close()
+
+
+def test_entry_point_failure_does_not_format_extension_exception(agent):
+    from nooa.setup_log import collect_setup
+
+    class BadError(Exception):
+        def __str__(self):
+            raise ValueError("cannot format")
+
+    bad, wrong, good = MagicMock(), MagicMock(), MagicMock()
+    bad.name, wrong.name, good.name = "a", "b", "c"
+    bad.load.side_effect = BadError()
+    wrong.load.return_value = object()
+    good.load.return_value = FakeSkill
+    with (
+        collect_setup() as events,
+        patch("nooa.skill_registry.entry_points", return_value=[bad, wrong, good]),
+    ):
+        SkillRegistry(agent).load(["*"])
+    assert [(e["item"], e["outcome"]) for e in events] == [
+        ("a", "skipped"),
+        ("b", "skipped"),
+        ("c", "loaded"),
+    ]
