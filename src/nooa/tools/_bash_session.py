@@ -280,6 +280,8 @@ class BashSession:
             # wait here until it has finished, then return without a second bash.
             if self._ready:
                 return
+            if self._close_pending:
+                raise RuntimeError("bash cleanup is incomplete; retry close() before starting")
             await self._start_unlocked()
 
     def _in_own_start(self) -> bool:

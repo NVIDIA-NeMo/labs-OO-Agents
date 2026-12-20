@@ -29,7 +29,14 @@ to start a server in a Shell's background instead: closing the session
 cancels jobs, which stops their commands.
 
 Scope exit closes all owned Bash sessions through the existing preservation
-path, including after an exception or cancellation. The shell exits and a
+path, including after an exception or cancellation. If a session close raises
+an ordinary exception, the scope retries that session once. It releases only
+sessions that closed successfully. If cleanup still fails, scope exit raises
+the cleanup error, or logs it and adds a note to an existing invocation error
+without replacing it. A caller holding the scope can retry `await shells.aclose()`;
+otherwise the harness must tear down the remaining processes or sandbox.
+
+On successful close, the shell exits and a
 detached reader drains inherited stdout and stderr, including Atom's per-command
 output pipes. Services do not have to redirect their output to stay alive.
 Closing a busy Atom Shell directly stops the current command, including an `exec`

@@ -98,6 +98,50 @@ async def test_scope_isolation_adoption_and_failure_cleanup(tmp_path):
     assert not BashSession(cwd=tmp_path).keep_background_on_close
 
 
+async def test_scope_retries_only_failed_sessions_and_retains_terminal_failures(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    success = AsyncMock()
+    transient = AsyncMock(side_effect=[RuntimeError("retry me"), None])
+    terminal = AsyncMock(side_effect=[RuntimeError("first"), RuntimeError("second"), None])
+    with pytest.raises(RuntimeError, match="second"):
+        async with preserve_background_services() as scope:
+            for close in (success, transient, terminal):
+                monkeypatch.setattr(BashSession(), "close", close)
+
+    assert [close.await_count for close in (success, transient, terminal)] == [1, 2, 2]
+    await scope.aclose()
+    assert [close.await_count for close in (success, transient, terminal)] == [1, 2, 3]
+    with pytest.raises(RuntimeError, match="already closed"):
+        scope.adopt(BashSession())
+
+
+async def test_scope_exit_succeeds_after_transient_cleanup_failure(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    close = AsyncMock(side_effect=[RuntimeError("first"), None])
+    async with preserve_background_services():
+        monkeypatch.setattr(BashSession(), "close", close)
+    assert close.await_count == 2
+
+
+@pytest.mark.parametrize("error", [ValueError("invocation failed"), asyncio.CancelledError()])
+async def test_scope_reports_terminal_failure_without_replacing_invocation_error(
+    monkeypatch, caplog, error
+):
+    from unittest.mock import AsyncMock
+
+    close = AsyncMock(side_effect=RuntimeError("pipe transfer failed"))
+    with pytest.raises(type(error)) as caught:
+        async with preserve_background_services():
+            monkeypatch.setattr(BashSession(), "close", close)
+            raise error
+    assert caught.value is error
+    assert any("pipe transfer failed" in note for note in error.__notes__)
+    assert "pipe transfer failed" in caplog.text
+    assert close.await_count == 2
+
+
 def _children(pid: int) -> list[int]:
     try:
         children = Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8")
