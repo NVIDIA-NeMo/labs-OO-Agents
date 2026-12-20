@@ -239,8 +239,8 @@ class SkillFile:
 
     ``path`` is POSIX-style and relative to the skill root. The skill's
     ``shell`` starts in that root, so the path works there until a ``cd``
-    changes the shell's directory; ``skill.source_dir / file.path`` always
-    points at the file.
+    changes the shell's directory. If ``skill.source_dir`` is available,
+    ``skill.source_dir / file.path`` is independent of the shell's cwd.
     """
 
     path: str
@@ -595,11 +595,13 @@ class TextSkill(Skill):
             },
         )
         self._source_folder = declaration.path
-        self._skill_path = declaration.directory.path if declaration.directory else declaration.path
+        self._skill_path = (
+            declaration.directory.live_path if declaration.directory else declaration.path
+        )
         self.id = id or skill_id
         self.description = description
         self.files = list(declaration.files)
-        self.shell = ShellTools(cwd=str(self._skill_path), _directory=declaration.directory)
+        self.shell = ShellTools(cwd=str(declaration.path), _directory=declaration.directory)
         super().__init__()
 
     @property

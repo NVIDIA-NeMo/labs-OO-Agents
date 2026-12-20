@@ -966,6 +966,10 @@ class ShellTools(Skill):
         candidate = self.cwd / path
         return self._directory.resolve(candidate) if self._directory else candidate.resolve()
 
+    @property
+    def _opener(self):
+        return self._directory.opener if self._directory else None
+
     async def run(
         self,
         command: Annotated[str, spec(description="Shell command to execute")],
@@ -1255,7 +1259,9 @@ class ShellTools(Skill):
                 resolved = self._resolve_path(mpath)
                 file_cache[mpath] = (
                     resolved,
-                    read_specific_lines(resolved, line_nos, max_line_chars=self.max_file_bytes),
+                    read_specific_lines(
+                        resolved, line_nos, max_line_chars=self.max_file_bytes, opener=self._opener
+                    ),
                 )
             except (OSError, ValueError):
                 # Includes FileTooLargeError. Harvesting is fail-closed by
@@ -1399,7 +1405,7 @@ class ShellTools(Skill):
             start, end = lines
             start = max(1, start)
             text, clamped_end = read_line_range(
-                resolved, start, end, max_line_chars=self.max_file_bytes
+                resolved, start, end, max_line_chars=self.max_file_bytes, opener=self._opener
             )
             return Match(
                 str(path),
@@ -1413,6 +1419,7 @@ class ShellTools(Skill):
         content = read_whole_file_checked(
             resolved,
             self.max_file_bytes,
+            opener=self._opener,
             hint=(
                 "Read a region instead: read(path, lines=(start, end)). To allow "
                 "whole-file reads this large, construct "
@@ -1475,9 +1482,10 @@ class ShellTools(Skill):
                 )
             new_text = old_or_new
             resolved = Path(target.resolved_path)
+            opener = target._directory.opener if target._directory else self._opener
             try:
                 content = read_whole_file_checked(
-                    resolved, self.max_file_bytes, hint=_REPLACE_OVERSIZE_HINT
+                    resolved, self.max_file_bytes, hint=_REPLACE_OVERSIZE_HINT, opener=opener
                 )
             except FileNotFoundError:
                 raise StaleMatchError(target, None, "file no longer exists") from None
@@ -1527,7 +1535,8 @@ class ShellTools(Skill):
             ):
                 new_text += "\n"
             new_content = "".join(before) + new_text + "".join(after)
-            resolved.write_text(new_content, encoding="utf-8")
+            with open(resolved, "w", encoding="utf-8", opener=opener) as stream:
+                stream.write(new_content)
 
             diff = f"--- a/{target.path}\n+++ b/{target.path}\n"
             diff += f"@@ -{target.start},{target.end - target.start + 1} @@\n"
@@ -1546,8 +1555,9 @@ class ShellTools(Skill):
                 )
             old_text = old_or_new
             resolved = self._resolve_path(target)
+            opener = self._opener
             content = read_whole_file_checked(
-                resolved, self.max_file_bytes, hint=_REPLACE_OVERSIZE_HINT
+                resolved, self.max_file_bytes, hint=_REPLACE_OVERSIZE_HINT, opener=opener
             )
 
             count = content.count(old_text)
@@ -1562,7 +1572,8 @@ class ShellTools(Skill):
                 raise ValueError(_ambiguous_replace_message(target, content, old_text, count))
 
             new_content = content.replace(old_text, new, 1)
-            resolved.write_text(new_content, encoding="utf-8")
+            with open(resolved, "w", encoding="utf-8", opener=opener) as stream:
+                stream.write(new_content)
 
             return FileWrite(
                 path=target,
@@ -1586,8 +1597,12 @@ class ShellTools(Skill):
             content: Full file content.
         """
         resolved = self._resolve_path(path)
-        resolved.parent.mkdir(parents=True, exist_ok=True)
-        resolved.write_text(content, encoding="utf-8")
+        if self._directory:
+            self._directory.mkdir_parents(resolved.parent)
+        else:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+        with open(resolved, "w", encoding="utf-8", opener=self._opener) as stream:
+            stream.write(content)
         line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
         return FileWrite(
             path=path,

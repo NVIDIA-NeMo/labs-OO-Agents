@@ -13,19 +13,36 @@ from nooa.agentdoc import doc
 from nooa.tools import ShellTools
 
 
-async def test_staged_companions_share_a_live_directory(skill_dir):
+@pytest.mark.parametrize("no_procfs", [False, True])
+async def test_staged_companions_share_a_live_directory(skill_dir, monkeypatch, no_procfs):
+    import errno
     import gc
+    import os
 
     from nooa.task_skills import stage_task_skills, task_skill_records
+
+    if no_procfs:
+        stat = Path.stat
+
+        def without_procfs(path, *args, **kwargs):
+            if path.is_relative_to("/proc"):
+                raise FileNotFoundError(path)
+            return stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", without_procfs)
 
     companion = skill_dir / "guide.txt"
     companion.write_text("first")
     staged = stage_task_skills(skill_dir.parent)
     (root,) = staged.instantiate()
     (child,) = staged.instantiate()
-    handle = root.source_dir
+    fd = staged.declarations[0].directory.fd
+    handle = root.shell.cwd
     try:
-        assert handle == child.source_dir and handle.samefile(skill_dir)
+        assert root.source_dir == child.source_dir
+        if no_procfs:
+            assert root.source_dir is None
+        assert handle.samefile(skill_dir)
         assert task_skill_records({"guide": root})[0]["source_folder"] == str(skill_dir)
         assert (await root.shell.run("cat guide.txt")).stdout == "first"
         companion.write_text("second")
@@ -36,12 +53,19 @@ async def test_staged_companions_share_a_live_directory(skill_dir):
         await root.shell.close()
         assert (await root.shell.run("cat guide.txt")).stdout == "third"
         assert root.shell.cwd == handle
+        await root.shell.write_file("sub/note", "inside")
+        await root.shell.run("cd sub")
+        await root.shell.close()
+        assert (await root.shell.run("cat note")).stdout == "inside"
+        assert (await root.shell.read("note", (1, 1))).text == "inside"
     finally:
         await root.detach()
         await child.detach()
     del staged, root, child, match
     gc.collect()
-    assert not handle.exists()
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
 
 
 def test_staged_binding_rejects_mismatched_identity(skill_dir, monkeypatch):

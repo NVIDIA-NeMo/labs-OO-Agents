@@ -311,9 +311,31 @@ class BashSession:
     async def _start_bash(self) -> None:
         self._start_count += 1
         env = os.environ.copy()
+        argv = ["/bin/bash", "--norc", "--noprofile"]
+        cwd = str(self._cwd)
+        directory_fds = ()
         if self._directory is not None and self._cwd.is_relative_to(self._directory.path):
-            # Keep the logical cwd anchored when bash reports it back after a command.
-            env["PWD"] = str(self._cwd)
+            env["PWD"] = cwd
+            if self._directory.live_path is None:
+                # Enter through the inherited descriptor, never by looking up the staged
+                # name. Do this after exec, not in a preexec_fn in a threaded worker.
+                fd = self._directory.fd
+                directory_fds = (fd,)
+                argv = [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    "import os, sys; fd = int(sys.argv[1]); os.fchdir(fd); os.close(fd); "
+                    "os.chdir(sys.argv[2]); "
+                    "sys.exit('staged cwd no longer matches PWD') "
+                    "if not os.path.samefile('.', os.environ['PWD']) "
+                    "else os.execv(sys.argv[3], sys.argv[3:])",
+                    str(fd),
+                    str(self._cwd.relative_to(self._directory.path)),
+                    *argv,
+                ]
+                cwd = None
         env["PS1"] = ""
         env["TERM"] = "dumb"
 
@@ -321,16 +343,14 @@ class BashSession:
         ctrl_r, ctrl_w = os.pipe()
         try:
             process = await asyncio.create_subprocess_exec(
-                "/bin/bash",
-                "--norc",
-                "--noprofile",
+                *argv,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(self._cwd),
+                cwd=cwd,
                 env=env,
                 start_new_session=True,
-                pass_fds=(ctrl_w,),
+                pass_fds=(ctrl_w, *directory_fds),
             )
         except Exception:
             os.close(ctrl_r)
