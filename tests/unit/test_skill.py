@@ -13,15 +13,9 @@ from nooa.agentdoc import doc
 from nooa.tools import ShellTools
 
 
-@pytest.mark.parametrize("no_procfs", [False, True])
-async def test_staged_companions_share_a_live_directory(skill_dir, monkeypatch, no_procfs):
-    import errno
-    import gc
-    import os
-
-    from nooa.task_skills import stage_task_skills, task_skill_records
-
-    if no_procfs:
+@pytest.fixture(params=[False, True], ids=["host", "without-procfs"])
+def no_procfs(request, monkeypatch):
+    if request.param:
         stat = Path.stat
 
         def without_procfs(path, *args, **kwargs):
@@ -30,6 +24,16 @@ async def test_staged_companions_share_a_live_directory(skill_dir, monkeypatch, 
             return stat(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "stat", without_procfs)
+
+    return request.param
+
+
+async def test_staged_companions_share_a_live_directory(skill_dir, no_procfs):
+    import errno
+    import gc
+    import os
+
+    from nooa.task_skills import stage_task_skills, task_skill_records
 
     companion = skill_dir / "guide.txt"
     companion.write_text("first")
@@ -66,6 +70,43 @@ async def test_staged_companions_share_a_live_directory(skill_dir, monkeypatch, 
     with pytest.raises(OSError) as closed:
         os.fstat(fd)
     assert closed.value.errno == errno.EBADF
+
+
+async def test_staged_matches_track_selected_edition(skill_dir, no_procfs):
+    from shutil import which
+
+    from nooa.task_skills import stage_task_skills
+    from nooa.tools.shell_tools import StaleMatchError
+
+    first = skill_dir / "first.txt"
+    second = skill_dir / "second.txt"
+    first.write_text("title\nfirst\n")
+    second.write_text("title\nsecond\n")
+    current = skill_dir / "current.txt"
+    current.symlink_to(first.name)
+    (skill,) = stage_task_skills(skill_dir.parent).instantiate()
+    try:
+        whole = await skill.shell.read("current.txt")
+        window = await skill.shell.read("current.txt", (1, 1))
+        anchors = [whole, window]
+        if which("rg") and which("grep"):
+            hits = await skill.shell.run("grep -n title current.txt")
+            assert hits.matches
+            anchors.extend(hits.matches)
+
+        current.unlink()
+        current.symlink_to(second.name)
+        anchors.append(whole[1:1])  # slicing retains the selection; it is not a new read
+        for match in anchors:
+            with pytest.raises(StaleMatchError, match="file identity changed"):
+                await skill.shell.replace(match, "new title")
+        fresh = await skill.shell.read("current.txt")
+        assert fresh.text == second.read_text() == "title\nsecond\n"
+        await skill.shell.replace(fresh[1:1], "new title")
+        assert second.read_text() == "new title\nsecond\n"
+        assert first.read_text() == "title\nfirst\n"
+    finally:
+        await skill.detach()
 
 
 def test_staged_binding_rejects_mismatched_identity(skill_dir, monkeypatch):

@@ -46,6 +46,9 @@ class PinnedDirectory:
             return os.open(path.relative_to(self.path), flags, 0o666, dir_fd=self.fd)
         return os.open(path, flags, 0o666)
 
+    def capture(self, path: Path) -> "CapturedFile":
+        return CapturedFile(self, path)
+
     def mkdir_parents(self, path: Path) -> None:
         if not path.is_relative_to(self.path):
             path.mkdir(parents=True, exist_ok=True)
@@ -57,3 +60,33 @@ class PinnedDirectory:
                 os.mkdir(current, dir_fd=self.fd)
             except FileExistsError:
                 pass  # The next mkdir/open will reject a non-directory component.
+
+
+class CapturedFile:
+    """One read-only file handle shared by a staged Match and its slices/search hits."""
+
+    def __init__(self, directory: PinnedDirectory, path: Path):
+        self.directory = directory
+        self._fd = directory.opener(str(path), os.O_RDONLY)
+        weakref.finalize(self, os.close, self._fd)
+
+    def read_opener(self, name: str, flags: int) -> int:
+        # Only for the initial bounded read; it consumes the captured descriptor's offset.
+        return os.dup(self._fd)
+
+    def checked_opener(self, name: str, flags: int) -> int:
+        # Never create or truncate when opening: only edit through a checked descriptor.
+        fd = self.directory.opener(name, flags & ~(os.O_CREAT | os.O_TRUNC))
+        try:
+            if not os.path.samestat(os.fstat(fd), os.fstat(self._fd)):
+                raise FileIdentityChanged(name)
+            if flags & os.O_TRUNC:
+                os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+
+class FileIdentityChanged(ValueError):
+    """The name used to open a captured companion now selects a different file."""

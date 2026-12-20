@@ -40,7 +40,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any
 
-from nooa._pinned_directory import PinnedDirectory
+from nooa._pinned_directory import CapturedFile, FileIdentityChanged, PinnedDirectory
 from nooa.agentdoc import hidden, spec
 from nooa.errors.hints import RUN_COMMAND, has_own_hint, register_hint
 from nooa.skill import Skill
@@ -101,7 +101,7 @@ class Match:
         text: str,
         *,
         resolved_path: str | Path,
-        _directory: PinnedDirectory | None = None,
+        _file: CapturedFile | None = None,
     ):
         self._path = path
         anchor = Path(resolved_path)
@@ -110,8 +110,8 @@ class Match:
             # which is not the shell cwd — so a relative anchor would silently
             # point at a different file. Fail loudly instead.
             raise ValueError(f"Match.resolved_path must be absolute, got {str(resolved_path)!r}")
-        self._directory = _directory
-        self._resolved_path = str(_directory.resolve(anchor) if _directory else anchor.resolve())
+        self._file = _file
+        self._resolved_path = str(anchor if _file else anchor.resolve())
         self._start = start
         self._end = end
         self._text = text
@@ -121,9 +121,18 @@ class Match:
         """File path."""
         return self._path
 
+    def _checked_opener(self, name: str, flags: int) -> int:
+        assert self._file is not None
+        try:
+            return self._file.checked_opener(name, flags)
+        except FileIdentityChanged:
+            raise StaleMatchError(self, None, "file identity changed") from None
+        except FileNotFoundError:
+            raise StaleMatchError(self, None, "file no longer exists") from None
+
     @property
     def resolved_path(self) -> str:
-        """Canonical file path captured when this match was created."""
+        """File path at capture; use the Match itself for an identity-checked staged edit."""
         return self._resolved_path
 
     @property
@@ -175,7 +184,7 @@ class Match:
                 stop,
                 text,
                 resolved_path=self._resolved_path,
-                _directory=self._directory,
+                _file=self._file,
             )
 
         raise TypeError(f"indices must be int or slice, not {type(key).__name__}")
@@ -1185,10 +1194,9 @@ class ShellTools(Skill):
             return None
 
         anchors: list[tuple[str, int]] = []
-        # path -> (resolved path, {line number: line text}), holding only the
-        # anchored lines. The resolved path is carried so each Match stays
-        # bound to the file the hit came from even if the shell cwd moves.
-        file_cache: dict[str, tuple[Path, dict[int, str]]] = {}
+        # Each path contributes only its matched lines and, for staged files,
+        # one shared capture handle regardless of the number of hits.
+        file_cache: dict[str, tuple[Path, CapturedFile | None, dict[int, str]]] = {}
         for raw in rg_out.splitlines():
             raw = raw.strip()
             if not raw:
@@ -1257,10 +1265,15 @@ class ShellTools(Skill):
         for mpath, line_nos in wanted.items():
             try:
                 resolved = self._resolve_path(mpath)
+                captured = self._directory.capture(resolved) if self._directory else None
                 file_cache[mpath] = (
                     resolved,
+                    captured,
                     read_specific_lines(
-                        resolved, line_nos, max_line_chars=self.max_file_bytes, opener=self._opener
+                        resolved,
+                        line_nos,
+                        max_line_chars=self.max_file_bytes,
+                        opener=captured.read_opener if captured else None,
                     ),
                 )
             except (OSError, ValueError):
@@ -1271,7 +1284,7 @@ class ShellTools(Skill):
 
         out: list[Match] = []
         for mpath, line_no in keep:
-            resolved, lines = file_cache[mpath]
+            resolved, captured, lines = file_cache[mpath]
             line = lines.get(line_no)
             if line is None:
                 # Anchor points past the end of the file — same distrust of
@@ -1284,7 +1297,7 @@ class ShellTools(Skill):
                     line_no,
                     line,
                     resolved_path=resolved,
-                    _directory=self._directory,
+                    _file=captured,
                 )
             )
         return out
@@ -1400,12 +1413,14 @@ class ShellTools(Skill):
             FileTooLargeError: Whole-file read over ``max_file_bytes``.
         """
         resolved = self._resolve_path(path)
+        captured = self._directory.capture(resolved) if self._directory else None
+        opener = captured.read_opener if captured else None
 
         if lines is not None:
             start, end = lines
             start = max(1, start)
             text, clamped_end = read_line_range(
-                resolved, start, end, max_line_chars=self.max_file_bytes, opener=self._opener
+                resolved, start, end, max_line_chars=self.max_file_bytes, opener=opener
             )
             return Match(
                 str(path),
@@ -1413,13 +1428,13 @@ class ShellTools(Skill):
                 clamped_end,
                 text,
                 resolved_path=resolved,
-                _directory=self._directory,
+                _file=captured,
             )
 
         content = read_whole_file_checked(
             resolved,
             self.max_file_bytes,
-            opener=self._opener,
+            opener=opener,
             hint=(
                 "Read a region instead: read(path, lines=(start, end)). To allow "
                 "whole-file reads this large, construct "
@@ -1427,9 +1442,7 @@ class ShellTools(Skill):
             ),
         )
         total = len(content.splitlines(keepends=True))
-        return Match(
-            str(path), 1, total, content, resolved_path=resolved, _directory=self._directory
-        )
+        return Match(str(path), 1, total, content, resolved_path=resolved, _file=captured)
 
     async def replace(
         self,
@@ -1458,7 +1471,8 @@ class ShellTools(Skill):
         A Match replaces its entire line region, not a substring within it.
         Stale or invalid anchors raise StaleMatchError without writing; re-read or
         re-search and recompute the Match. Anchors are never relocated. This is
-        a pre-write check, not a lock against concurrent external writers.
+        a pre-write check, not a lock against concurrent external writers. A staged
+        Match also checks that its path still selects the file originally read.
         Supplying new with a Match is an error; use the path form for old -> new.
 
         Args:
@@ -1482,7 +1496,7 @@ class ShellTools(Skill):
                 )
             new_text = old_or_new
             resolved = Path(target.resolved_path)
-            opener = target._directory.opener if target._directory else self._opener
+            opener = target._checked_opener if target._file else None
             try:
                 content = read_whole_file_checked(
                     resolved, self.max_file_bytes, hint=_REPLACE_OVERSIZE_HINT, opener=opener
