@@ -117,7 +117,7 @@ class BashSession:
         self._cwd = Path(cwd).resolve()
         # Ends bash, however the session goes away; survives restarts.
         self._process_owner = _BashProcess(keep_background=keep_background_on_close)
-        # PIDs of background jobs as of the last completed command.
+        # The last jobs -p record, plus pre-command descendants when preserving services.
         self._background_pids: dict[int, process_tree.ProcessIdentity | None] = {}
         # Optional shell snippet run once every time the session (re)starts —
         # before any user command — to set up the environment (e.g. activating a
@@ -191,6 +191,13 @@ class BashSession:
         if proc is None or proc.returncode is not None or identity is None:
             return None
         return (proc.pid, identity) if process_tree.process_identity(proc.pid) == identity else None
+
+    def _begin_command(self, sentinel: str) -> None:
+        # Capture ownership before Bash sees the command. jobs -p alone misses
+        # disowned services; their future children belong to them too.
+        if self.keep_background_on_close and (root := self.running_process) is not None:
+            self._background_pids.update(process_tree.descendants(root))
+        self._outstanding_sentinel, self._outstanding_record = sentinel, []
 
     def _command_descendants(
         self, proc: asyncio.subprocess.Process
@@ -585,7 +592,7 @@ class BashSession:
 
         try:
             # Before the write: a cancel in drain() still leaves this command to the next call.
-            self._outstanding_sentinel, self._outstanding_record = sentinel, []
+            self._begin_command(sentinel)
             proc.stdin.write(script.encode())
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
@@ -597,7 +604,7 @@ class BashSession:
                 raise RuntimeError("Bash session failed to restart") from None
             try:
                 # reset() cleared it
-                self._outstanding_sentinel, self._outstanding_record = sentinel, []
+                self._begin_command(sentinel)
                 proc.stdin.write(script.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError, OSError) as e2:
@@ -709,7 +716,7 @@ class BashSession:
 
         try:
             # Before the write: a cancel in drain() still leaves this command to the next call.
-            self._outstanding_sentinel, self._outstanding_record = sentinel, []
+            self._begin_command(sentinel)
             proc.stdin.write(script.encode())
             await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as e:
@@ -722,7 +729,7 @@ class BashSession:
                 raise RuntimeError("Bash session failed to restart") from e
             try:
                 # reset() cleared it
-                self._outstanding_sentinel, self._outstanding_record = sentinel, []
+                self._begin_command(sentinel)
                 proc.stdin.write(script.encode())
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError, OSError) as e2:
@@ -1017,6 +1024,10 @@ class BashSession:
     async def _close(
         self, *, interrupt: bool, leave_foreground: bool, restarting: bool = False
     ) -> bool | None:
+        # Only an abandoned foreground can be transferred. A live runner (or
+        # reset) still owns its control pipe and may restart Bash on timeout.
+        if leave_foreground and self.is_busy():
+            raise RuntimeError("cannot transfer the foreground of a busy bash session")
         proc = self._process
         interrupt = (
             interrupt
@@ -1055,12 +1066,17 @@ class BashSession:
                 pass  # Transport may be bound to a dead loop (gl-212)
             self._control_transport = None
         self._control_reader = None
+        if interrupt and self.keep_background_on_close and proc is not None:
+            # Stop Bash before its children so their exit cannot release its
+            # command tail. Neither termination depends on output handoff.
+            await self._process_owner.stop_foreground(proc)
+            if self._unkilled:
+                await self._end_retained_targets()
         if self._command_pipes and not restarting:
             if not _drain_output_fds([reader.fileno() for reader in self._command_pipes]):
                 raise RuntimeError("could not transfer command output pipes")
             while self._command_pipes:
                 self._command_pipes.pop().close()
-        # Stop bash first so its waiting command tail cannot run when a child dies.
         handed_off = await self._process_owner.close(
             interrupt=interrupt, leave_foreground=leave_foreground
         )

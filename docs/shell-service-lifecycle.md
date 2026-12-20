@@ -56,7 +56,9 @@ recovery retain their existing behavior. Creating new shells from an inherited
 scope after it has closed raises an error instead of silently orphaning them.
 
 Timeout and interrupt recovery snapshot command descendants, excluding earlier
-service subtrees. Linux reads `/proc` without needing `ps`; other POSIX hosts
+service subtrees. Under preservation, each command records the descendants already
+present before it is sent. This also protects disowned services and children they
+start during the new command. Linux reads `/proc` without needing `ps`; other POSIX hosts
 use psutil's native process creation times. Escalation retains the original
 PID/start-time pairs even if TERM reparents a child. Each signal to a saved
 PID is preceded by an identity check; an unreadable or changed identity is
@@ -66,8 +68,12 @@ discovery still need external harness cleanup.
 A pipe transfer acknowledges that a detached reader registered its file descriptors,
 not that the service is listening or healthy. The BashSession keeps a duplicate command
 FIFO reader until EOF or acknowledged transfer, so a failed transfer can be retried even
-after the Atom Shell and its capture pumps are gone. If close cannot confirm termination
-of an owned process, it reports an error; retry close before starting another shell.
+after the Atom Shell and its capture pumps are gone. Interrupting close stops the
+foreground even if pipe transfer fails. If close cannot confirm transfer or termination,
+it reports the outstanding cleanup; retry close before starting another shell.
+To explicitly transfer an abandoned foreground, cancel and join its runner before
+calling `BashSession.close(leave_foreground=True)`. A busy session refuses transfer
+because its runner may still be recovering or restarting Bash.
 
 A forced reset (including cleanup of a failed or cancelled start) ends the
 shell before killing any retained foreground children, so the outgoing shell

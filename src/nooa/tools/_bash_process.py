@@ -143,6 +143,14 @@ class _BashProcess:
         now = _program(process.pid)
         return self._program is not None and now is not None and now != self._program
 
+    async def stop_foreground(self, process: asyncio.subprocess.Process) -> None:
+        """End Bash (including an exec replacement), retaining its pipes for handoff."""
+        if not self._ended(process):
+            if not self._matches(process):
+                raise RuntimeError(f"could not confirm ownership of bash {process.pid}")
+            self._kill_shell(process)
+            await self._confirm_exit(process)
+
     async def close(self, *, interrupt: bool = False, leave_foreground: bool = False) -> bool:
         """Release ownership only after checked termination or an explicit pipe handoff."""
         process, finalizer = self.process, self._finalizer
@@ -150,11 +158,12 @@ class _BashProcess:
             return False
         handed_off = False
         if self.keep_background:
-            if process.returncode is None:
-                if not self._matches(process) and not self._ended(process):
-                    raise RuntimeError(f"could not confirm ownership of bash {process.pid}")
-                if not _spawn_output_drainer(process):
-                    raise RuntimeError("could not transfer bash output pipes")
+            if not self._ended(process) and not self._matches(process):
+                raise RuntimeError(f"could not confirm ownership of bash {process.pid}")
+            # Inherited pipes can still have service writers after Bash exits.
+            if not _spawn_output_drainer(process):
+                raise RuntimeError("could not transfer bash output pipes")
+            if not self._ended(process):
                 if leave_foreground and not interrupt:
                     if not self._matches(process):
                         raise RuntimeError("could not confirm foreground ownership for transfer")
@@ -225,9 +234,12 @@ def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> bool:
     try:
         transport = proc._transport  # type: ignore[attr-defined]
         pipes = [
-            transport.get_pipe_transport(fd)
+            pipe
             for fd, stream in ((1, proc.stdout), (2, proc.stderr))
-            if stream is not None and not stream.at_eof()
+            if stream is not None
+            and not stream.at_eof()
+            # EOF may have closed the fd with unread data still in the StreamReader.
+            and not (pipe := transport.get_pipe_transport(fd)).is_closing()
         ]
         return not pipes or drain_output_pipes(pipes)
     except Exception:

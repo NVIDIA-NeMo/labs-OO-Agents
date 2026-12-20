@@ -550,6 +550,75 @@ async def test_explicit_foreground_transfer_is_not_a_readiness_check(tmp_path, r
         await s.close()
 
 
+@pytest.mark.parametrize("stream", [False, True])
+async def test_interrupt_spares_disowned_service_and_later_child(tmp_path, reap, stream):
+    async with BashSession(cwd=tmp_path, keep_background_on_close=True) as session:
+        # The service leaves the job table before the next command, and creates
+        # its child only after that command has started.
+        await session.run(
+            "mkfifo begin; (read -r _ < begin; sleep 60 & echo $! > child; wait) & "
+            "echo $! > service; disown"
+        )
+        service = await wait_pid(tmp_path / "service")
+        reap.append(service)
+        assert service not in session._background_pids
+        command = "echo go > begin; sh -c 'echo $$ > target; exec sleep 60'; touch tail"
+
+        async def run():
+            if stream:
+                async for _ in session.run_stream(command):
+                    pass
+            else:
+                await session.run(command)
+
+        call = asyncio.create_task(run())
+        try:
+            target = await wait_pid(tmp_path / "target")
+            child = await wait_pid(tmp_path / "child")
+            reap.extend((target, child))
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+        await session.close(interrupt=True)
+        assert not _alive(target) and not (tmp_path / "tail").exists()
+        assert _alive(service) and _alive(child)
+
+
+async def test_cannot_adopt_while_a_builtin_is_recovering(tmp_path, reap, monkeypatch):
+    session = BashSession(cwd=tmp_path, keep_background_on_close=True)
+    await session.start()
+    pid = session._process.pid
+    reap.append(pid)
+    recovery = asyncio.Event()
+    send = process_tree.signal_processes
+
+    def signal_processes(targets, sig):
+        sent = send(targets, sig)
+        if sent and sig == signal.SIGINT:
+            recovery.set()  # recovery will next wait for its sentinel
+        return sent
+
+    monkeypatch.setattr(process_tree, "signal_processes", signal_processes)
+    call = asyncio.create_task(
+        session.run("trap '' INT; while [[ ! -f finish ]]; do :; done", timeout=0.3)
+    )
+    try:
+        await asyncio.wait_for(recovery.wait(), timeout=5)
+        reader = session._control_reader
+        assert not session._unkilled
+        with pytest.raises(RuntimeError, match="transfer.*busy"):
+            await session.close(leave_foreground=True)
+        assert session._control_reader is reader and session._ready and not session._close_pending
+        (tmp_path / "finish").touch()
+        assert (await asyncio.wait_for(call, timeout=5))[2] == 124
+        assert (await session.run("echo $$"))[0] == str(pid)
+    finally:
+        (tmp_path / "finish").touch()
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        await session.close(interrupt=True)
+
+
 def test_descendants_reject_a_recycled_root(monkeypatch):
     monkeypatch.setattr(process_tree, "_process_rows", lambda: iter([(102, 101, 150)]))
     monkeypatch.setattr(process_tree, "process_identity", lambda pid: 130)
