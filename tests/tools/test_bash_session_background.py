@@ -629,7 +629,7 @@ async def test_cannot_adopt_while_a_builtin_is_recovering(tmp_path, reap, monkey
     try:
         await asyncio.wait_for(recovery.wait(), timeout=5)
         reader = session._control_reader
-        assert not session._unkilled
+        assert not session._process_owner.retained
         with pytest.raises(RuntimeError, match="transfer.*busy"):
             await session.close(leave_foreground=True)
         assert session._control_reader is reader and session._ready and not session._close_pending
@@ -928,7 +928,7 @@ async def test_finalizer_keeps_cancelled_close_ownership(monkeypatch, stage):
 
     if forced:
         session._outstanding_sentinel = "pending"
-        session._unkilled = {104: 1}
+        session._process_owner.retained = {104: 1}
         monkeypatch.setattr(owner, "stop_foreground", hold)
     else:
         monkeypatch.setattr(owner, "exit_on_eof", hold)
@@ -982,7 +982,7 @@ async def test_preserved_close_classifies_late_member_with_no_prior_services(mon
 
     session = BashSession(keep_background_on_close=True)
     session._started_without_services = True
-    session._unkilled = {102: 110}
+    session._process_owner.retained = {102: 110}
     host = Mock(pid=101, returncode=0)
     groups = [({102: 110, 103: 120}, True), ({}, False)]
     monkeypatch.setattr(session._process_owner, "group_snapshot", lambda proc: groups.pop(0))
@@ -994,3 +994,131 @@ async def test_preserved_close_classifies_late_member_with_no_prior_services(mon
     monkeypatch.setattr(process_tree, "exited", lambda pid: True)
     await session._finish_interrupted_group(host)
     send.assert_called_once_with({102: 110, 103: 120}, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("still_restricted", [False, True])
+async def test_default_close_with_partial_group_metadata(monkeypatch, still_restricted):
+    from unittest.mock import Mock, call
+
+    from nooa.tools import _bash_process
+
+    owner = BashSession()._process_owner
+    host = owner.process = Mock(pid=101, returncode=None)
+    owner.identity = 1
+    owner.retained[104] = 4
+    table = {101: 1, 102: None, 103: 3, 104: 4}
+    monkeypatch.setattr(_bash_process, "_CLOSE_GRACE", 0.1)
+    monkeypatch.setattr(process_tree, "process_identity", table.get)
+    monkeypatch.setattr(process_tree, "exited", lambda pid: pid not in table)
+    # Model a stable, readable membership list with one unreadable start time.
+    monkeypatch.setattr(process_tree, "_USE_PROCFS", True)
+    monkeypatch.setattr(
+        process_tree.Path, "iterdir", lambda _: [process_tree.Path(str(p)) for p in table]
+    )
+    monkeypatch.setattr(os, "getpgid", lambda pid: 101 if pid != 104 else 104)
+    monkeypatch.setattr(os, "getsid", lambda pid: 101)
+
+    def terminate_group(pgid, sig):
+        assert (pgid, sig) == (101, signal.SIGTERM)
+        host.returncode = 0
+        del table[101]
+        if not still_restricted:
+            del table[102]
+
+    groups = Mock(side_effect=terminate_group)
+    individuals = Mock(side_effect=lambda pid, sig: table.pop(pid))
+    monkeypatch.setattr(os, "killpg", groups)
+    monkeypatch.setattr(os, "kill", individuals)
+    if still_restricted:
+        with pytest.raises(RuntimeError, match="cleanup incomplete"):
+            await owner.close()
+        assert owner.process is host and table == {102: None}
+    else:
+        await owner.close()
+        assert owner.process is None and not table
+    groups.assert_called_once_with(101, signal.SIGTERM)
+    assert individuals.call_args_list == [call(103, signal.SIGKILL), call(104, signal.SIGKILL)]
+
+
+@pytest.mark.parametrize("cancel_close", [False, True])
+async def test_default_finalizer_keeps_recovery_targets(monkeypatch, cancel_close):
+    from unittest.mock import Mock, call
+
+    from nooa.tools import _bash_process
+
+    session = BashSession()
+    owner = session._process_owner
+    host = Mock(pid=101, returncode=None)
+    table = {101: 1, 102: 2, 103: 3, 104: 4}
+    monkeypatch.setattr(process_tree, "process_identity", table.get)
+    monkeypatch.setattr(process_tree, "exited", lambda pid: False)
+    monkeypatch.setattr(_bash_process, "_GroupPidfd", Mock(side_effect=OSError))
+    monkeypatch.setattr(_bash_process, "open", Mock(side_effect=OSError), raising=False)
+    owner.attach(session, host)
+    seen = asyncio.Event()
+
+    async def block(*args, **kwargs):
+        seen.set()
+        await asyncio.Future()
+
+    session._control_reader = Mock(readline=block)
+    monkeypatch.setattr(session, "_command_descendants", lambda _: {102: 2, 103: 3, 104: 4})
+    individual = Mock()
+    group = Mock()
+    monkeypatch.setattr(os, "kill", individual)
+    monkeypatch.setattr(os, "killpg", group)
+    recovery = asyncio.create_task(session._interrupt_and_recover(host, "sentinel", 1))
+    await asyncio.wait_for(seen.wait(), 2)
+    recovery.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await recovery
+    assert individual.call_count == 3
+    individual.reset_mock()
+    table[103] = 33
+    del table[104]  # unreadable; neither this PID nor the reused one is signalled
+    if cancel_close:
+        seen.clear()
+        monkeypatch.setattr(owner, "_close_group", block)
+        closing = asyncio.create_task(session.close())
+        await asyncio.wait_for(seen.wait(), 2)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+    owner._finalizer()
+    group.assert_called_once_with(101, signal.SIGKILL)
+    assert individual.call_args_list == [call(102, signal.SIGKILL)]
+
+
+async def test_default_close_keeps_finalizer_until_retained_exit_is_confirmed(monkeypatch):
+    from unittest.mock import AsyncMock, Mock, call
+
+    session = BashSession()
+    owner = session._process_owner
+    host = owner.process = Mock(pid=101, returncode=0)
+    finalizer = owner._finalizer = Mock()
+    owner.retained[102] = 2
+    checking = asyncio.Event()
+    exited = False
+
+    def check_exit(pid):
+        assert pid == 102
+        checking.set()
+        return exited
+
+    monkeypatch.setattr(owner, "_close_group", AsyncMock())
+    monkeypatch.setattr(process_tree, "process_identity", {102: 2}.get)
+    monkeypatch.setattr(process_tree, "exited", check_exit)
+    send = Mock()
+    monkeypatch.setattr(os, "kill", send)
+    closing = asyncio.create_task(session.close())
+    await asyncio.wait_for(checking.wait(), 2)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    finalizer.detach.assert_not_called()
+    assert owner.process is host and owner.retained == {102: 2}
+    exited = True
+    await session.close()
+    assert send.call_args_list == [call(102, signal.SIGKILL)] * 2
+    finalizer.detach.assert_called_once_with()
+    assert owner.process is None and not owner.retained

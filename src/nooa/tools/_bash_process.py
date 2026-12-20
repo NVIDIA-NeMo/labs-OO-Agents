@@ -79,7 +79,6 @@ def _program(pid: object) -> str | None:
 class _InterruptedClose:
     """Ownership retained by the finalizer until checked close finishes."""
 
-    targets: dict[int, process_tree.ProcessIdentity]
     # None means there is no outstanding command/EXIT hook to discover.
     services: dict[int, process_tree.ProcessIdentity | None] | None
 
@@ -104,6 +103,9 @@ class _BashProcess:
         self.interrupted: _InterruptedClose | None = None
         self.process: asyncio.subprocess.Process | None = None
         self.identity: process_tree.ProcessIdentity | None = None
+        # Recovery, checked close and the finalizer share this ledger. A retained
+        # command process need not still belong to the original group.
+        self.retained: dict[int, process_tree.ProcessIdentity] = {}
         self._members: dict[int, process_tree.ProcessIdentity] = {}
         self._finalizer: weakref.finalize[..., object] | None = None
         self._program: str | None = None  # fallback if the original address space is not readable
@@ -151,12 +153,12 @@ class _BashProcess:
     def kill_now(self, process: asyncio.subprocess.Process) -> None:
         """End ``process`` without waiting, retaining the interrupted close's ownership."""
         pending = self.interrupted
-        if self.keep_background and pending is not None:
+        if self.keep_background and (pending is not None or self.retained):
             # The host may already have exited, leaving previously identified
             # targets orphaned. While it still matches, also discover foreground
             # children born during EOF grace, pruning the pre-close services.
-            targets = pending.targets.copy()
-            if pending.services is not None:
+            targets = self.retained.copy()
+            if pending is not None and pending.services is not None:
                 roots = targets.copy()
                 if self.identity is not None and self._matches(process):
                     roots[process.pid] = self.identity
@@ -166,18 +168,16 @@ class _BashProcess:
             _spawn_output_drainer(process)
             return
         if not self.keep_background:
+            if self._group_fd is None or not self._group_fd.kill():
+                self._signal_group(process, signal.SIGKILL)
             process_tree.signal_processes(self._members, signal.SIGKILL)
-            if self._group_fd is not None and self._group_fd.kill():
-                return
+            process_tree.signal_processes(self.retained, signal.SIGKILL)
+            return
         if process.returncode is not None:
             return
-        if self.keep_background:
-            _spawn_output_drainer(process)
-            if self.replaced(process):
-                return
+        _spawn_output_drainer(process)
+        if not self.replaced(process):
             self._kill_shell(process)
-        else:
-            self._signal_group(process, signal.SIGKILL)
 
     def _matches(self, process: asyncio.subprocess.Process) -> bool:
         return (
@@ -256,7 +256,15 @@ class _BashProcess:
                     process.stdin.close()
                 handed_off = True
         else:
-            await self._close_group(process, interrupt=interrupt)
+            try:
+                await self._close_group(process, interrupt=interrupt)
+            except (OSError, RuntimeError):
+                # Group verification failure does not invalidate prior identities.
+                if self.retained:
+                    process_tree.signal_processes(self.retained, signal.SIGKILL)
+                raise
+            if self.retained:
+                await self.end_retained_targets()
         if finalizer is not None:
             finalizer.detach()
         if self.process is process:
@@ -276,6 +284,23 @@ class _BashProcess:
                     await asyncio.sleep(0.02)
         except TimeoutError as exc:
             raise RuntimeError(f"could not confirm exit of owned bash {process.pid}") from exc
+
+    async def end_retained_targets(self, grace: float = _CLOSE_GRACE) -> None:
+        """Signal checked survivors and release each only when the old process is gone."""
+        process_tree.signal_processes(self.retained, signal.SIGKILL)
+        try:
+            async with asyncio.timeout(grace):
+                while self.retained:
+                    for pid, started in list(self.retained.items()):
+                        now = process_tree.process_identity(pid)
+                        if (now is not None and now != started) or process_tree.exited(pid):
+                            del self.retained[pid]
+                    if self.retained:
+                        await asyncio.sleep(0.02)
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"could not confirm exit of command processes {list(self.retained)}; cleanup incomplete"
+            ) from exc
 
     def remember_jobs(self, jobs: dict[int, process_tree.ProcessIdentity | None]) -> None:
         """Keep same-group witnesses from completed commands, before a possible leader exit."""
@@ -303,7 +328,16 @@ class _BashProcess:
         self, process: asyncio.subprocess.Process
     ) -> tuple[dict[int, process_tree.ProcessIdentity], bool]:
         """Which members are live, and does a prior witness still pin this session?"""
-        members = process_tree.group_members(process.pid)
+        members, owned, complete = self._inspect_group(process)
+        if not complete:
+            raise RuntimeError(f"could not identify every member of bash group {process.pid}")
+        return members, owned
+
+    def _inspect_group(
+        self, process: asyncio.subprocess.Process
+    ) -> tuple[dict[int, process_tree.ProcessIdentity], bool, bool]:
+        observed = process_tree.group_members(process.pid)
+        members = {pid: start for pid, start in observed.items() if start is not None}
         # Bash led a private session with PGID == SID. While a previously
         # verified member is still in it, neither number could have been reused
         # during this enumeration. A matching number *alone* proves nothing.
@@ -323,15 +357,24 @@ class _BashProcess:
                     continue
         if owned:
             self._members.update(members)
-        return members, owned
+        return members, owned, len(observed) == len(members)
 
     async def _close_group(
         self, process: asyncio.subprocess.Process, *, interrupt: bool = False
     ) -> None:
         """Signal the group while its leader is owned; escalate checked survivors individually."""
         if not self._ended(process) and not self._matches(process):
-            raise RuntimeError(f"could not confirm ownership of bash {process.pid}")
-        self.group_snapshot(process)
+            if self._members:
+                process_tree.signal_processes(self._members, signal.SIGKILL)
+            raise RuntimeError(
+                f"could not confirm ownership of bash {process.pid}; cleanup incomplete"
+            )
+        # Witnesses can outlast the leader. If enumeration is restricted, the
+        # leader can still authorize the normal initial group signal.
+        try:
+            self._inspect_group(process)
+        except OSError:
+            pass  # Retry discovery after signalling.
         if self._matches(process):
             self._signal_group(process, signal.SIGKILL if interrupt else signal.SIGTERM)
         if not interrupt and not self._ended(process):
@@ -344,10 +387,19 @@ class _BashProcess:
         try:
             async with asyncio.timeout(_CLOSE_GRACE):
                 while True:
-                    members, owned = self.group_snapshot(process)
-                    if not members:
+                    try:
+                        members, owned, complete = self._inspect_group(process)
+                    except OSError:
+                        members, owned, complete = {}, False, False
+                    if complete and not members:
                         break
-                    if owned:
+                    if not complete:
+                        # Never interpret a partial scan as exit. Escalate using
+                        # only the original group handle, leader or saved identities.
+                        if self._group_fd is None or not self._group_fd.kill():
+                            self._signal_group(process, signal.SIGKILL)
+                        process_tree.signal_processes(self._members, signal.SIGKILL)
+                    elif owned:
                         process_tree.signal_processes(members, signal.SIGKILL)
                     elif self._group_fd is None or not self._group_fd.kill():
                         raise RuntimeError(
@@ -355,7 +407,9 @@ class _BashProcess:
                         )
                     await asyncio.sleep(0.02)
         except TimeoutError as exc:
-            raise RuntimeError(f"could not confirm exit of bash group {process.pid}") from exc
+            raise RuntimeError(
+                f"could not confirm exit of bash group {process.pid}; cleanup incomplete"
+            ) from exc
         await self._confirm_exit(process)
         self._members.clear()
 
