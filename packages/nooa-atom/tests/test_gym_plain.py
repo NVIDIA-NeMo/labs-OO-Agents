@@ -16,6 +16,7 @@ from nooa_atom.gym import AtomHarness, MCPGrantError
 from nooa_atom.skills.reflection import Reflection
 
 from nooa.runtime.hooks import hooks_scope
+from nooa.setup_log import collect_setup
 
 FINISH = (
     "open('hello.txt', 'w').write('hello gym')\n"
@@ -61,8 +62,9 @@ async def test_plain_client_without_policy_hooks_solves_with_defaults(tmp_path):
     assert harness.options.experimental_done_reflection is False
     assert harness.options.benchmark_policy is None
     hooks = _Hooks()
-    with hooks_scope(hooks):
+    with hooks_scope(hooks), collect_setup() as events:
         result = await harness.solve("write hello.txt")
+    assert [e["outcome"] for e in events if e["item"] == "nemo.reflection"] == ["loaded"]
     assert result.report == "done"
     assert (tmp_path / "hello.txt").read_text() == "hello gym"
     assert harness.benchmark_policy_receipt() is None

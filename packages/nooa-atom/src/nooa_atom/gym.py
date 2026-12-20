@@ -38,6 +38,7 @@ from nooa.agentdoc import doc, hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
+from nooa.setup_log import setup_event, with_setup_collector
 from nooa.tools.shell_lifecycle import (
     BackgroundServiceScope,
     preserve_background_services,
@@ -290,7 +291,7 @@ async def _connect_mcp_grants(
 
 
 def _with_harness_context(factory: Any, folders: frozenset[Path], services: Any) -> Any:
-    """``factory`` that first adopts the harness's workspace trust and shell service scope.
+    """Build with the harness's setup collector, workspace trust and shell service scope.
 
     The registry builds each agent in a fresh ``contextvars.Context``, so the
     trust ``solve`` holds would not reach the skills and settings the agent
@@ -298,6 +299,7 @@ def _with_harness_context(factory: Any, folders: frozenset[Path], services: Any)
     shell, its text skills' shells).
     """
 
+    @with_setup_collector
     def build(*args: Any, **kwargs: Any) -> Any:
         adopt_host_trust(folders)
         shell_service_scope.set(services)
@@ -517,6 +519,7 @@ class AtomHarness(Agent):
                 agent.skills.registry.register(attr, skill)
             else:
                 agent.skills.registry.activate({attr: skill})
+            setup_event("tool", attr, "bound", detail="attached to Atom root")
             note = {
                 # The whole API in the cached prefix: usable without a lookup.
                 "prefix": "Tools provided for this task. Call them from a cell, for "
