@@ -75,7 +75,11 @@ Checked close enumerates the original process group again after Bash exits or
 TERM grace expires. Bash itself or a previously observed member still in its
 private session must identify the group before close can target newly seen
 members. A completed command's same-group jobs can provide this evidence even
-when Bash exited before reset. A numeric group ID alone is never enough.
+when Bash exited before reset. On Linux 6.9+ with libc pidfd support, default cleanup
+can also kill the original group through a handle opened while Bash was alive. This
+covers a job started in the same command that exits Bash, before its PID was recorded.
+Without a witness or a usable group handle, checked cleanup reports the unverified
+survivors. A numeric group ID alone is never enough.
 
 Under preservation, close also distinguishes ownership from permission to stop
 a process. It records visible pre-command group members and service subtrees.
