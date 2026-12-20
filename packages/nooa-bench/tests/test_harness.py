@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The harness protocol: one set-up object, three calls, and the default harness for a plain agent."""
 
+import asyncio
 import inspect
 
 import pytest
@@ -384,3 +385,20 @@ async def test_a_set_up_without_a_connector_connects_nothing():
     with pytest.raises(RuntimeError, match="connects no MCP servers"):
         await setup.connect_mcp_servers()
     assert setup.connected_mcp_servers == {}
+
+
+async def test_callers_that_overlap_share_one_connection():
+    """Two calls that overlap open the servers once: both get the same tools, and the host has
+    exactly one set to close."""
+    attempts: list = []
+
+    async def slow_connect(grants):
+        attempts.append(sorted(grants))
+        await asyncio.sleep(0.01)
+        return {name: object() for name in grants}
+
+    setup = TaskSetup(workdir="/w", mcp_servers={"docs": {}}, _connect=slow_connect)
+    first, second = await asyncio.gather(setup.connect_mcp_servers(), setup.connect_mcp_servers())
+    assert attempts == [["docs"]]
+    assert first["docs"] is second["docs"] is setup.connected_mcp_servers["docs"]
+    assert len(setup.connected_mcp_servers) == 1

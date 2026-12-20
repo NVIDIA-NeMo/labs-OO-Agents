@@ -47,6 +47,7 @@ the class attribute ``benchmark_policy_required = True``, the instance attribute
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -206,7 +207,7 @@ class TaskSetup:
     _skill_bindings: list[dict[str, str]] = field(default_factory=list, repr=False, compare=False)
     # The servers this set-up connected, once it has: connect_mcp_servers() answers from here.
     _connected: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
-    _state: dict[str, bool] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _state: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
     # What a harness said it used, as (step, item). The host's check reads this, not the log.
     _used: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False, compare=False)
 
@@ -246,15 +247,18 @@ class TaskSetup:
         """
         if not self.mcp_servers:
             return {}
-        if self._state.get("connected"):
-            return dict(self._connected)
         if self._connect is None:
             raise RuntimeError("this host connects no MCP servers; hand the grants to the agent")
-        servers = await self._connect(self.mcp_servers)
-        self._connected.update(servers)
-        self._state["connected"] = True
-        for name in servers:
-            self.report_used("mcp_server", name, "connected", detail="by the host")
+        # One connection for all callers: a second call that arrives while the first is still
+        # connecting waits for it, so no second set of servers is opened and left untracked.
+        lock = self._state.setdefault("lock", asyncio.Lock())
+        async with lock:
+            if not self._state.get("connected"):
+                servers = await self._connect(self.mcp_servers)
+                self._connected.update(servers)
+                self._state["connected"] = True
+                for name in servers:
+                    self.report_used("mcp_server", name, "connected", detail="by the host")
         return dict(self._connected)
 
     @property
