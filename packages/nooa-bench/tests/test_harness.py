@@ -468,3 +468,26 @@ def test_a_command_timeout_the_agent_does_not_take_is_reported_as_skipped():
     assert ("task", "command_timeout_seconds", "skipped") in [
         (e["step"], e["item"], e["outcome"]) for e in report
     ]
+
+
+def test_a_plain_policy_agent_is_given_the_hosts_receipt_path_when_it_names_it():
+    class WritesReceipt(Plain):
+        def __init__(self, llm, benchmark_policy_path=None, **kwargs):
+            super().__init__(llm, **kwargs)
+            self.receipt_path = benchmark_policy_path
+
+    setup = TaskSetup(workdir="/w", policy_receipt_path="/out/result.json.atom-policy.json")
+    harness = DefaultHarness.for_agent(WritesReceipt)(None, setup)
+    assert harness.agent.receipt_path == "/out/result.json.atom-policy.json"
+    # An agent that does not name it is not handed it.
+    DefaultHarness.for_agent(Plain)(None, setup)
+
+
+def test_the_shell_agent_refuses_a_callers_shell_instead_of_ignoring_it():
+    from nooa_bench.gym import ShellAgent
+
+    async def remote(command: str) -> str:
+        return ""
+
+    with pytest.raises(TypeError, match="no longer takes run_command"):
+        ShellAgent(None, run_command=remote)

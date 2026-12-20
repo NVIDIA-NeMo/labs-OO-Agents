@@ -563,6 +563,9 @@ class DefaultHarness:
             "working_dir": setup.workdir,
             "sessions_dir": setup.sessions_dir,
             "command_timeout_seconds": setup.command_timeout_seconds,
+            # Where a plain agent under a benchmark policy writes its receipt; the host owns
+            # the path and reads the receipt from it.
+            "benchmark_policy_path": setup.policy_receipt_path,
         }
         given = {
             name: value

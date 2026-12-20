@@ -1349,6 +1349,14 @@ class ShellAgent(Agent):
         summarize_above: int | None = None,
         **_: Any,
     ) -> None:
+        if "run_command" in _:
+            # The earlier constructor took a caller's shell. Taking the keyword and ignoring
+            # it would run the commands on this machine instead of where the caller meant.
+            raise TypeError(
+                "ShellAgent no longer takes run_command: it opens its own shell in `workdir`. "
+                "Run it where the task's workspace is, or wrap a remote shell in an agent of "
+                "your own"
+            )
         super().__init__(llm=llm)
         self._workdir = str(workdir or Path.cwd())
         # A bound on one command's run time, not a limit on text a model reads.
