@@ -1,0 +1,90 @@
+name: Harness check (real model)
+
+# Runs the shipped harnesses through `python -m nooa_bench.harness_check` with a real model:
+# trivial tasks that can only be solved through what the task brings (a tool, an MCP server,
+# a skill, an image), graded from the host side. It needs a model key, so it runs on a
+# schedule and by hand from main, never on pull requests (forks get no secrets).
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Model name on the endpoint"
+        required: false
+        default: "openai/openai/gpt-6.2-sol"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: harness-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ShellAgent
+            harness: "nooa_bench.gym:ShellAgent"
+            settings: ""
+          - name: BenchAgentHarness
+            harness: "nooa_bench.gym:BenchAgentHarness"
+            settings: ""
+          - name: AtomHarness
+            harness: "nooa_atom.gym:AtomHarness"
+            settings: >-
+              --setting benchmark_policy=no_reflection_no_titles_v1
+              --setting experimental_done_reflection=false
+              --setting benchmark_allow_session_titles=false
+    env:
+      NOOA_HARNESS_CHECK_API_KEY: ${{ secrets.NVIDIA_INFERENCE_KEY }}
+      MODEL_URL: ${{ vars.NOOA_HARNESS_CHECK_MODEL_URL || 'https://inference-api.nvidia.com/v1' }}
+      MODEL: ${{ inputs.model || vars.NOOA_HARNESS_CHECK_MODEL || 'openai/openai/gpt-6.2-sol' }}
+      HARNESS: ${{ matrix.harness }}
+      SETTINGS: ${{ matrix.settings }}
+    steps:
+      - name: Skip without a model key
+        id: key
+        run: |
+          if [ -z "$NOOA_HARNESS_CHECK_API_KEY" ]; then
+            echo "No model key is available to this run; nothing was checked." >> "$GITHUB_STEP_SUMMARY"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.present == 'true'
+      - name: Install uv
+        if: steps.key.outputs.present == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Sync
+        if: steps.key.outputs.present == 'true'
+        run: uv sync --all-extras --no-extra sandbox
+      - name: Check the harness
+        if: steps.key.outputs.present == 'true'
+        # An empty home folder: the agent must not pick up skills or settings of the runner's user.
+        run: |
+          set -o pipefail
+          export HOME="$(mktemp -d)"
+          # shellcheck disable=SC2086
+          uv run python -m nooa_bench.harness_check "$HARNESS" \
+            --model-url "$MODEL_URL" --model "$MODEL" --images --timeout 600 $SETTINGS \
+            | tee "$RUNNER_TEMP/harness-check.txt"
+      - name: Summary
+        if: always() && steps.key.outputs.present == 'true'
+        run: |
+          {
+            echo "### ${HARNESS}"
+            echo '```'
+            grep -E '^(PASS|FAIL|REFUSED|SKIP) |passed, ' "$RUNNER_TEMP/harness-check.txt" || echo "no result lines"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
