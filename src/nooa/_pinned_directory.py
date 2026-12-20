@@ -21,9 +21,6 @@ class PinnedDirectory:
         except BaseException:
             release()
             raise
-        # A logical name for cwd and Match diagnostics. When there is no live path,
-        # consumers open relative to fd; they must not use this name directly for I/O.
-        self.path = self.live_path or source
 
     def _descriptor_path(self) -> Path | None:
         path = Path(f"/proc/{os.getpid()}/fd/{self.fd}")
@@ -41,21 +38,24 @@ class PinnedDirectory:
             raise ValueError(f"staged directory identity changed: {self.source}")
 
     def resolve(self, path: Path) -> Path:
-        # Preserve the logical anchor; companions themselves remain live.
-        return path if path.is_relative_to(self.path) else path.resolve()
+        # Both names select the same pin. Keep the source spelling for shell PWD
+        # and file diagnostics; I/O beneath it still starts from the descriptor.
+        if self.live_path is not None and path.is_relative_to(self.live_path):
+            return self.source / path.relative_to(self.live_path)
+        return path if path.is_relative_to(self.source) else path.resolve()
 
     def opener(self, name: str, flags: int) -> int:
         path = Path(name)
-        if path.is_relative_to(self.path):
-            return os.open(path.relative_to(self.path), flags, 0o666, dir_fd=self.fd)
+        if path.is_relative_to(self.source):
+            return os.open(path.relative_to(self.source), flags, 0o666, dir_fd=self.fd)
         return os.open(path, flags, 0o666)
 
     def mkdir_parents(self, path: Path) -> None:
-        if not path.is_relative_to(self.path):
+        if not path.is_relative_to(self.source):
             path.mkdir(parents=True, exist_ok=True)
             return
         current = Path()
-        for part in path.relative_to(self.path).parts:
+        for part in path.relative_to(self.source).parts:
             current /= part
             try:
                 os.mkdir(current, dir_fd=self.fd)

@@ -141,7 +141,7 @@ class BashSession:
     ) -> None:
         """Configure the working directory and optional command to run on each start."""
         self._directory = _directory
-        self._cwd = _directory.path if _directory else Path(cwd).resolve()
+        self._cwd = _directory.source if _directory else Path(cwd).resolve()
         # Ends bash, however the session goes away; survives restarts.
         self._process_owner = _BashProcess(keep_background=keep_background_on_close)
         # PIDs of background jobs as of the last completed command.
@@ -314,28 +314,27 @@ class BashSession:
         argv = ["/bin/bash", "--norc", "--noprofile"]
         cwd = str(self._cwd)
         directory_fds = ()
-        if self._directory is not None and self._cwd.is_relative_to(self._directory.path):
+        if self._directory is not None and self._cwd.is_relative_to(self._directory.source):
             env["PWD"] = cwd
-            if self._directory.live_path is None:
-                # Enter through the inherited descriptor, never by looking up the staged
-                # name. Do this after exec, not in a preexec_fn in a threaded worker.
-                fd = self._directory.fd
-                directory_fds = (fd,)
-                argv = [
-                    sys.executable,
-                    "-I",
-                    "-S",
-                    "-c",
-                    "import os, sys; fd = int(sys.argv[1]); os.fchdir(fd); os.close(fd); "
-                    "os.chdir(sys.argv[2]); "
-                    "sys.exit('staged cwd no longer matches PWD') "
-                    "if not os.path.samefile('.', os.environ['PWD']) "
-                    "else os.execv(sys.argv[3], sys.argv[3:])",
-                    str(fd),
-                    str(self._cwd.relative_to(self._directory.path)),
-                    *argv,
-                ]
-                cwd = None
+            # Enter through the inherited descriptor, never by looking up the staged
+            # name. Do this after exec, not in a preexec_fn in a threaded worker.
+            fd = self._directory.fd
+            directory_fds = (fd,)
+            argv = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                "import os, sys; fd = int(sys.argv[1]); os.fchdir(fd); os.close(fd); "
+                "os.chdir(sys.argv[2]); "
+                "sys.exit('staged cwd no longer matches PWD') "
+                "if not os.path.samefile('.', os.environ['PWD']) "
+                "else os.execv(sys.argv[3], sys.argv[3:])",
+                str(fd),
+                str(self._cwd.relative_to(self._directory.source)),
+                *argv,
+            ]
+            cwd = None
         env["PS1"] = ""
         env["TERM"] = "dumb"
 
