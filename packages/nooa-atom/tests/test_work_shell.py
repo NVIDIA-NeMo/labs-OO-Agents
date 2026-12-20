@@ -1389,10 +1389,12 @@ async def test_scoped_service_capture_keeps_its_reader_after_forced_restart(
 
     monkeypatch.setattr(_bash_session, "_drain_output_fds", record)
     async with preserve_background_services(), Shell(tmp_path) as sh:
-        # Name an overflow file while the service still owns a writer.
+        # Keep a writer open without spawning transient children during cleanup:
+        # a polling ``sleep`` can be caught mid-cleanup as an unclassified survivor.
+        os.mkfifo(tmp_path / "go")
         result = await sh.run(
             "trap ':' USR1; head -c 1100000 /dev/zero; "
-            "(while [ ! -f go ]; do sleep 0.02; done; "
+            "(read -r _ < go; "
             "head -c 1100000 /dev/zero; echo post-restart) & echo $! > writer"
         )
         writer = int((tmp_path / "writer").read_text())
@@ -1411,7 +1413,7 @@ async def test_scoped_service_capture_keeps_its_reader_after_forced_restart(
                 stopped = await sh.run("sleep 60; touch tail", timeout=0.5)
                 assert stopped.timed_out and "restarted" in stopped.stderr
             assert not (tmp_path / "tail").exists()
-            (tmp_path / "go").touch()
+            assert (await sh.run("echo go > go", timeout=5)).returncode == 0
             await until(lambda: not sh._lingering)
             captured = Path(result.stdout_path).read_bytes()
             assert (handoffs, len(captured)) == ([], 2200000 + len(b"post-restart\n"))
