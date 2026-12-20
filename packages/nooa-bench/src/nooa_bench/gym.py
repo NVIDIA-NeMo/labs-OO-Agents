@@ -56,6 +56,7 @@ from nooa.errors import (
 )
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
+from nooa.setup_log import setup_event
 from nooa.skill import Skill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
@@ -616,6 +617,7 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
         if clash:
             raise ValueError(f"cannot bind the task's tools {clash}: a tool of that name exists")
         extra.extend(tools)
+    setup_event("tool", attr, "bound", detail="attached to agent")
 
 
 logger = logging.getLogger(__name__)
@@ -664,6 +666,7 @@ class BenchAgentHarness:
             )
         setattr(self.agent, attr, skill)
         skill.attach(self.agent)
+        setup_event("tool", attr, "bound", detail="attached to BenchAgent")
 
     def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
         """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
@@ -1739,6 +1742,12 @@ async def run_gym_episode(
 
                     guard.violate = violate_then_checkpoint
             if tools:
+                setup_event(
+                    "tool",
+                    "gym_tools",
+                    "requested",
+                    detail=f"{len(tools)} tool(s): " + ", ".join(tool.name for tool in tools),
+                )
                 bind_tools(agent, list(tools))
             hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
             # The root agent's first turn can already collapse: watch it before it is called.

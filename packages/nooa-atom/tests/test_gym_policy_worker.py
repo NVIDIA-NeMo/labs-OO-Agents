@@ -148,14 +148,38 @@ def read(output):
     return episode, receipt
 
 
-async def test_worker_actual_constructor_to_session_and_wire_map(tmp_path, wire):
+async def test_worker_actual_constructor_to_session_and_wire_map(tmp_path, wire, monkeypatch):
+    from contextvars import ContextVar
+
+    from nooa_atom import gym
+
+    parent_marker = ContextVar("parent_marker", default=False)
+    factory = gym.create_session_agent
+
+    def isolated_factory(options, storage):
+        assert not parent_marker.get()
+        return factory(options, storage)
+
+    monkeypatch.setattr(gym, "create_session_agent", isolated_factory)
     scripts, calls, _ = wire
     scripts.append(DONE)
     _, inputs, output = payload(tmp_path)
-    await main(inputs, output)
+    token = parent_marker.set(True)
+    try:
+        await main(inputs, output)
+    finally:
+        parent_marker.reset(token)
     episode, receipt = read(output)
     assert episode.stop_reason == "completed" and receipt["verdict"] == "pass"
     assert episode.return_value["report"] == "accepted"
+    assert [
+        e["outcome"] for e in json.loads(episode.runtime["setup"]) if e["item"] == "nemo.reflection"
+    ] == ["loaded"]
+    assert [
+        e["detail"]
+        for e in json.loads(episode.runtime["setup"])
+        if e["item"] == "benchmark_policy_path"
+    ] == ["supplied by the worker"]
     assert len(calls) == len(episode.model_calls) == 1
     [session] = receipt["sessions"]
     assert session["runtime_namespace"] == "session" and session["runtime_reflection"] is False
@@ -1062,6 +1086,7 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
     from nooa_bench.gym import run_gym_episode
     from pydantic import BaseModel, Field
 
+    from nooa.setup_log import collect_setup
     from nooa.unifiedllm import Tool
 
     class MessageArgs(BaseModel):
@@ -1076,30 +1101,33 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
     scripts, calls, _ = wire
     scripts.extend(["print(await self.task_tools.message_user(text='which day?'))", DONE])
     receipt_path = tmp_path / "output.json.atom-policy.json"
-    episode = await run_gym_episode(
-        lambda llm: AtomHarness(
-            llm,
-            workdir=str(tmp_path),
-            sessions_dir=str(tmp_path / "sessions"),
-            benchmark_policy=POLICY,
-            experimental_done_reflection=False,
-            benchmark_allow_session_titles=False,
-            benchmark_policy_path=str(receipt_path),
-        ),
-        lambda agent: agent.solve("ask the user which day it is"),
-        model_url="http://policy.invalid/v1",
-        tools=[
-            Tool(
-                name="message_user",
-                description="Send a message to the user and return the reply.",
-                callable=message_user,
-                parameters_model=MessageArgs,
-            )
-        ],
-        policy_required=True,
-        policy_path=receipt_path,
-    )
+
+    with collect_setup() as events:
+        episode = await run_gym_episode(
+            lambda llm: AtomHarness(
+                llm,
+                workdir=str(tmp_path),
+                sessions_dir=str(tmp_path / "sessions"),
+                benchmark_policy=POLICY,
+                experimental_done_reflection=False,
+                benchmark_allow_session_titles=False,
+                benchmark_policy_path=str(receipt_path),
+            ),
+            lambda agent: agent.solve("ask the user which day it is"),
+            model_url="http://policy.invalid/v1",
+            tools=[
+                Tool(
+                    name="message_user",
+                    description="Send a message to the user and return the reply.",
+                    callable=message_user,
+                    parameters_model=MessageArgs,
+                )
+            ],
+            policy_required=True,
+            policy_path=receipt_path,
+        )
     assert episode.stop_reason == "completed", episode.error
+    assert [e["outcome"] for e in events if e["step"] == "tool"] == ["requested", "bound"]
     assert sent == ["which day?"]
     # The model is told what the environment provides and how to call it.
     first = json.dumps(calls[0][0])
