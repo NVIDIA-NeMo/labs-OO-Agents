@@ -194,8 +194,13 @@ Each case prints `PASS`, `FAIL`, `REFUSED` or `SKIP` with what the host saw. A
 failure says which half failed. "The tool was called, the file is wrong"
 points at the agent or the model. "The tool was never called" has two possible
 causes: the harness did not give the agent the tool, or the model did not use
-it. The set-up report printed with the failure tells them apart: it shows
-whether the tool was bound. `--setting key=value` passes the class's own settings, `--case`
+it. Two records tell them apart. The set-up report printed with the failure
+shows whether the harness reported the tool as bound. That alone does not
+prove the model was offered it, so also read the first model request in the
+kept result (`--keep DIR`, then `model_calls` in `result.json`): if the tool is
+neither in the request's tool list nor reachable from what the request shows
+the model, the harness or the agent dropped it; if it is there, the model did
+not use it. `--setting key=value` passes the class's own settings, `--case`
 selects cases, `--keep DIR` keeps the workspaces. The exit code is 0 when no
 case failed.
 

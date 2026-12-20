@@ -86,7 +86,10 @@ Then check the class with a real model, if the user has given a model endpoint a
 key (ask; do not look for a key yourself):
 
 ```sh
-# The user sets the key in their own shell, without echo and not in an argument:
+# The key must be in the environment of the process that runs the check. A key the user
+# exports in another terminal does not reach a coding agent that is already running. So
+# either the user runs these two lines and the command below in their own terminal, or
+# they start the coding agent from a shell where the key is already exported.
 #   read -rs NOOA_HARNESS_CHECK_API_KEY && export NOOA_HARNESS_CHECK_API_KEY
 uv run python -m nooa_bench.harness_check my_package.gym:MyHarness \
   --model-url <URL> --model <NAME> --images
@@ -94,8 +97,9 @@ uv run python -m nooa_bench.harness_check my_package.gym:MyHarness \
 
 Every case must be `PASS`, or `REFUSED` for a part the harness refuses on purpose (skills,
 images). A `FAIL` line says which half failed; when a tool was never called, read the
-set-up report printed with it to see whether the harness bound the tool or the model
-did not use it. This check uses no
+set-up report printed with it and the first model request in the kept result
+(`--keep DIR`, `model_calls` in `result.json`): the report shows whether the harness
+reported the tool as bound, the request shows whether the model was offered it. This check uses no
 knowledge of the agent, so it is the one to trust; scripted tests of your agent are extra.
 
 Shipped classes to copy from, all in this repository:
