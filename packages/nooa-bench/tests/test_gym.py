@@ -3723,11 +3723,38 @@ async def test_every_task_skill_is_closed_when_closing_one_fails(tmp_path):
     harness._prepare()  # the turn's first step: what the task brings is bound
     harness._task_skills["alpha"].detach = failing_detach
     harness._task_skills["beta"].detach = recording_detach
-    with pytest.raises(RuntimeError, match="alpha did not close"):
+    # The turn fails too (the model has no response): its error is the one raised, and the
+    # failed close is logged beside it. Both skills are closed all the same.
+    with pytest.raises(Exception, match="no scripted response"):
         await harness.solve("anything")
     assert closed == ["alpha", "beta"]
     await harness.close()  # the turn closed them: nothing is closed twice
     assert closed == ["alpha", "beta"]
+
+
+async def test_a_failed_bench_turn_keeps_its_error_when_closing_fails_too(
+    tmp_path, monkeypatch, caplog
+):
+    """The turn's failure is what the host sees; a close that fails as well is logged."""
+    from nooa_bench.bench_agent import BenchAgent
+    from nooa_bench.gym import BenchAgentHarness
+
+    async def failing_turn(self, task, **kwargs):
+        raise RuntimeError("the turn failed")
+
+    async def failing_close(self):
+        raise OSError("the shell did not close")
+
+    monkeypatch.setattr(BenchAgent, "_solve_task", failing_turn)
+    monkeypatch.setattr(BenchAgentHarness, "_release", failing_close)
+    with caplog.at_level("WARNING"):
+        episode = await run_gym_episode(
+            lambda llm, tools: BenchAgentHarness(llm, TaskSetup(workdir=str(tmp_path))),
+            lambda harness: harness.solve("anything"),
+            model_url="http://example.invalid/v1",
+        )
+    assert episode.stop_reason == "error" and "the turn failed" in episode.error
+    assert "the shell did not close" in caplog.text
 
 
 async def test_a_bench_agent_harness_whose_turn_never_ran_is_closed_by_close(tmp_path):

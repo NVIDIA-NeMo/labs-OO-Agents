@@ -685,16 +685,26 @@ class BenchAgentHarness:
             # verifier like one started from the agent's own shell.
             for skill in self._task_skills.values():
                 shells.adopt(skill.shell.session)
+            # The release is inside the scope above, so that services the agent left running
+            # on purpose stay up. close() then finds nothing left to do.
             try:
                 if attachments:
-                    return await self.agent._solve_task(task, supplied_context=list(attachments))
-                # No images: the same call, and the same first request, as before.
-                return await self.agent._solve_task(task)
-            finally:
-                # Inside the scope above, so that services the agent left running on purpose
-                # stay up. close() then finds nothing left to do.
+                    result = await self.agent._solve_task(task, supplied_context=list(attachments))
+                else:
+                    # No images: the same call, and the same first request, as before.
+                    result = await self.agent._solve_task(task)
+            except BaseException:
                 self._closed = True
-                await self._release()
+                try:
+                    await self._release()
+                except Exception:
+                    # The turn's own failure (or its cancellation) is what the host must see;
+                    # the failed release is logged beside it.
+                    logger.warning("closing BenchAgent after a failed turn failed", exc_info=True)
+                raise
+            self._closed = True
+            await self._release()
+            return result
 
     async def _release(self) -> None:
         """Close the agent's shell and the shell of each of the task's skills."""
