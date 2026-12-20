@@ -4,7 +4,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import signal
+import sys
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -347,6 +352,42 @@ def test_a_guarded_harness_trusts_its_workspace_by_default_and_records_it(tmp_pa
     receipt = json.loads(path.read_text())
     assert receipt["inputs"] == {"trust_workspace": True, "mcp_servers": ["tools"]}
     assert "mcp.example.com" not in path.read_text() and '"k"' not in path.read_text()
+
+
+# A Shell the cell makes, and the shell made with the agent, before its session loop starts.
+@pytest.mark.parametrize("shell", ["Shell()", "self._workspace_shell"])
+async def test_a_server_the_agent_leaves_in_the_background_outlives_the_episode(
+    tmp_path, monkeypatch, shell
+):
+    """The benchmark's tests run after solve() returns and connect to what the agent left running."""
+    monkeypatch.chdir(tmp_path)
+    start = f"await {shell}.run('nohup sleep 300 >/dev/null 2>&1 & echo $! > server.pid')\n"
+    harness = _harness(CellLLM([python_cell(start + FINISH, "call-1")]), workdir=tmp_path)
+    await _solve(harness, "Start a server, then finish.")
+    pid = int((tmp_path / "server.pid").read_text())
+    try:
+        os.kill(pid, 0)  # gone: ProcessLookupError
+        if sys.platform == "linux":
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            assert stat.rsplit(")", 1)[1].split()[0] != "Z"  # nor a zombie
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)  # the benchmark harness's cleanup, after grading
+
+
+async def test_an_answer_refused_for_a_running_job_says_how_to_keep_a_server_up(
+    tmp_path, monkeypatch
+):
+    """Closing the episode cancels jobs, so the refusal points to a Shell's background instead."""
+    monkeypatch.chdir(tmp_path)
+    llm = CellLLM(
+        [
+            python_cell("self.jobs.launch(Shell().run('sleep 30'), name='server')\n" + FINISH, "1"),
+            python_cell("await self.jobs.get('server').cancel()\n" + FINISH, "2"),
+        ]
+    )
+    await _solve(_harness(llm, workdir=tmp_path), "Start a server, then finish.")
+    assert "background processes stay up" in str(llm.calls[1].messages)
 
 
 async def test_guarded_harness_episode_hook_keeps_one_session_and_a_passing_verdict(

@@ -67,9 +67,9 @@ import math
 import os
 import shlex
 import signal
-import sys
 import tempfile
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -80,7 +80,7 @@ from nooa.config import TruncationConfig, effective
 from nooa.overflow import OverflowDir
 from nooa.runtime.cell_deadline import deadline_cancel
 from nooa.snapshot import Text, TextStream, cut, render_output, render_python
-from nooa.tools import BashSession
+from nooa.tools import BashSession, process_tree
 from nooa_atom.agent.metrics import atom_metrics
 from nooa_atom.agent.work_manager import (
     _progress_sink,
@@ -204,14 +204,20 @@ class _Capture:
         with contextlib.suppress(ValueError):  # closed: late output has no reader
             self.stream.write(chunk)
 
-    async def pump(self, stream: asyncio.StreamReader) -> None:
-        with contextlib.suppress(Exception):
+    async def pump(
+        self, stream: asyncio.StreamReader, release_at_eof: Callable[[], None] | None
+    ) -> None:
+        try:
             while chunk := await stream.read(_CHUNK_BYTES):
                 self.feed(chunk)
                 if self.progress is not None:
                     self.progress.feed(chunk)
+            if release_at_eof is not None:
+                release_at_eof()
             if self.progress is not None:
                 self.progress.feed(b"", final=True)
+        except Exception:
+            pass
 
     def text(self, *, final: bool) -> Text:
         """The stream so far (``final``: closed, its file kept only if cut).
@@ -295,48 +301,6 @@ def _result(
     stdout, stdout_path = _summary(out.text(final=final[0]))
     stderr, stderr_path = _summary(err.text(final=final[1]))
     return CommandResult(code, timed_out, stdout, stderr, cwd, stdout_path, stderr_path)
-
-
-def _start_time(pid: int) -> str | None:
-    """A process's start time (Linux), so a reused pid is never mistaken for it."""
-    try:
-        return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19].decode("ascii")
-    except (OSError, IndexError):
-        return None
-
-
-def _descendants(pid: int) -> dict[int, str]:
-    """``pid``'s descendant processes (pid -> start time), from /proc; {} when unavailable."""
-    if sys.platform != "linux":
-        return {}
-    children: dict[int, list[tuple[int, str]]] = {}
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdecimal():
-            continue
-        try:
-            # Bytes: a process name (comm) may hold bytes that are not UTF-8.
-            fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
-            children.setdefault(int(fields[1]), []).append(
-                (int(entry.name), fields[19].decode("ascii"))
-            )
-        except (OSError, IndexError, ValueError):
-            continue
-    found: dict[int, str] = {}
-    pending = list(children.get(pid, []))
-    while pending:
-        child, started = pending.pop()
-        if child not in found:
-            found[child] = started
-            pending.extend(children.get(child, []))
-    return found
-
-
-def _signal(targets: dict[int, str], sig: int) -> None:
-    for pid, started in targets.items():
-        if _start_time(pid) != started:
-            continue  # gone, or the pid was reused
-        with contextlib.suppress(OSError):
-            os.kill(pid, sig)
 
 
 def _close_fds(fds: set[int]) -> None:
@@ -552,7 +516,7 @@ class Shell:
         self._generation = 0
         self._start_job: asyncio.Task[int] | None = None  # bash starting; aclose cancels it
         self._closing: asyncio.Task[None] | None = None  # the cleanup every closer awaits
-        self._bash: tuple[int, str | None] | None = None  # pid and start time of bash
+        self._bash: tuple[int, process_tree.ProcessIdentity | None] | None = None
         self._own_dir: tempfile.TemporaryDirectory[str] | None = None
         self._owner: ShellOwner | None = None  # who adopted it at its last start
         # Without an owner, the capture files of its direct runs and launched
@@ -717,7 +681,7 @@ class Shell:
         finally:
             self._starting = False
         self._session, self._note = session, ""
-        self._bash = (pid, _start_time(pid))
+        self._bash = (pid, process_tree.process_identity(pid))
         self._confirmed_cwd, self._lost = str(session.cwd), False
         self._reset_tracked()
 
@@ -752,7 +716,11 @@ class Shell:
             await session.start()
             return await self._bash_pid(session)
         except BaseException:
-            await asyncio.shield(session.close())
+            # A failed restart still has the previous commands' capture pumps.
+            if self._session is session:
+                await asyncio.shield(session.stop_for_restart())
+            else:
+                await asyncio.shield(session.close())
             raise
 
     # ---- lifecycle ---------------------------------------------------------
@@ -797,34 +765,47 @@ class Shell:
             own_dir, self._own_dir = self._own_dir, None
             overflow, self._overflow = self._overflow, None
             closing = self._closing = asyncio.ensure_future(
-                self._cleanup(start, session, pumps, own_dir, overflow)
+                self._cleanup(
+                    start, session, pumps, own_dir, overflow, interrupt=self._busy_task is not None
+                )
             )
         await asyncio.shield(closing)
 
-    @staticmethod
     async def _cleanup(
+        self,
         start: asyncio.Task[int] | None,
         session: BashSession | None,
         pumps: set[asyncio.Task[None]],
         own_dir: tempfile.TemporaryDirectory[str] | None,
-        overflow: OverflowDir | None = None,
+        overflow: OverflowDir | None,
+        *,
+        interrupt: bool,
     ) -> None:
         for pump in pumps:
             pump.cancel()
-        await asyncio.gather(*pumps, return_exceptions=True)
+        pump_results = await asyncio.gather(*pumps, return_exceptions=True)
         if overflow is not None:
             overflow.close()
         if start is not None:
             await asyncio.gather(start, return_exceptions=True)  # it closes what it started
         if session is not None:
-            await session.close()
+            try:
+                await session.close(interrupt=interrupt)
+            except BaseException:
+                self._session = session  # retain the owner for aclose() to retry
+                raise
         if own_dir is not None:
             own_dir.cleanup()
+        for result in pump_results:
+            if isinstance(result, Exception):
+                raise result
 
     async def _closed(self) -> None:
         """Wait for a close under way to finish (its outcome is the closers')."""
-        while (closing := self._closing) is not None and not closing.done():
-            await asyncio.wait({closing})
+        while (closing := self._closing) is not None:
+            await asyncio.shield(closing)  # propagate a failed cleanup; never start beside it
+            if closing is self._closing:
+                return
 
     @staticmethod
     async def _bash_pid(session: BashSession) -> int:
@@ -834,7 +815,11 @@ class Shell:
         return int(out.strip())
 
     def _bash_alive(self) -> bool:
-        return self._bash is not None and _start_time(self._bash[0]) == self._bash[1]
+        return (
+            self._bash is not None
+            and self._bash[1] is not None
+            and process_tree.process_identity(self._bash[0]) == self._bash[1]
+        )
 
     def _overflow_dir(self) -> OverflowDir | None:
         """The ``OverflowDir`` of a command's captures (20 files, each up to ``max_output`` bytes).
@@ -898,7 +883,13 @@ class Shell:
                 opened.append(await _open_fifo(fifo))
                 write_fds.add(opened[-1][2])
             for capture, (reader, transport, _) in zip((out, err), opened, strict=True):
-                pumps.append((asyncio.create_task(capture.pump(reader)), transport, capture))
+                release = (
+                    session.retain_output_pipe(transport)
+                    if session.keep_background_on_close
+                    else None
+                )
+                pump = capture.pump(reader, release)
+                pumps.append((asyncio.create_task(pump), transport, capture))
             statusfile = directory / f"{stem}.status"
             fifos.append(statusfile)  # removed with the FIFOs
             wrapped = self._wrap(command, pidfile, statusfile, source, fifos[0], fifos[1])
@@ -906,7 +897,8 @@ class Shell:
             # command): if that directory is gone, start where this Shell started.
             cwd_note = "" if self._bash and self._bash_alive() else self._fallback_cwd(session)
             # Earlier background jobs of this bash: an interrupt never signals them.
-            before = _descendants(self._bash[0]) if self._bash and self._bash_alive() else {}
+            root = session.running_process
+            before = process_tree.descendants(root) if root is not None else {}
             # Our own deadline (the session's is a backstop): a timeout stops the
             # whole command the same way a cancel does.
             inner = asyncio.ensure_future(
@@ -1088,14 +1080,15 @@ class Shell:
         except (OSError, ValueError):
             ran_in = None
         if ran_in is not None and self._bash is None:
-            self._bash = (ran_in, _start_time(ran_in))  # the new bash after a reported loss
+            # The new bash after a reported loss.
+            self._bash = (ran_in, process_tree.process_identity(ran_in))
         elif ran_in is not None and ran_in != self._bash[0]:
             self._lost = True
             notes.append(
                 "[the shell had restarted before this command: cwd kept, "
                 "environment and shell variables lost]"
             )
-            self._bash = (ran_in, _start_time(ran_in))
+            self._bash = (ran_in, process_tree.process_identity(ran_in))
         if ended or (timed_out and not self._bash_alive()):
             self._lost = True
             self._bash = None
@@ -1142,7 +1135,7 @@ class Shell:
     async def _interrupt(
         self,
         inner: asyncio.Future[Any],
-        before: dict[int, str],
+        before: dict[int, process_tree.ProcessIdentity],
         session: BashSession,
         generation: int,
     ) -> bool | None:
@@ -1150,32 +1143,42 @@ class Shell:
 
         None: the Shell was closed meanwhile, so there is nothing to restart.
         """
-        bash = self._running_bash()
-        if self._user_usr1:
-            bash = None  # no trap of ours to skip the rest with: restart, said so
-        elif bash is not None:
-            _signal({bash: _start_time(bash) or ""}, signal.SIGUSR1)  # skip the rest of it
+        bash = self._running_bash(session)
+        targets: dict[int, process_tree.ProcessIdentity] = {}
+        if not self._user_usr1 and bash is not None:
+            if not process_tree.signal_processes({bash[0]: bash[1]}, signal.SIGUSR1):
+                bash = None  # cannot skip its tail: restart rather than killing its child first
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            if bash is None:
+            if bash is None or self._user_usr1:
+                break  # no trap of ours to skip the rest with: restart, said so
+            if session.running_process != bash:
                 break
-            targets = {pid: s for pid, s in _descendants(bash).items() if pid not in before}
+            targets.update(process_tree.descendants(bash, exclude=before))
             if not targets:
-                break  # a shell builtin is running (or /proc is unavailable)
-            _signal(targets, sig)
+                break  # a shell builtin is running, or its children are not visible
+            process_tree.signal_processes(targets, sig)
             with contextlib.suppress(TimeoutError, Exception):
                 await asyncio.wait_for(asyncio.shield(inner), _INTERRUPT_GRACE)
             if inner.done():
+                # Also kill descendants orphaned by TERM.
+                process_tree.signal_processes(targets, signal.SIGKILL)
                 return False
         inner.cancel()
         await asyncio.gather(inner, return_exceptions=True)
         if self._generation != generation:
             return None  # closed: aclose ended bash; no restart
-        await session.close()
+        if session.keep_background_on_close and (bash := self._running_bash(session)) is not None:
+            # This is a failed interrupt, not an idle close. Stop the shell first so it
+            # cannot resume the script when its foreground child dies. The shell itself
+            # can be the timed-out program (exec); spare only earlier background jobs.
+            targets.update(process_tree.descendants(bash, exclude=before))
+        await session.stop_for_restart()
+        process_tree.signal_processes(targets, signal.SIGKILL)
         if self._generation != generation:  # closed while that close ran
             return None
         cwd_note = self._fallback_cwd(session)
         pid = await self._start_session(session, generation, _CLOSED_DURING)  # keeps the cwd
-        self._bash, self._lost = (pid, _start_time(pid)), True
+        self._bash, self._lost = (pid, process_tree.process_identity(pid)), True
         self._reset_tracked()
         self._note = (
             "[the shell restarted: an interrupted command did not stop; "
@@ -1185,15 +1188,14 @@ class Shell:
             self._note += "\n" + cwd_note
         return True
 
-    def _running_bash(self) -> int | None:
-        """The pid of the bash running the current command, checked against pid reuse."""
+    def _running_bash(
+        self, session: BashSession
+    ) -> tuple[int, process_tree.ProcessIdentity] | None:
+        """The session's checked identity, once this command has started in that shell."""
         pidfile = self._pidfile
         try:
             pid = int(pidfile.read_text(encoding="utf-8").strip()) if pidfile is not None else None
         except (OSError, ValueError):
-            pid = None
-        if pid is not None and self._bash is not None and pid == self._bash[0]:
-            return pid if self._bash_alive() else None
-        if pid is not None and _start_time(pid) is not None:
-            return pid  # bash was replaced just before this command; it wrote its own pid
-        return None
+            return None
+        running = session.running_process
+        return running if running is not None and running[0] == pid else None
