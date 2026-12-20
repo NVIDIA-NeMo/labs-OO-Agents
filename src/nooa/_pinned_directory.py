@@ -65,6 +65,9 @@ class PinnedDirectory:
 
 # Process-wide bound on descriptors retained by staged Match objects. Never evict a
 # live pin: its open descriptor prevents inode reuse until the last Match is gone.
+# The budget is shared by every staged shell in the process, so the Matches that fill it
+# may belong to another skill's shell: capacity comes back when any of them is released,
+# not only those of the shell that met the limit.
 _MAX_MATCH_PINS = 32
 _pin_lock = Lock()
 _pins: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
@@ -90,7 +93,9 @@ class CapturedFile:
                 return existing
             if len(_pins) >= _MAX_MATCH_PINS:
                 raise MatchPinLimitError(
-                    "Staged Match handle limit reached; release older Matches and retry"
+                    "Staged Match handle limit reached. The limit is shared by all staged "
+                    "skill shells of this process: release older Matches, of this shell or "
+                    "another skill's, and retry"
                 )
             pin = CapturedFile(self.directory, os.dup(self._fd))
             weakref.finalize(pin, os.close, pin._fd)

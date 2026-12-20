@@ -2806,6 +2806,46 @@ class PolicyOnlyAgent(ShellAgent):
     benchmark_policy_required = True
 
 
+class PolicyAgentTakingGrants(PolicyOnlyAgent):
+    """Probe: a plain agent class under a policy that takes the grants and connects them itself."""
+
+    def __init__(self, llm, mcp_servers=None, **kwargs):
+        super().__init__(llm, **kwargs)
+        self.granted = dict(mcp_servers or {})
+
+
+async def test_a_policy_agent_that_takes_the_grants_itself_is_not_refused_for_them(
+    tmp_path, monkeypatch
+):
+    """The worker connects nothing under a policy, and it does not stand in the way of an agent
+    that names ``mcp_servers`` and connects the grants where its policy sees them."""
+    from nooa_bench import gym_worker
+
+    async def never(grants):
+        raise AssertionError("the worker connected an MCP grant under a policy")
+
+    monkeypatch.setattr(gym_worker, "connect_mcp_servers", never)
+    monkeypatch.setattr(gym_worker, "_import", lambda path: PolicyAgentTakingGrants)
+    output = tmp_path / "result.json"
+    try:
+        episode = await gym_worker.run_payload(
+            {
+                "task": "x",
+                "agent": "test_gym:PolicyAgentTakingGrants",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "mcp_servers": {"docs": {"url": "http://127.0.0.1:1/mcp"}},
+            },
+            output,
+            handle_sigterm=False,
+        )
+        said = episode.error or ""
+    except Exception as error:  # the probe has no guard, so the run ends for that reason
+        said = str(error)
+    assert "does not take MCP servers" not in said
+    assert "MCP grant" not in said
+
+
 async def test_mcp_server_names_that_collide_are_refused(mcp_urls):
     url = mcp_urls["docs"]
     with pytest.raises(ValueError, match="would both be self.a_b"):
