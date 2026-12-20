@@ -56,6 +56,7 @@ from nooa.errors import (
 )
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
+from nooa.setup_log import setup_event
 from nooa.skill import Skill, TextSkill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
@@ -670,15 +671,12 @@ class BenchAgentHarness:
     A task's images (``attachments``) are passed to the agent as its ``supplied_context``
     argument; its first cell shows them with the task.
 
-<<<<<<< HEAD
     ``skills_dir`` is the folder of skills a task brings (see :func:`load_task_skills`). Each
     skill is put on the agent and named in its context.
-=======
     ``sessions_dir`` is a folder for the agent's session records: the event history of the
     agent, and of each agent it delegates to, as one database file each. A caller that wants
     them after the run (Gym, with ``artifact_sessions``) names a folder it copies out. It is
     the argument ``AtomHarness`` takes for the same purpose.
->>>>>>> origin/feat/bench-agent-session-database
     """
 
     def __init__(
@@ -686,19 +684,17 @@ class BenchAgentHarness:
         llm: Any,
         *,
         workdir: str | None = None,
-<<<<<<< HEAD
         skills_dir: str | Path | None = None,
-=======
         sessions_dir: str | Path | None = None,
->>>>>>> origin/feat/bench-agent-session-database
         **bench_agent_kwargs: Any,
     ) -> None:
         from nooa_bench.bench_agent import BenchAgent
 
-<<<<<<< HEAD
         # Read before the agent exists: a task whose skills cannot be loaded starts nothing.
         task_skills = load_task_skills(skills_dir) if skills_dir is not None else {}
-        self.agent = BenchAgent(llm=llm, working_dir=workdir, **bench_agent_kwargs)
+        self.agent = BenchAgent(
+            llm=llm, working_dir=workdir, sessions_dir=sessions_dir, **bench_agent_kwargs
+        )
         self._task_skills = allocate_task_skills(task_skills.values(), dir(self.agent))
         if self._task_skills:
             bind_task_skills(self.agent, self._task_skills)
@@ -720,11 +716,6 @@ class BenchAgentHarness:
 
     def _gym_task_skill_records(self) -> list[dict[str, str]]:
         return task_skill_records(self._task_skills)
-=======
-        self.agent = BenchAgent(
-            llm=llm, working_dir=workdir, sessions_dir=sessions_dir, **bench_agent_kwargs
-        )
->>>>>>> origin/feat/bench-agent-session-database
 
     def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
         """Put the environment's tools on the BenchAgent, where its code can call them."""
@@ -1840,6 +1831,12 @@ async def run_gym_episode(
                     guard.violate = violate_then_checkpoint
             if tools:
                 bind_tools(agent, list(tools))
+                setup_event(
+                    "tool",
+                    "task_tools",
+                    "bound",
+                    detail=f"{len(tools)} tool(s): " + ", ".join(tool.name for tool in tools),
+                )
         except BaseException:
             # The agent is built but its turn will not start: it is asked to take down what
             # it set up at construction (an optional ``discard()``), as the worker does for

@@ -41,6 +41,11 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   is a JSON array (in the string-valued runtime map) of source folders, declared names, and
   actual attribute names. Skills take free declared names first, then ``skill_<name>`` and
   numbered alternatives in source folder order; existing capabilities and grants keep theirs.
+* The result's ``runtime["setup"]`` is the set-up report of the episode: a JSON list of the
+  events that code reported through ``nooa.setup_log.setup_event`` while the agent was built
+  and its tools were bound (constructor arguments given, tools and MCP servers bound, skills
+  loaded, and every skill that was skipped or replaced, with the reason). A harness reports its
+  own set-up decisions the same way. Read it first when a rollout scores lower than expected.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to the turn method as ``attachments`` and shown
   to the model with the task; an agent whose turn method has no such parameter is refused.
@@ -116,6 +121,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from nooa.setup_log import collect_setup, setup_event
 from nooa.unifiedllm import HttpConfig, RetryConfig
 from nooa_bench.gym import (
     BenchAgentHarness,
@@ -267,7 +273,12 @@ def _constructor_kwargs(
     """``agent_kwargs`` verbatim, plus the worker-supplied values the constructor names explicitly."""
     params = explicit_keywords(agent_cls)
     supplied = {"run_command": run_command, "workdir": workdir, "working_dir": workdir}
-    return {**{k: v for k, v in supplied.items() if k in params}, **agent_kwargs}
+    given = {k: v for k, v in supplied.items() if k in params}
+    for name in given:
+        setup_event("constructor", name, "given", detail="supplied by the worker")
+    for name in agent_kwargs:
+        setup_event("constructor", name, "given", detail="from agent_kwargs")
+    return {**given, **agent_kwargs}
 
 
 # What a task says about itself, by the constructor argument that receives it.
@@ -443,6 +454,30 @@ async def run_payload(
     ``allow_local_shell=True`` to say that this process is itself the place the task may act
     in (for example a server that runs inside the task sandbox, or a test).
     """
+    # What set-up decided (a skill that was skipped, the tools that were bound) is collected for
+    # this episode and written into its result as ``runtime["setup"]``.
+    with collect_setup() as setup_events:
+        return await _run_payload(
+            payload,
+            output_path,
+            setup_events,
+            run_command=run_command,
+            handle_sigterm=handle_sigterm,
+            exports=exports,
+            allow_local_shell=allow_local_shell,
+        )
+
+
+async def _run_payload(
+    payload: dict[str, Any],
+    output_path: Path,
+    setup_events: list[dict[str, str]],
+    *,
+    run_command: Callable[[str], Awaitable[str]] | None,
+    handle_sigterm: bool,
+    exports: bool,
+    allow_local_shell: bool,
+) -> GymEpisode:
     version = payload.get("payload_version")
     # A strict check: `True == 1` and `1.0 == 1` in Python, and neither names version 1. A payload
     # may leave the version out; one that states it, even as null, must state this version.
@@ -634,6 +669,8 @@ async def run_payload(
             **(
                 {"task_information": ",".join(sorted(task_information))} if task_information else {}
             ),
+            # What set-up decided, in order: one JSON list of events (see nooa.setup_log).
+            **({"setup": json.dumps(setup_events)} if setup_events else {}),
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
@@ -698,6 +735,8 @@ async def run_payload(
                     agent._reserve_grants(name.replace("-", "_") for name in worker_grants)
                 connected.update(await connect_mcp_servers(worker_grants))
                 bind_mcp_servers(agent, connected)
+                for server in connected:
+                    setup_event("mcp_server", server, "connected", detail="by the worker")
         except BaseException:
             # The turn never starts, so the agent's own end-of-turn cleanup never runs. A
             # harness that set something up at construction (Atom's session directory) is
