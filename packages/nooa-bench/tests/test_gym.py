@@ -3260,11 +3260,12 @@ async def test_the_result_carries_the_setup_report(tmp_path):
     )
     report = json.loads(episode.runtime["setup"])
     assert all(set(event) >= {"step", "item", "outcome", "level"} for event in report)
-    given = {event["item"]: event["detail"] for event in report if event["step"] == "constructor"}
-    assert given == {
-        "run_command": "supplied by the worker",
-        "summarize_above": "from agent_kwargs",
-    }
+    given = [(e["item"], e["detail"]) for e in report if e["step"] == "constructor"]
+    assert sorted(given) == [
+        ("llm", "supplied by the worker"),
+        ("run_command", "supplied by the worker"),
+        ("summarize_above", "from agent_kwargs"),
+    ]
 
 
 def test_final_constructor_arguments_have_exactly_one_source():

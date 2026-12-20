@@ -25,8 +25,9 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   events that code reported through ``nooa.setup_log.setup_event`` while the agent was built
   and its tools were bound. Constructor records name arguments and their source, not values.
   A tool request is not evidence of installation: a binder or harness reports attachment where
-  it happens. Only instrumented code in the collecting context contributes (not a fresh session
-  context or remote host). Missing events do not prove absence. Skill failures use identifiers
+  it happens. Only instrumented code with the collector contributes: Atom carries it into its
+  session factories, not into arbitrary fresh contexts or remote hosts. Missing events do not
+  prove absence. Skill failures use identifiers
   and fixed reasons; detailed exceptions and paths belong in worker logs. Treat identifiers as
   artifact-visible and never put secrets in event fields. The report is not a policy receipt.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
@@ -677,6 +678,7 @@ async def _run_payload(
         return await method(payload["task"], attachments=attachments)
 
     def build(llm: Any) -> Any:
+        setup_event("constructor", "llm", "given", detail="supplied by the worker")
         return agent_cls(llm=llm, **kwargs)
 
     checkpointed = False

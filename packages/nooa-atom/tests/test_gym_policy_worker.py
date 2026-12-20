@@ -148,14 +148,33 @@ def read(output):
     return episode, receipt
 
 
-async def test_worker_actual_constructor_to_session_and_wire_map(tmp_path, wire):
+async def test_worker_actual_constructor_to_session_and_wire_map(tmp_path, wire, monkeypatch):
+    from contextvars import ContextVar
+
+    from nooa_atom import gym
+
+    parent_marker = ContextVar("parent_marker", default=False)
+    factory = gym.create_session_agent
+
+    def isolated_factory(options, storage):
+        assert not parent_marker.get()
+        return factory(options, storage)
+
+    monkeypatch.setattr(gym, "create_session_agent", isolated_factory)
     scripts, calls, _ = wire
     scripts.append(DONE)
     _, inputs, output = payload(tmp_path)
-    await main(inputs, output)
+    token = parent_marker.set(True)
+    try:
+        await main(inputs, output)
+    finally:
+        parent_marker.reset(token)
     episode, receipt = read(output)
     assert episode.stop_reason == "completed" and receipt["verdict"] == "pass"
     assert episode.return_value["report"] == "accepted"
+    assert [
+        e["outcome"] for e in json.loads(episode.runtime["setup"]) if e["item"] == "nemo.reflection"
+    ] == ["loaded"]
     assert [
         e["detail"]
         for e in json.loads(episode.runtime["setup"])

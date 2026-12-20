@@ -34,7 +34,7 @@ from nooa.agentdoc import doc, hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
-from nooa.setup_log import setup_event
+from nooa.setup_log import setup_event, with_setup_collector
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
@@ -281,14 +281,15 @@ async def _connect_mcp_grants(
             )
 
 
-def _with_host_trust(factory: Any, folders: frozenset[Path]) -> Any:
-    """``factory`` that first adopts the harness's workspace trust.
+def _session_factory(factory: Any, folders: frozenset[Path]) -> Any:
+    """Build with the harness's setup collector and workspace trust.
 
     The registry builds each agent in a fresh ``contextvars.Context``, so the
     trust ``solve`` holds would not reach the skills and settings the agent
     loads while it is built.
     """
 
+    @with_setup_collector
     def build(*args: Any, **kwargs: Any) -> Any:
         adopt_host_trust(folders)
         return factory(*args, **kwargs)
@@ -641,7 +642,7 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=_with_host_trust(create_session_agent, outer_trust),
+            agent_factory=_session_factory(create_session_agent, outer_trust),
             llm_factory=refuse_alias,
         )
         outcome, error = None, None
@@ -743,7 +744,7 @@ class AtomHarness(Agent):
 
         registry = HookedRegistry(
             SessionStore(sessions_root(self.workspace, self.sessions_dir)),
-            agent_factory=_with_host_trust(create_session_agent, outer_trust),
+            agent_factory=_session_factory(create_session_agent, outer_trust),
             llm_factory=refuse_alias,
         )
         try:
