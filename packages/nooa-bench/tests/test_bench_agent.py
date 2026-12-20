@@ -853,3 +853,92 @@ def test_sessions_dir_and_storage_together_are_refused(tmp_path):
             storage=InMemoryStorageManager(),
         )
     assert not (tmp_path / "sessions").exists()
+
+
+@pytest.mark.parametrize("failure", ["base", "summarizer"])
+def test_constructor_failure_releases_session_storage(tmp_path, monkeypatch, failure):
+    from nooa.storage import SQLiteStorageManager
+
+    def fail(*args):
+        raise RuntimeError("cannot install summarizer")
+
+    if failure == "base":
+        kwargs = {"unknown_argument": True}
+        error = pytest.raises(TypeError, match="unknown_argument")
+    else:
+        kwargs = {}
+        monkeypatch.setattr(bench_agent_module, "install_summarizer", fail)
+        error = pytest.raises(RuntimeError, match="cannot install summarizer")
+    with error:
+        BenchAgent(sessions_dir=tmp_path, **kwargs)
+
+    (database,) = tmp_path.glob("*.db")
+    with SQLiteStorageManager(database, must_exist=True):
+        pass  # An open manager would still hold the session lock.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "turn_method,task,error",
+    [("missing", "task", "missing"), ("solve", None, "'task'"), ("agent", "task", "not callable")],
+)
+async def test_worker_discards_bench_storage_before_turn(tmp_path, turn_method, task, error):
+    from nooa_bench.gym_worker import run_payload
+
+    from nooa.storage import SQLiteStorageManager
+
+    sessions = tmp_path / "sessions"
+    episode = await run_payload(
+        {
+            "agent": "nooa_bench.gym:BenchAgentHarness",
+            "agent_kwargs": {"sessions_dir": str(sessions)},
+            "turn_method": turn_method,
+            **({"task": task} if task is not None else {}),
+            "model_url": "http://127.0.0.1:1/v1",
+        },
+        tmp_path / "result.json",
+        handle_sigterm=False,
+    )
+    assert episode.stop_reason == "error" and error in (episode.error or "")
+    assert not episode.model_calls
+    (database,) = sessions.glob("*.db")
+    with SQLiteStorageManager(database, must_exist=True):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_caller_storage_survives_failure_discard_and_close(tmp_path):
+    from nooa_bench.gym import BenchAgentHarness
+
+    from nooa.storage import SQLiteStorageManager
+
+    with SQLiteStorageManager(tmp_path / "caller.db") as storage:
+        with pytest.raises(TypeError, match="unknown_argument"):
+            BenchAgent(storage=storage, unknown_argument=True)
+        harness = BenchAgentHarness(FakeLLMClient(), storage=storage)
+        harness.discard()
+        harness.discard()
+        await harness.agent.aclose()
+        assert storage.get_latest_snapshot_id() is None
+
+
+@pytest.mark.asyncio
+async def test_discard_after_solve_does_not_close_storage_twice(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from nooa_bench.gym import BenchAgentHarness
+
+    harness = BenchAgentHarness(FakeLLMClient(), sessions_dir=tmp_path)
+    storage = harness.agent._session_storage
+    close = Mock(wraps=storage.close)
+    monkeypatch.setattr(storage, "close", close)
+
+    async def solve(task):
+        return task
+
+    monkeypatch.setattr(harness.agent, "_solve_task", solve)
+    assert await harness.solve("ok") == "ok"
+    close.assert_called_once_with()
+    harness.discard()
+    await harness.agent.aclose()
+    close.assert_called_once_with()

@@ -197,25 +197,30 @@ class BenchAgent(
                 folder / f"{uuid4().hex}.db", journal_mode="delete", check_same_thread=False
             )
             kwargs["storage"] = session_storage
-        super().__init__(**({"llm": llm} if llm is not None else {}), **kwargs)
-        self._sessions_dir = sessions_dir
-        self._session_storage = session_storage
-        cwd = working_dir or next(
-            (d for d in ("/testbed", "/app") if os.path.isdir(d)), os.getcwd()
-        )
-        self._delegation_depth = delegation_depth
-        self._max_delegation_depth = max_delegation_depth
-        self._summarization = summarization or SummarizationConfig()
-        self._install_python_tools(cwd)
-        self.methodwriting = MethodWriting()
-        self.methodwriting.attach(self)
-        self.context_manager["python_cell_tools"] = Context(
-            doc(ShellTools, MethodWriting), prefix=True
-        )
-        self.context_manager["working_directory"] = Context(
-            expr="self._working_directory_context()"
-        )
-        install_summarizer(self._summarization, self)
+        try:
+            super().__init__(**({"llm": llm} if llm is not None else {}), **kwargs)
+            self._sessions_dir = sessions_dir
+            self._session_storage = session_storage
+            cwd = working_dir or next(
+                (d for d in ("/testbed", "/app") if os.path.isdir(d)), os.getcwd()
+            )
+            self._delegation_depth = delegation_depth
+            self._max_delegation_depth = max_delegation_depth
+            self._summarization = summarization or SummarizationConfig()
+            self._install_python_tools(cwd)
+            self.methodwriting = MethodWriting()
+            self.methodwriting.attach(self)
+            self.context_manager["python_cell_tools"] = Context(
+                doc(ShellTools, MethodWriting), prefix=True
+            )
+            self.context_manager["working_directory"] = Context(
+                expr="self._working_directory_context()"
+            )
+            install_summarizer(self._summarization, self)
+        except BaseException:
+            if session_storage is not None:
+                session_storage.close()
+            raise
 
     @no_trace
     def _working_directory_context(self) -> str:
@@ -251,10 +256,14 @@ class BenchAgent(
             try:
                 await self.shell.close()
             finally:
-                # The database this agent opened for itself; a storage a caller gave is the
-                # caller's to close.
-                if self._session_storage is not None:
-                    self._session_storage.close()
+                self._close_session_storage()
+
+    @no_trace
+    def _close_session_storage(self) -> None:
+        """Close only the database opened by this agent, at most once."""
+        storage, self._session_storage = self._session_storage, None
+        if storage is not None:
+            storage.close()
 
     async def _run_evaluation(self, task_input: dict) -> dict:
         """Entry point called by the Harbor runner."""

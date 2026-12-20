@@ -669,12 +669,16 @@ class BenchAgentHarness:
         """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
         bind_mcp_servers(self.agent, servers)
 
+    def discard(self) -> None:
+        """Release the session database if Gym cannot start this harness's turn."""
+        self.agent._close_session_storage()
+
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         from nooa.tools.shell_lifecycle import preserve_background_services
 
         async with preserve_background_services() as shells:
-            shells.adopt(self.agent.shell.session)
             try:
+                shells.adopt(self.agent.shell.session)
                 if attachments:
                     return await self.agent._solve_task(task, supplied_context=list(attachments))
                 # No images: the same call, and the same first request, as before.
@@ -1712,6 +1716,9 @@ async def run_gym_episode(
                     guard.violate = violate_then_checkpoint
             if tools:
                 bind_tools(agent, list(tools))
+            hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
+            # The root agent's first turn can already collapse: watch it before it is called.
+            hooks._watch(agent)
         except BaseException:
             # The agent is built but its turn will not start: it is asked to take down what
             # it set up at construction (an optional ``discard()``), as the worker does for
@@ -1720,9 +1727,6 @@ async def run_gym_episode(
             if callable(discard):
                 discard()
             raise
-        hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
-        # The root agent's first turn can already collapse: watch it before it is called.
-        hooks._watch(agent)
         try:
             with hooks_scope(hooks):
                 return_value = await invoke(agent)
