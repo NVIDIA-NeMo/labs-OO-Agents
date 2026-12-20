@@ -16,9 +16,10 @@ if TYPE_CHECKING:
     from nooa.tools._bash_session import BashSession
 
 logger = logging.getLogger(__name__)
-_current_scope: ContextVar[BackgroundServiceScope | None] = ContextVar(
+shell_service_scope: ContextVar[BackgroundServiceScope | None] = ContextVar(
     "shell_service_scope", default=None
 )
+"""The scope that owns the shells created here (``preserve_background_services``); None: none."""
 
 
 class BackgroundServiceScope:
@@ -40,17 +41,24 @@ class BackgroundServiceScope:
         self._sessions[id(session)] = session
 
     async def aclose(self) -> None:
+        """Stop accepting sessions; close each remaining handle, retrying a failure once."""
         self._closed = True
-        sessions = tuple(self._sessions.values())
+        results = await asyncio.gather(
+            *(self._close_session(session) for session in self._sessions.values()),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    async def _close_session(self, session: BashSession) -> None:
         try:
-            results = await asyncio.gather(
-                *(session.close() for session in sessions), return_exceptions=True
-            )
-            errors = [result for result in results if isinstance(result, BaseException)]
-            if errors:
-                raise errors[0]
-        finally:
-            self._sessions.clear()
+            await session.close()
+        except Exception:
+            # Checked close retains its state. Retry it once while the episode
+            # still owns the handle; a second failure needs external attention.
+            await session.close()
+        self._sessions.pop(id(session), None)
 
 
 @asynccontextmanager
@@ -63,18 +71,30 @@ async def preserve_background_services() -> AsyncIterator[BackgroundServiceScope
     harness remains responsible for killing services after grading.
     """
     scope = BackgroundServiceScope()
-    token = _current_scope.set(scope)
-    failed = False
+    token = shell_service_scope.set(scope)
+    invocation_error: BaseException | None = None
     try:
         yield scope
-    except BaseException:
-        failed = True
+    except BaseException as exc:
+        invocation_error = exc
         raise
     finally:
-        _current_scope.reset(token)
+        shell_service_scope.reset(token)
+        cleanup = asyncio.create_task(scope.aclose())
+        cancelled: asyncio.CancelledError | None = None
         try:
-            await scope.aclose()
-        except BaseException:
-            if not failed:
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    if not cleanup.cancelled():
+                        cancelled = cancelled or exc
+            cleanup.result()
+        except BaseException as exc:
+            primary = invocation_error if invocation_error is not None else cancelled
+            if primary is None:
                 raise
+            primary.add_note(f"Shell scope cleanup also failed: {exc!r}")
             logger.warning("Shell scope cleanup failed during invocation failure", exc_info=True)
+        if invocation_error is None and cancelled is not None:
+            raise cancelled
