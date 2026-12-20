@@ -52,9 +52,10 @@ When the sandbox supervisor stops the worker at the agent's time budget it sends
 SIGTERM and waits a short grace period before SIGKILL. The worker uses that window
 to stop the agent and write the episode it has so far with stop reason
 ``timeout_exceeded``, so Gym grades the sandbox state instead of failing the rollout.
-The checkpoint is written the moment the run is interrupted, before any cleanup, and
-only SIGTERM earns it: SIGINT or an internal cancellation leave no ``timeout_exceeded``
-result and stay failures. Gym cross-checks the stop reason against the supervisor's receipt.
+SIGTERM attempts a checkpoint before requesting cancellation. It skips the attempt if a
+rule has already invalidated the result or the publication lock is busy; it does not wait
+for that lock. Receipt and filesystem I/O can still stall until SIGKILL. SIGINT and
+internal cancellation leave no ``timeout_exceeded`` result and stay failures.
 
 The worker also writes the episode so far after every model call, without the request
 bodies, under the stop reason ``checkpoint``. A worker that is killed without warning
@@ -75,8 +76,9 @@ is not a result and carries no verdict, so it stays a ``checkpoint``; Gym grades
 unfinished run only when its supervisor stopped the worker at the budget, and its record
 shows that a policy applied and that no verdict was written. A checkpoint of a run that
 already broke a rule names the rules and is an error. It is saved when the rule is broken,
-and the checkpoint before it is removed first, so a worker killed meanwhile leaves no
-result that reads as a clean run.
+after attempting to remove the earlier checkpoint. A kill before removal or failed I/O
+can leave stale files. The host must validate the supervisor's stop evidence and applicable
+policy evidence before accepting a result; the result file alone cannot establish either.
 """
 
 from __future__ import annotations
@@ -488,9 +490,8 @@ async def run_payload(
     run = asyncio.current_task()
     assert run is not None
 
-    def write(episode, *, lean: bool = False) -> bool:
-        """Save ``episode`` as the result. False when it was not saved because it is out of date:
-        a rule was broken after it was built, and it does not name one."""
+    def write(episode, *, lean: bool = False, deadline: bool = False) -> bool:
+        """Return True only after publishing. A deadline save never waits for the publication lock."""
         # A checkpoint is the work so far, not a result: it has no verdict yet, and Gym recognises
         # it by its stop reason when the worker was killed (at its time budget that is a gradable
         # stop). So it stays a checkpoint, unless a rule was already broken. Every other save is
@@ -561,11 +562,15 @@ async def run_payload(
             # Built and written before the lock is taken: a large result takes time, and a
             # broken rule must not wait for it to remove what is on disk.
             tmp.write_text(episode.to_json(requests=keep_requests), encoding="utf-8")
-            with saving:
+            if not saving.acquire(blocking=not deadline):
+                return False
+            try:
                 if rule_broken.is_set() and not _names_a_violation(episode):
                     return False
                 tmp.replace(output_path)
-            return True
+                return True
+            finally:
+                saving.release()
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -577,7 +582,12 @@ async def run_payload(
         # write refreshes it in full when the run winds down in time.
         def deadline_save() -> None:
             nonlocal deadline_saved
-            if render and write(render[0]("timeout_exceeded"), lean=True):
+            # Rendering can update the policy receipt. Leave it alone once a violation
+            # has invalidated the result. A publisher can also arrive during rendering,
+            # so write() still checks validity and tries the lock at publication.
+            if not render or rule_broken.is_set() or saving.locked():
+                return
+            if write(render[0]("timeout_exceeded"), lean=True, deadline=True):
                 deadline_saved = True
 
         _checkpoint_then_cancel(deadline_save, run.cancel)
@@ -649,7 +659,7 @@ async def run_payload(
         nonlocal checkpointed
         violated = _names_a_violation(episode)
         if stop["signal"] and not violated:
-            # The stop already wrote the deadline result. A call that ends while the run winds
+            # The deadline save has already been attempted. A call that ends while the run winds
             # down must not replace it with a save that carries no verdict.
             return
         if violated:
