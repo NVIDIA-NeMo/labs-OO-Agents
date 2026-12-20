@@ -137,6 +137,18 @@ def tools_skill(
     the same way it uses any other skill on the agent. ``attr`` is the attribute the skill
     will be bound as; the skill's first line names it as the call path.
     """
+    tools = list(tools)
+    reserved = sorted(
+        tool.name
+        for tool in tools
+        if tool.name.startswith("_") or not tool.name.isidentifier() or hasattr(Skill, tool.name)
+    )
+    if reserved:
+        # A tool is offered as a method of one Skill. A name that Skill itself uses (or a
+        # private or special name) would replace part of the Skill, so it is refused by name.
+        raise ValueError(
+            f"cannot offer the task's tools {reserved} as methods: the names are reserved"
+        )
     methods = {tool.name: _skill_method(tool) for tool in tools}
     skill_cls = type(name, (Skill,), {"__doc__": _task_tools_doc(list(methods), attr), **methods})
     return skill_cls()
@@ -520,6 +532,14 @@ class DefaultHarness:
             (cls,),
             {
                 "agent_class": agent_class,
+                # A plain agent class under a benchmark policy keeps its policy members: the
+                # host reads them from the harness (see benchmark_guard below).
+                "benchmark_policy_required": getattr(
+                    agent_class, "benchmark_policy_required", False
+                ),
+                "benchmark_policy_gym_tools": getattr(
+                    agent_class, "benchmark_policy_gym_tools", False
+                ),
                 "turn_method": method,
                 "tool_binder": staticmethod(bind_tools) if bind_tools is not None else None,
                 "__doc__": f"The default harness for {agent_class.__name__}.",
@@ -568,6 +588,11 @@ class DefaultHarness:
         self.agent = agent_class(llm=llm, **given, **agent_kwargs)
         unused = {"metadata": bool(setup.metadata)}
         unused["sessions_dir"] = setup.sessions_dir is not None and "sessions_dir" not in given
+        unused["command_timeout_seconds"] = (
+            setup.command_timeout_seconds is not None
+            and "command_timeout_seconds" not in given
+            and "command_timeout_seconds" not in agent_kwargs
+        )
         for name, skipped in unused.items():
             if skipped:
                 setup_event(
@@ -577,6 +602,16 @@ class DefaultHarness:
                     detail="the default harness does not use it",
                     level=logging.WARNING,
                 )
+
+    @property
+    def benchmark_guard(self) -> Any:
+        """The agent's benchmark policy guard, for a plain agent class under a policy."""
+        return getattr(self.agent, "benchmark_guard", None)
+
+    def benchmark_policy_receipt(self) -> Any:
+        """The agent's policy receipt; ``None`` for an agent without a policy."""
+        receipt = getattr(self.agent, "benchmark_policy_receipt", None)
+        return receipt() if callable(receipt) else None
 
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         method = getattr(self.agent, self.turn_method)

@@ -3850,6 +3850,24 @@ async def test_a_failed_bench_turn_keeps_its_error_when_closing_fails_too(
         )
     assert episode.stop_reason == "error" and "the turn failed" in episode.error
     assert "the shell did not close" in caplog.text
+    # The episode says that the clean-up is unconfirmed, so a host can tell this stop from a
+    # clean one before it grades.
+    assert episode.runtime["cleanup_unconfirmed"] == "OSError: the shell did not close"
+
+
+async def test_the_local_shell_keeps_its_output_within_the_configured_limit(tmp_path):
+    """A command that prints far more than the limit costs no more memory than the limit: the
+    result keeps the start and the end and says how much was left out."""
+    from nooa_bench.gym import _local_shell
+
+    from nooa.config import TruncationConfig, effective
+
+    limit = effective(TruncationConfig).capture.max_shell_output
+    text = await _local_shell(
+        f"head -c {limit * 20} /dev/zero | tr '\\0' 'x'; echo END", cwd=str(tmp_path), timeout=60
+    )
+    assert len(text) < limit * 2 and "omitted" in text
+    assert text.startswith("xxx") and text.endswith("END\n[exit 0]")
 
 
 async def test_a_bench_agent_harness_whose_turn_never_ran_is_closed_by_close(tmp_path):

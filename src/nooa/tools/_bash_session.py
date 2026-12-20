@@ -402,9 +402,14 @@ class BashSession:
         sentinel = f"__CTRL_{secrets.token_hex(8)}__"
         process.stdin.write(f"echo {sentinel} >&3\n".encode())
         await process.stdin.drain()
-        await self._read_control_until(sentinel, timeout=5.0)
-        # Bash has answered: record it as the shell this session owns (not its launcher).
-        self._process_owner.confirm_started(process)
+        _, timed_out = await self._read_control_until(sentinel, timeout=5.0)
+        if reader.at_eof():
+            # The control channel closed before bash answered: the launcher of a staged
+            # shell refused the directory, or bash died. That is a failed start.
+            raise RuntimeError("bash ended before it answered on its control channel")
+        if not timed_out:
+            # Bash has answered: record it as the shell this session owns (not its launcher).
+            self._process_owner.confirm_started(process)
 
         # Run the one-time init command (env setup) before any user command.
         # If bash is lost while starting (startup drain or init), reset() raises

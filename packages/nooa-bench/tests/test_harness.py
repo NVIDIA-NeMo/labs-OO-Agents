@@ -421,3 +421,50 @@ async def test_a_plain_agent_with_only_discard_is_released_when_its_turn_never_r
     await harness.close()
     await harness.close()
     assert released == ["discarded"]
+
+
+def test_a_tool_name_that_the_skill_itself_uses_is_refused_by_name():
+    async def call() -> str:
+        return "x"
+
+    for name in ("__init__", "attach", "_private"):
+        with pytest.raises(ValueError, match="names are reserved"):
+            TaskSetup(
+                workdir="/w", tools=[Tool(name=name, description="d", callable=call)]
+            ).tools_skill()
+
+
+def test_a_plain_policy_agent_keeps_its_policy_members_on_the_harness():
+    """A host reads the policy members from the harness; for a plain agent class under a
+    policy the default harness passes them through."""
+
+    class Guarded(Plain):
+        benchmark_policy_required = True
+        benchmark_policy_gym_tools = True
+
+        def __init__(self, llm, **kwargs):
+            super().__init__(llm, **kwargs)
+            self.benchmark_guard = object()
+
+        def benchmark_policy_receipt(self):
+            return {"verdict": "pass"}
+
+    harness_class = DefaultHarness.for_agent(Guarded)
+    assert harness_class.benchmark_policy_required is True
+    assert harness_class.benchmark_policy_gym_tools is True
+    assert check_harness(harness_class) == []
+    harness = harness_class(None, TaskSetup(workdir="/w"))
+    assert harness.benchmark_guard is harness.agent.benchmark_guard
+    assert harness.benchmark_policy_receipt() == {"verdict": "pass"}
+    plain = DefaultHarness.for_agent(Plain)(None, TaskSetup(workdir="/w"))
+    assert plain.benchmark_guard is None and plain.benchmark_policy_receipt() is None
+    assert DefaultHarness.for_agent(Plain).benchmark_policy_required is False
+
+
+def test_a_command_timeout_the_agent_does_not_take_is_reported_as_skipped():
+    setup = TaskSetup(workdir="/w", command_timeout_seconds=30.0)
+    with collect_setup() as report:
+        DefaultHarness.for_agent(Plain)(None, setup)
+    assert ("task", "command_timeout_seconds", "skipped") in [
+        (e["step"], e["item"], e["outcome"]) for e in report
+    ]

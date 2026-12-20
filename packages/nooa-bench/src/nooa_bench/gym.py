@@ -614,6 +614,9 @@ class BenchAgentHarness:
         task_skills = load_task_skills(setup.skills_dir) if setup.skills_dir is not None else {}
         self.setup = setup
         self._closed = False
+        # Set when releasing the shells failed after a turn that had itself failed or been
+        # stopped; the host records it with the episode (``runtime["cleanup_unconfirmed"]``).
+        self.cleanup_failure: str | None = None
         self._loaded_task_skills = task_skills
         self._task_skills: dict[str, Any] = {}
         self._prepared = False
@@ -697,10 +700,11 @@ class BenchAgentHarness:
                 self._closed = True
                 try:
                     await self._release()
-                except Exception:
+                except Exception as release_error:
                     # The turn's own failure (or its cancellation) is what the host must see;
-                    # the failed release is logged beside it.
+                    # the failed release is logged beside it and kept for the episode.
                     logger.warning("closing BenchAgent after a failed turn failed", exc_info=True)
+                    self.cleanup_failure = f"{type(release_error).__name__}: {release_error}"
                 raise
             self._closed = True
             await self._release()
@@ -1262,10 +1266,22 @@ async def _start(
         raise
 
 
-async def _read_all(reader: asyncio.StreamReader, process: asyncio.subprocess.Process) -> bytes:
-    data = await reader.read()
+async def _read_all(reader: asyncio.StreamReader, process: asyncio.subprocess.Process) -> str:
+    """The command's output within the configured shell output limit, read to its end.
+
+    The pipe is drained in pieces into a bounded stream: a command that prints without end
+    costs no more memory than the limit, and never blocks on a full pipe.
+    """
+    from nooa._bounded_text import split
+    from nooa.config import TruncationConfig, effective
+    from nooa.snapshot import TextStream, render_output
+
+    head, tail = split(effective(TruncationConfig).capture.max_shell_output)
+    stream = TextStream(unit="bytes", head=head, tail=tail)
+    while chunk := await reader.read(65536):
+        stream.write(chunk)
     await process.wait()
-    return data
+    return render_output(stream.close())
 
 
 async def _local_shell(command: str, *, cwd: str, timeout: float) -> str:
@@ -1309,7 +1325,7 @@ async def _local_shell(command: str, *, cwd: str, timeout: float) -> str:
             raise
     finally:
         output.close()
-    text = stdout.decode(errors="replace").rstrip()
+    text = stdout.rstrip()
     if process.returncode != 0:
         raise RuntimeError(f"{text}\n[exit {process.returncode}]")
     return f"{text}\n[exit 0]"
@@ -1727,6 +1743,10 @@ async def run_gym_episode(
     required = policy_required
     gap_receipt: dict[str, Any] | None = None
     task_skill_error: str | None = None
+    # Why the harness could not be closed after a turn that had already failed or been
+    # stopped. The episode keeps the turn's own outcome; this says that what the harness
+    # started may still be running, so a host can tell such a stop from a clean one.
+    cleanup_unconfirmed: str | None = None
 
     def render(
         stop: str, *, error: str | None = None, return_value: Any = None, verdict: bool = True
@@ -1772,6 +1792,9 @@ async def run_gym_episode(
             episode.runtime["task_skill_bindings"] = json.dumps(skill_bindings)
         if task_skill_error is not None:
             episode.runtime["task_skill_error"] = task_skill_error
+        unconfirmed = cleanup_unconfirmed or getattr(agent, "cleanup_failure", None)
+        if unconfirmed:
+            episode.runtime["cleanup_unconfirmed"] = unconfirmed
         nonlocal gap_receipt
         policy = required or client._required_episode_policy is not None
         if policy and not verdict:
@@ -1923,8 +1946,9 @@ async def run_gym_episode(
             # ended the episode is what is reported: a close that fails as well is only logged.
             try:
                 await _close(agent)
-            except Exception:
+            except Exception as close_error:
                 logger.warning("Closing the harness failed", exc_info=True)
+                cleanup_unconfirmed = f"{type(close_error).__name__}: {close_error}"
             raise
         else:
             try:
