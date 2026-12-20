@@ -118,6 +118,17 @@ def descendants(
     exclude: Mapping[int, ProcessIdentity | None] | None = None,
 ) -> dict[int, ProcessIdentity]:
     """Snapshot PID/start-time pairs under root, pruning excluded service subtrees."""
+    return descendants_of({root[0]: root[1]}, exclude=exclude)
+
+
+def descendants_of(
+    roots: Mapping[int, ProcessIdentity | None],
+    *,
+    exclude: Mapping[int, ProcessIdentity | None] | None = None,
+) -> dict[int, ProcessIdentity]:
+    """Take one tree snapshot for a set of previously identified roots."""
+    if not roots:
+        return {}
     require_posix("Shell process tree")
     children: dict[int, list[tuple[int, ProcessIdentity]]] = {}
     try:
@@ -126,14 +137,16 @@ def descendants(
     except OSError as exc:
         logger.warning("Could not enumerate shell processes: %s", exc)
         return {}
-    root_pid, root_started = root
-    if process_identity(root_pid) != root_started:
-        return {}  # exclude a tree discovered under a recycled shell PID
     found: dict[int, ProcessIdentity] = {}
-    pending = list(children.get(root_pid, ()))
+    pending = [
+        child
+        for pid, started in roots.items()
+        if started is not None and process_identity(pid) == started
+        for child in children.get(pid, ())
+    ]
     while pending:
         pid, started = pending.pop()
-        if pid == root_pid or pid in found:
+        if pid in roots or pid in found:
             continue
         if exclude and pid in exclude and exclude[pid] in (None, started):
             continue  # if we couldn't identify a service root, err on the side of keeping it

@@ -80,6 +80,7 @@ class _BashProcess:
             # A bash started without close() first: only the newest one is owned.
             self._finalizer.detach()
         self.process = process
+        self._members.clear()
         self.identity = process_tree.process_identity(process.pid)
         self._program = _program(process.pid)
         self._close_maps()
@@ -160,21 +161,21 @@ class _BashProcess:
         if self.keep_background:
             if not self._ended(process) and not self._matches(process):
                 raise RuntimeError(f"could not confirm ownership of bash {process.pid}")
-            # Inherited pipes can still have service writers after Bash exits.
+            # Stop an ordinary idle shell before inspecting its pipes. When an
+            # independent service redirected output, Bash was their last writer.
+            # A selected foreground must instead keep its readers across transfer.
+            keep_host = not interrupt and (leave_foreground or self.replaced(process))
+            if not keep_host:
+                await self.stop_foreground(process)
+                await asyncio.sleep(0)  # let pipe transports observe EOF
             if not _spawn_output_drainer(process):
                 raise RuntimeError("could not transfer bash output pipes")
-            if not self._ended(process):
-                if leave_foreground and not interrupt:
-                    if not self._matches(process):
-                        raise RuntimeError("could not confirm foreground ownership for transfer")
-                    if process.stdin is not None:
-                        process.stdin.close()
-                    handed_off = True
-                elif not interrupt and self.replaced(process):
-                    pass  # legacy preservation of an abandoned exec service
-                else:
-                    self._kill_shell(process)
-                    await self._confirm_exit(process)
+            if leave_foreground and not interrupt and not self._ended(process):
+                if not self._matches(process):
+                    raise RuntimeError("could not confirm foreground ownership for transfer")
+                if process.stdin is not None:
+                    process.stdin.close()
+                handed_off = True
         else:
             await self._close_group(process, interrupt=interrupt)
         if finalizer is not None:
@@ -197,31 +198,85 @@ class _BashProcess:
         except TimeoutError as exc:
             raise RuntimeError(f"could not confirm exit of owned bash {process.pid}") from exc
 
+    def remember_jobs(self, jobs: dict[int, process_tree.ProcessIdentity | None]) -> None:
+        """Keep same-group witnesses from completed commands, before a possible leader exit."""
+        process = self.process
+        if process is None:
+            return
+        checked = {}
+        for pid, started in jobs.items():
+            try:
+                if started is not None and os.getpgid(pid) == process.pid:
+                    checked[pid] = started
+            except ProcessLookupError:
+                continue
+        if self._matches(process):
+            # These witnesses span commands. Forget stale witnesses rather
+            # than retaining every short-lived job for the shell's lifetime.
+            self._members = {
+                pid: start
+                for pid, start in self._members.items()
+                if process_tree.process_identity(pid) == start
+            }
+            self._members.update(checked)
+
+    def group_snapshot(
+        self, process: asyncio.subprocess.Process
+    ) -> tuple[dict[int, process_tree.ProcessIdentity], bool]:
+        """Which members are live, and does a prior witness still pin this session?"""
+        members = process_tree.group_members(process.pid)
+        # Bash led a private session with PGID == SID. While a previously
+        # verified member is still in it, neither number could have been reused
+        # during this enumeration. A matching number *alone* proves nothing.
+        owned = self._matches(process)
+        if not owned:
+            for pid, started in members.items():
+                if started != self._members.get(pid):
+                    continue
+                try:
+                    if (
+                        os.getsid(pid) == process.pid
+                        and process_tree.process_identity(pid) == started
+                    ):
+                        owned = True
+                        break
+                except ProcessLookupError:
+                    continue
+        if owned:
+            self._members.update(members)
+        return members, owned
+
     async def _close_group(
         self, process: asyncio.subprocess.Process, *, interrupt: bool = False
     ) -> None:
         """Signal the group while its leader is owned; escalate checked survivors individually."""
         if not self._ended(process) and not self._matches(process):
             raise RuntimeError(f"could not confirm ownership of bash {process.pid}")
-        members = process_tree.group_members(process.pid)
+        self.group_snapshot(process)
         if self._matches(process):
-            self._members.update(members)
             self._signal_group(process, signal.SIGKILL if interrupt else signal.SIGTERM)
         if not interrupt and not self._ended(process):
             try:
                 await self._confirm_exit(process)
             except RuntimeError:
                 pass  # the shell itself ignored TERM
-        # Only escalate identities captured while the leader vouched for its group.
-        # An unknown survivor (or a recycled PGID) is reported, never signalled.
-        process_tree.signal_processes(self._members, signal.SIGKILL)
-        await self._confirm_exit(process)
+        # Refresh *before* killing the leader or the last witness: children may
+        # have joined during TERM grace. Continue checking for late survivors.
         try:
             async with asyncio.timeout(_CLOSE_GRACE):
-                while process_tree.group_members(process.pid):
+                while True:
+                    members, owned = self.group_snapshot(process)
+                    if not members:
+                        break
+                    if not owned:
+                        raise RuntimeError(
+                            f"unverified survivors of bash group {process.pid}; cleanup incomplete"
+                        )
+                    process_tree.signal_processes(members, signal.SIGKILL)
                     await asyncio.sleep(0.02)
         except TimeoutError as exc:
             raise RuntimeError(f"could not confirm exit of bash group {process.pid}") from exc
+        await self._confirm_exit(process)
         self._members.clear()
 
 

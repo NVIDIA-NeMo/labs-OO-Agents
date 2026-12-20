@@ -623,3 +623,152 @@ def test_descendants_reject_a_recycled_root(monkeypatch):
     monkeypatch.setattr(process_tree, "_process_rows", lambda: iter([(102, 101, 150)]))
     monkeypatch.setattr(process_tree, "process_identity", lambda pid: 130)
     assert process_tree.descendants((101, 120)) == {}
+
+
+async def test_close_applies_unread_completion_and_keeps_its_service(tmp_path, reap, monkeypatch):
+    session = BashSession(cwd=tmp_path, keep_background_on_close=True)
+    async with session:
+        reader = session._control_reader
+        readline = reader.readline
+        queued = asyncio.Event()
+
+        async def hold_record():
+            # Read the exit code into the session's partial record, then hold
+            # the runner until the rest of the completion has reached its pipe.
+            if session._outstanding_record:
+                queued.set()
+                await asyncio.Event().wait()
+            return await readline()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "readline", hold_record)
+            call = asyncio.create_task(session.run("sleep 60 >/dev/null 2>&1 & echo $! > pid"))
+            try:
+                await asyncio.wait_for(queued.wait(), 3)
+                pid = await wait_pid(tmp_path / "pid")
+                reap.append(pid)
+            finally:
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+        assert session._outstanding_record == ["0"]
+        host = session._process.pid
+        await session.close()
+        assert not _alive(host) and _alive(pid)
+
+
+async def test_reset_after_leader_exit_uses_observed_job_as_group_witness(tmp_path, reap):
+    async with BashSession(cwd=tmp_path) as session:
+        child = await _start_job(session, "sleep 60 >/dev/null 2>&1 3>&-")
+        reap.append(child)
+        old = session._process.pid
+        await session.run("exit")
+        await session.reset()
+        assert not _alive(child)
+        assert int((await session.run("echo $$"))[0]) != old
+
+
+async def test_group_escalation_refreshes_members_after_grace(monkeypatch):
+    from unittest.mock import AsyncMock, Mock, call
+
+    owner = BashSession()._process_owner
+    host = owner.process = Mock(pid=101, returncode=None)
+    owner.identity = 100
+    monkeypatch.setattr(process_tree, "process_identity", {101: 100, 102: 110}.get)
+    monkeypatch.setattr(owner, "_confirm_exit", AsyncMock(side_effect=[RuntimeError(), None]))
+    monkeypatch.setattr(owner, "_ended", lambda proc: False)
+    monkeypatch.setattr(owner, "_signal_group", Mock())
+    snapshots = [{101: 100}, {101: 100, 102: 110}, {}]
+    monkeypatch.setattr(process_tree, "group_members", lambda pid: snapshots.pop(0))
+    send = Mock()
+    monkeypatch.setattr(process_tree, "signal_processes", send)
+    await owner._close_group(host)
+    assert send.call_args_list == [call({101: 100, 102: 110}, signal.SIGKILL)]
+
+
+async def test_group_number_without_matching_witness_never_authorizes_cleanup(monkeypatch):
+    from unittest.mock import Mock
+
+    owner = BashSession()._process_owner
+    owner.process = Mock(pid=101, returncode=0)
+    owner._members = {102: 110}
+    monkeypatch.setattr(process_tree, "group_members", lambda pid: {102: 112})
+    send = Mock()
+    monkeypatch.setattr(process_tree, "signal_processes", send)
+    with pytest.raises(RuntimeError, match="unverified survivors"):
+        await owner.close()
+    assert owner.process is not None
+    send.assert_not_called()
+
+
+async def test_interrupted_preservation_reports_unclassified_survivor(tmp_path, reap, monkeypatch):
+    session = BashSession(cwd=tmp_path, keep_background_on_close=True)
+    async with session:
+        earlier = await _start_job(session, "sleep 60 >/dev/null 2>&1")
+        reap.append(earlier)
+        call = asyncio.create_task(session.run("sh -c 'echo $$ > target; exec sleep 60'"))
+        try:
+            target = await wait_pid(tmp_path / "target")
+            reap.append(target)
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+        # Model a process joining after the last tree snapshot. A numeric PGID
+        # cannot distinguish its origin from a previously established service.
+        snapshot = process_tree.group_members
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                process_tree, "group_members", lambda gid: {**snapshot(gid), 123456789: 1}
+            )
+            with pytest.raises(RuntimeError, match="unclassified survivors"):
+                await session.close()
+        assert not _alive(target) and _alive(earlier)
+        await session.close()
+
+
+async def test_idle_close_independent_service_needs_no_reader(tmp_path, reap, monkeypatch):
+    from nooa.tools import _bash_process
+
+    async with BashSession(cwd=tmp_path, keep_background_on_close=True) as session:
+        service = await _start_job(session, "sleep 60 >/dev/null 2>&1")
+        reap.append(service)
+        host = session._process.pid
+        monkeypatch.setattr(_bash_process, "_drain_output_fds", lambda fds: False)
+        await session.close()
+        assert _alive(service) and not _alive(host)
+
+
+async def test_selected_foreground_requires_reader_receipt(tmp_path, monkeypatch):
+    from nooa.tools import _bash_process
+
+    async with BashSession(cwd=tmp_path, keep_background_on_close=True) as session:
+        call = asyncio.create_task(session.run("echo $$ > ready; while :; do sleep 1; done"))
+        try:
+            host = await wait_pid(tmp_path / "ready")
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(_bash_process, "_drain_output_fds", lambda fds: False)
+            with pytest.raises(RuntimeError, match="transfer bash output pipes"):
+                await session.close(leave_foreground=True)
+        assert session.running_process[0] == host and _alive(host)
+        await session.close(interrupt=True)
+
+
+async def test_preserved_close_classifies_late_member_with_no_prior_services(monkeypatch):
+    from unittest.mock import Mock
+
+    session = BashSession(keep_background_on_close=True)
+    session._started_without_services = True
+    session._unkilled = {102: 110}
+    host = Mock(pid=101, returncode=0)
+    groups = [({102: 110, 103: 120}, True), ({}, False)]
+    monkeypatch.setattr(session._process_owner, "group_snapshot", lambda proc: groups.pop(0))
+    send = Mock()
+    monkeypatch.setattr(
+        process_tree, "signal_processes", lambda targets, sig: send(targets.copy(), sig)
+    )
+    monkeypatch.setattr(process_tree, "process_identity", lambda pid: None)
+    monkeypatch.setattr(process_tree, "exited", lambda pid: True)
+    await session._finish_interrupted_group(host)
+    send.assert_called_once_with({102: 110, 103: 120}, signal.SIGKILL)
