@@ -330,3 +330,74 @@ def test_guarded_harness_records_additional_skills_dirs_in_receipt_when_present(
         "mcp_servers": [],
         "additional_skills_dirs": expected,
     }
+
+
+async def test_task_skill_is_text_only_and_searchable(tmp_path, workspace, monkeypatch):
+    task_dir = tmp_path / "task_skills"
+    _write_text_skill(task_dir)
+    (task_dir / "unrelated.py").write_text("# Not a skill declaration.\n")
+    package = task_dir / "package"
+    package.mkdir()
+    (package / "pyproject.toml").write_text("# Not a skill declaration.\n")
+    from nooa.skill_registry import SkillRegistry
+
+    discover = SkillRegistry.discover_skills_dirs
+
+    def check_roots(registry, roots):
+        assert task_dir not in roots, "task text must never enter plugin discovery"
+        return discover(registry, roots)
+
+    monkeypatch.setattr(SkillRegistry, "discover_skills_dirs", check_roots)
+    run_dir = tmp_path / "run_skills"
+    code = (
+        "assert 'external_review' in self.skills.search('checklist')\n"
+        "assert 'Check every external artifact' in self.skills.doc('external_review')\n"
+        "return_result(TaskResult(solution_description='ok', evidence='ok', how_to_verify='ok', report='ok'))"
+    )
+    harness = AtomHarness(
+        CellLLM([cell(code)]),
+        workdir=workspace,
+        additional_skills_dirs=[run_dir],
+        skills_dir=task_dir,
+    )
+    assert harness.additional_skills_dirs == (run_dir.resolve(),)
+    assert harness.options.additional_skills_dirs == [run_dir.resolve()]
+    result = await harness.solve("Use the task's skill.")
+    assert result.report == "ok"
+
+
+@pytest.mark.parametrize("bad", ["relative/skills", "/no/such/folder/for/skills", 7])
+def test_a_tasks_skills_dir_that_cannot_be_used_is_refused(workspace, bad):
+    with pytest.raises(ValueError, match="skills_dir"):
+        AtomHarness(FakeLLMClient([]), workdir=workspace, skills_dir=bad)
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [None, "---\nname: missing-description\n---\n", "---\nname: [broken\ndescription: Text\n---\n"],
+)
+def test_empty_or_malformed_task_skills_are_refused(tmp_path, workspace, contents):
+    if contents is not None:
+        _write_text_skill(tmp_path, body=contents)
+    with pytest.raises(ValueError, match="skills_dir|invalid task skill .*external-review"):
+        AtomHarness(CellLLM([]), workdir=workspace, skills_dir=tmp_path)
+
+
+@pytest.mark.parametrize("location", ["operator", "conventional", "writable"])
+async def test_task_root_that_is_also_a_plugin_location_is_refused_before_discovery(
+    tmp_path, workspace, location
+):
+    task_root = {
+        "operator": tmp_path / "skills",
+        "conventional": workspace / ".claude/skills",
+        "writable": workspace / ".nooa/skills",
+    }[location]
+    _write_text_skill(task_root)
+    harness = AtomHarness(
+        CellLLM([]),
+        workdir=workspace,
+        skills_dir=task_root,
+        additional_skills_dirs=[task_root] if location == "operator" else [],
+    )
+    with pytest.raises(ValueError, match="overlaps Atom plugin directory"):
+        await harness.solve("Use the task's skill.")

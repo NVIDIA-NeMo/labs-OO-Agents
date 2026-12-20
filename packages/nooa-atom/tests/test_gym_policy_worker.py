@@ -1477,3 +1477,36 @@ async def test_atom_is_shown_the_tasks_images_with_the_task(
         assert len(parts) == 1 and parts[0]["image_url"].startswith("data:image/png;base64,")
     else:
         assert parts == []  # a text-only model is told an image was left out, never sent it
+
+
+@pytest.mark.parametrize("problem", ["empty", "unreadable", "unbound"])
+async def test_invalid_task_skill_is_an_actionable_pre_turn_worker_error(
+    tmp_path, monkeypatch, wire, problem
+):
+    root = tmp_path / "skills"
+    root.mkdir()
+    if problem != "empty":
+        folder = root / "guide"
+        folder.mkdir()
+        (folder / "SKILL.md").write_bytes(
+            b"\xff"
+            if problem == "unreadable"
+            else b"---\nname: example\ndescription: A guide\n---\nInstructions."
+        )
+    if problem == "unbound":
+        from nooa.skill_registry import SkillRegistry
+
+        original = SkillRegistry.register
+
+        def skip_task_skill(registry, name, *args, **kwargs):
+            if name != "cmd.example":
+                return original(registry, name, *args, **kwargs)
+
+        monkeypatch.setattr(SkillRegistry, "register", skip_task_skill)
+    _, inputs, output = payload(tmp_path, task_context={"skills_dir": str(root)})
+    await main(inputs, output)
+    episode, _ = read(output)
+    assert episode.stop_reason == "error" and not wire[1]
+    assert str(root) in episode.error
+    if problem != "empty":
+        assert "guide" in episode.error

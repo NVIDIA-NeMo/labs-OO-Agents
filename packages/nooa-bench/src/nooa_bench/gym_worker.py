@@ -21,6 +21,26 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   required}``. An agent whose constructor names ``mcp_servers`` receives them and connects them
   its own way (Atom: ``self.<server>``). Any other agent gets each connected server as
   ``agent.<server>`` and, for a tool-calling loop, its tools as ``mcp__<server>__<tool>``.
+* ``task_context`` and ``task_metadata``: what the task says about itself. ``task_context`` is
+  the object the environment left for the agent (for a Harbor task: ``mcp_servers`` and
+  ``skills_dir``); ``task_metadata`` is the task row's own ``metadata``. Both are handed over
+  whole and by name, to a constructor that asks for them:
+
+  * ``skills_dir``: the task's folder of skills (``task_context["skills_dir"]``, an absolute
+    path in this sandbox). A task that brings one is refused for an agent whose constructor
+    does not name ``skills_dir``: without its skills it would be a different task. What the
+    folder holds is Agent Skills, one folder per skill with a ``SKILL.md``; those are the
+    entries an agent must load. Anything else in it is not part of the contract.
+  * ``task_metadata``: the row's metadata, an empty mapping when the task has none.
+  * ``task_context``: the whole object, an empty mapping when there is none.
+
+  What the task says is never overridden: ``agent_kwargs`` that name one of the three are
+  refused when the task says something under that name, and are left as they are when it
+  does not. The result's ``runtime`` names what the agent was given (``task_information``),
+  so a reader sees which rollouts used it. For Atom and BenchAgent, ``task_skill_bindings``
+  is a JSON array (in the string-valued runtime map) of source folders, declared names, and
+  actual attribute names. Skills take free declared names first, then ``skill_<name>`` and
+  numbered alternatives in source folder order; existing capabilities and grants keep theirs.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to the turn method as ``attachments`` and shown
   to the model with the task; an agent whose turn method has no such parameter is refused.
@@ -83,7 +103,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import inspect
 import json
 import os
 import shlex
@@ -99,11 +118,13 @@ from typing import Any
 
 from nooa.unifiedllm import HttpConfig, RetryConfig
 from nooa_bench.gym import (
+    BenchAgentHarness,
     GymEpisode,
     accepts_attachments,
     bind_gym_tools,
     bind_mcp_servers,
     connect_mcp_servers,
+    explicit_keywords,
     is_stdio_mcp_grant,
     load_task_media,
     resource_tools,
@@ -244,9 +265,62 @@ def _constructor_kwargs(
     agent_cls: type, run_command: Callable[[str], Any], workdir: str, agent_kwargs: dict[str, Any]
 ) -> dict[str, Any]:
     """``agent_kwargs`` verbatim, plus the worker-supplied values the constructor names explicitly."""
-    params = inspect.signature(agent_cls).parameters
+    params = explicit_keywords(agent_cls)
     supplied = {"run_command": run_command, "workdir": workdir, "working_dir": workdir}
     return {**{k: v for k, v in supplied.items() if k in params}, **agent_kwargs}
+
+
+# What a task says about itself, by the constructor argument that receives it.
+_TASK_ARGUMENTS = ("skills_dir", "task_metadata", "task_context")
+
+
+def _task_information(
+    payload: dict[str, Any], agent_cls: type, agent_kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """The task's own information, for the constructor arguments ``agent_cls`` names.
+
+    ``skills_dir`` is handed over only when the task brings one, and a task that brings one
+    needs an agent that takes it. ``task_metadata`` and ``task_context`` are handed over
+    whenever the constructor names them, empty when the task has none.
+    """
+    given_objects: dict[str, dict[str, Any]] = {}
+    for name in ("task_context", "task_metadata"):
+        # Only an absent key or null stands for "none": an empty list, 0 or "" is a malformed
+        # payload and is refused like any other value that is not an object.
+        value = payload.get(name)
+        if value is None:
+            value = {}
+        if not isinstance(value, dict):
+            raise ValueError(f"{name} must be an object, got {type(value).__name__}")
+        given_objects[name] = value
+    context, metadata = given_objects["task_context"], given_objects["task_metadata"]
+    params = explicit_keywords(agent_cls)
+    given: dict[str, Any] = {}
+    skills_dir = context.get("skills_dir")
+    # What the task says is never overridden by the run's settings. A run that used one of these
+    # names for a setting of its own keeps it as long as the task says nothing under that name.
+    from_task = {
+        "skills_dir": skills_dir is not None,
+        "task_metadata": bool(metadata),
+        "task_context": bool(context),
+    }
+    for name in _TASK_ARGUMENTS:
+        if name in agent_kwargs and from_task[name]:
+            raise ValueError(f"{name} is given by the task, not by agent_kwargs")
+    if skills_dir is not None:
+        if not isinstance(skills_dir, str) or not skills_dir.startswith("/"):
+            raise ValueError("the task's skills_dir must be an absolute path")
+        if "skills_dir" not in params:
+            raise ValueError(
+                f"the task brings skills ({skills_dir}), but {agent_cls.__name__} takes no "
+                "`skills_dir`; running it without them would be a different task"
+            )
+        given["skills_dir"] = skills_dir
+    if "task_metadata" in params and "task_metadata" not in agent_kwargs:
+        given["task_metadata"] = dict(metadata)
+    if "task_context" in params and "task_context" not in agent_kwargs:
+        given["task_context"] = dict(context)
+    return given
 
 
 def _checkpoint_then_cancel(checkpoint: Callable[[], None], cancel: Callable[[], object]) -> None:
@@ -395,7 +469,7 @@ async def run_payload(
     if (
         run_command is not None
         and not allow_local_shell
-        and "run_command" not in inspect.signature(agent_cls).parameters
+        and "run_command" not in explicit_keywords(agent_cls)
     ):
         raise ValueError(
             f"{payload['agent']} does not take run_command: it runs shell commands with a shell "
@@ -445,10 +519,12 @@ async def run_payload(
     if mcp_grants:
         if "mcp_servers" in supplied:
             raise ValueError("mcp_servers is given by Gym's grants, not by agent_kwargs")
-        if "mcp_servers" in inspect.signature(agent_cls).parameters:
+        if "mcp_servers" in explicit_keywords(agent_cls):
             supplied = {**supplied, "mcp_servers": mcp_grants}  # the agent's own way
         else:
             worker_grants = dict(mcp_grants)
+    task_information = _task_information(payload, agent_cls, supplied)
+    supplied = {**supplied, **task_information}
     policy_required = (
         getattr(agent_cls, "benchmark_policy_required", False) is True
         or "benchmark_policy" in supplied
@@ -512,7 +588,11 @@ async def run_payload(
         if policy_failed:
             episode.stop_reason, episode.return_value = "error", None
             codes = episode.runtime.get("benchmark_policy_violations") or "none recorded"
+            # A refused task skill is a pre-turn input error, not just a missing
+            # verdict. Preserve its actionable diagnostic alongside the policy failure.
             episode.error = f"benchmark policy verdict missing, failed, or incomplete ({codes})"
+            if task_error := episode.runtime.get("task_skill_error"):
+                episode.error += f": {task_error}"
         # A Gym tool that failed on the server's side: the task's state is not what the agent's
         # calls should have made it, so the run is not one to grade, however it went on. An agent
         # that calls the tool from its own code can catch the failure and finish.
@@ -534,6 +614,7 @@ async def run_payload(
             and episode.stop_reason != "timeout_exceeded"
             and not policy_failed
             and not tool_failed
+            and not episode.runtime.get("task_skill_error")
         ):
             # The run wound down after the stop as something else (the agent swallowed the
             # cancellation, or its teardown raised). The stop still classifies the episode; what
@@ -550,6 +631,9 @@ async def run_payload(
             trace_env=trace_env,
             payload_version=str(PAYLOAD_VERSION),
             **({"model_call": model_call_applied} if model_call_applied else {}),
+            **(
+                {"task_information": ",".join(sorted(task_information))} if task_information else {}
+            ),
             **artifacts,
             **({"stop_signal": stop["signal"]} if stop["signal"] else {}),
         )
@@ -610,6 +694,8 @@ async def run_payload(
                 # the episode can be rendered, so a stop that lands during a slow discovery
                 # still leaves a `timeout_exceeded` result. The task's own tools are bound by
                 # now, so a name shared between the two grants is refused.
+                if isinstance(agent, BenchAgentHarness):
+                    agent._reserve_grants(name.replace("-", "_") for name in worker_grants)
                 connected.update(await connect_mcp_servers(worker_grants))
                 bind_mcp_servers(agent, connected)
         except BaseException:

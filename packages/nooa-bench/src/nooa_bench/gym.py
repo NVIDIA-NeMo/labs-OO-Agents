@@ -42,7 +42,7 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel
 
-from nooa import Agent, strategy
+from nooa import Agent, Context, strategy
 from nooa.agents.summarization import summary_fork_active
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent, ToolResult
 from nooa.errors import (
@@ -56,9 +56,15 @@ from nooa.errors import (
 )
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
-from nooa.skill import Skill
+from nooa.skill import Skill, TextSkill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
+from nooa.task_skills import (
+    TaskSkillError,
+    allocate_task_skills,
+    load_task_skills,
+    task_skill_records,
+)
 from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
 
 __all__ = [
@@ -73,9 +79,11 @@ __all__ = [
     "bind_gym_tools",
     "accepts_attachments",
     "bind_mcp_servers",
+    "bind_task_skills",
     "connect_mcp_servers",
     "is_stdio_mcp_grant",
     "load_task_media",
+    "load_task_skills",
     "gym_tools_skill",
     "resource_tools",
     "run_gym_episode",
@@ -621,6 +629,32 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
 logger = logging.getLogger(__name__)
 
 
+def bind_task_skills(agent: Any, skills: Mapping[str, TextSkill]) -> None:
+    """Bind and advertise skills with the supplied names, without replacing agent attributes."""
+    for attr, skill in skills.items():
+        try:
+            if hasattr(agent, attr):
+                raise ValueError("the agent already defines it")
+            setattr(agent, attr, skill)
+            skill.attach(agent)
+            if getattr(agent, attr) is not skill:
+                raise ValueError("attribute does not hold the skill")
+        except Exception as error:
+            raise TaskSkillError(
+                f"cannot bind task skill {skill.source_dir} as self.{attr}: {error}"
+            ) from error
+    agent.context_manager["task_skills"] = _task_skills_block(skills)
+
+
+def _task_skills_block(skills: Mapping[str, TextSkill]) -> Context:
+    lines = [f"- self.{attr}: {skill.description}" for attr, skill in skills.items()]
+    return Context(
+        "Skills this task brings. Before you use one, read its instructions with "
+        "print(doc(self.<name>)); its files are in self.<name>.files.\n" + "\n".join(lines),
+        prefix=True,
+    )
+
+
 class BenchAgentHarness:
     """NOOA's ``BenchAgent`` for a Gym rollout: ``agent: nooa_bench.gym:BenchAgentHarness``.
 
@@ -635,15 +669,49 @@ class BenchAgentHarness:
 
     A task's images (``attachments``) are passed to the agent as its ``supplied_context``
     argument; its first cell shows them with the task.
+
+    ``skills_dir`` is the folder of skills a task brings (see :func:`load_task_skills`). Each
+    skill is put on the agent and named in its context.
     """
 
-    def __init__(self, llm: Any, *, workdir: str | None = None, **bench_agent_kwargs: Any) -> None:
+    def __init__(
+        self,
+        llm: Any,
+        *,
+        workdir: str | None = None,
+        skills_dir: str | Path | None = None,
+        **bench_agent_kwargs: Any,
+    ) -> None:
         from nooa_bench.bench_agent import BenchAgent
 
+        # Read before the agent exists: a task whose skills cannot be loaded starts nothing.
+        task_skills = load_task_skills(skills_dir) if skills_dir is not None else {}
         self.agent = BenchAgent(llm=llm, working_dir=workdir, **bench_agent_kwargs)
+        self._task_skills = allocate_task_skills(task_skills.values(), dir(self.agent))
+        if self._task_skills:
+            bind_task_skills(self.agent, self._task_skills)
+        self._reserved_grants: set[str] = set()
+
+    def _reserve_grants(self, names: Iterable[str]) -> None:
+        """Reallocate from declarations, not previous aliases, as Gym grants arrive."""
+        self._reserved_grants.update(names)
+        if self._reserved_grants.isdisjoint(self._task_skills):
+            return
+        for attr in self._task_skills:
+            delattr(self.agent, attr)
+        rebound = allocate_task_skills(
+            self._task_skills.values(), {*dir(self.agent), *self._reserved_grants}
+        )
+        self._task_skills = {}
+        bind_task_skills(self.agent, rebound)
+        self._task_skills = rebound
+
+    def _gym_task_skill_records(self) -> list[dict[str, str]]:
+        return task_skill_records(self._task_skills)
 
     def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
         """Put the environment's tools on the BenchAgent, where its code can call them."""
+        self._reserve_grants([attr])
         if hasattr(self.agent, attr):
             raise ValueError(
                 f"cannot bind the task's tools as self.{attr}: BenchAgent already defines it"
@@ -653,6 +721,7 @@ class BenchAgentHarness:
 
     def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
         """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
+        self._reserve_grants(servers)
         bind_mcp_servers(self.agent, servers)
 
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
@@ -660,13 +729,31 @@ class BenchAgentHarness:
 
         async with preserve_background_services() as shells:
             shells.adopt(self.agent.shell.session)
+            # A skill's shell is the agent's too: a service started from it stays up for the
+            # verifier like one started from the agent's own shell.
+            for skill in self._task_skills.values():
+                shells.adopt(skill.shell.session)
             try:
                 if attachments:
                     return await self.agent._solve_task(task, supplied_context=list(attachments))
                 # No images: the same call, and the same first request, as before.
                 return await self.agent._solve_task(task)
             finally:
-                await self.agent.aclose()
+                try:
+                    await self.agent.aclose()
+                finally:
+                    # Each of the task's skills has a shell of its own in its folder. Every one
+                    # is closed, also when closing another failed; the first failure is raised.
+                    failures: list[BaseException] = []
+                    for skill in self._task_skills.values():
+                        try:
+                            closing = skill.detach()
+                            if inspect.isawaitable(closing):
+                                await closing
+                        except Exception as error:
+                            failures.append(error)
+                    if failures:
+                        raise failures[0]
 
 
 # A safety bound on one file a task brings in, not a limit on text a model reads. The same bound
@@ -703,10 +790,19 @@ def load_task_media(entries: Iterable[Mapping[str, Any]] | None) -> list[Any]:
     return media
 
 
+def explicit_keywords(callable_: Callable[..., Any]) -> set[str]:
+    """Parameters that explicitly accept a keyword of their own name."""
+    return {
+        p.name
+        for p in inspect.signature(callable_).parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+
+
 def accepts_attachments(method: Callable[..., Any]) -> bool:
     """Whether an agent's entry point takes the task's media (an ``attachments`` parameter)."""
     try:
-        return "attachments" in inspect.signature(method).parameters
+        return "attachments" in explicit_keywords(method)
     except (TypeError, ValueError):
         return False
 
@@ -1217,16 +1313,23 @@ _STOP_REASONS: tuple[tuple[type[BaseException], str], ...] = (
 )
 
 
-def _classify(exc: BaseException) -> tuple[str, str]:
-    """Walk the cause chain: NOOA wraps limit errors, and Atom wraps turn failures."""
+def _exception_chain(exc: BaseException) -> Iterable[BaseException]:
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _classify(exc: BaseException) -> tuple[str, str]:
+    """Walk the cause chain: NOOA wraps limit errors, and Atom wraps turn failures."""
+    for current in _exception_chain(exc):
+        if isinstance(current, TaskSkillError):
+            return "error", str(current)
         for error_type, reason in _STOP_REASONS:
             if isinstance(current, error_type):
                 return reason, str(current)
-        current = current.__cause__ or current.__context__
     return "error", f"{type(exc).__name__}: {exc}"
 
 
@@ -1544,6 +1647,7 @@ async def run_gym_episode(
     hooks: _ToolHooks | None = None
     required = policy_required
     gap_receipt: dict[str, Any] | None = None
+    task_skill_error: str | None = None
 
     def render(
         stop: str, *, error: str | None = None, return_value: Any = None, verdict: bool = True
@@ -1585,6 +1689,11 @@ async def run_gym_episode(
             terminal_response_id=terminal_response_id,
             compactions=compactions,
         )
+        records = getattr(type(agent), "_gym_task_skill_records", None)
+        if callable(records) and (bindings := records(agent)):
+            episode.runtime["task_skill_bindings"] = json.dumps(bindings)
+        if task_skill_error is not None:
+            episode.runtime["task_skill_error"] = task_skill_error
         nonlocal gap_receipt
         policy = required or client._required_episode_policy is not None
         if policy and not verdict:
@@ -1650,7 +1759,9 @@ async def run_gym_episode(
                 receipt["phase"] != "final" or receipt["verdict"] != "pass"
             ):
                 episode.stop_reason, episode.return_value = "error", None
-                episode.error = "benchmark policy/coverage verdict failed or incomplete"
+                episode.error = (
+                    task_skill_error or "benchmark policy/coverage verdict failed or incomplete"
+                )
         return episode
 
     if snapshot is not None:
@@ -1736,6 +1847,10 @@ async def run_gym_episode(
         stop_reason, error = _classify(exc)
     except Exception as exc:
         stop_reason, error = _classify(exc)
+        task_skill_error = next(
+            (str(cause) for cause in _exception_chain(exc) if isinstance(cause, TaskSkillError)),
+            None,
+        )
     except asyncio.CancelledError:
         reason = interrupt() if interrupt is not None else None
         if reason is None:
