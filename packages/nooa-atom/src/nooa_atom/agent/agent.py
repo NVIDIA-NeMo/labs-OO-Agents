@@ -296,7 +296,7 @@ class AtomCodeAct(CodeActV2):
                 var.reset(token)
         if isinstance(result, TaskResult):
             if contract is not None and contract.settle_work:
-                await owner.accept_handoff()
+                await owner.accept_handoff(result)
             result = finished(result)
         if (
             call.method_name == "handle"

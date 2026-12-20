@@ -137,16 +137,17 @@ class _BashProcess:
         now = _program(process.pid)
         return self._program is not None and now is not None and now != self._program
 
-    async def close(self, *, interrupt: bool = False, leave_foreground: bool = False) -> None:
-        """End bash; on a forced interrupt, stop even a foreground program that replaced it."""
+    async def close(self, *, interrupt: bool = False, leave_foreground: bool = False) -> bool:
+        """End ownership; return True only for an explicit handoff with its pipes adopted."""
         process, finalizer = self.process, self._finalizer
         if process is None:
-            return
+            return False
+        handed_off = False
         if process.returncode is None:
             if self.keep_background and leave_foreground and not interrupt:
                 # The service can be bash itself (a loop of builtins), not just a child
                 # or an exec replacement. EOF lets bash exit once the command ends.
-                _spawn_output_drainer(process)
+                handed_off = self._matches(process) and _spawn_output_drainer(process)
                 if process.stdin is not None:
                     process.stdin.close()
             elif self._loop is not asyncio.get_running_loop():
@@ -167,6 +168,7 @@ class _BashProcess:
         if self.process is process:  # not restarted meanwhile
             self._close_maps()
             self.process = self._loop = self._finalizer = None
+        return handed_off
 
     async def _close_group(self, process: asyncio.subprocess.Process) -> None:
         """SIGTERM the process group, wait, then SIGKILL it on timeout."""
@@ -206,7 +208,14 @@ def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> bool:
     """
     try:
         transport = proc._transport  # type: ignore[attr-defined]
-        return drain_output_pipes(transport.get_pipe_transport(fd) for fd in (1, 2))
+        # An exec with redirected output may already have closed one or both
+        # original bash pipes. No future writer can use a pipe at EOF.
+        pipes = [
+            transport.get_pipe_transport(fd)
+            for fd, stream in ((1, proc.stdout), (2, proc.stderr))
+            if stream is None or not stream.at_eof()
+        ]
+        return not pipes or drain_output_pipes(pipes)
     except Exception:
         logger.warning("Could not get bash's output pipes", exc_info=True)
         return False

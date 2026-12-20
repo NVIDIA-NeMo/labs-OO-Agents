@@ -61,6 +61,16 @@ _GRANT_TRANSPORTS = ("streamable-http", "sse")
 _GRANT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 
+def _verify_handoff(root: Any, outcome: Any) -> None:
+    """Reject an unfulfilled root result after the registry has closed its jobs and shells."""
+    if (
+        isinstance(outcome, Done)
+        and isinstance(outcome.result, TaskResult)
+        and outcome.result.leave_running
+    ):
+        root._agent._shells.verify_handoff(outcome.result)
+
+
 class MCPGrantError(RuntimeError):
     """A required MCP server granted to the rollout did not connect."""
 
@@ -679,6 +689,11 @@ class AtomHarness(Agent):
             except BaseException as exc:
                 guard.violate("close_failed")
                 error = error or exc
+            if error is None:
+                try:
+                    _verify_handoff(root, outcome)
+                except BaseException as exc:
+                    error = exc
             try:
                 receipt = guard.finish(
                     registry,
@@ -779,6 +794,7 @@ class AtomHarness(Agent):
                     shutil.rmtree(self._owned_root, ignore_errors=True)
             if cancelled is not None:
                 raise cancelled
+        _verify_handoff(root, outcome)
         if not isinstance(outcome, Done) or not isinstance(outcome.result, TaskResult):
             ended_with = (
                 f"{type(outcome).__name__} carrying {type(outcome.result).__name__}"

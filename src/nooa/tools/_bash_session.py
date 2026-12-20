@@ -1001,8 +1001,10 @@ class BashSession:
             self._cwd = cwd
             await self._start_unlocked()
 
-    async def close(self, *, interrupt: bool = False, leave_foreground: bool = False) -> None:
-        """End the session. A host may keep the foreground on normal, scoped close only."""
+    async def close(
+        self, *, interrupt: bool = False, leave_foreground: bool = False
+    ) -> bool | None:
+        """End the session. For an explicit foreground handoff, return whether it took place."""
         # Whatever ran, this session's sentinel is no longer awaited.
         self._outstanding_sentinel = None
         self._recovering = False
@@ -1016,7 +1018,7 @@ class BashSession:
 
         # Stop bash before killing retained command children: its waiting command tail
         # must not resume. Keep the snapshot for the next call if identity is unreadable.
-        await self._process_owner.close(
+        handed_off = await self._process_owner.close(
             interrupt=interrupt or bool(self._unkilled), leave_foreground=leave_foreground
         )
         if self._unkilled:
@@ -1028,3 +1030,4 @@ class BashSession:
         # Locks are not replaced here: close() runs inside run() during a reset,
         # and a fresh lock would let a queued caller bypass the holder. A loop
         # change is handled by _ensure_lock_on_current_loop().
+        return handed_off if leave_foreground else None

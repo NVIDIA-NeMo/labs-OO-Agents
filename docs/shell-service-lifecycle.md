@@ -29,9 +29,11 @@ it: `TaskResult(..., leave_running=["server"])`. The job must run a Shell
 command (`self.jobs.launch(sh.run("cmd"), name="server")`). Its command is
 then not stopped when the session closes, even if the command is a loop in
 bash itself. The handoff waits for bash to open its command files; the agent
-need not add a sleep after launch. Detached readers keep draining
-its output, and it is left to the host like a Shell's background process. A
-job that is not named is refused as before, and the refusal names the field.
+need not add a sleep after launch. Before returning a result naming a job,
+Gym checks that the foreground was handed off and that detached readers took
+its output pipes. A missing transfer fails the solve and names the job. This
+checks the transfer at teardown, not whether the service stays up or is ready.
+A job that is not named is refused as before, and the refusal names the field.
 A name that is not a running job is refused too. Outside such a scope
 `leave_running` is refused, because jobs stop when the session closes.
 The permission belongs to that launch: cancelling it still stops the command,

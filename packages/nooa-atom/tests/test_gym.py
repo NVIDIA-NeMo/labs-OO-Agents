@@ -471,6 +471,63 @@ async def test_a_job_named_in_leave_running_outlives_the_episode(tmp_path, monke
                 os.killpg(os.getpgid(int(pidfile.read_text())), signal.SIGKILL)
 
 
+@pytest.mark.parametrize("guarded", [False, True], ids=["plain", "guarded"])
+@pytest.mark.parametrize("fault", ["stderr", "foreground", "ended"])
+async def test_solve_names_the_incomplete_handoff(tmp_path, monkeypatch, guarded, fault):
+    import asyncio
+
+    from nooa_atom.agent import work_shell
+
+    from nooa.tools import _bash_process
+
+    monkeypatch.chdir(tmp_path)
+    command = "echo $$ > server.pid; exec sleep 60"
+    start = f"self.jobs.launch(Shell().run({command!r}), name='server')\n"
+    llm = CellLLM([python_cell(start + _finish(["server"]), "call-1")])
+    harness = (_harness if guarded else AtomHarness)(llm, workdir=tmp_path)
+    adopted = []
+    if fault == "stderr":
+        # Pumps are cancelled in stdout/stderr order. One real detached reader
+        # succeeds; the other returns the base drainer's failure indicator.
+        drain = work_shell.drain_output_pipes
+
+        def adopt_one(transports):
+            success = len(adopted) == 0 and drain(transports)
+            adopted.append(success)
+            return success
+
+        monkeypatch.setattr(work_shell, "drain_output_pipes", adopt_one)
+    elif fault == "foreground":
+        monkeypatch.setattr(_bash_process, "_spawn_output_drainer", lambda process: False)
+    else:
+        # The turn's job was accepted and then ended before session teardown.
+        accept = work_shell.ShellOwner.accept_handoff
+
+        async def accept_then_cancel(owner, result):
+            await accept(owner, result)
+            (job,) = owner._handoff
+            await job.cancel()
+
+        monkeypatch.setattr(work_shell.ShellOwner, "accept_handoff", accept_then_cancel)
+    try:
+        async with asyncio.timeout(45):
+            missing = "foreground, stdout, stderr" if fault == "ended" else fault
+            with pytest.raises(
+                RuntimeError,
+                match=rf"handoff failed for 'server' \(generation \d+: missing {missing}\)",
+            ):
+                await _solve(harness, "Start the service")
+        if guarded:
+            assert harness.benchmark_policy_receipt()["outcome"] == "error"
+        if fault == "stderr":
+            assert adopted == [True, False]
+    finally:
+        pidfile = tmp_path / "server.pid"
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
 async def test_kept_child_cannot_leave_a_replacement_job_by_reusing_its_name(tmp_path, monkeypatch):
     import asyncio
 

@@ -76,6 +76,7 @@ from typing import Annotated, Any, Literal
 from nooa import hidden
 from nooa.agentdoc import spec
 from nooa.config import TruncationConfig, effective
+from nooa.interactive import TaskResult
 from nooa.overflow import OverflowDir
 from nooa.runtime.cell_deadline import deadline_cancel
 from nooa.snapshot import Text, TextStream, cut, render_output, render_python
@@ -199,6 +200,7 @@ class _Capture:
         # written: it names no file, so a file the stream opens later is
         # deleted on close (else it would hold a slot in the shared folder).
         self.unnamed = False
+        self.reader_transferred = False
 
     def feed(self, chunk: bytes) -> None:
         with contextlib.suppress(ValueError):  # closed: late output has no reader
@@ -218,7 +220,7 @@ class _Capture:
             # A background writer inherited this command FIFO, not bash's stdout/stderr.
             # Hand off before Shell.close (or loop shutdown) closes our last reader.
             if keep_background and not transport.is_closing():
-                drain_output_pipes([transport])
+                self.reader_transferred = drain_output_pipes([transport])
             raise
         except Exception:
             pass
@@ -394,6 +396,14 @@ def _check_timeout(value: Any) -> float:
     return float(value)
 
 
+@dataclass
+class _HandoffReceipt:
+    generation: int
+    foreground: bool = False
+    stdout: bool = False
+    stderr: bool = False
+
+
 class ShellOwner:
     """Shells started under one owner, closed together: an agent session closes its own.
 
@@ -406,8 +416,10 @@ class ShellOwner:
 
     def __init__(self, *, overflow_files: bool = True, agent: Any = None) -> None:
         self._shells: weakref.WeakSet[Shell] = weakref.WeakSet()
-        self._handoff: dict[Job, Shell] = {}
+        self._handoff: dict[Job, tuple[Shell, _HandoffReceipt]] = {}
         self._candidate: dict[Job, Shell] = {}
+        self._accepted_result: TaskResult | None = None
+        self._receipts: dict[str, _HandoffReceipt] = {}
         self._closed = False
         # Whether files are written at all (False: none). With ``agent`` it is
         # decided at each capture from ``effective(TruncationConfig, agent)``,
@@ -461,7 +473,7 @@ class ShellOwner:
         """Remember exact job generations; never look up a retained command by name at close."""
         self._candidate = jobs
 
-    async def accept_handoff(self) -> None:
+    async def accept_handoff(self, result: TaskResult) -> None:
         """Wait for bash to open the command files before the host can close the session."""
         jobs, self._candidate = self._candidate, {}
         for job, shell in jobs.items():
@@ -475,12 +487,34 @@ class ShellOwner:
                 raise RuntimeError(f"Timed out starting retained Shell job {job.name!r}") from exc
             if job.status != "running":
                 raise RuntimeError(f"Retained Shell job {job.name!r} already ended ({job.status})")
-        self._handoff = jobs
+        self._handoff = {job: (shell, _HandoffReceipt(job.id)) for job, shell in jobs.items()}
+        self._accepted_result = result if jobs else None
+        self._receipts = {job.name: receipt for job, (_, receipt) in self._handoff.items()}
+
+    def verify_handoff(self, result: TaskResult) -> None:
+        """Check the returned turn's transfers after teardown, not the earlier permission."""
+        failures = []
+        for name in dict.fromkeys(result.leave_running):
+            receipt = self._receipts.get(name) if self._accepted_result is result else None
+            if receipt is None:
+                failures.append(f"{name!r} (no accepted generation)")
+            else:
+                missing = [
+                    part
+                    for part in ("foreground", "stdout", "stderr")
+                    if not getattr(receipt, part)
+                ]
+                if missing:
+                    failures.append(
+                        f"{name!r} (generation {receipt.generation}: missing {', '.join(missing)})"
+                    )
+        if failures:
+            raise RuntimeError("leave_running handoff failed for " + "; ".join(failures))
 
     def handoff_on_close(self) -> None:
-        for job, shell in self._handoff.items():
-            if shell._can_handoff(job):
-                shell._leaving_task = job._task
+        for job, (shell, receipt) in self._handoff.items():
+            if job._task is not None and shell._can_handoff(job):
+                shell._leaving = job._task, receipt
 
     async def aclose(self) -> None:
         """Close every open Shell this owner adopted (also one still starting); final."""
@@ -566,7 +600,7 @@ class Shell:
         self._confirmed_cwd: str | None = None
         self._busy: str | None = None  # the command running now
         self._busy_job: str | None = None  # the job it runs in (None: a direct run)
-        self._leaving_task: asyncio.Task | None = None
+        self._leaving: tuple[asyncio.Task, _HandoffReceipt] | None = None
         self._busy_task: asyncio.Task | None = None  # the task running it
         # Runs handed over at the cell deadline while still queued: their job names.
         self._handed_jobs: dict[asyncio.Future, str] = {}
@@ -687,7 +721,7 @@ class Shell:
                     await self._start(generation)
                 result = await self._send_locked(command, stdin, timeout, generation)
             finally:
-                self._leaving_task = None
+                self._leaving = None
                 self._busy = self._busy_job = self._busy_task = None
                 session = self._session
                 if session is not None:
@@ -945,12 +979,33 @@ class Shell:
                     progress.close()
                 if (deadline := deadline_cancel()) is not None:
                     deadline.note(_deadline_note(command))
-                if self._leaving_task is asyncio.current_task() and not interrupting:
-                    # The owner is closing, not cancelling an ordinary job. Only the
-                    # Python await ends; the foreground command and its pipes survive.
-                    inner.cancel()
+                if (
+                    self._leaving is not None
+                    and self._leaving[0] is asyncio.current_task()
+                    and not interrupting
+                ):
+                    receipt = self._leaving[1]
+                    # An accepted command may already have returned to bash, or be in
+                    # timeout recovery. Neither counts as a foreground handoff.
+                    cancelled = inner.cancel()
                     await asyncio.gather(inner, return_exceptions=True)
-                    await session.close(leave_foreground=True)
+                    if (
+                        cancelled
+                        and not statusfile.exists()
+                        and self._running_bash(session) is not None
+                    ):
+                        receipt.foreground = await session.close(leave_foreground=True) is True
+                        # These pumps belong to this command, not a previous command
+                        # that left a background writer on the same Shell.
+                        for pump, _, _ in pumps:
+                            pump.cancel()
+                        await asyncio.gather(
+                            *(pump for pump, _, _ in pumps), return_exceptions=True
+                        )
+                        receipt.stdout, receipt.stderr = (
+                            out.reader_transferred,
+                            err.reader_transferred,
+                        )
                     raise
                 if await self._interrupt(inner, before, session, generation):
                     raise asyncio.CancelledError(self._note) from None
@@ -1223,8 +1278,7 @@ class Shell:
             and not self._busy_task.cancelling()
             and self._session is not None
             and self._session.keep_background_on_close
-            and self._pidfile is not None
-            and self._pidfile.exists()
+            and self._running_bash(self._session) is not None
         )
 
     def _running_bash(
