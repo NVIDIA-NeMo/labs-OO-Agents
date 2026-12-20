@@ -716,7 +716,11 @@ class Shell:
             await session.start()
             return await self._bash_pid(session)
         except BaseException:
-            await asyncio.shield(session.close())
+            # A failed restart still has the previous commands' capture pumps.
+            if self._session is session:
+                await asyncio.shield(session.stop_for_restart())
+            else:
+                await asyncio.shield(session.close())
             raise
 
     # ---- lifecycle ---------------------------------------------------------
@@ -1169,7 +1173,7 @@ class Shell:
             # can be the timed-out program (exec); spare only earlier background jobs.
             targets.update(process_tree.descendants(bash, exclude=before))
         try:
-            await session.close(interrupt=True)
+            await session.stop_for_restart()
         finally:
             process_tree.signal_processes(targets, signal.SIGKILL)
         if self._generation != generation:  # closed while that close ran
