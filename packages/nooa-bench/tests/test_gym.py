@@ -251,7 +251,9 @@ async def test_an_agent_called_twice_ends_at_its_second_turn():
 
     try:
         episode = await run_gym_episode(
-            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda llm, tools: ShellAgent(
+                llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
+            ),
             two_turns,
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
         )
@@ -416,19 +418,22 @@ def test_bind_gym_tools_with_no_tools_changes_nothing():
     assert not hasattr(agent, "task_tools") and agent.extra_tools == []
 
 
-async def test_run_gym_episode_binds_tools_with_the_given_binder():
+async def test_run_gym_episode_hands_the_tools_to_the_harness_factory():
     log: list[dict] = []
     server, task, port = await _serve(_responses_app(log))
     bound: list = []
+
+    def factory(llm, tools):
+        agent = ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]"))
+        bound.append((agent, [t.name for t in tools]))
+        return agent
+
     try:
         episode = await run_gym_episode(
-            lambda llm: ShellAgent(
-                llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
-            ),
+            factory,
             lambda agent: agent.solve("say hi"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             tools=_two_tools([]),
-            bind_tools=lambda agent, tools: bound.append((agent, [t.name for t in tools])),
         )
     finally:
         server.should_exit = True
@@ -517,7 +522,7 @@ async def test_run_gym_episode_records_wire_and_tools():
 
     try:
         episode = await run_gym_episode(
-            lambda llm: ShellAgent(llm=llm, run_command=run_command),
+            lambda llm, tools: ShellAgent(llm=llm, run_command=run_command),
             lambda agent: agent.solve("say hi"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             max_policy_calls=5,
@@ -556,7 +561,9 @@ async def test_declared_sampling_settings_are_sent_on_every_policy_call():
     }
     try:
         episode = await run_gym_episode(
-            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda llm, tools: ShellAgent(
+                llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
+            ),
             lambda agent: agent.solve("task"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             sampling=sampling,
@@ -576,7 +583,9 @@ async def test_no_sampling_field_is_sent_unless_declared_and_unknown_ones_are_re
 
     def run(sampling):
         return run_gym_episode(
-            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda llm, tools: ShellAgent(
+                llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
+            ),
             lambda agent: agent.solve("task"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             sampling=sampling,
@@ -624,7 +633,9 @@ async def test_run_gym_episode_policy_budget_is_a_gradable_stop():
     server, task, port = await _serve(_responses_app(log))
     try:
         episode = await run_gym_episode(
-            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda llm, tools: ShellAgent(
+                llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
+            ),
             lambda agent: agent.solve("say hi"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             max_policy_calls=1,
@@ -761,7 +772,7 @@ async def _second_request_types(replay_reasoning: bool) -> tuple[list[str], GymE
 
     try:
         episode = await run_gym_episode(
-            lambda llm: ShellAgent(llm=llm, run_command=run_command),
+            lambda llm, tools: ShellAgent(llm=llm, run_command=run_command),
             lambda agent: agent.solve("say hi"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             max_policy_calls=5,
@@ -850,7 +861,7 @@ async def _image_request_content(media_inputs: tuple[str, ...]) -> list[dict]:
     server, task, port = await _serve(_final_message_app(log))
     try:
         episode = await run_gym_episode(
-            _ImageAgent,
+            lambda llm, tools: _ImageAgent(llm),
             lambda agent: agent.solve("What colour is this?"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             max_policy_calls=2,
@@ -932,7 +943,7 @@ async def test_an_interrupted_episode_keeps_its_records_when_asked():
     try:
         run = asyncio.create_task(
             run_gym_episode(
-                lambda llm: ShellAgent(
+                lambda llm, tools: ShellAgent(
                     llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
                 ),
                 lambda agent: agent.solve("say hi"),
@@ -971,7 +982,7 @@ async def test_an_interrupted_episode_propagates_the_cancellation_by_default():
     try:
         run = asyncio.create_task(
             run_gym_episode(
-                lambda llm: ShellAgent(
+                lambda llm, tools: ShellAgent(
                     llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
                 ),
                 lambda agent: agent.solve("say hi"),
@@ -1017,7 +1028,11 @@ async def test_the_episode_is_checkpointed_after_every_task_tool_call():
         raise OSError("disk full")  # a failed save never fails the tool call
 
     episode = await run_gym_episode(
-        lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+        # The factory receives the tools wrapped: a call to one is followed by a checkpoint.
+        lambda llm, tools: (
+            bound.extend(tools)
+            or ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok"))
+        ),
         turn,
         model_url="http://127.0.0.1:1/v1",
         resource_cookies=cookies,
@@ -1025,7 +1040,6 @@ async def test_the_episode_is_checkpointed_after_every_task_tool_call():
             Tool(name="login", description="Log in.", callable=login),
             Tool(name="broken", description="Fail.", callable=broken),
         ],
-        bind_tools=lambda agent, tools: bound.extend(tools),
         checkpoint=failing_checkpoint,
     )
     assert episode.stop_reason == "completed", episode.error
@@ -1040,7 +1054,9 @@ async def test_the_episode_is_checkpointed_after_every_model_call():
     seen: list[tuple[str, int, object]] = []
     try:
         episode = await run_gym_episode(
-            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda llm, tools: ShellAgent(
+                llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
+            ),
             lambda agent: agent.solve("say hi"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             checkpoint=lambda item: seen.append(
@@ -1449,7 +1465,7 @@ async def test_an_interrupt_that_declines_lets_the_cancellation_propagate():
     try:
         run = asyncio.create_task(
             run_gym_episode(
-                lambda llm: ShellAgent(
+                lambda llm, tools: ShellAgent(
                     llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
                 ),
                 lambda agent: agent.solve("say hi"),
@@ -1768,7 +1784,7 @@ async def test_the_episode_client_gets_the_callers_retry_and_timeout_settings():
     clients = []
     try:
         episode = await run_gym_episode(
-            lambda llm: (
+            lambda llm, tools: (
                 clients.append(llm)
                 or ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok"))
             ),
@@ -2988,7 +3004,9 @@ async def test_a_tasks_images_are_in_the_first_request_with_the_task(tmp_path, m
     images = load_task_media([_task_image(tmp_path), _task_image(tmp_path, "second.png")])
     try:
         episode = await run_gym_episode(
-            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda llm, tools: ShellAgent(
+                llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
+            ),
             lambda agent: agent.solve("What does the screenshot show?", attachments=images),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             media_inputs=media_inputs,
@@ -3015,7 +3033,9 @@ async def test_a_task_without_images_reads_as_it_did_before(tmp_path):
     server, task, port = await _serve(_responses_app(log))
     try:
         await run_gym_episode(
-            lambda llm: ShellAgent(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
+            lambda llm, tools: ShellAgent(
+                llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
+            ),
             lambda agent: agent.solve("say hi"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
         )
@@ -3129,22 +3149,20 @@ async def test_an_agent_whose_turn_cannot_start_is_asked_to_discard_what_it_set_
     assert DiscardProbe.discarded == ["discarded"] and log == []
 
 
-async def test_an_agent_whose_tools_cannot_be_bound_is_asked_to_discard_what_it_set_up():
-    from nooa.unifiedllm import Tool
-
+async def test_a_harness_whose_turn_fails_before_it_starts_is_closed_once():
     DiscardProbe.discarded.clear()
 
-    def failing_binder(agent, tools):
-        raise ValueError("the tools could not be bound")
+    async def refused(agent):
+        raise ValueError("the turn could not start")
 
     episode = await run_gym_episode(
-        lambda llm: DiscardProbe(llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")),
-        lambda agent: agent.solve("x"),
+        lambda llm, tools: DiscardProbe(
+            llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
+        ),
+        refused,
         model_url="http://127.0.0.1:1/v1",
-        tools=[Tool(name="lookup", description="Look up", callable=lambda: "x")],
-        bind_tools=failing_binder,
     )
-    assert episode.stop_reason != "completed" and "could not be bound" in (episode.error or "")
+    assert episode.stop_reason != "completed" and "could not start" in (episode.error or "")
     assert DiscardProbe.discarded == ["discarded"]
 
 
@@ -3650,7 +3668,7 @@ async def test_task_skill_binding_parity_and_runtime(tmp_path, monkeypatch, agen
         return "ok"
 
     episode = await run_gym_episode(
-        lambda llm: Harness(llm, workdir=str(tmp_path), skills_dir=skills, **kwargs),
+        lambda llm, tools: Harness(llm, workdir=str(tmp_path), skills_dir=skills, **kwargs),
         invoke,
         model_url="http://example.invalid/v1",
     )
@@ -3682,7 +3700,7 @@ async def test_bench_task_skill_error_names_the_folder_before_the_turn(
 
         monkeypatch.setattr(BenchAgent, "__setattr__", skip_task_skill)
     episode = await run_gym_episode(
-        lambda llm: BenchAgentHarness(llm, workdir=str(tmp_path), skills_dir=tmp_path),
+        lambda llm, tools: BenchAgentHarness(llm, workdir=str(tmp_path), skills_dir=tmp_path),
         lambda agent: pytest.fail("turn must not start"),
         model_url="http://example.invalid/v1",
     )

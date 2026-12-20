@@ -741,12 +741,8 @@ async def _run_payload(
                 for server in connected:
                     setup_event("mcp_server", server, "connected", detail="by the worker")
         except BaseException:
-            # The turn never starts, so the agent's own end-of-turn cleanup never runs. A
-            # harness that set something up at construction (Atom's session directory) is
-            # asked to take it down.
-            discard = getattr(agent, "discard", None)
-            if callable(discard):
-                discard()
+            # The turn never starts, so the agent's own end-of-turn cleanup never runs. The
+            # episode closes the harness, which takes down what it set up at construction.
             raise
         if not attachments:
             return await method(payload["task"])
@@ -757,7 +753,7 @@ async def _run_payload(
         handed_off = ",".join(sorted(task_information))
         return agent_cls(**constructor_kwargs)
 
-    async def build(llm: Any) -> Any:
+    async def construct_staged(llm: Any) -> Any:
         if (
             kwargs.get("skills_dir") is not None
             and getattr(agent_cls, "_gym_stage_task_skills", False) is True
@@ -769,6 +765,27 @@ async def _run_payload(
             with use_staged_task_skills(path, staged):
                 return construct(llm=llm, **kwargs)
         return construct(llm=llm, **kwargs)
+
+    async def build(llm: Any, wrapped_tools: list[Any]) -> Any:
+        agent = await construct_staged(llm)
+        if wrapped_tools:
+            try:
+                bind_tools(agent, list(wrapped_tools))
+            except BaseException:
+                # The agent is built but the episode never receives it: take down here what
+                # it set up at construction.
+                discard = getattr(agent, "discard", None)
+                if callable(discard):
+                    discard()
+                raise
+            setup_event(
+                "tool",
+                "task_tools",
+                "bound",
+                detail=f"{len(wrapped_tools)} tool(s): "
+                + ", ".join(tool.name for tool in wrapped_tools),
+            )
+        return agent
 
     checkpointed = False
     deadline_saved = False  # the stop's own result reached the file
@@ -809,7 +826,6 @@ async def _run_payload(
             media_inputs=tuple(payload.get("media_inputs") or ()),
             sampling=payload.get("sampling"),
             tools=tools,
-            bind_tools=bind_tools,
             interrupt=lambda: "timeout_exceeded" if stop["signal"] else None,
             snapshot=render.append,
             # After every model call, without the request bodies: a worker that is killed

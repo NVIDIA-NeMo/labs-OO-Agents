@@ -56,7 +56,6 @@ from nooa.errors import (
 )
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
-from nooa.setup_log import setup_event
 from nooa.skill import Skill, TextSkill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
@@ -67,6 +66,7 @@ from nooa.task_skills import (
     task_skill_records,
 )
 from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
+from nooa_bench.harness import ToolBinder
 from nooa_bench.harness import tools_skill as gym_tools_skill
 
 __all__ = [
@@ -90,8 +90,6 @@ __all__ = [
     "resource_tools",
     "run_gym_episode",
 ]
-
-ToolBinder = Callable[[Any, list[Tool]], None]
 
 
 class PolicyCallBudgetExceeded(RuntimeError):
@@ -1529,8 +1527,22 @@ def _missing_policy_receipt(path: str | Path | None) -> dict[str, Any]:
     return receipt
 
 
+async def _close(harness: Any) -> None:
+    """Ask the harness to release what it started: ``close()``, the protocol's last call."""
+    closing = getattr(harness, "close", None)
+    if callable(closing):
+        result = closing()
+        if inspect.isawaitable(result):
+            await result
+        return
+    # Not yet on the protocol: take down what was set up at construction (``discard()``).
+    discard = getattr(harness, "discard", None)
+    if callable(discard):
+        discard()
+
+
 async def run_gym_episode(
-    agent_factory: Callable[[ResponsesClient], Any],
+    harness_factory: Callable[[ResponsesClient, list[Tool]], Any],
     invoke: Callable[[Any], Awaitable[Any]],
     *,
     model_url: str,
@@ -1546,7 +1558,6 @@ async def run_gym_episode(
     media_inputs: tuple[str, ...] = (),
     sampling: Mapping[str, Any] | None = None,
     tools: list[Tool] | None = None,
-    bind_tools: ToolBinder = bind_gym_tools,
     interrupt: Callable[[], str | None] | None = None,
     snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
     checkpoint: Callable[[GymEpisode], None] | None = None,
@@ -1555,10 +1566,14 @@ async def run_gym_episode(
 ) -> GymEpisode:
     """Run one NOOA agent activation against a Gym model server and return the evidence.
 
-    ``agent_factory`` may be async to stage task inputs after the deadline renderer is ready.
-    ``tools`` are the environment's tools (see :func:`resource_tools`); ``bind_tools`` puts them
-    on the freshly constructed agent, by default as a Skill plus function tools
-    (:func:`bind_gym_tools`).
+    ``harness_factory(client, tools)`` builds the harness (see :mod:`nooa_bench.harness`) with
+    the episode's model client and the environment's tools, and ``invoke(harness)`` runs its
+    turn. The factory may be async, to stage task inputs after the deadline renderer is ready.
+    ``tools`` are the environment's tools (see :func:`resource_tools`). The factory receives
+    them wrapped, so that every call to one is followed by a checkpoint; the harness puts them
+    on its agent.
+    The harness is closed (``await harness.close()``) exactly once when the episode ends,
+    however it ends, also when its turn never started.
     ``resource_cookies`` is the Resources server's cookie jar; tools built with
     :func:`resource_tools` update it in place and the episode reports it back.
     ``media_inputs`` lists what the policy accepts (``image``, ``audio``, ``video``, ``pdf``);
@@ -1736,7 +1751,7 @@ async def run_gym_episode(
         # verifier would not reach the session the tools acted on.
         tools = [_checkpointed(tool, client._after_call) for tool in tools or ()]
     try:
-        agent = agent_factory(client)
+        agent = harness_factory(client, list(tools or ()))
         if inspect.isawaitable(agent):
             agent = await agent
         try:
@@ -1767,30 +1782,28 @@ async def run_gym_episode(
                                 )
 
                     guard.violate = violate_then_checkpoint
-            if tools:
-                bind_tools(agent, list(tools))
-                setup_event(
-                    "tool",
-                    "task_tools",
-                    "bound",
-                    detail=f"{len(tools)} tool(s): " + ", ".join(tool.name for tool in tools),
-                )
+            hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
+            # The root agent's first turn can already collapse: watch it before it is called.
+            hooks._watch(agent)
+            try:
+                with hooks_scope(hooks):
+                    return_value = await invoke(agent)
+            finally:
+                hooks.close()
         except BaseException:
-            # The agent is built but its turn will not start: it is asked to take down what
-            # it set up at construction (an optional ``discard()``), as the worker does for
-            # its own pre-turn steps.
-            discard = getattr(agent, "discard", None)
-            if callable(discard):
-                discard()
+            # The harness is closed once, whether its turn ran, failed or never started. What
+            # ended the episode is what is reported: a close that fails as well is only logged.
+            try:
+                await _close(agent)
+            except Exception:
+                logger.warning("Closing the harness failed", exc_info=True)
             raise
-        hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
-        # The root agent's first turn can already collapse: watch it before it is called.
-        hooks._watch(agent)
-        try:
-            with hooks_scope(hooks):
-                return_value = await invoke(agent)
-        finally:
-            hooks.close()
+        else:
+            try:
+                await _close(agent)
+            except BaseException:
+                return_value = None  # a harness that cannot be closed did not finish the task
+                raise
     except PolicyCallBudgetExceeded as exc:
         stop_reason, error = "policy_budget_exceeded", str(exc)
     except OutputTokenLimitExceeded as exc:

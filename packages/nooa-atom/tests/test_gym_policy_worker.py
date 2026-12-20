@@ -17,6 +17,16 @@ from nooa_bench.gym_worker import main
 DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted'))"
 
 
+def _atom(tools, llm, **kwargs):
+    """An AtomHarness for one episode, with the environment's tools."""
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.gym import bind_gym_tools
+
+    harness = AtomHarness(llm, **kwargs)
+    bind_gym_tools(harness, list(tools))
+    return harness
+
+
 class IgnoringHarness:
     benchmark_policy_required = True
 
@@ -792,7 +802,6 @@ async def test_worker_rejects_removed_namespace_selector_before_model_call(
 
 
 async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path, wire):
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
     from pydantic import BaseModel, Field
 
@@ -811,7 +820,8 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
     scripts.extend(["print(await self.task_tools.message_user(text='which day?'))", DONE])
     receipt_path = tmp_path / "output.json.atom-policy.json"
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -853,7 +863,6 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
 async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_the_prompt(
     tmp_path, wire, monkeypatch, presentation
 ):
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     from nooa.unifiedllm import Tool
@@ -872,7 +881,8 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
         ]
     )
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -923,7 +933,6 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
     tmp_path, wire, monkeypatch
 ):
     """A worker the root delegates to has no ``self.task_tools``: the root has to know."""
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     from nooa.unifiedllm import Tool
@@ -936,7 +945,8 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
     scripts, calls, _ = wire
     scripts.append(DONE)
     await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             turn_method="handle_orchestrate",
             workdir=str(tmp_path),
@@ -959,7 +969,6 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
 async def test_a_delegated_worker_is_told_that_it_does_not_have_the_tasks_tools(
     tmp_path, wire, monkeypatch
 ):
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     from nooa.unifiedllm import Tool
@@ -974,7 +983,8 @@ async def test_a_delegated_worker_is_told_that_it_does_not_have_the_tasks_tools(
         ["await self.jobs.launch(Subagent('child').run('work'), name='kid')\n" + DONE, DONE]
     )
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -1004,7 +1014,6 @@ async def test_a_checkpoint_never_touches_the_policy_receipt(tmp_path, wire, mon
     import inspect
 
     from nooa_atom.benchmark_policy import BenchmarkPolicyGuard
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     monkeypatch.chdir(tmp_path)
@@ -1028,7 +1037,8 @@ async def test_a_checkpoint_never_touches_the_policy_receipt(tmp_path, wire, mon
     scripts.extend(["print('working')", DONE])
     path = tmp_path / "output.json.atom-policy.json"
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -1056,7 +1066,6 @@ async def test_a_checkpoint_never_touches_the_policy_receipt(tmp_path, wire, mon
 async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     tmp_path, wire, monkeypatch
 ):
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     from nooa.unifiedllm import Tool
@@ -1072,7 +1081,8 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
         [f"for q in {queries!r}:\n    print('Q:' + q + '=' + self.skills.search(q) + ':END')", DONE]
     )
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -1166,7 +1176,6 @@ _PNG = bytes.fromhex(
 async def test_atom_is_shown_the_tasks_images_with_the_task(
     tmp_path, wire, monkeypatch, media_inputs
 ):
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import load_task_media, run_gym_episode
 
     monkeypatch.chdir(tmp_path)
@@ -1176,7 +1185,8 @@ async def test_atom_is_shown_the_tasks_images_with_the_task(
     scripts, calls, _ = wire
     scripts.append(DONE)
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
