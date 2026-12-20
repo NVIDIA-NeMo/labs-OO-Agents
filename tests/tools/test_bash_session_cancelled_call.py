@@ -300,7 +300,7 @@ async def test_a_target_close_could_not_check_is_retried_by_the_next_call(
     s = BashSession(cwd=tmp_path)
     try:
         await s.run("true")
-        s._unkilled = {proc.pid: identity}
+        s._process_owner.retained = {proc.pid: identity}
         real_start_time = process_tree.process_identity
         monkeypatch.setattr(process_tree, "process_identity", lambda pid: None)
         old = s._process

@@ -152,9 +152,6 @@ class BashSession:
         # cancelled, maybe after the command answered but before its leftover processes were
         # killed and its output dropped. Neither can be redone, so the next call resets.
         self._recovering = False
-        # Processes a timeout sent SIGTERM and has yet to SIGKILL. A cancel in between must not
-        # lose them: a child may have outlived its parent, out of reach of a later snapshot.
-        self._unkilled: dict[int, process_tree.ProcessIdentity] = {}
         self._check_interrupted_group = False
         self._started_without_services = False
         from nooa.tools.shell_lifecycle import shell_service_scope
@@ -881,15 +878,15 @@ class BashSession:
 
         targets = self._command_descendants(proc)
         # Keep checked targets even if TERM orphans them before the next snapshot.
-        self._unkilled = targets
+        self._process_owner.retained.update(targets)
         if not process_tree.signal_processes(targets, signal.SIGTERM):
             # A shell builtin may be waiting without any command children.
             process_tree.signal_processes({proc.pid: self._process_owner.identity}, signal.SIGINT)
         recovered = await try_drain(_SIGTERM_GRACE)
         # Only retain orphaned targets whose identities can be checked after the grace.
         fresh = self._command_descendants(proc)
-        self._unkilled.update(fresh)
-        await self._end_retained_targets()
+        self._process_owner.retained.update(fresh)
+        await self._process_owner.end_retained_targets(_SIGKILL_GRACE)
         if recovered:
             return True
         if await try_drain(_SIGKILL_GRACE):
@@ -898,8 +895,8 @@ class BashSession:
 
     async def _finish_abandoned_command(self) -> None:
         """Before a command: end what a cancelled call, or a cancelled recovery, left behind."""
-        if self._unkilled:
-            await self._end_retained_targets()
+        if self._process_owner.retained:
+            await self._process_owner.end_retained_targets(_SIGKILL_GRACE)
         if self._outstanding_sentinel is not None:
             await self._recover_abandoned_command()
         elif self._recovering:
@@ -1100,7 +1097,7 @@ class BashSession:
         interrupt = (
             interrupt
             or self._process_owner.interrupted is not None
-            or bool(self._unkilled)
+            or bool(self._process_owner.retained)
             or (
                 not leave_foreground
                 and self._outstanding_sentinel is not None
@@ -1130,9 +1127,7 @@ class BashSession:
             # services before sending it and retain forced cleanup across cancellation.
             self._snapshot_services(proc)
             self._check_interrupted_group = True
-            self._process_owner.interrupted = _InterruptedClose(
-                self._unkilled, self._background_pids
-            )
+            self._process_owner.interrupted = _InterruptedClose(self._background_pids)
             interrupt = not await self._process_owner.exit_on_eof(proc)
             self._check_interrupted_group = interrupt
         if interrupt:
@@ -1141,7 +1136,7 @@ class BashSession:
                 if self._outstanding_sentinel or self._check_interrupted_group
                 else None
             )
-            self._process_owner.interrupted = _InterruptedClose(self._unkilled, services)
+            self._process_owner.interrupted = _InterruptedClose(services)
         else:
             self._process_owner.interrupted = None
         if (
@@ -1153,7 +1148,7 @@ class BashSession:
             self._check_interrupted_group = True
             self._process_owner.group_snapshot(proc)
             self._background_pids.update(process_tree.descendants_of(self._background_pids))
-            self._unkilled.update(self._command_descendants(proc))
+            self._process_owner.retained.update(self._command_descendants(proc))
         self._recovering = False
         if self._control_transport is not None:
             try:
@@ -1171,8 +1166,8 @@ class BashSession:
                 # from children born during teardown. Only positively identified
                 # service roots and their observed subtrees can remain on success.
                 await self._finish_interrupted_group(proc)
-            elif self._unkilled:
-                await self._end_retained_targets()
+            elif self._process_owner.retained:
+                await self._process_owner.end_retained_targets(_SIGKILL_GRACE)
         if self._command_pipes and not restarting:
             if not _drain_output_fds([reader.fileno() for reader in self._command_pipes]):
                 raise RuntimeError("could not transfer command output pipes")
@@ -1181,8 +1176,6 @@ class BashSession:
         handed_off = await self._process_owner.close(
             interrupt=interrupt, leave_foreground=leave_foreground
         )
-        if self._unkilled:
-            await self._end_retained_targets()
         self._outstanding_sentinel = None
         self._background_pids.clear()
         self._started = False
@@ -1202,14 +1195,14 @@ class BashSession:
                     if owned and self._started_without_services:
                         # No pre-command services to account for. A surviving
                         # witness proves the remaining group is the original one.
-                        self._unkilled.update(members)
+                        self._process_owner.retained.update(members)
                     else:
-                        self._unkilled.update(
+                        self._process_owner.retained.update(
                             process_tree.descendants_of(
-                                self._unkilled, exclude=self._background_pids
+                                self._process_owner.retained, exclude=self._background_pids
                             )
                         )
-                    if not self._unkilled:
+                    if not self._process_owner.retained:
                         if all(
                             self._background_pids.get(pid) == start
                             for pid, start in members.items()
@@ -1218,25 +1211,8 @@ class BashSession:
                         raise RuntimeError(
                             f"unclassified survivors of interrupted bash group {proc.pid}; cleanup incomplete"
                         )
-                    await self._end_retained_targets()
+                    await self._process_owner.end_retained_targets(_SIGKILL_GRACE)
         except TimeoutError as exc:
             raise RuntimeError(
                 f"could not confirm exit of interrupted bash group {proc.pid}"
-            ) from exc
-
-    async def _end_retained_targets(self) -> None:
-        """Signal checked survivors and release each only when the old process is gone."""
-        process_tree.signal_processes(self._unkilled, signal.SIGKILL)
-        try:
-            async with asyncio.timeout(_SIGKILL_GRACE):
-                while self._unkilled:
-                    for pid, started in list(self._unkilled.items()):
-                        now = process_tree.process_identity(pid)
-                        if (now is not None and now != started) or process_tree.exited(pid):
-                            del self._unkilled[pid]
-                    if self._unkilled:
-                        await asyncio.sleep(0.02)
-        except TimeoutError as exc:
-            raise RuntimeError(
-                f"could not confirm exit of command processes {list(self._unkilled)}"
             ) from exc

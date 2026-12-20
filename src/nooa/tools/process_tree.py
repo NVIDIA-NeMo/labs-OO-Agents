@@ -87,8 +87,8 @@ def exited(pid: int) -> bool:
         return False
 
 
-def group_members(pgid: int) -> dict[int, ProcessIdentity]:
-    """Snapshot live group members; the group number alone does not prove ownership."""
+def group_members(pgid: int) -> dict[int, ProcessIdentity | None]:
+    """Snapshot live group members, retaining unknown identities as evidence of survivors."""
     if _USE_PROCFS:
         pids = (int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdecimal())
     else:
@@ -103,8 +103,6 @@ def group_members(pgid: int) -> dict[int, ProcessIdentity]:
             started = process_identity(pid)
             if exited(pid):
                 continue
-            if started is None:
-                raise RuntimeError(f"could not identify member {pid} of bash group {pgid}")
             if os.getpgid(pid) == pgid:  # bracket the identity read with membership checks
                 members[pid] = started
         except ProcessLookupError:
