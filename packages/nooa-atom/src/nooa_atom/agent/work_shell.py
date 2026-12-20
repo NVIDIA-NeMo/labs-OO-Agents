@@ -80,9 +80,10 @@ from nooa.config import TruncationConfig, effective
 from nooa.overflow import OverflowDir
 from nooa.runtime.cell_deadline import deadline_cancel
 from nooa.snapshot import Text, TextStream, cut, render_output, render_python
-from nooa.tools import BashSession
+from nooa.tools import BashSession, drain_output_pipes
 from nooa_atom.agent.metrics import atom_metrics
 from nooa_atom.agent.work_manager import (
+    Job,
     _progress_sink,
     current_name,
     describe,
@@ -204,14 +205,24 @@ class _Capture:
         with contextlib.suppress(ValueError):  # closed: late output has no reader
             self.stream.write(chunk)
 
-    async def pump(self, stream: asyncio.StreamReader) -> None:
-        with contextlib.suppress(Exception):
+    async def pump(
+        self, stream: asyncio.StreamReader, transport: asyncio.BaseTransport, keep_background: bool
+    ) -> None:
+        try:
             while chunk := await stream.read(_CHUNK_BYTES):
                 self.feed(chunk)
                 if self.progress is not None:
                     self.progress.feed(chunk)
             if self.progress is not None:
                 self.progress.feed(b"", final=True)
+        except asyncio.CancelledError:
+            # A background writer inherited this command FIFO, not bash's stdout/stderr.
+            # Hand off before Shell.close (or loop shutdown) closes our last reader.
+            if keep_background and not transport.is_closing():
+                drain_output_pipes([transport])
+            raise
+        except Exception:
+            pass
 
     def text(self, *, final: bool) -> Text:
         """The stream so far (``final``: closed, its file kept only if cut).
@@ -305,8 +316,8 @@ def _start_time(pid: int) -> str | None:
         return None
 
 
-def _descendants(pid: int) -> dict[int, str]:
-    """``pid``'s descendant processes (pid -> start time), from /proc; {} when unavailable."""
+def _descendants(pid: int, *, exclude: dict[int, str] | None = None) -> dict[int, str]:
+    """Descendants (PID -> start time), skipping excluded subtrees; {} without /proc."""
     if sys.platform != "linux":
         return {}
     children: dict[int, list[tuple[int, str]]] = {}
@@ -325,7 +336,7 @@ def _descendants(pid: int) -> dict[int, str]:
     pending = list(children.get(pid, []))
     while pending:
         child, started = pending.pop()
-        if child not in found:
+        if child not in found and (not exclude or exclude.get(child) != started):
             found[child] = started
             pending.extend(children.get(child, []))
     return found
@@ -438,6 +449,8 @@ class ShellOwner:
 
     def __init__(self, *, overflow_files: bool = True, agent: Any = None) -> None:
         self._shells: weakref.WeakSet[Shell] = weakref.WeakSet()
+        self._handoff: dict[Job, Shell] = {}
+        self._candidate: dict[Job, Shell] = {}
         self._closed = False
         # Whether files are written at all (False: none). With ``agent`` it is
         # decided at each capture from ``effective(TruncationConfig, agent)``,
@@ -487,10 +500,39 @@ class ShellOwner:
     def __len__(self) -> int:
         return sum(1 for shell in list(self._shells) if shell._session is not None)
 
+    def propose_handoff(self, jobs: dict[Job, Shell]) -> None:
+        """Remember exact job generations; never look up a retained command by name at close."""
+        self._candidate = jobs
+
+    async def accept_handoff(self) -> None:
+        """Wait for bash to open the command files before the host can close the session."""
+        jobs, self._candidate = self._candidate, {}
+        for job, shell in jobs.items():
+            # Launch returns before its coroutine starts. Once bash has acknowledged
+            # the redirections it no longer needs the job's scratch files to start.
+            try:
+                async with asyncio.timeout(15):
+                    while job.status == "running" and not shell._can_handoff(job):
+                        await asyncio.sleep(0.01)
+            except TimeoutError as exc:
+                raise RuntimeError(f"Timed out starting retained Shell job {job.name!r}") from exc
+            if job.status != "running":
+                raise RuntimeError(f"Retained Shell job {job.name!r} already ended ({job.status})")
+        self._handoff = jobs
+
+    def handoff_on_close(self) -> None:
+        for job, shell in self._handoff.items():
+            if shell._can_handoff(job):
+                shell._leaving_task = job._task
+
     async def aclose(self) -> None:
         """Close every open Shell this owner adopted (also one still starting); final."""
         self._closed = True
+        # The retained job may have been the last reference to its Shell. Keep
+        # it through jobs.aclose() so its FIFO pumps get their normal handoff.
         shells = list(self._shells)
+        self._handoff.clear()
+        self._candidate.clear()
         self._shells.clear()
         try:
             results = await asyncio.gather(*(s.aclose() for s in shells), return_exceptions=True)
@@ -567,6 +609,7 @@ class Shell:
         self._confirmed_cwd: str | None = None
         self._busy: str | None = None  # the command running now
         self._busy_job: str | None = None  # the job it runs in (None: a direct run)
+        self._leaving_task: asyncio.Task | None = None
         self._busy_task: asyncio.Task | None = None  # the task running it
         # Runs handed over at the cell deadline while still queued: their job names.
         self._handed_jobs: dict[asyncio.Future, str] = {}
@@ -687,6 +730,7 @@ class Shell:
                     await self._start(generation)
                 result = await self._send_locked(command, stdin, timeout, generation)
             finally:
+                self._leaving_task = None
                 self._busy = self._busy_job = self._busy_task = None
                 session = self._session
                 if session is not None:
@@ -898,7 +942,8 @@ class Shell:
                 opened.append(await _open_fifo(fifo))
                 write_fds.add(opened[-1][2])
             for capture, (reader, transport, _) in zip((out, err), opened, strict=True):
-                pumps.append((asyncio.create_task(capture.pump(reader)), transport, capture))
+                pump = capture.pump(reader, transport, session.keep_background_on_close)
+                pumps.append((asyncio.create_task(pump), transport, capture))
             statusfile = directory / f"{stem}.status"
             fifos.append(statusfile)  # removed with the FIFOs
             wrapped = self._wrap(command, pidfile, statusfile, source, fifos[0], fifos[1])
@@ -914,6 +959,7 @@ class Shell:
             )
             if progress is not None:
                 progress.live = lambda: not inner.done() and self._generation == generation
+            interrupting = False
             restart_notes: list[str] | None = None
             try:
                 try:
@@ -921,6 +967,7 @@ class Shell:
                         asyncio.shield(inner), timeout
                     )
                 except TimeoutError:
+                    interrupting = True
                     if progress is not None:
                         progress.close()
                     restarted = await self._interrupt(inner, before, session, generation)
@@ -936,6 +983,13 @@ class Shell:
                     progress.close()
                 if (deadline := deadline_cancel()) is not None:
                     deadline.note(_deadline_note(command))
+                if self._leaving_task is asyncio.current_task() and not interrupting:
+                    # The owner is closing, not cancelling an ordinary job. Only the
+                    # Python await ends; the foreground command and its pipes survive.
+                    inner.cancel()
+                    await asyncio.gather(inner, return_exceptions=True)
+                    await session.close(leave_foreground=True)
+                    raise
                 if await self._interrupt(inner, before, session, generation):
                     raise asyncio.CancelledError(self._note) from None
                 raise
@@ -1019,6 +1073,8 @@ class Shell:
         # The command is spliced in as text, not eval'd: under `set -e` a final
         # `[ -f x ] && . x` must not end bash as a failed `eval` would.
         # (BashSession sends all of this base64-encoded, so stdin cannot cut it.)
+        # Write the pid after opening all command redirections: it doubles as
+        # bash's acknowledgement that it can continue without these paths.
         lines = [f"{{ echo $$ >{shlex.quote(str(pidfile))}"]
         if not self._user_usr1:
             lines.append(f"trap {shlex.quote(_ON_INTERRUPT)} USR1")
@@ -1026,8 +1082,7 @@ class Shell:
         if restore and self._bash is not None:
             lines.append(f'if [ "$$" = {self._bash[0]} ]; then {restore}; fi')
         lines += [
-            f"{{ {command}\n}}"
-            f" <{shlex.quote(source)} >{shlex.quote(str(out))} 2>{shlex.quote(str(err))}\n}}",
+            f"{command}\n}} <{shlex.quote(source)} >{shlex.quote(str(out))} 2>{shlex.quote(str(err))}",
             _EPILOGUE.replace("STATUSFILE", shlex.quote(str(statusfile))),
         ]
         return "\n".join(lines)
@@ -1151,26 +1206,34 @@ class Shell:
         None: the Shell was closed meanwhile, so there is nothing to restart.
         """
         bash = self._running_bash()
-        if self._user_usr1:
-            bash = None  # no trap of ours to skip the rest with: restart, said so
-        elif bash is not None:
+        targets: dict[int, str] = {}
+        if not self._user_usr1 and bash is not None:
             _signal({bash: _start_time(bash) or ""}, signal.SIGUSR1)  # skip the rest of it
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            if bash is None:
-                break
-            targets = {pid: s for pid, s in _descendants(bash).items() if pid not in before}
+            if bash is None or self._user_usr1:
+                break  # no trap of ours to skip the rest with: restart, said so
+            targets.update(_descendants(bash, exclude=before))
             if not targets:
                 break  # a shell builtin is running (or /proc is unavailable)
             _signal(targets, sig)
             with contextlib.suppress(TimeoutError, Exception):
                 await asyncio.wait_for(asyncio.shield(inner), _INTERRUPT_GRACE)
             if inner.done():
+                _signal(targets, signal.SIGKILL)  # also kill descendants orphaned by TERM
                 return False
         inner.cancel()
         await asyncio.gather(inner, return_exceptions=True)
         if self._generation != generation:
             return None  # closed: aclose ended bash; no restart
-        await session.close()
+        if session.keep_background_on_close and (bash := self._running_bash()) is not None:
+            # This is a failed interrupt, not an idle close. Stop the shell first so it
+            # cannot resume the script when its foreground child dies. The shell itself
+            # can be the timed-out program (exec); spare only earlier background jobs.
+            targets.update(_descendants(bash, exclude=before))
+        try:
+            await session.close(interrupt=True)
+        finally:
+            _signal(targets, signal.SIGKILL)
         if self._generation != generation:  # closed while that close ran
             return None
         cwd_note = self._fallback_cwd(session)
@@ -1184,6 +1247,18 @@ class Shell:
         if cwd_note:
             self._note += "\n" + cwd_note
         return True
+
+    def _can_handoff(self, job: Job) -> bool:
+        return (
+            job.status == "running"
+            and self._busy_task is not None
+            and self._busy_task is job._task
+            and not self._busy_task.cancelling()
+            and self._session is not None
+            and self._session.keep_background_on_close
+            and self._pidfile is not None
+            and self._pidfile.exists()
+        )
 
     def _running_bash(self) -> int | None:
         """The pid of the bash running the current command, checked against pid reuse."""

@@ -16,9 +16,10 @@ if TYPE_CHECKING:
     from nooa.tools._bash_session import BashSession
 
 logger = logging.getLogger(__name__)
-_current_scope: ContextVar[BackgroundServiceScope | None] = ContextVar(
+shell_service_scope: ContextVar[BackgroundServiceScope | None] = ContextVar(
     "shell_service_scope", default=None
 )
+"""The scope that owns the shells created here (``preserve_background_services``); None: none."""
 
 
 class BackgroundServiceScope:
@@ -63,7 +64,7 @@ async def preserve_background_services() -> AsyncIterator[BackgroundServiceScope
     harness remains responsible for killing services after grading.
     """
     scope = BackgroundServiceScope()
-    token = _current_scope.set(scope)
+    token = shell_service_scope.set(scope)
     failed = False
     try:
         yield scope
@@ -71,7 +72,7 @@ async def preserve_background_services() -> AsyncIterator[BackgroundServiceScope
         failed = True
         raise
     finally:
-        _current_scope.reset(token)
+        shell_service_scope.reset(token)
         try:
             await scope.aclose()
         except BaseException:

@@ -12,6 +12,8 @@ import signal
 import subprocess
 import sys
 import weakref
+from collections.abc import Iterable
+from typing import BinaryIO
 
 logger = logging.getLogger(__name__)
 
@@ -33,12 +35,24 @@ _DRAIN_SCRIPT = (
 )
 
 
+def _program(pid: object) -> str | None:
+    """The executable ``pid`` runs now; None where that cannot be read (no ``/proc``)."""
+    try:
+        return os.readlink(f"/proc/{int(pid)}/exe")  # type: ignore[call-overload]
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 class _BashProcess:
     """Owns the bash of one session, across its restarts, and how it ends.
 
     ``keep_background`` is the one policy: True ends bash only and leaves its
     background jobs running; False ends the whole process group. It is read when
     bash is ended, so it can change while bash runs.
+
+    On normal close under ``keep_background``, a process that replaced bash is left running too. A command
+    such as ``exec python3 server.py`` replaces bash with the server under the same process
+    id; ending "bash" would then end the very process that was to be kept.
 
     Holds no reference to the session: the finalizer holds this object, so with one
     the session could never be collected.
@@ -49,6 +63,8 @@ class _BashProcess:
         self.process: asyncio.subprocess.Process | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._finalizer: weakref.finalize[..., object] | None = None
+        self._program: str | None = None  # fallback if the original address space is not readable
+        self._maps: BinaryIO | None = None
 
     def attach(self, session: object, process: asyncio.subprocess.Process) -> None:
         """Own a bash just started on the running loop; it ends if ``session`` is dropped."""
@@ -56,15 +72,34 @@ class _BashProcess:
             # A bash started without close() first: only the newest one is owned.
             self._finalizer.detach()
         self.process = process
+        self._program = _program(process.pid)
+        self._close_maps()
+        # An open Linux maps file belongs to the address space at open(), not
+        # to whatever this PID runs later. It reaches EOF after even a bash-to-bash exec.
+        with contextlib.suppress(OSError, TypeError, ValueError):
+            self._maps = open(f"/proc/{int(process.pid)}/maps", "rb", buffering=0)
         self._loop = asyncio.get_running_loop()
-        self._finalizer = weakref.finalize(session, self.kill_now, process)
+        self._finalizer = weakref.finalize(session, self._on_drop, process)
 
-    def kill_now(self, process: asyncio.subprocess.Process) -> None:
+    def _close_maps(self) -> None:
+        if self._maps is not None:
+            self._maps.close()
+            self._maps = None
+
+    def _on_drop(self, process: asyncio.subprocess.Process) -> None:
+        try:
+            self.kill_now(process)
+        finally:
+            self._close_maps()
+
+    def kill_now(self, process: asyncio.subprocess.Process, *, interrupt: bool = False) -> None:
         """End ``process`` without waiting: for the finalizer, and from another loop."""
         if process.returncode is not None:
             return
         if self.keep_background:
             _spawn_output_drainer(process)
+            if not interrupt and self._replaced(process):
+                return
         else:
             with contextlib.suppress(OSError):
                 os.killpg(os.getpgid(process.pid), signal.SIGKILL)
@@ -72,23 +107,38 @@ class _BashProcess:
         with contextlib.suppress(Exception):
             process.kill()
 
-    async def close(self) -> None:
-        """End bash, gracefully if it was started on the running loop."""
+    def _replaced(self, process: asyncio.subprocess.Process) -> bool:
+        """Whether ``process`` is no longer the bash that was started (it ran ``exec``)."""
+        if self._maps is not None:
+            with contextlib.suppress(OSError):
+                return not os.pread(self._maps.fileno(), 1, 0)
+        now = _program(process.pid)
+        return self._program is not None and now is not None and now != self._program
+
+    async def close(self, *, interrupt: bool = False, leave_foreground: bool = False) -> None:
+        """End bash; on a forced interrupt, stop even a foreground program that replaced it."""
         process, finalizer = self.process, self._finalizer
         if process is None:
             return
         if process.returncode is None:
-            if self._loop is not asyncio.get_running_loop():
+            if self.keep_background and leave_foreground and not interrupt:
+                # The service can be bash itself (a loop of builtins), not just a child
+                # or an exec replacement. EOF lets bash exit once the command ends.
+                _spawn_output_drainer(process)
+                if process.stdin is not None:
+                    process.stdin.close()
+            elif self._loop is not asyncio.get_running_loop():
                 # Cross-loop (gl-212): transport is dead, just kill immediately.
-                self.kill_now(process)
+                self.kill_now(process, interrupt=interrupt)
             elif self.keep_background:
-                await self._close_keeping_background(process)
+                await self._close_keeping_background(process, interrupt=interrupt)
             else:
                 await self._close_group(process)
         # Only now: if this close() is cancelled above, a drop still ends bash.
         if finalizer is not None:
             finalizer.detach()
         if self.process is process:  # not restarted meanwhile
+            self._close_maps()
             self.process = self._loop = self._finalizer = None
 
     async def _close_group(self, process: asyncio.subprocess.Process) -> None:
@@ -104,10 +154,12 @@ class _BashProcess:
             with contextlib.suppress(OSError):
                 os.killpg(os.getpgid(process.pid), signal.SIGKILL)
 
-    async def _close_keeping_background(self, process: asyncio.subprocess.Process) -> None:
+    async def _close_keeping_background(
+        self, process: asyncio.subprocess.Process, *, interrupt: bool
+    ) -> None:
         """End bash only; its background jobs keep running with drained output."""
         _spawn_output_drainer(process)
-        if process.stdin is not None:
+        if not interrupt and process.stdin is not None:
             # A non-interactive bash exits at EOF without signalling its jobs.
             try:
                 process.stdin.close()
@@ -115,6 +167,10 @@ class _BashProcess:
                 return
             except (TimeoutError, OSError):
                 pass
+        if not interrupt and self._replaced(process):
+            # Not bash any more: a command replaced it with `exec`, and that program is what the
+            # caller asked to keep. It is left running; nothing here waits for it.
+            return
         with contextlib.suppress(OSError):
             os.kill(process.pid, signal.SIGKILL)
         with contextlib.suppress(TimeoutError):
@@ -129,7 +185,15 @@ def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> None:
     """
     try:
         transport = proc._transport  # type: ignore[attr-defined]
-        fds = [transport.get_pipe_transport(fd).get_extra_info("pipe").fileno() for fd in (1, 2)]
+        drain_output_pipes(transport.get_pipe_transport(fd) for fd in (1, 2))
+    except Exception:
+        logger.warning("Could not get bash's output pipes", exc_info=True)
+
+
+def drain_output_pipes(transports: Iterable[asyncio.BaseTransport]) -> None:
+    """Pass live read ends to a detached reader before their asyncio transports close."""
+    try:
+        fds = [transport.get_extra_info("pipe").fileno() for transport in transports]
         subprocess.Popen(
             [sys.executable, "-c", _DRAIN_SCRIPT, *map(str, fds)],
             pass_fds=fds,

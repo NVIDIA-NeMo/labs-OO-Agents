@@ -3,6 +3,7 @@
 """Background-job lifecycle: timeouts spare earlier jobs; close() may keep them."""
 
 import asyncio
+import contextlib
 import gc
 import os
 import shlex
@@ -158,6 +159,170 @@ async def test_timeout_kills_nested_command_but_spares_earlier_job(
         assert (stdout, code) == ("recovered", 0)
     finally:
         await session.close()
+
+
+async def test_failed_timeout_recovery_stops_exec_but_keeps_earlier_job(
+    tmp_path, reap, monkeypatch
+):
+    from nooa.tools import _bash_session
+
+    monkeypatch.setattr(_bash_session, "_SIGTERM_GRACE", 0.1)
+    monkeypatch.setattr(_bash_session, "_SIGKILL_GRACE", 0.1)
+    async with asyncio.timeout(20), preserve_background_services(), BashSession(cwd=tmp_path) as s:
+        earlier = await _start_job(s, "sleep 60 >/dev/null 2>&1")
+        reap.append(earlier)
+        foreground = int((await s.run("echo $$"))[0])
+        reap.append(foreground)
+        _, _, code = await s.run("trap '' INT; exec sleep 60", timeout=0.3)
+        assert code == 124 and await _wait_dead(foreground, timeout=2)
+        assert (await s.run("echo restarted"))[0] == "restarted"
+    assert _alive(earlier)
+
+
+@pytest.mark.parametrize("keep_background, interrupt", [(False, False), (True, True)])
+async def test_foreground_handoff_never_overrides_default_cleanup_or_interrupt(
+    tmp_path, reap, keep_background, interrupt
+):
+    async with (
+        asyncio.timeout(15),
+        BashSession(cwd=tmp_path, keep_background_on_close=keep_background) as session,
+    ):
+        pid = int((await session.run("echo $$"))[0])
+        reap.append(pid)
+        call = asyncio.create_task(session.run("echo ready > started; exec sleep 30"))
+        try:
+            while not (tmp_path / "started").exists():
+                await asyncio.sleep(0.01)
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            await session.close(leave_foreground=True, interrupt=interrupt)
+            assert await _wait_dead(pid, timeout=2)
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses /proc for process identity")
+async def test_cancelled_init_stops_exec_service_and_child(tmp_path, reap):
+    # The shell is not ready yet: cancelling start() is not a service handoff.
+    (tmp_path / "init.sh").write_text("sleep 60 & echo $$ $! > init.pids; wait\n")
+    s = BashSession(cwd=tmp_path, init_command="exec bash init.sh", keep_background_on_close=True)
+    start = asyncio.create_task(s.start())
+    try:
+        pidfile = tmp_path / "init.pids"
+        async with asyncio.timeout(5):
+            while not pidfile.exists() or not pidfile.read_text().strip():
+                await asyncio.sleep(0.02)
+        host, child = map(int, pidfile.read_text().split())
+        reap.extend([host, child])
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+        assert await _wait_dead(host, 1)
+        assert await _wait_dead(child, 1)
+    finally:
+        start.cancel()
+        await asyncio.gather(start, return_exceptions=True)
+        await s.close()
+
+
+async def test_ps_reset_does_not_signal_old_pids_after_close(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from nooa.tools import _bash_session
+
+    s = BashSession(keep_background_on_close=True)
+    s._process_owner.process = Mock(pid=101, returncode=None)
+    s._outstanding_sentinel = "pending"
+    monkeypatch.setattr(_bash_session, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(s, "_command_descendants", AsyncMock(return_value={102: None}))
+    close = AsyncMock()
+    monkeypatch.setattr(s, "close", close)
+
+    # ps only told us 102 belonged to the command *before* close.
+    kill = Mock(side_effect=lambda *_: close.assert_not_awaited())
+    monkeypatch.setattr(os, "kill", kill)
+    await s._close_for_reset()
+    kill.assert_called_once_with(102, signal.SIGKILL)
+    close.assert_awaited_once_with(interrupt=True)
+
+
+async def test_ps_timeout_escalates_only_fresh_descendants(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock, call
+
+    from nooa.tools import _bash_session
+
+    s = BashSession()
+    monkeypatch.setattr(_bash_session, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(
+        s, "_command_descendants", AsyncMock(side_effect=[{102: None}, {103: None}])
+    )
+    s._control_reader = AsyncMock()
+    s._control_reader.readline.return_value = b"done\n"
+    kill = Mock()
+    monkeypatch.setattr(os, "kill", kill)
+    assert await s._interrupt_and_recover(Mock(pid=101), "done", 1.0)
+    assert kill.call_args_list == [call(102, signal.SIGTERM), call(103, signal.SIGKILL)]
+
+
+async def _abandon_service(session, tmp_path, reap):
+    """Leave a bash service running at the host PID after cancelling run()."""
+    earlier = await _start_job(session, "sleep 60 >/dev/null 2>&1")
+    reap.append(earlier)
+    host = session._process.pid
+    reap.append(host)
+    (tmp_path / "service.sh").write_text("sleep 60 & echo $! > child.pid; wait\n")
+    call = asyncio.create_task(session.run("exec /bin/bash ./service.sh"))
+    try:
+        pidfile = tmp_path / "child.pid"
+        async with asyncio.timeout(5):
+            while not pidfile.exists() or not pidfile.read_text().strip():
+                await asyncio.sleep(0.02)
+        child = int(pidfile.read_text())
+        reap.append(child)
+        return earlier, host, child
+    finally:
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses /proc for process identity")
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize("action", ["close", "drop", "reset", "loop-change"])
+def test_bash_service_handoff_vs_restart(tmp_path, reap, action):
+    session = BashSession(cwd=tmp_path, keep_background_on_close=True)
+    with asyncio.Runner() as original, asyncio.Runner() as replacement:
+        earlier, host, child = original.run(_abandon_service(session, tmp_path, reap))
+        runner = replacement if action == "loop-change" else original
+        try:
+            if action == "drop":
+                finalizer = session._process_owner._finalizer
+                del session
+                gc.collect()
+                assert not finalizer.alive
+            elif action == "close":
+                runner.run(session.close())
+            else:
+                if action == "reset":
+                    runner.run(session.reset())
+                new_pid, _, status = runner.run(session.run("echo $$"))
+                assert status == 0 and int(new_pid) != host
+                assert runner.run(_wait_dead(host, timeout=2))
+                assert runner.run(_wait_dead(child, timeout=2))
+            assert _alive(earlier)
+            if action in ("close", "drop"):
+                assert _alive(host) and _alive(child)
+        finally:
+            for pid in reap:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            reap.clear()
+            if action != "drop":
+                runner.run(session.close())
+            # Let the transports observe the exits on the loop that owns them.
+            original.run(asyncio.sleep(0.05))
 
 
 async def test_close_kills_background_jobs_by_default(tmp_path, reap):

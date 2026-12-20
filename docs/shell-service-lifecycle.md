@@ -19,11 +19,33 @@ ShellTools instance, inherits preservation and is held until scope exit. This
 also applies when a caller explicitly supplies `keep_background_on_close=False`:
 the invocation owner chooses the lifecycle. Child asyncio tasks inherit the
 scope; unrelated concurrent invocations do not. Threads/processes created
-without context propagation do not inherit it.
+without context propagation do not inherit it. Code that starts in a fresh
+`contextvars.Context` must be given the scope there: read
+`shell_service_scope.get()` outside and `set()` it inside. Atom's Gym harness
+(`nooa_atom.gym.AtomHarness`) does this where each agent is built and in each
+session loop.
+Under it, an unattended Atom turn can finish and leave a job running by naming
+it: `TaskResult(..., leave_running=["server"])`. The job must run a Shell
+command (`self.jobs.launch(sh.run("cmd"), name="server")`). Its command is
+then not stopped when the session closes, even if the command is a loop in
+bash itself. The handoff waits for bash to open its command files; the agent
+need not add a sleep after launch. Detached readers keep draining
+its output, and it is left to the host like a Shell's background process. A
+job that is not named is refused as before, and the refusal names the field.
+A name that is not a running job is refused too. Outside such a scope
+`leave_running` is refused, because jobs stop when the session closes.
+The permission belongs to that launch: cancelling it still stops the command,
+and a new job using the same name does not inherit it.
 
 Scope exit closes all owned Bash sessions through the existing preservation
-path, including after an exception or cancellation. The shell exits and a
-separate drainer keeps background output pipes readable. The services remain
+path, including after an exception or cancellation. Except for an explicitly
+retained foreground command, bash exits.
+Detached readers drain inherited stdout and stderr, including Atom's per-command
+output pipes. Services do not have to redirect their output to stay alive.
+On Linux with readable `/proc`, normal close also keeps a service that replaced
+bash with `exec`, even another bash running a service script. Resetting the shell
+(explicitly, after a timeout, or on an event-loop change) stops the outgoing
+foreground instead; earlier background jobs are still spared. The services remain
 owned by the external harness, which must clean them up after verification or
 on an aborted episode. Scope exit does not itself kill services.
 
@@ -36,7 +58,11 @@ On Linux, timeout recovery discovers command descendants directly through
 `/proc`, so task images do not need `ps`. Each PID is paired with its process
 start time before signaling to protect against PID reuse. Earlier background
 jobs and their descendants remain excluded from command-timeout cleanup.
-Other platforms retain the `ps` fallback.
+Other platforms use `ps` without start times. A forced reset (including cleanup
+of a failed or cancelled shell start) signals reachable command descendants
+before closing bash; it does not signal those PIDs again after close. Timeout
+escalation likewise takes a fresh snapshot after its grace period. A process
+that escapes the snapshot may survive and needs external harness cleanup.
 
 Integrations that track terminal model errors can use
 `nooa.agents.summarization.summary_fork_active()` to identify best-effort
