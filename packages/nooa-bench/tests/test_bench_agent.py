@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
+import textwrap
 
 import pytest
 from nooa_bench import bench_agent as bench_agent_module
@@ -955,6 +958,41 @@ async def test_sessions_dir_keeps_the_event_history_in_a_database_file(tmp_path)
     # A closed database is one file, with the manager's lock file beside it: no journal or
     # write-ahead files that a copy of the folder would have to carry.
     assert {path.suffix for path in sessions.iterdir()} == {".db", ".lock"}
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_new_recording_permissions_with_permissive_umask(tmp_path, existing):
+    sessions = tmp_path / "recordings" / "sessions"
+    if existing:
+        sessions.parent.mkdir()
+        sessions.parent.chmod(0o755)
+        sessions.mkdir()
+        sessions.chmod(0o755)
+    # Give only the child a permissive umask. Hold a transaction open so the test
+    # observes SQLite's rollback journal before it is unlinked on commit.
+    script = textwrap.dedent("""\
+        import asyncio
+        import stat
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+        from nooa_bench.bench_agent import BenchAgent
+
+        folder = Path(sys.argv[1])
+        with patch("nooa.agent._try_auto_enable_tracing"):
+            agent = BenchAgent(working_dir=str(folder.parent), sessions_dir=folder)
+        try:
+            db = agent._session_storage.path
+            agent._session_storage._conn.execute("CREATE TABLE scratch (n INTEGER)")
+            agent._session_storage._conn.execute("INSERT INTO scratch VALUES (1)")
+            for path in (db, db.with_suffix(".lock"), Path(str(db) + "-journal")):
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
+        finally:
+            asyncio.run(agent.aclose())
+    """)
+    subprocess.run([sys.executable, "-c", script, str(sessions)], check=True, umask=0)
+    for folder in (sessions, sessions.parent):
+        assert folder.stat().st_mode & 0o777 == (0o755 if existing else 0o700)
 
 
 def test_sessions_dir_and_storage_together_are_refused(tmp_path):

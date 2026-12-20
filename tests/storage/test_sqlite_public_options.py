@@ -193,6 +193,62 @@ def test_lock_record_failure_closes_fd_and_allows_immediate_reopen(tmp_path, ope
         storage.save_snapshot_json("{}")
 
 
+def test_interrupted_flock_closes_unclaimed_descriptor(tmp_path):
+    path = tmp_path / "s.db"
+    interrupt = KeyboardInterrupt()
+    with mock.patch.object(fcntl, "flock", side_effect=interrupt) as interrupted:
+        with pytest.raises(KeyboardInterrupt) as raised:
+            SQLiteStorageManager(path)
+    assert raised.value is interrupt
+    with pytest.raises(OSError) as closed:
+        os.fstat(interrupted.call_args.args[0])
+    assert closed.value.errno == errno.EBADF
+    with SQLiteStorageManager(path) as storage:
+        storage.save_snapshot_json("{}")
+
+
+@pytest.mark.parametrize("stage", ["pragma", "schema", "backend"])
+def test_interrupted_initial_open_closes_connection_and_releases_lock(tmp_path, monkeypatch, stage):
+    path = tmp_path / "s.db"
+    interrupt = KeyboardInterrupt()
+    connections = []
+    connect = sqlite3.connect
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if stage == "pragma" and sql.startswith("PRAGMA"):
+                raise interrupt
+            return super().execute(sql, *args)
+
+        def close(self):
+            super().close()
+            raise sqlite3.OperationalError("secondary cleanup failure")
+
+    def track_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs, factory=Connection)
+        connections.append(conn)
+        return conn
+
+    def fail(*args, **kwargs):
+        raise interrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", track_connect)
+        if stage != "pragma":
+            patch.setattr(
+                sqlite_module, "_ensure_schema" if stage == "schema" else "SQLiteEventBackend", fail
+            )
+        with pytest.raises(KeyboardInterrupt) as raised:
+            SQLiteStorageManager(path)
+    assert raised.value is interrupt
+    (conn,) = connections
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1")
+    assert path.with_suffix(".lock").read_bytes() == b""
+    with SQLiteStorageManager(path, must_exist=True) as storage:
+        storage.save_snapshot_json("{}")
+
+
 def test_delete_leaves_a_blank_lock_record(tmp_path):
     """Deleting takes the lock; the retained lock file must not name a live owner."""
     from nooa.storage import delete_sqlite_database, read_lock_owner
