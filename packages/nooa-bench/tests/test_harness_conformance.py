@@ -84,7 +84,7 @@ CASES = {
         "nooa_bench.gym:BenchAgentHarness",
         code_cells=True,
         binds_skills=True,
-        keeps_sessions=False,
+        keeps_sessions=True,
         read_skill="doc(self.{attr})",
     ),
     "atom": Case(
