@@ -479,9 +479,15 @@ async def _run_payload(
     # it. The list is this worker's: it is read whenever the episode is rendered.
     setup: TaskSetup | None = None
     skill_bindings: list[dict[str, str]] = []
-    if policy_required and mcp_grants and not is_harness(named):
-        # The default harness has the worker connect the grants, which a policy knows nothing
-        # of. A harness written for the policy takes the grants from its set-up instead.
+    if (
+        policy_required
+        and mcp_grants
+        and not is_harness(named)
+        and "mcp_servers" not in inspect.signature(named).parameters
+    ):
+        # The default harness would have the worker connect the grants, which a policy knows
+        # nothing of. A class under a policy takes the grants itself: a harness from its
+        # set-up, a plain agent class through a constructor that names ``mcp_servers``.
         raise ValueError("this benchmark-policy harness does not take MCP servers")
     if payload.get("tools") and not payload.get("tool_access"):
         # No offered tool may be dropped silently: without the access they cannot be called.
