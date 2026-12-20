@@ -615,9 +615,16 @@ async def run_payload(
             # The turn never starts, so the agent's own end-of-turn cleanup never runs. A
             # harness that set something up at construction (Atom's session directory) is
             # asked to take it down.
-            discard = getattr(agent, "discard", None)
-            if callable(discard):
-                discard()
+            try:
+                discard = getattr(agent, "discard", None)
+                if callable(discard):
+                    discard()
+            except Exception as error:
+                # Keep the pre-turn failure (or cancellation) primary for the episode runner.
+                print(
+                    f"nooa_bench.gym_worker: discard failed: {type(error).__name__}: {error}",
+                    file=sys.stderr,
+                )
             raise
         return await turn
 

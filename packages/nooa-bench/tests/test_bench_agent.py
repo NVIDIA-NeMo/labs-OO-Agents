@@ -1042,6 +1042,39 @@ async def test_worker_discards_bench_storage_before_turn(tmp_path, agent, turn_m
 
 
 @pytest.mark.asyncio
+async def test_worker_reports_lookup_and_discard_failures(tmp_path, monkeypatch, capsys):
+    from nooa_bench.gym_worker import run_payload
+
+    from nooa.storage import SQLiteStorageManager
+
+    close = SQLiteStorageManager.close
+    attempts = 0
+
+    def failing_close(storage):
+        nonlocal attempts
+        attempts += 1
+        close(storage)
+        raise OSError("injected recording close failure")
+
+    monkeypatch.setattr(SQLiteStorageManager, "close", failing_close)
+    episode = await run_payload(
+        {
+            "agent": "nooa_bench.bench_agent:BenchAgent",
+            "agent_kwargs": {"sessions_dir": str(tmp_path)},
+            "turn_method": "missing",
+            "task": "task",
+            "model_url": "http://127.0.0.1:1/v1",
+        },
+        tmp_path / "result.json",
+        handle_sigterm=False,
+    )
+    assert episode.stop_reason == "error"
+    assert episode.error == "AttributeError: 'BenchAgent' object has no attribute 'missing'"
+    assert attempts == 1
+    assert "discard failed: OSError: injected recording close failure" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
 async def test_caller_storage_survives_failure_discard_and_close(tmp_path):
     from nooa_bench.gym import BenchAgentHarness
 
