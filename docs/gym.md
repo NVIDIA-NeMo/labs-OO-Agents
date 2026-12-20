@@ -30,35 +30,43 @@ no change in Gym.
 
 ## What your agent must provide
 
-The worker constructs the class named in the payload and awaits one method
-with the task text.
+The class named in a run is either a plain agent class or a *harness* class.
+Start with a plain agent class. Write a harness only when the agent needs
+more than the list below gives it.
+
+### A plain agent class
+
+The worker constructs the class and awaits one method with the task text.
 
 ```python
 from nooa import Agent
+from nooa.tools.shell_tools import ShellTools
 
 
 class Solver(Agent):
-    def __init__(self, llm, run_command, **_):
+    def __init__(self, llm, workdir=".", **_):
         super().__init__(llm=llm)
-        self._run_command = run_command
-
-    async def shell(self, command: str) -> str:
-        """Run a shell command in the task workspace and return its output."""
-        return await self._run_command(command)
+        self.shell = ShellTools(cwd=workdir)
 
     async def solve(self, task: str) -> str:
-        """Complete the task. Use self.shell() to work in the task workspace."""
+        """Complete the task. Use self.shell to work in the task workspace."""
         ...
+
+    async def aclose(self) -> None:
+        try:
+            await super().aclose()
+        finally:
+            await self.shell.close()
 ```
 
 - **Constructor.** It must accept `llm`. The worker passes the model client
   there; do not configure a model of your own, or Gym cannot record the calls.
   Entries of `agent_kwargs` in the run's configuration are passed as keyword
   arguments.
-- **Workspace.** A constructor that names `run_command` receives an async
-  function that runs a shell command in the task workspace. One that names
-  `workdir` or `working_dir` receives the workspace path. Nothing else is
-  passed unless the constructor names it.
+- **Workspace.** The worker runs inside the task's sandbox, so the task's
+  workspace is a local folder. A constructor that names `workdir` or
+  `working_dir` receives its path, and the agent opens its own shell there.
+  No shell is handed in.
 - **Turn method.** Gym calls `async def solve(self, task: str)`. If your agent uses a
   different method internally, have `solve` call it. For a hand-written worker
   payload, `turn_method` is a top-level key, not a constructor argument.
@@ -69,17 +77,74 @@ class Solver(Agent):
   (or its `report`, when `value` is empty) as the rollout's final text; a
   returned string is used as it is. Many benchmarks ignore the text and grade
   the state of the sandbox.
-- **Tools.** Function tools and MCP servers that Gym grants are bound to the
-  agent by the worker. The defaults are described in the module text of
-  `nooa_bench.gym_worker` (`tools`, `tool_binding`, `mcp_servers`).
+- **Tools.** A task's function tools are put on the agent as
+  `agent.task_tools`, one method per tool, and each MCP server Gym grants as
+  `agent.<server>`. An agent that keeps a list `extra_tools` for a
+  tool-calling loop also gets them as function tools.
+- **Closing.** When the task ends the worker awaits the agent's `aclose()`.
+  Close there what the agent started.
+- **Skills.** A plain agent class is refused for a task that brings a folder
+  of skills. Binding skills is the business of a harness.
 
-NOOA ships three agents for Gym. Read them as examples:
+### A harness class
+
+A harness stands between the worker and one family of agents. The agent
+itself knows nothing of Gym. The contract is in `nooa_bench.harness` and has
+one object and three calls:
+
+```python
+from nooa_bench.harness import HARNESS_PROTOCOL, TaskSetup
+
+
+class MyHarness:
+    harness_protocol = HARNESS_PROTOCOL  # marks the class as a harness
+
+    def __init__(self, llm, setup: TaskSetup, **settings):
+        self.setup = setup
+        self.agent = MyAgent(llm=llm, working_dir=setup.workdir, **settings)
+
+    async def solve(self, task: str, attachments=None):
+        # Bind here what the task brings, then run the turn.
+        ...
+
+    async def close(self) -> None:
+        # Release what this harness started. Safe to call twice.
+        ...
+```
+
+- **`TaskSetup`** holds everything the task brings: `workdir`, `tools`,
+  `mcp_servers` (granted, not yet connected), `skills_dir`, `metadata`,
+  `context`, `sessions_dir`, and two fields a benchmark sets
+  (`policy_receipt_path`, `command_timeout_seconds`). The run's own
+  `agent_kwargs` arrive as `**settings`.
+- **Bind in `solve`, not in the constructor.** The worker can close only a
+  harness it holds. A binding that is refused in the constructor leaves
+  nothing to close.
+- **Say what you did with each part.** Report it with
+  `nooa.setup_log.setup_event` (`"tool"`, `"mcp_server"` with the outcome
+  `"bound"`, `"connected"` or `"given"`), and report bound skills with
+  `setup.report_skill_bindings(...)`. The worker reads the report. If the task
+  brought tools, a required MCP server or skills and the report does not
+  account for them, the rollout ends as an `error` that names the part. A
+  task part is never dropped in silence.
+- **Check the class.** `nooa_bench.harness.check_harness(MyHarness)` returns
+  the list of what is missing; an empty list means the worker can run it.
+  `packages/nooa-bench/tests/test_harness_conformance.py` holds the shipped
+  harnesses to the same contract; add your harness to its cases.
+
+The set-up report of a rollout is in the result, under `runtime["setup"]`.
+
+### The shipped classes
 
 | `agent` | What it is |
 |---|---|
-| `nooa_bench.gym:ShellAgent` | The smallest useful agent: one shell tool, a tool-call loop, a text answer |
-| `nooa_bench.gym:BenchAgentHarness` | NOOA's `BenchAgent`; Gym's default |
-| `nooa_atom.gym:AtomHarness` | Atom, one session per rollout, under its benchmark policy (see [Atom](#atom)) |
+| `nooa_bench.gym:ShellAgent` | A plain agent class. The smallest useful agent: one shell tool, a tool-call loop, a text answer |
+| `nooa_bench.gym:BenchAgentHarness` | The harness for NOOA's `BenchAgent`; Gym's default |
+| `nooa_atom.gym:AtomHarness` | The harness for Atom: one session per rollout, under its benchmark policy (see [Atom](#atom)) |
+
+The class does not have to live in NOOA. A Gym run names the repository and
+the commit a class comes from with `agent_sources`; see
+[Run it in Gym](#run-it-in-gym).
 
 ## Try the worker without Gym
 
@@ -197,7 +262,11 @@ Other fields worth knowing:
 - `model_calls`, `tool_calls`, `compactions`: what the agent did. Gym's model
   server holds the authoritative copy of each model call.
 - `runtime`: where and how the worker ran (interpreter, payload version, the
-  model-call settings applied, tool failures, benchmark-policy fields).
+  model-call settings applied, tool failures, benchmark-policy fields). Three
+  entries say what happened to the task's own parts: `task_information` names
+  the parts the task brought (`skills_dir`, `task_context`, `task_metadata`),
+  `task_skill_bindings` lists each skill that was bound and the name it got,
+  and `setup` is the set-up report.
 
 ## Atom
 
@@ -250,7 +319,8 @@ change `nooa_bench.gym_worker` or `nooa_bench.gym`:
 - Add optional keys; do not rename or remove one. Gym ignores result fields
   it does not know, and the worker reads only the payload keys it knows.
 - A change that an older reader would misread needs a new `PAYLOAD_VERSION`.
-- Run `packages/nooa-bench/tests/test_gym.py` and
+- Run `packages/nooa-bench/tests/test_gym.py`,
+  `packages/nooa-bench/tests/test_harness_conformance.py` and
   `packages/nooa-atom/tests/test_gym_policy_worker.py`.
 - Gym uses the change only after the NOOA pin in its `nooa_agent` moves, or
   when a run names the commit with `nooa_source`.

@@ -22,45 +22,66 @@ contain resolved tokens.
 
 ## Step 1: Make the agent fit
 
-The worker constructs `module:Class` and awaits one method with the task text.
-Check the class against this list:
+The class a run names is a plain agent class or a harness class. Use a plain
+agent class unless the agent must bind a task's skills, connect MCP servers its
+own way or keep session records; then write a harness (below).
+
+Check a plain agent class against this list:
 
 | Requirement | Detail |
 |---|---|
 | Constructor takes `llm` | The worker passes the model client. Do not build a model inside the agent: Gym records and budgets the calls of this client only |
-| Shell access | Name `run_command` in the constructor to receive `async (command: str) -> str` for the task workspace; name `workdir` or `working_dir` for its path |
+| Shell access | The worker runs inside the task's sandbox. Name `workdir` or `working_dir` in the constructor to receive the workspace path, and open the agent's own shell there. No shell is handed in |
 | Turn method | Gym calls `async def solve(self, task: str)`; wrap another method in `solve` if needed. Only a hand-written worker payload can select another name with its top-level `turn_method` |
 | Images | Declare `solve(self, task, attachments=None)` to take a task's images. Without it such a task is refused |
 | Result | Return the answer: a `TaskResult` (its `value`, or `report` when `value` is empty, becomes the final text) or a string |
 | Other constructor arguments | Each entry of `agent_kwargs` is passed by name |
+| Task tools and MCP servers | Put on the agent as `agent.task_tools` and `agent.<server>`; also added to `agent.extra_tools` when the agent keeps that list |
+| Closing | The worker awaits `aclose()` when the task ends; close the shell there |
+| Task skills | Refused for a plain agent class: a task that brings skills needs a harness |
 
 Minimal agent:
 
 ```python
 from nooa import Agent
+from nooa.tools.shell_tools import ShellTools
 
 
 class Solver(Agent):
-    def __init__(self, llm, run_command, **_):
+    def __init__(self, llm, workdir=".", **_):
         super().__init__(llm=llm)
-        self._run_command = run_command
-
-    async def shell(self, command: str) -> str:
-        """Run a shell command in the task workspace and return its output."""
-        return await self._run_command(command)
+        self.shell = ShellTools(cwd=workdir)
 
     async def solve(self, task: str) -> str:
-        """Complete the task. Use self.shell() to work in the task workspace."""
+        """Complete the task. Use self.shell to work in the task workspace."""
         ...
+
+    async def aclose(self) -> None:
+        try:
+            await super().aclose()
+        finally:
+            await self.shell.close()
 ```
 
-Shipped agents to copy from, all in this repository:
-`nooa_bench.gym:ShellAgent` (smallest), `nooa_bench.gym:BenchAgentHarness`
-(wraps an existing agent, closes its shells) and `nooa_atom.gym:AtomHarness`.
+A harness class, for an agent that needs more (the contract is the module text
+of `nooa_bench.harness`):
 
-Wrap an existing agent in a small harness class, as `BenchAgentHarness` does,
-when its constructor or entry method does not fit. Do not change the worker
-for one agent.
+| Requirement | Detail |
+|---|---|
+| Marker | Class attribute `harness_protocol = HARNESS_PROTOCOL` |
+| Constructor | `__init__(self, llm, setup, **settings)`; `setup` is a `TaskSetup` (workspace, tools, MCP grants, skills folder, metadata, context, session folder); `settings` are the run's `agent_kwargs` |
+| Turn | `async def solve(self, task, attachments=None)`; bind the task's tools and skills here, not in the constructor |
+| Close | `async def close(self)`; releases what the harness started, safe to call twice |
+| Report | Report each part with `nooa.setup_log.setup_event` and bound skills with `setup.report_skill_bindings`. A task's tools, required MCP servers or skills that the report does not account for end the rollout as an `error` |
+| Check | `nooa_bench.harness.check_harness(MyHarness)` must return an empty list |
+
+Shipped classes to copy from, all in this repository:
+`nooa_bench.gym:ShellAgent` (a plain agent class, the smallest),
+`nooa_bench.gym:BenchAgentHarness` (a harness that wraps an existing agent and
+closes its shells) and `nooa_atom.gym:AtomHarness`.
+
+Do not change the worker for one agent. A class in another repository is named
+in the Gym run with `agent_sources` (repository and full commit hash).
 
 ## Step 2: Check it with the worker, without Gym
 
