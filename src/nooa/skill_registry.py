@@ -28,6 +28,14 @@ def _report_skipped(name: str, reason: str) -> None:
     setup_event("skill", name, "skipped", detail=reason, level=logging.WARNING)
 
 
+def _warn_replacement(message: str, *args: str) -> None:
+    """A host logging failure must not interrupt a committed skill replacement."""
+    try:
+        logger.warning(message, *args, stacklevel=2)
+    except Exception:
+        pass
+
+
 ENTRY_POINT_GROUP = "nooa.skills"
 
 # Package imports mutate process-global import state. Serialize mutations made
@@ -826,7 +834,7 @@ class SkillRegistry(Skill):
             self._discovered[name] = _SkillEntry(name=name, entry_point=None, category=category)
         self._refresh_host_commands()
         if owner is not None:
-            logger.warning(
+            _warn_replacement(
                 "Skill %s replaces inactive skill %s as agent attr '%s'", name, owner, attr
             )
             setup_event(
@@ -837,7 +845,7 @@ class SkillRegistry(Skill):
                 level=logging.WARNING,
             )
         elif overwrites:
-            logger.warning("Skill %s overwrites existing agent attr '%s'", name, attr)
+            _warn_replacement("Skill %s overwrites existing agent attr '%s'", name, attr)
             setup_event(
                 "skill",
                 name,

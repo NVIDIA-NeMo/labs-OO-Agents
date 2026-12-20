@@ -111,6 +111,35 @@ class TestRegistration:
             [("replaced", detail), ("loaded", "self.search")] if attach_ok else []
         )
 
+    @pytest.mark.parametrize("owner", ["inactive", "direct"])
+    def test_replacement_warning_failure_does_not_interrupt_activation(
+        self, registry, agent, owner
+    ):
+        if owner == "inactive":
+            registry.register("first.search", FakeSkill())
+        else:
+            agent.search = object()
+
+        logger = logging.getLogger("nooa.skill_registry")
+        handler = logging.Handler(logging.WARNING)
+        handler.emit = MagicMock(side_effect=ValueError("logging failed"))
+        logger.addHandler(handler)
+        replacement = FakeSkill()
+        try:
+            with collect_setup() as events:
+                registry.activate({"second.search": replacement})
+        finally:
+            logger.removeHandler(handler)
+
+        handler.emit.assert_called_once()
+        assert agent.search is replacement
+        assert registry.loaded() == registry.activated() == ["second.search"]
+        assert registry.active_skills() == (replacement,)
+        assert [(e["item"], e["outcome"]) for e in events] == [
+            ("second.search", "replaced"),
+            ("second.search", "loaded"),
+        ]
+
     def test_registering_an_already_assigned_skill_does_not_report_replacement(
         self, registry, agent
     ):
