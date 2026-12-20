@@ -276,6 +276,12 @@ class BenchAgent(
             finally:
                 self._close_session_storage()
 
+    @_hidden
+    @no_trace
+    def discard(self) -> None:
+        """Release this agent's recording when the Gym worker cannot start its turn."""
+        self._close_session_storage()
+
     @no_trace
     def _close_session_storage(self) -> None:
         """Close only the database opened by this agent, at most once."""

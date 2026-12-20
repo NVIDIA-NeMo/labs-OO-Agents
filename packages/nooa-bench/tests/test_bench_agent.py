@@ -1003,15 +1003,21 @@ def test_constructor_failure_releases_session_storage(tmp_path, monkeypatch, fai
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "turn_method,task,error",
+    "agent,turn_method,task,error",
     [
-        ("missing", "task", "missing"),
-        ("solve", None, "'task'"),
-        ("agent", "task", "not callable"),
-        ("bind_mcp_servers", {}, "must return an awaitable"),
+        (
+            "nooa_bench.bench_agent:BenchAgent",
+            "missing",
+            "task",
+            "AttributeError: 'BenchAgent' object has no attribute 'missing'",
+        ),
+        ("nooa_bench.gym:BenchAgentHarness", "missing", "task", "missing"),
+        ("nooa_bench.gym:BenchAgentHarness", "solve", None, "'task'"),
+        ("nooa_bench.gym:BenchAgentHarness", "agent", "task", "not callable"),
+        ("nooa_bench.gym:BenchAgentHarness", "bind_mcp_servers", {}, "must return an awaitable"),
     ],
 )
-async def test_worker_discards_bench_storage_before_turn(tmp_path, turn_method, task, error):
+async def test_worker_discards_bench_storage_before_turn(tmp_path, agent, turn_method, task, error):
     from nooa_bench.gym_worker import run_payload
 
     from nooa.storage import SQLiteStorageManager
@@ -1019,7 +1025,7 @@ async def test_worker_discards_bench_storage_before_turn(tmp_path, turn_method, 
     sessions = tmp_path / "sessions"
     episode = await run_payload(
         {
-            "agent": "nooa_bench.gym:BenchAgentHarness",
+            "agent": agent,
             "agent_kwargs": {"sessions_dir": str(sessions)},
             "turn_method": turn_method,
             **({"task": task} if task is not None else {}),

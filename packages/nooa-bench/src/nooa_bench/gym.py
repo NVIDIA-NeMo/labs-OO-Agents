@@ -671,7 +671,7 @@ class BenchAgentHarness:
 
     def discard(self) -> None:
         """Release the session database if Gym cannot start this harness's turn."""
-        self.agent._close_session_storage()
+        self.agent.discard()
 
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         from nooa.tools.shell_lifecycle import preserve_background_services
