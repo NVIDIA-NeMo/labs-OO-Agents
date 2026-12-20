@@ -161,7 +161,9 @@ class TaskSetup:
         without one. The host owns the path and reads the receipt from it.
     ``command_timeout_seconds``
         How long one shell command of the agent may run, or ``None`` for the agent's own
-        default.
+        default. A run's own setting of that name comes first. A harness whose agent has no
+        such limit (its shell takes a timeout for each command) reports the value as
+        ``skipped``; it never applies it in part.
 
     The two fields with a leading underscore belong to the host: how it connects a granted
     MCP server, and its list of the skill bindings the harness reported. A harness calls the
@@ -357,6 +359,11 @@ def unused_task_parts(setup: TaskSetup, events: Iterable[Mapping[str, str]]) -> 
     * the skills folder, when the harness reported no binding
       (:meth:`TaskSetup.report_skill_bindings`).
     """
+    events = list(events)
+    if any(event.get("step") == "setup_log" and event.get("outcome") == "cut" for event in events):
+        # The report is bounded, and this one lost its end. What it does not show may still
+        # have happened, so it cannot prove that a part was dropped.
+        return []
     used = {
         (event.get("step"), event.get("item")) for event in events if event.get("outcome") in _USED
     }
@@ -445,7 +452,9 @@ class DefaultHarness:
     * the task's tools as ``agent.task_tools`` and, for an agent that keeps ``extra_tools``
       for a tool-calling loop, as function tools (:func:`bind_tools`);
     * each granted MCP server, connected when the turn starts, as ``agent.<server>`` and its
-      tools as ``mcp__<server>__<tool>`` in ``extra_tools`` (:func:`bind_mcp_servers`);
+      tools as ``mcp__<server>__<tool>`` in ``extra_tools`` (:func:`bind_mcp_servers`); an
+      agent whose constructor names ``mcp_servers`` is handed the grants instead and connects
+      them its own way;
     * the task's skills are refused: binding skills is an agent family's own business, so a
       task that brings them needs a harness written for that agent;
     * metadata is not used, nor a session folder the agent does not name; the report says so.
@@ -503,6 +512,13 @@ class DefaultHarness:
             for name, value in offered.items()
             if name in named and value is not None and name not in agent_kwargs
         }
+        # An agent whose constructor names ``mcp_servers`` connects the grants its own way: it
+        # is handed them, and solve() connects nothing.
+        self._agent_connects = "mcp_servers" in named and bool(setup.mcp_servers)
+        if self._agent_connects:
+            given["mcp_servers"] = dict(setup.mcp_servers)
+            for name in setup.mcp_servers:
+                setup_event("mcp_server", name, "given", detail="to the agent's constructor")
         for name in given:
             setup_event("constructor", name, "given", detail="from the task's set-up")
         for name in agent_kwargs:
@@ -540,7 +556,7 @@ class DefaultHarness:
             if self.setup.tools:
                 (type(self).tool_binder or bind_tools)(self.agent, list(self.setup.tools))
                 setup_event("tool", "task_tools", "bound", detail=_describe(self.setup.tools))
-        servers = await self.setup.connect_mcp_servers()
+        servers = {} if self._agent_connects else await self.setup.connect_mcp_servers()
         if servers:
             bind_mcp_servers(self.agent, servers)
             for name in servers:

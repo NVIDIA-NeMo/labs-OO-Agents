@@ -654,7 +654,12 @@ class BenchAgentHarness:
                 "bound",
                 detail=f"{len(setup.tools)} tool(s): " + ", ".join(t.name for t in setup.tools),
             )
-        for name, unused in (("metadata", setup.metadata), ("sessions_dir", setup.sessions_dir)):
+        for name, unused in (
+            ("metadata", setup.metadata),
+            ("sessions_dir", setup.sessions_dir),
+            # BenchAgent's shell has its own timeouts, which the model sets for each command.
+            ("command_timeout_seconds", setup.command_timeout_seconds),
+        ):
             if unused:
                 setup_event(
                     "task",
@@ -1192,7 +1197,9 @@ async def _uncancellable(future: asyncio.Future[Any]) -> Any:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
             if future.done():
-                raise  # the future itself was cancelled (or raised CancelledError)
+                if future.cancelled() or future.exception() is not None:
+                    raise  # the future itself was cancelled or failed
+                return future.result()  # it finished before this cancellation arrived
 
 
 async def _stop(process: asyncio.subprocess.Process, output: asyncio.ReadTransport) -> None:
@@ -1236,11 +1243,11 @@ async def _start(
     try:
         return await asyncio.shield(starting)
     except asyncio.CancelledError:
-        if starting.done():
-            raise
+        # Also when the start has just succeeded: a started command is stopped before the
+        # cancellation goes on.
         try:
             process = await _uncancellable(starting)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             raise asyncio.CancelledError from None  # it never started: nothing to stop
         await _stop(process, output)
         raise

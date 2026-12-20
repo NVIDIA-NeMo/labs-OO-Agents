@@ -496,6 +496,15 @@ class AtomHarness(Agent):
             setup_event(
                 "task", "metadata", "skipped", detail="Atom does not use it", level=logging.WARNING
             )
+        if setup.command_timeout_seconds is not None:
+            # Atom's shell takes a timeout for each command, which the model sets.
+            setup_event(
+                "task",
+                "command_timeout_seconds",
+                "skipped",
+                detail="Atom does not use it",
+                level=logging.WARNING,
+            )
         # How the task's tools are shown to the model: "prefix" spells their API out in the
         # prompt; "skill" only names the skill, and the model looks the API up when it needs it.
         if task_tools_presentation not in TASK_TOOLS_PRESENTATIONS:
