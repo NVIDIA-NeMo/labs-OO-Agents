@@ -831,6 +831,15 @@ async def test_idle_preserved_close_runs_exit_hook(tmp_path):
     assert (tmp_path / "marker").read_text().strip() == "exited"
 
 
+async def test_idle_preserved_close_reads_a_noisy_exit_hook(tmp_path):
+    # The completed run() no longer reads bash's pipes; the hook's output exceeds both.
+    async with asyncio.timeout(30):
+        async with BashSession(cwd=tmp_path, keep_background_on_close=True) as session:
+            hook = "head -c 2097152 /dev/zero; head -c 2097152 /dev/zero >&2; touch exited"
+            assert (await session.run(f"trap '{hook}' EXIT"))[2] == 0
+    assert (tmp_path / "exited").exists()
+
+
 async def test_overlapping_closes_leave_the_replacement_usable(tmp_path):
     async with asyncio.timeout(10), BashSession(cwd=tmp_path, keep_background_on_close=True) as s:
         # Hold the first close in EOF grace until the second close has entered.

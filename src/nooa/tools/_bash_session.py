@@ -70,6 +70,23 @@ async def _drain_remaining(
             yield index, chunk
 
 
+def _discard_output(proc: asyncio.subprocess.Process) -> list[asyncio.Task[None]]:
+    """Start tasks that read and drop bash's stdout and stderr; the caller cancels them."""
+
+    async def discard(stream: asyncio.StreamReader) -> None:
+        try:
+            while await stream.read(65536):
+                pass
+        except Exception:
+            pass
+
+    return [
+        asyncio.create_task(discard(stream))
+        for stream in (proc.stdout, proc.stderr)
+        if stream is not None
+    ]
+
+
 def _bounded(text: str) -> str:
     """``text`` cut to ``capture.max_shell_output``: its head and tail around ``render_output``'s line.
 
@@ -934,15 +951,8 @@ class BashSession:
             "stopping that command if it still runs"
         )
 
-        async def discard(stream: asyncio.StreamReader) -> None:
-            try:
-                while await stream.read(65536):
-                    pass
-            except Exception:
-                pass
-
         # Keep the pipes read meanwhile: the command may be blocked writing to a full one.
-        readers = [asyncio.create_task(discard(stream)) for stream in (proc.stdout, proc.stderr)]
+        readers = _discard_output(proc)
         try:
             # Returns at once if the command has finished; else it times out and stops the
             # command as a timeout does, and resets the session if that fails.
@@ -1133,7 +1143,14 @@ class BashSession:
             self._snapshot_services(proc)
             self._check_interrupted_group = True
             self._process_owner.interrupted = _InterruptedClose(self._background_pids)
-            interrupt = not await self._process_owner.exit_on_eof(proc)
+            # The completed run() stopped reading: drain while the hook may write.
+            readers = _discard_output(proc)
+            try:
+                interrupt = not await self._process_owner.exit_on_eof(proc)
+            finally:
+                for task in readers:
+                    task.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
             self._check_interrupted_group = interrupt
         if interrupt:
             services = (
