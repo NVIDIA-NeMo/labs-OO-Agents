@@ -7,11 +7,10 @@ import inspect
 import json
 
 import pytest
-from atom_test_agents import CellLLM, cell
+from atom_test_agents import CellLLM, atom_harness, cell
 from nooa_atom.agent.base import AtomAgentBase
 from nooa_atom.agent.done_reflection import DoneReflectionPlan
 from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyGuard, BenchmarkPolicyViolation
-from nooa_atom.gym import AtomHarness
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.session import TurnFailedError
@@ -39,7 +38,7 @@ class PolicyFake(CellLLM):
 
 def harness(tmp_path, responses, **kwargs):
     client = PolicyFake(responses)
-    result = AtomHarness(
+    result = atom_harness(
         llm=client,
         workdir=tmp_path,
         sessions_dir=tmp_path / "sessions",
@@ -158,7 +157,7 @@ def test_missing_explicit_configuration_is_rejected_by_constructor_and_options(t
     client = PolicyFake([])
     path = tmp_path / "policy.json"
     with pytest.raises(ValueError):
-        AtomHarness(llm=client, benchmark_policy_path=path, **config)
+        atom_harness(llm=client, benchmark_policy_path=path, **config)
     receipt = json.loads(path.read_text())
     assert receipt["phase"] == "final" and receipt["verdict"] == "fail"
     assert not client.requests
@@ -187,7 +186,7 @@ def test_invalid_policy_is_not_coerced_or_ignored(tmp_path, key, value):
     config = {**CONFIG, key: value}
     path = tmp_path / "policy.json"
     with pytest.raises(ValueError):
-        AtomHarness(llm=PolicyFake([]), benchmark_policy_path=path, **config)
+        atom_harness(llm=PolicyFake([]), benchmark_policy_path=path, **config)
     assert json.loads(path.read_text())["verdict"] == "fail"
     with pytest.raises((TypeError, ValueError)):
         SessionOptions(workspace=tmp_path, agent_spec="unused", **config)
@@ -214,7 +213,7 @@ def test_policy_inheritance_is_explicit_and_preserves_routing_names(tmp_path):
 def test_worker_only_extras_remain_compatible_but_experiment_typos_fail(tmp_path):
     client = PolicyFake([])
     with pytest.raises(ValueError, match="unknown benchmark/experiment keys"):
-        AtomHarness(
+        atom_harness(
             llm=client,
             benchmark_policy_path=tmp_path / "policy.json",
             experimental_unknown=False,
@@ -1204,7 +1203,7 @@ async def test_an_episode_that_ends_on_a_closing_refusal_keeps_its_session_recor
     # The root session is closing and asks for its next model call. The verdict passes, but the
     # episode is an error: what the harness recorded for it must stay for diagnosis.
     client = PolicyFake([cell("self.session._session._closing = True\n")])
-    h = AtomHarness(
+    h = atom_harness(
         llm=client,
         workdir=tmp_path,
         benchmark_policy=POLICY,
@@ -1238,7 +1237,7 @@ async def test_records_are_kept_when_a_refusal_was_handled_but_no_result_came(tm
         "return_result(Done(explanation='no result', result='text, not a TaskResult'))\n"
     )
     client = PolicyFake([cell(parent), cell("self.session._session._closing = True\n")])
-    h = AtomHarness(
+    h = atom_harness(
         llm=client,
         workdir=tmp_path,
         benchmark_policy=POLICY,
@@ -1269,7 +1268,7 @@ async def test_records_are_kept_when_a_rollout_with_a_handled_refusal_succeeds(t
         "try:\n await job\nexcept BaseException:\n pass\n"
     )
     client = PolicyFake([cell(parent), cell("self.session._session._closing = True\n"), cell(DONE)])
-    h = AtomHarness(
+    h = atom_harness(
         llm=client,
         workdir=tmp_path,
         benchmark_policy=POLICY,

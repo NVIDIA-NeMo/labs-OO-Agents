@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from atom_test_agents import ATOM_SPEC, CellLLM, cell
+from atom_test_agents import ATOM_SPEC, CellLLM, atom_harness, cell
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import POLICY
 from nooa_atom.gym import AtomHarness
@@ -97,7 +97,7 @@ async def test_external_text_skill_discovered_searchable_and_activatable_via_har
         "solution_description='used text skill', evidence=activated, "
         "how_to_verify='check catalog', report='ok'))"
     )
-    harness = AtomHarness(
+    harness = atom_harness(
         CellLLM([cell(code)]),
         workdir=workspace,
         additional_skills_dirs=[ext_dir],
@@ -124,7 +124,7 @@ async def test_external_code_skill_discovered_searchable_and_activatable_via_har
         "solution_description='used code skill', evidence='42', "
         "how_to_verify='call double', report='42'))"
     )
-    harness = AtomHarness(
+    harness = atom_harness(
         CellLLM([cell(code)]),
         workdir=workspace,
         additional_skills_dirs=[ext_dir],
@@ -137,7 +137,7 @@ async def test_relative_additional_skills_dir_resolves_against_workdir_and_dedup
     rel_dir = workspace / "custom_skills"
     _write_text_skill(rel_dir)
 
-    harness = AtomHarness(
+    harness = atom_harness(
         FakeLLMClient(),
         workdir=workspace,
         additional_skills_dirs=["custom_skills", "./custom_skills", rel_dir],
@@ -187,7 +187,7 @@ def test_bad_additional_skills_dirs_rejected_cleanly(tmp_path, workspace, bad_va
 
     receipt_path = tmp_path / f"{uuid4().hex}.atom-policy.json"
     with pytest.raises((TypeError, ValueError)):
-        AtomHarness(
+        atom_harness(
             PolicyFake([]),
             workdir=workspace,
             benchmark_policy=POLICY,
@@ -278,7 +278,7 @@ async def test_harness_with_untrusted_workspace_still_discovers_additional_skill
         "return_result(TaskResult("
         "solution_description='ok', evidence='ok', how_to_verify='ok', report='ok'))"
     )
-    harness = AtomHarness(
+    harness = atom_harness(
         CellLLM([cell(code)]),
         workdir=workspace,
         trust_workspace=False,
@@ -297,7 +297,7 @@ def test_guarded_harness_records_additional_skills_dirs_in_receipt_when_present(
     # Omitted when None or empty.
     for empty_value in (None, []):
         path = tmp_path / f"{uuid4().hex}.atom-policy.json"
-        harness = AtomHarness(
+        harness = atom_harness(
             PolicyFake([]),
             workdir=workspace,
             benchmark_policy=POLICY,
@@ -314,7 +314,7 @@ def test_guarded_harness_records_additional_skills_dirs_in_receipt_when_present(
 
     # Recorded (resolved, deduplicated, order-preserving) when non-empty.
     path = tmp_path / f"{uuid4().hex}.atom-policy.json"
-    harness = AtomHarness(
+    harness = atom_harness(
         PolicyFake([]),
         workdir=workspace,
         benchmark_policy=POLICY,
@@ -354,7 +354,7 @@ async def test_task_skill_is_text_only_and_searchable(tmp_path, workspace, monke
         "assert 'Check every external artifact' in self.skills.doc('external_review')\n"
         "return_result(TaskResult(solution_description='ok', evidence='ok', how_to_verify='ok', report='ok'))"
     )
-    harness = AtomHarness(
+    harness = atom_harness(
         CellLLM([cell(code)]),
         workdir=workspace,
         additional_skills_dirs=[run_dir],
@@ -369,7 +369,7 @@ async def test_task_skill_is_text_only_and_searchable(tmp_path, workspace, monke
 @pytest.mark.parametrize("bad", ["relative/skills", "/no/such/folder/for/skills", 7])
 def test_a_tasks_skills_dir_that_cannot_be_used_is_refused(workspace, bad):
     with pytest.raises(ValueError, match="skills_dir"):
-        AtomHarness(FakeLLMClient([]), workdir=workspace, skills_dir=bad)
+        atom_harness(FakeLLMClient([]), workdir=workspace, skills_dir=bad)
 
 
 @pytest.mark.parametrize(
@@ -380,7 +380,7 @@ def test_empty_or_malformed_task_skills_are_refused(tmp_path, workspace, content
     if contents is not None:
         _write_text_skill(tmp_path, body=contents)
     with pytest.raises(ValueError, match="skills_dir|invalid task skill .*external-review"):
-        AtomHarness(CellLLM([]), workdir=workspace, skills_dir=tmp_path)
+        atom_harness(CellLLM([]), workdir=workspace, skills_dir=tmp_path)
 
 
 @pytest.mark.parametrize("location", ["operator", "conventional", "writable"])
@@ -393,7 +393,7 @@ async def test_task_root_that_is_also_a_plugin_location_is_refused_before_discov
         "writable": workspace / ".nooa/skills",
     }[location]
     _write_text_skill(task_root)
-    harness = AtomHarness(
+    harness = atom_harness(
         CellLLM([]),
         workdir=workspace,
         skills_dir=task_root,
@@ -447,7 +447,7 @@ async def test_task_declarations_and_shells_across_child_reopen(tmp_path, worksp
                 result=TaskResult(solution_description="ok", evidence="ok", how_to_verify="ok"),
             )
 
-    harness = Harness(CellLLM([]), workdir=workspace, skills_dir=skill_root)
+    harness = atom_harness(CellLLM([]), harness=Harness, workdir=workspace, skills_dir=skill_root)
     try:
         await harness.solve("work")
         assert len(services) == 6 and all(alive(pid) for pid in services)

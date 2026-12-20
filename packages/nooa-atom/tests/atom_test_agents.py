@@ -452,3 +452,38 @@ class ToolPrepAgent(InteractiveAgent, llm=FakeLLMClient()):
     async def prepare_tools(self) -> list[str]:
         self.prepared += 1
         return ["server 'x' was not connected"]
+
+
+# What a task brings, by the keyword these tests give it and the TaskSetup field that holds it.
+_SETUP_FIELDS = {
+    "sessions_dir": "sessions_dir",
+    "skills_dir": "skills_dir",
+    "mcp_servers": "mcp_servers",
+    "benchmark_policy_path": "policy_receipt_path",
+    "tools": "tools",
+    "task_metadata": "metadata",
+}
+
+
+def atom_harness(llm: Any, *, harness: Any = None, workdir: Any = None, **kwargs: Any) -> Any:
+    """An ``AtomHarness`` built the way a host builds it: ``Harness(llm, setup, **settings)``.
+
+    The keywords that name what a task brings (its workspace, session folder, skills folder,
+    MCP grants, tools and the policy receipt path) go into the ``TaskSetup``; the rest are the
+    run's settings. ``harness`` is a subclass to build in place of ``AtomHarness``. The built
+    harness keeps the set-up as ``harness._setup``.
+    """
+    from pathlib import Path
+
+    from nooa_atom.gym import AtomHarness
+    from nooa_bench.harness import TaskSetup
+
+    fields = {
+        field: kwargs.pop(keyword)
+        for keyword, field in _SETUP_FIELDS.items()
+        if kwargs.get(keyword) is not None
+    }
+    for keyword in _SETUP_FIELDS:
+        kwargs.pop(keyword, None)  # given as None: the set-up's default
+    setup = TaskSetup(workdir=str(workdir if workdir is not None else Path.cwd()), **fields)
+    return (harness or AtomHarness)(llm, setup, **kwargs)

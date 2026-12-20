@@ -8,7 +8,7 @@ import json
 from uuid import uuid4
 
 import pytest
-from atom_test_agents import python_cell
+from atom_test_agents import atom_harness, python_cell
 from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyViolation
 from nooa_atom.gym import TURN_METHODS, AtomHarness
 from nooa_atom.session.session import TurnFailedError
@@ -27,7 +27,7 @@ FINISH = (
 
 
 def _harness(llm, **kwargs):
-    return AtomHarness(
+    return atom_harness(
         llm,
         benchmark_policy=POLICY,
         experimental_done_reflection=False,
@@ -334,7 +334,7 @@ def test_a_guarded_harness_trusts_its_workspace_by_default_and_records_it(tmp_pa
         json.loads(untrusted.benchmark_guard.path.read_text())["inputs"]["trust_workspace"] is False
     )
     path = tmp_path / f"{uuid4().hex}.atom-policy.json"
-    AtomHarness(
+    atom_harness(
         CellLLM([]),
         benchmark_policy=POLICY,
         experimental_done_reflection=False,
@@ -371,8 +371,9 @@ async def test_guarded_harness_episode_hook_keeps_one_session_and_a_passing_verd
             seen.append((await root.prompt(task)).result.report)
             return await root.prompt("the next input")
 
-    harness = TwoMessages(
+    harness = atom_harness(
         llm,
+        harness=TwoMessages,
         benchmark_policy=POLICY,
         experimental_done_reflection=False,
         benchmark_allow_session_titles=False,

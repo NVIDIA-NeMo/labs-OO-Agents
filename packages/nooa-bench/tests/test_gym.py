@@ -3688,13 +3688,13 @@ async def test_task_skill_binding_parity_and_runtime(tmp_path, monkeypatch, agen
             f"---\nname: {name}\ndescription: Guide {index}\n---\nRead guide {index}."
         )
         folders.append(folder)
-    granted, server = Skill(content="Resources tools."), object()
+    server = object()
 
     def check(agent):
-        if agent_kind == "atom":
-            assert agent.task_tools is granted
-        else:
-            assert type(agent.task_tools).__name__ == "TaskTools"
+        # The task's tools and the granted server keep their names; the skills moved aside.
+        assert (
+            isinstance(agent.task_tools, Skill) and type(agent.task_tools).__name__ == "TaskTools"
+        )
         assert agent.docs is server
         for i, attr in enumerate(expected):
             assert f"Read guide {i}." in doc(getattr(agent, attr))
@@ -3722,12 +3722,10 @@ async def test_task_skill_binding_parity_and_runtime(tmp_path, monkeypatch, agen
             session._agent.docs = server
 
         monkeypatch.setattr("nooa_atom.gym._connect_mcp_grants", connect)
-        kwargs = {"mcp_servers": {"docs": {"url": "https://example.invalid"}}}
     else:
         from nooa_bench.bench_agent import BenchAgent
 
         Harness = BenchAgentHarness
-        kwargs = {}
 
         async def checked_turn(self, task):
             # The servers are connected and bound when the turn starts.
@@ -3736,18 +3734,12 @@ async def test_task_skill_binding_parity_and_runtime(tmp_path, monkeypatch, agen
         monkeypatch.setattr(BenchAgent, "_solve_task", checked_turn)
 
     async def invoke(harness):
-        if agent_kind == "atom":
-            harness.bind_gym_skill(granted)
-            await harness.solve("Use the guides.")
-        else:
-            await harness.solve("Use the guides.")
+        await harness.solve("Use the guides.")
         return "ok"
 
     bindings: list = []
 
     def factory(llm, tools):
-        if agent_kind == "atom":
-            return Harness(llm, workdir=str(tmp_path), skills_dir=skills, **kwargs)
         setup = TaskSetup(
             workdir=str(tmp_path),
             skills_dir=str(skills),

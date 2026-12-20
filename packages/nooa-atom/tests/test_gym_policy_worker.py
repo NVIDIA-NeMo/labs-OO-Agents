@@ -10,6 +10,7 @@ import traceback
 
 import httpx
 import pytest
+from atom_test_agents import atom_harness
 from nooa_atom.benchmark_policy import POLICY
 from nooa_bench.gym import GymEpisode, _RecordingClient
 from nooa_bench.gym_worker import main
@@ -18,13 +19,8 @@ DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_
 
 
 def _atom(tools, llm, **kwargs):
-    """An AtomHarness for one episode, with the environment's tools."""
-    from nooa_atom.gym import AtomHarness
-    from nooa_bench.gym import bind_gym_tools
-
-    harness = AtomHarness(llm, **kwargs)
-    bind_gym_tools(harness, list(tools))
-    return harness
+    """An AtomHarness for one episode, with the environment's tools in its set-up."""
+    return atom_harness(llm, tools=tools, **kwargs)
 
 
 class IgnoringHarness:
@@ -1125,27 +1121,37 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     assert by_description in found["shell command"]
 
 
-def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_path):
-    from nooa_atom.gym import AtomHarness
-
-    harness = AtomHarness(object(), workdir=str(tmp_path))
+async def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_path):
+    harness = atom_harness(object(), workdir=str(tmp_path))
     owned = harness._owned_root
     assert owned is not None and owned.exists()
-    harness.discard()
+    await harness.close()
     assert not owned.exists()
+    await harness.close()  # a second close does nothing
     # A directory the caller supplied is the caller's.
     supplied = tmp_path / "sessions"
     supplied.mkdir()
-    AtomHarness(object(), workdir=str(tmp_path), sessions_dir=str(supplied)).discard()
+    await atom_harness(object(), workdir=str(tmp_path), sessions_dir=str(supplied)).close()
     assert supplied.exists()
+
+
+async def test_close_keeps_the_directory_of_a_harness_whose_turn_was_started(tmp_path):
+    """Once a turn was started, ``solve`` decides whether the records are kept (a failed
+    verdict keeps them). ``close`` must not delete what ``solve`` kept."""
+    harness = atom_harness(object(), workdir=str(tmp_path))
+    owned = harness._owned_root
+    harness._used = True  # what solve() sets before it starts the session
+    await harness.close()
+    assert owned is not None and owned.exists()
+    harness._used = False
+    await harness.close()
+    assert not owned.exists()
 
 
 async def test_a_failed_receipt_update_for_task_images_leaves_no_directory_behind(tmp_path):
     from types import SimpleNamespace
 
-    from nooa_atom.gym import AtomHarness
-
-    harness = AtomHarness(object(), workdir=str(tmp_path))
+    harness = atom_harness(object(), workdir=str(tmp_path))
     owned = harness._owned_root
     assert owned is not None and owned.exists()
 
@@ -1160,10 +1166,9 @@ async def test_a_failed_receipt_update_for_task_images_leaves_no_directory_behin
 
 
 def test_an_unknown_presentation_is_refused():
-    from nooa_atom.gym import AtomHarness
 
     with pytest.raises(ValueError, match="one of: prefix, index, skill, deferred"):
-        AtomHarness(object(), task_tools_presentation="banner")
+        atom_harness(object(), task_tools_presentation="banner")
 
 
 _PNG = bytes.fromhex(
@@ -1250,8 +1255,9 @@ async def test_invalid_task_skill_is_an_actionable_pre_turn_worker_error(
     assert episode.stop_reason == "error" and not wire[1]
     # Staging refuses malformed declarations before construction. A binding
     # failure happens later, after the skills directory reached the harness.
+    # The result names the non-empty parts the task brought, once the harness is being built.
     assert episode.runtime.get("task_information") == (
-        "skills_dir" if problem == "unbound" else None
+        "skills_dir,task_context" if problem == "unbound" else None
     )
     assert str(root) in episode.error
     if problem != "empty":
