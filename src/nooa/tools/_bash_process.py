@@ -273,7 +273,12 @@ class _BashProcess:
         return handed_off
 
     def _ended(self, process: asyncio.subprocess.Process) -> bool:
-        return process.returncode is not None or process_tree.exited(process.pid)
+        if process.returncode is not None or process_tree.exited(process.pid):
+            return True
+        # An old loop may never update returncode. A reused PID proves the
+        # original host exited; an unreadable start time does not.
+        now = process_tree.process_identity(process.pid)
+        return self.identity is not None and now is not None and now != self.identity
 
     async def _confirm_exit(self, process: asyncio.subprocess.Process) -> None:
         # process.wait() can block on inherited pipes even after bash exits. The
@@ -400,6 +405,10 @@ class _BashProcess:
                             self._signal_group(process, signal.SIGKILL)
                         process_tree.signal_processes(self._members, signal.SIGKILL)
                     elif owned:
+                        if not interrupt:
+                            # Cover children born since the scan while the original
+                            # leader still authorizes a numeric group signal.
+                            self._signal_group(process, signal.SIGKILL)
                         process_tree.signal_processes(members, signal.SIGKILL)
                     elif self._group_fd is None or not self._group_fd.kill():
                         raise RuntimeError(

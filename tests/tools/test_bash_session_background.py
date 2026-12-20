@@ -774,12 +774,14 @@ async def test_group_escalation_refreshes_members_after_grace(monkeypatch):
     monkeypatch.setattr(process_tree, "process_identity", {101: 100, 102: 110}.get)
     monkeypatch.setattr(owner, "_confirm_exit", AsyncMock(side_effect=[RuntimeError(), None]))
     monkeypatch.setattr(owner, "_ended", lambda proc: False)
-    monkeypatch.setattr(owner, "_signal_group", Mock())
+    group_signal = Mock()
+    monkeypatch.setattr(os, "killpg", group_signal)
     snapshots = [{101: 100}, {101: 100, 102: 110}, {}]
     monkeypatch.setattr(process_tree, "group_members", lambda pid: snapshots.pop(0))
     send = Mock()
     monkeypatch.setattr(process_tree, "signal_processes", send)
     await owner._close_group(host)
+    assert group_signal.call_args_list == [call(101, signal.SIGTERM), call(101, signal.SIGKILL)]
     assert send.call_args_list == [call({101: 100, 102: 110}, signal.SIGKILL)]
 
 
@@ -996,8 +998,10 @@ async def test_preserved_close_classifies_late_member_with_no_prior_services(mon
     send.assert_called_once_with({102: 110, 103: 120}, signal.SIGKILL)
 
 
-@pytest.mark.parametrize("after_stop", [False, True])
-async def test_preserved_close_signals_retained_on_inventory_failure(monkeypatch, after_stop):
+@pytest.mark.parametrize("after_stop, has_retained", [(False, False), (False, True), (True, True)])
+async def test_preserved_close_signals_retained_on_inventory_failure(
+    monkeypatch, after_stop, has_retained
+):
     from unittest.mock import Mock, call
 
     session = BashSession(keep_background_on_close=True)
@@ -1006,7 +1010,8 @@ async def test_preserved_close_signals_retained_on_inventory_failure(monkeypatch
     owner.identity = 1
     session._outstanding_sentinel = "pending"
     session._background_pids = {102: 2}
-    owner.retained = {103: 3, 104: 4}
+    retained = {103: 3, 104: 4} if has_retained else {}
+    owner.retained.update(retained)
     identities = {101: 1, 102: 2, 103: 3, 104: 44}  # service, command, reused PID
     monkeypatch.setattr(process_tree, "process_identity", identities.get)
     monkeypatch.setattr(process_tree, "exited", lambda pid: pid not in identities)
@@ -1028,9 +1033,10 @@ async def test_preserved_close_signals_retained_on_inventory_failure(monkeypatch
         (PermissionError, "no inventory") if after_stop else (RuntimeError, "identify every member")
     )
     with pytest.raises(error, match=message):
-        await session.close()
-    assert events.mock_calls == [call.stop(), call.kill(103, signal.SIGKILL)]
-    assert owner.retained == {103: 3, 104: 4} and owner.process is host
+        await session.close(interrupt=not has_retained)
+    expected = [call.stop()] + ([call.kill(103, signal.SIGKILL)] if has_retained else [])
+    assert events.mock_calls == expected
+    assert owner.retained == retained and owner.process is host
     assert session._close_pending and owner.interrupted.services == {102: 2}
 
     # A later complete inventory can confirm exit without signalling the service.
@@ -1039,7 +1045,7 @@ async def test_preserved_close_signals_retained_on_inventory_failure(monkeypatch
     host.stdout = host.stderr = None
     await session.close()
     assert not owner.retained and owner.process is None and not session._close_pending
-    assert events.mock_calls == [call.stop(), call.kill(103, signal.SIGKILL)]
+    assert events.mock_calls == expected
 
 
 @pytest.mark.parametrize("foreign", [False, True])
@@ -1066,6 +1072,44 @@ async def test_default_close_initial_group_signal_depends_on_loop(monkeypatch, f
     expected = signal.SIGKILL if foreign else signal.SIGTERM
     assert events.mock_calls == [call.scan(101), call.signal(101, expected), call.scan(101)]
     assert owner.process is None
+
+
+@pytest.mark.parametrize("current_identity", [2, None])
+async def test_foreign_loop_close_checks_identity_to_confirm_exit(monkeypatch, current_identity):
+    from unittest.mock import Mock
+
+    from nooa.tools import _bash_process
+
+    session = BashSession()
+    owner = session._process_owner
+    host = owner.process = Mock(pid=101, returncode=None)
+    owner.identity = 1
+    session._started_on_loop = Mock()
+    table = {101: 1}
+    monkeypatch.setattr(process_tree, "process_identity", table.get)
+    monkeypatch.setattr(process_tree, "exited", lambda pid: False)
+    monkeypatch.setattr(
+        process_tree, "group_members", lambda _: {101: 1} if table[101] == 1 else {}
+    )
+    monkeypatch.setattr(_bash_process, "_CLOSE_GRACE", 0.05)
+
+    def terminate(pgid, sig):
+        table[101] = current_identity  # the old loop never updates host.returncode
+
+    group = Mock(side_effect=terminate)
+    monkeypatch.setattr(os, "killpg", group)
+    individual = Mock()
+    monkeypatch.setattr(os, "kill", individual)
+    if current_identity is None:
+        with pytest.raises(RuntimeError, match="could not confirm exit"):
+            await session.close()
+        assert session._close_pending and owner.process is host
+        table[101] = 2  # retry gets positive evidence that the host is gone
+    await session.close()
+    group.assert_called_once_with(101, signal.SIGKILL)
+    individual.assert_not_called()
+    host.kill.assert_not_called()
+    assert owner.process is None and not session._close_pending
 
 
 @pytest.mark.parametrize("still_restricted", [False, True])
