@@ -417,22 +417,26 @@ def test_bind_gym_tools_with_no_tools_changes_nothing():
 
 
 async def test_run_gym_episode_binds_tools_with_the_given_binder():
+    from nooa.setup_log import collect_setup
+
     log: list[dict] = []
     server, task, port = await _serve(_responses_app(log))
     bound: list = []
     try:
-        episode = await run_gym_episode(
-            lambda llm: ShellAgent(
-                llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
-            ),
-            lambda agent: agent.solve("say hi"),
-            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
-            tools=_two_tools([]),
-            bind_tools=lambda agent, tools: bound.append((agent, [t.name for t in tools])),
-        )
+        with collect_setup() as events:
+            episode = await run_gym_episode(
+                lambda llm: ShellAgent(
+                    llm=llm, run_command=lambda c: asyncio.sleep(0, result="hi\n[exit 0]")
+                ),
+                lambda agent: agent.solve("say hi"),
+                model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+                tools=_two_tools([]),
+                bind_tools=lambda agent, tools: bound.append((agent, [t.name for t in tools])),
+            )
     finally:
         server.should_exit = True
         await task
+    assert [e["outcome"] for e in events if e["step"] == "tool"] == ["requested"]
     assert episode.stop_reason == "completed"
     assert bound and bound[0][1] == ["read_file", "ping"] and isinstance(bound[0][0], ShellAgent)
     assert episode.terminal_response_id == "resp_2"
@@ -2883,6 +2887,9 @@ async def test_worker_hands_mcp_grants_to_an_agent_that_takes_them(tmp_path):
         tmp_path, "test_gym:GrantReporter", turn_method="report", mcp_servers=grants
     )
     assert json.loads(episode.return_value) == grants
+    assert [
+        e["detail"] for e in json.loads(episode.runtime["setup"]) if e["item"] == "mcp_servers"
+    ] == ["supplied by the worker"]
 
 
 async def test_worker_connects_mcp_grants_for_an_agent_that_does_not(tmp_path, mcp_urls):
@@ -3258,3 +3265,31 @@ async def test_the_result_carries_the_setup_report(tmp_path):
         "run_command": "supplied by the worker",
         "summarize_above": "from agent_kwargs",
     }
+
+
+def test_final_constructor_arguments_have_exactly_one_source():
+    from nooa_bench.gym_worker import _constructor_kwargs
+
+    from nooa.setup_log import collect_setup
+
+    class Harness:
+        def __init__(self, workdir, **kwargs): ...
+
+    with collect_setup() as events:
+        kwargs = _constructor_kwargs(
+            Harness,
+            lambda _: None,
+            "default",
+            {"workdir": "override"},
+            worker_kwargs={"benchmark_policy_path": "private-path", "mcp_servers": {}},
+        )
+    assert kwargs == {
+        "workdir": "override",
+        "benchmark_policy_path": "private-path",
+        "mcp_servers": {},
+    }
+    assert [(e["item"], e["detail"]) for e in events] == [
+        ("workdir", "from agent_kwargs (overrides worker default)"),
+        ("benchmark_policy_path", "supplied by the worker"),
+        ("mcp_servers", "supplied by the worker"),
+    ]

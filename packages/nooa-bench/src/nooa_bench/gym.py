@@ -617,6 +617,7 @@ def bind_gym_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -
         if clash:
             raise ValueError(f"cannot bind the task's tools {clash}: a tool of that name exists")
         extra.extend(tools)
+    setup_event("tool", attr, "bound", detail="attached to agent")
 
 
 logger = logging.getLogger(__name__)
@@ -651,6 +652,7 @@ class BenchAgentHarness:
             )
         setattr(self.agent, attr, skill)
         skill.attach(self.agent)
+        setup_event("tool", attr, "bound", detail="attached to BenchAgent")
 
     def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
         """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
@@ -1698,13 +1700,13 @@ async def run_gym_episode(
 
                     guard.violate = violate_then_checkpoint
             if tools:
-                bind_tools(agent, list(tools))
                 setup_event(
                     "tool",
-                    "task_tools",
-                    "bound",
+                    "gym_tools",
+                    "requested",
                     detail=f"{len(tools)} tool(s): " + ", ".join(tool.name for tool in tools),
                 )
+                bind_tools(agent, list(tools))
         except BaseException:
             # The agent is built but its turn will not start: it is asked to take down what
             # it set up at construction (an optional ``discard()``), as the worker does for

@@ -23,7 +23,8 @@ Every event has the same few fields, so runs can be searched by them:
     One short sentence for a human: the reason, or the new name.
 
 The normal case is logged at ``INFO``, a decision a reader must know about at ``WARNING``.
-The logger propagates, so the same lines appear in the ordinary log.
+The logger propagates subject to host logging policy. Event fields are published verbatim
+(up to preview limits), not redacted: supply artifact-safe identifiers and reasons only.
 
 The collector belongs to the context it was started in (a context variable). asyncio tasks
 started inside it inherit it; a plain thread does not, unless its target runs in
@@ -37,7 +38,10 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any
+from threading import Lock
+
+from nooa.config import TruncationConfig, effective
+from nooa.snapshot import cut, render_output
 
 __all__ = ["SETUP_LOGGER_NAME", "collect_setup", "setup_event"]
 
@@ -45,45 +49,38 @@ SETUP_LOGGER_NAME = "nooa.setup"
 
 _logger = logging.getLogger(SETUP_LOGGER_NAME)
 
-# A bound on one report, not a limit on text a model reads: the report goes into a run's
-# result, and a set-up that loops must not grow it without end.
-_MAX_EVENTS = 500
-_MAX_FIELD_CHARS = 300
 
-_collector: ContextVar[list[dict[str, str]] | None] = ContextVar(
-    "nooa_setup_collector", default=None
-)
+class _Collector:
+    def __init__(self) -> None:
+        self.events: list[dict[str, str]] = []
+        self.lock = Lock()  # copied contexts may append from other threads
+        self.closed = False
 
-
-class _Collect(logging.Handler):
-    """Append each event of ``nooa.setup`` to the collector of the context it was logged in."""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        events = _collector.get()
-        event = getattr(record, "setup_event", None)
-        if events is None or not isinstance(event, dict):
-            return
-        if len(events) < _MAX_EVENTS:
-            events.append(event)
-        elif len(events) == _MAX_EVENTS:
-            events.append(
-                {
-                    "step": "setup_log",
-                    "item": "events",
-                    "outcome": "cut",
-                    "level": "warning",
-                    "detail": f"more than {_MAX_EVENTS} events; the rest are in the log only",
-                }
-            )
+    def append(self, event: dict[str, str], limit: int) -> None:
+        with self.lock:
+            if self.closed:
+                return
+            if len(self.events) < limit:
+                self.events.append(event)
+            else:
+                self.events.append(
+                    {
+                        "step": "setup_log",
+                        "item": "events",
+                        "outcome": "cut",
+                        "level": "warning",
+                        "detail": "remaining events not collected",
+                    }
+                )
+                self.closed = True
 
 
-_handler = _Collect(level=logging.DEBUG)
+_collector: ContextVar[_Collector | None] = ContextVar("nooa_setup_collector", default=None)
 
 
-def _short(value: Any) -> str:
-    # snapshot: allow a bound on a field of a run record; nothing here is shown to a model
-    text = " ".join(str(value).split())
-    return text if len(text) <= _MAX_FIELD_CHARS else text[: _MAX_FIELD_CHARS - 1] + "…"
+def _short(value: str, chars: int) -> str:
+    text = " ".join(value.split())
+    return render_output(cut(text, head=chars, tail=0)).replace("\n", " ")
 
 
 def setup_event(
@@ -104,14 +101,20 @@ def setup_event(
     collected report. Values are put on one line and cut to a few hundred characters: a
     report names things, it does not carry their content.
     """
+    collector = _collector.get()
+    if collector is None and not _logger.isEnabledFor(level):
+        return
+    config = effective(TruncationConfig)
     event = {
-        "step": _short(step),
-        "item": _short(item),
-        "outcome": _short(outcome),
+        "step": _short(step, config.setup_field_chars),
+        "item": _short(item, config.setup_field_chars),
+        "outcome": _short(outcome, config.setup_field_chars),
         "level": logging.getLevelName(level).lower(),
     }
     if detail:
-        event["detail"] = _short(detail)
+        event["detail"] = _short(detail, config.setup_field_chars)
+    if collector is not None:
+        collector.append(event, config.setup_report_events)
     message = "%s %s: %s" + (" (%s)" if detail else "")
     arguments = (event["step"], event["item"], event["outcome"]) + (
         (event["detail"],) if detail else ()
@@ -128,18 +131,16 @@ def collect_setup() -> Iterator[list[dict[str, str]]]:
     and, when one was given, ``detail``. A nested block collects for itself, and the outer
     block does not receive those events.
 
-    The logger's level is lowered to ``INFO`` for the block when it would hide the normal
-    case, and put back afterwards.
+    Collection does not change the host's logging policy. Tasks inheriting this
+    context can contribute only until the block exits. Source characters per
+    field and event count use the effective TruncationConfig at emission time;
+    omission notices are additional, and the first event overflow closes the report.
     """
-    events: list[dict[str, str]] = []
-    token = _collector.set(events)
-    if _handler not in _logger.handlers:
-        _logger.addHandler(_handler)
-    previous = _logger.level
-    if not _logger.isEnabledFor(logging.INFO):
-        _logger.setLevel(logging.INFO)
+    collector = _Collector()
+    token = _collector.set(collector)
     try:
-        yield events
+        yield collector.events
     finally:
-        _logger.setLevel(previous)
+        with collector.lock:
+            collector.closed = True
         _collector.reset(token)

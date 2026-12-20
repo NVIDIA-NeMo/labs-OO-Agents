@@ -34,6 +34,7 @@ from nooa.agentdoc import doc, hidden
 from nooa.context_blocks import RenderConfig
 from nooa.interactive import Done, TaskResult
 from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
+from nooa.setup_log import setup_event
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
@@ -506,6 +507,7 @@ class AtomHarness(Agent):
                 agent.skills.registry.register(attr, skill)
             else:
                 agent.skills.registry.activate({attr: skill})
+            setup_event("tool", attr, "bound", detail="attached to Atom root")
             note = {
                 # The whole API in the cached prefix: usable without a lookup.
                 "prefix": "Tools provided for this task. Call them from a cell, for "

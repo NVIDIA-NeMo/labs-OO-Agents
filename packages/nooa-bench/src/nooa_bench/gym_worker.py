@@ -23,9 +23,12 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
   ``agent.<server>`` and, for a tool-calling loop, its tools as ``mcp__<server>__<tool>``.
 * The result's ``runtime["setup"]`` is the set-up report of the episode: a JSON list of the
   events that code reported through ``nooa.setup_log.setup_event`` while the agent was built
-  and its tools were bound (constructor arguments given, tools and MCP servers bound, skills
-  loaded, and every skill that was skipped or replaced, with the reason). A harness reports its
-  own set-up decisions the same way. Read it first when a rollout scores lower than expected.
+  and its tools were bound. Constructor records name arguments and their source, not values.
+  A tool request is not evidence of installation: a binder or harness reports attachment where
+  it happens. Only instrumented code in the collecting context contributes (not a fresh session
+  context or remote host). Missing events do not prove absence. Skill failures use identifiers
+  and fixed reasons; detailed exceptions and paths belong in worker logs. Treat identifiers as
+  artifact-visible and never put secrets in event fields. The report is not a policy receipt.
 * ``task_media``: the media the task itself carries, ``[{"path": ..., "media_type": ...}]``, as
   files this process can read. They are passed to the turn method as ``attachments`` and shown
   to the model with the task; an agent whose turn method has no such parameter is refused.
@@ -246,17 +249,29 @@ def _import(reference: str) -> Any:
 
 
 def _constructor_kwargs(
-    agent_cls: type, run_command: Callable[[str], Any], workdir: str, agent_kwargs: dict[str, Any]
+    agent_cls: type,
+    run_command: Callable[[str], Any],
+    workdir: str,
+    agent_kwargs: dict[str, Any],
+    *,
+    worker_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """``agent_kwargs`` verbatim, plus the worker-supplied values the constructor names explicitly."""
     params = inspect.signature(agent_cls).parameters
     supplied = {"run_command": run_command, "workdir": workdir, "working_dir": workdir}
     given = {k: v for k, v in supplied.items() if k in params}
-    for name in given:
-        setup_event("constructor", name, "given", detail="supplied by the worker")
-    for name in agent_kwargs:
-        setup_event("constructor", name, "given", detail="from agent_kwargs")
-    return {**given, **agent_kwargs}
+    worker_kwargs = worker_kwargs or {}
+    kwargs = {**given, **agent_kwargs, **worker_kwargs}
+    for name in kwargs:
+        source = "supplied by the worker"
+        if name in agent_kwargs and name not in worker_kwargs:
+            source = (
+                "from agent_kwargs (overrides worker default)"
+                if name in given
+                else "from agent_kwargs"
+            )
+        setup_event("constructor", name, "given", detail=source)
+    return kwargs
 
 
 def _checkpoint_then_cancel(checkpoint: Callable[[], None], cancel: Callable[[], object]) -> None:
@@ -476,11 +491,12 @@ async def _run_payload(
     # are sent only once every refusal below has had its say, and inside the running episode.
     worker_grants: dict[str, Any] = {}
     connected: dict[str, Any] = {}  # the MCP tools this worker connected, closed when it ends
+    worker_kwargs: dict[str, Any] = {}
     if mcp_grants:
         if "mcp_servers" in supplied:
             raise ValueError("mcp_servers is given by Gym's grants, not by agent_kwargs")
         if "mcp_servers" in inspect.signature(agent_cls).parameters:
-            supplied = {**supplied, "mcp_servers": mcp_grants}  # the agent's own way
+            worker_kwargs["mcp_servers"] = mcp_grants  # the agent's own way
         else:
             worker_grants = dict(mcp_grants)
     policy_required = (
@@ -503,11 +519,14 @@ async def _run_payload(
         output_path.with_name(output_path.name + ".atom-policy.json") if policy_required else None
     )
     bind_tools = _import(payload["tool_binding"]) if payload.get("tool_binding") else bind_gym_tools
+    if policy_path is not None:
+        worker_kwargs["benchmark_policy_path"] = str(policy_path)
     kwargs = _constructor_kwargs(
         agent_cls,
         run_command,
         workdir,
-        {**supplied, **({"benchmark_policy_path": str(policy_path)} if policy_required else {})},
+        supplied,
+        worker_kwargs=worker_kwargs,
     )
 
     # Only the supervisor's SIGTERM (sent at the agent's time budget) makes a cancelled run a
