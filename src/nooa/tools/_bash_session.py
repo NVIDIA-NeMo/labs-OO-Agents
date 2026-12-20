@@ -36,7 +36,7 @@ from typing import BinaryIO
 from nooa._bounded_text import cut_text
 from nooa._platform import require_posix
 from nooa.tools import process_tree
-from nooa.tools._bash_process import _BashProcess, _drain_output_fds
+from nooa.tools._bash_process import _BashProcess, _drain_output_fds, _InterruptedClose
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +135,6 @@ class BashSession:
         # init command run). ``_started`` turns True earlier, mid-start.
         self._ready = False
         self._command_pipes: set[BinaryIO] = set()
-        self._interrupt_pending = False  # retry a failed forced close as forced
         self._close_pending = False  # a failed close must be retried, not replaced by start()
         # The task currently inside _start_unlocked() (it holds _start_lock).
         self._start_task: asyncio.Task[object] | None = None
@@ -1091,13 +1090,16 @@ class BashSession:
         self._close_pending = True
         if (
             self.keep_background_on_close
-            and not (interrupt or leave_foreground or self._interrupt_pending or self.is_busy())
+            and self._started_on_loop is asyncio.get_running_loop()
+            and not (
+                interrupt or leave_foreground or self._process_owner.interrupted or self.is_busy()
+            )
             and self._outstanding_sentinel is not None
         ):
             await self._reconcile_completion(self._outstanding_sentinel)
         interrupt = (
             interrupt
-            or self._interrupt_pending
+            or self._process_owner.interrupted is not None
             or bool(self._unkilled)
             or (
                 not leave_foreground
@@ -1127,10 +1129,21 @@ class BashSession:
             # EOF can start new foreground work in an EXIT trap. Protect prior
             # services before sending it and retain forced cleanup across cancellation.
             self._snapshot_services(proc)
-            self._interrupt_pending = self._check_interrupted_group = True
+            self._check_interrupted_group = True
+            self._process_owner.interrupted = _InterruptedClose(
+                self._unkilled, self._background_pids
+            )
             interrupt = not await self._process_owner.exit_on_eof(proc)
             self._check_interrupted_group = interrupt
-        self._interrupt_pending = interrupt
+        if interrupt:
+            services = (
+                self._background_pids
+                if self._outstanding_sentinel or self._check_interrupted_group
+                else None
+            )
+            self._process_owner.interrupted = _InterruptedClose(self._unkilled, services)
+        else:
+            self._process_owner.interrupted = None
         if (
             self.keep_background_on_close
             and interrupt
@@ -1175,7 +1188,8 @@ class BashSession:
         self._started = False
         self._started_on_loop = None
         self._check_interrupted_group = False
-        self._close_pending = self._interrupt_pending = False
+        self._process_owner.interrupted = None
+        self._close_pending = False
         return handed_off if leave_foreground else None
 
     async def _finish_interrupted_group(self, proc: asyncio.subprocess.Process) -> None:

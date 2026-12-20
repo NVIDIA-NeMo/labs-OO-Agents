@@ -657,6 +657,27 @@ async def test_close_applies_unread_completion_and_keeps_its_service(tmp_path, r
         assert not _alive(host) and _alive(pid)
 
 
+async def test_preserved_close_never_reads_from_another_loop(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    session = BashSession(keep_background_on_close=True)
+    prior = asyncio.new_event_loop()
+    try:
+        session._started_on_loop = prior
+        session._control_reader = asyncio.StreamReader(loop=prior)
+        session._outstanding_sentinel = "pending"
+        owner = session._process_owner
+        owner.process = Mock(returncode=None)
+        monkeypatch.setattr(owner, "replaced", lambda proc: True)
+        close = AsyncMock()
+        monkeypatch.setattr(owner, "close", close)
+        await session.close()
+        # Ordinary close still permits handoff of an abandoned exec host.
+        close.assert_awaited_once_with(interrupt=False, leave_foreground=False)
+    finally:
+        prior.close()
+
+
 async def test_reset_after_leader_exit_uses_observed_job_as_group_witness(tmp_path, reap):
     async with BashSession(cwd=tmp_path) as session:
         child = await _start_job(session, "sleep 60 >/dev/null 2>&1 3>&-")
@@ -844,6 +865,63 @@ async def test_cancel_during_exit_hook_retries_as_forced_close(tmp_path, reap):
         assert closing.cancelled()
         await asyncio.wait_for(session.close(), timeout=8)
         assert not _alive(child) and not (tmp_path / "tail").exists()
+
+
+@pytest.mark.parametrize("stage", ["eof", "interrupt"])
+async def test_finalizer_keeps_cancelled_close_ownership(monkeypatch, stage):
+    from unittest.mock import Mock, call
+
+    from nooa.tools import _bash_process
+
+    # Synthetic process table: one established service, one new foreground
+    # child, and a previously retained child whose PID was subsequently reused.
+    session = BashSession(keep_background_on_close=True)
+    owner = session._process_owner
+    host = Mock(pid=101, returncode=None)
+    entered = asyncio.Event()
+    forced = stage == "interrupt"
+    identities = {101: 1, 102: 2, 103: 3, 104: 4, 105: 5}
+    monkeypatch.setattr(process_tree, "process_identity", identities.get)
+    monkeypatch.setattr(
+        process_tree,
+        "_process_rows",
+        lambda: (
+            [(102, 101, 2), (105, 102, 5)] + ([(103, 101, 3)] if forced or entered.is_set() else [])
+        ),
+    )
+    monkeypatch.setattr(owner, "group_snapshot", lambda proc: ({101: 1, 102: 2}, True))
+    monkeypatch.setattr(_bash_process, "_spawn_output_drainer", Mock(return_value=True))
+    # Do not allocate any OS process handles for mock PIDs.
+    monkeypatch.setattr(_bash_process, "_GroupPidfd", Mock(side_effect=OSError))
+    monkeypatch.setattr(_bash_process, "open", Mock(side_effect=OSError), raising=False)
+    owner.attach(session, host)
+    session._started_on_loop = asyncio.get_running_loop()
+    session._ready = True
+    session._background_pids = {102: 2}
+
+    async def hold(proc):
+        entered.set()
+        await asyncio.Future()
+
+    if forced:
+        session._outstanding_sentinel = "pending"
+        session._unkilled = {104: 1}
+        monkeypatch.setattr(owner, "stop_foreground", hold)
+    else:
+        monkeypatch.setattr(owner, "exit_on_eof", hold)
+    monkeypatch.setattr(owner, "replaced", lambda proc: forced or entered.is_set())
+    kill = Mock()
+    monkeypatch.setattr(os, "kill", kill)
+    closing = asyncio.create_task(session.close(interrupt=forced))
+    await asyncio.wait_for(entered.wait(), 2)
+    closing.cancel()
+    await asyncio.gather(closing, return_exceptions=True)
+    assert closing.cancelled()
+    if forced:
+        host.returncode = 0  # a retained foreground child can outlive Bash
+    owner._finalizer()  # invoke the registered callback deterministically
+    assert host.kill.call_count == (0 if forced else 1)
+    assert kill.call_args_list == [call(103, signal.SIGKILL)]
 
 
 async def test_idle_close_independent_service_needs_no_reader(tmp_path, reap, monkeypatch):

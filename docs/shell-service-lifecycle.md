@@ -55,10 +55,11 @@ the running host. Services do not have to redirect their output to stay alive.
 Closing a busy Atom Shell directly stops the current command, including an `exec`
 replacement, but spares earlier background jobs under preservation.
 After a raw BashSession call is cancelled and joined, ordinary preservation close
-first checks for a matching completion on its control pipe. It combines that record
-with any lines read before cancellation: jobs from a completed command are
-services, not foreground cleanup targets. Otherwise it stops the outstanding
-foreground and spares earlier background jobs. On Linux with readable `/proc`, ordinary close also
+checks for a matching completion only on the event loop that owns the control
+reader. It combines that record with any lines read before cancellation: jobs
+from a confirmed completion are services, not foreground cleanup targets. On
+another loop, or without a matching record, it uses the existing ownership
+evidence to stop the outstanding foreground and spare earlier background jobs. On Linux with readable `/proc`, ordinary close also
 keeps a service that replaced bash with `exec`, even another bash running a service script.
 Resetting the shell
 (explicitly, after a timeout, or on an event-loop change) stops the outgoing
@@ -67,7 +68,11 @@ owned by the external harness, which must clean them up after verification or
 on an aborted episode. Scope exit does not itself kill services.
 
 The finalizer respects the preservation flag and terminates only Bash rather
-than its process group. Outside an opted-in scope, default cleanup and timeout
+than its process group. If a forced close or EOF grace is interrupted and the
+session is dropped, the finalizer also stops the owned foreground, including an
+exec replacement and identifiable children, without signalling earlier services.
+Unlike checked close, a finalizer cannot wait for or confirm termination.
+Outside an opted-in scope, default cleanup and timeout
 recovery retain their existing behavior. Creating new shells from an inherited
 scope after it has closed raises an error instead of silently orphaning them.
 
