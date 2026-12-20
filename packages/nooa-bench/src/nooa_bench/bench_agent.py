@@ -191,6 +191,7 @@ class BenchAgent(
         # that folder; without it the history lives in memory and ends with the process. An
         # agent this one delegates to gets a file of its own in the same folder.
         session_storage = None
+        folder = None
         if sessions_dir is not None:
             if kwargs.get("storage") is not None:
                 raise ValueError("give sessions_dir or storage, not both")
@@ -198,7 +199,8 @@ class BenchAgent(
 
             from nooa.storage import SQLiteStorageManager
 
-            folder = Path(sessions_dir)
+            # Reconnects and delegated agents must not reinterpret a relative path after chdir.
+            folder = Path(sessions_dir).resolve()
             _mkdir_recording_folder(folder)
             database = folder / f"{uuid4().hex}.db"
             # Reserve fresh inodes before opening storage: SQLite derives the rollback
@@ -213,7 +215,7 @@ class BenchAgent(
             kwargs["storage"] = session_storage
         try:
             super().__init__(**({"llm": llm} if llm is not None else {}), **kwargs)
-            self._sessions_dir = sessions_dir
+            self._sessions_dir = folder
             self._session_storage = session_storage
             cwd = working_dir or next(
                 (d for d in ("/testbed", "/app") if os.path.isdir(d)), os.getcwd()

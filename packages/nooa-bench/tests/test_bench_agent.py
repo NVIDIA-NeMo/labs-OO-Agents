@@ -866,7 +866,7 @@ async def test_reentrant_close_leaves_storage_open_for_cleanup(
 
 
 @pytest.mark.asyncio
-async def test_sessions_dir_keeps_the_event_history_in_a_database_file(tmp_path):
+async def test_sessions_dir_keeps_the_event_history_in_a_database_file(tmp_path, monkeypatch):
     """Without sessions_dir the history lives in memory and ends with the process. With it the
     agent writes its events to a database file of its own in that folder, so a run can be
     inspected afterwards; an agent it delegates to gets its own file there."""
@@ -890,12 +890,17 @@ async def test_sessions_dir_keeps_the_event_history_in_a_database_file(tmp_path)
         ]
     )
     sessions = tmp_path / "sessions"
-    agent = BenchAgent(llm=llm, working_dir=str(tmp_path), sessions_dir=sessions)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(tmp_path)
+    agent = BenchAgent(llm=llm, working_dir=str(tmp_path), sessions_dir="sessions")
     try:
+        monkeypatch.chdir(elsewhere)
         result = await agent.delegate("solve the supplied task")
         assert result.solution_description == "done"
     finally:
         await agent.close()
+    assert not (elsewhere / "sessions").exists()
     files = sorted(sessions.glob("*.db"))
     assert len(files) == 2  # one per agent
     rows = []
@@ -908,6 +913,22 @@ async def test_sessions_dir_keeps_the_event_history_in_a_database_file(tmp_path)
     # A closed database is one file, with the manager's lock file beside it: no journal or
     # write-ahead files that a copy of the folder would have to carry.
     assert {path.suffix for path in sessions.iterdir()} == {".db", ".lock"}
+
+
+@pytest.mark.asyncio
+async def test_relative_sessions_dir_reconnects_to_original_database(tmp_path, monkeypatch):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(tmp_path)
+    agent = BenchAgent(working_dir=str(tmp_path), sessions_dir="sessions")
+    try:
+        storage = agent._session_storage
+        snapshot = storage.save_snapshot_json("{}")
+        monkeypatch.chdir(elsewhere)
+        storage._reconnect()
+        assert storage.get_latest_snapshot_id() == snapshot
+    finally:
+        await agent.aclose()
 
 
 @pytest.mark.parametrize("existing", [False, True])
