@@ -670,8 +670,15 @@ class BenchAgentHarness:
     A task's images (``attachments``) are passed to the agent as its ``supplied_context``
     argument; its first cell shows them with the task.
 
+<<<<<<< HEAD
     ``skills_dir`` is the folder of skills a task brings (see :func:`load_task_skills`). Each
     skill is put on the agent and named in its context.
+=======
+    ``sessions_dir`` is a folder for the agent's session records: the event history of the
+    agent, and of each agent it delegates to, as one database file each. A caller that wants
+    them after the run (Gym, with ``artifact_sessions``) names a folder it copies out. It is
+    the argument ``AtomHarness`` takes for the same purpose.
+>>>>>>> origin/feat/bench-agent-session-database
     """
 
     def __init__(
@@ -679,11 +686,16 @@ class BenchAgentHarness:
         llm: Any,
         *,
         workdir: str | None = None,
+<<<<<<< HEAD
         skills_dir: str | Path | None = None,
+=======
+        sessions_dir: str | Path | None = None,
+>>>>>>> origin/feat/bench-agent-session-database
         **bench_agent_kwargs: Any,
     ) -> None:
         from nooa_bench.bench_agent import BenchAgent
 
+<<<<<<< HEAD
         # Read before the agent exists: a task whose skills cannot be loaded starts nothing.
         task_skills = load_task_skills(skills_dir) if skills_dir is not None else {}
         self.agent = BenchAgent(llm=llm, working_dir=workdir, **bench_agent_kwargs)
@@ -708,6 +720,11 @@ class BenchAgentHarness:
 
     def _gym_task_skill_records(self) -> list[dict[str, str]]:
         return task_skill_records(self._task_skills)
+=======
+        self.agent = BenchAgent(
+            llm=llm, working_dir=workdir, sessions_dir=sessions_dir, **bench_agent_kwargs
+        )
+>>>>>>> origin/feat/bench-agent-session-database
 
     def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
         """Put the environment's tools on the BenchAgent, where its code can call them."""
