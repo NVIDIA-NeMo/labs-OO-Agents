@@ -14,23 +14,12 @@ import signal
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 import nooa.tools._bash_session as bash_session
-from nooa.tools._bash_session import BashSession
-
-# _alive reads /proc/<pid>/status: elsewhere every process would look dead. (os.kill(pid, 0)
-# would not do either: it counts a zombie as alive.)
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="checks liveness in /proc")
-
-
-def _alive(pid: int) -> bool:
-    try:
-        return "zombie" not in Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
-    except OSError:
-        return False
+from nooa.tools import BashSession, process_tree
+from tests.process_liveness import alive as _alive
 
 
 async def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
@@ -308,48 +297,18 @@ async def test_a_target_close_could_not_check_is_retried_by_the_next_call(
     """close() keeps a target it skipped, so the next call can still kill it."""
     proc = await asyncio.create_subprocess_exec("sleep", "60")
     reap.append(proc.pid)
-    identity = bash_session._process_start_time(proc.pid)
+    identity = process_tree.process_identity(proc.pid)
     s = BashSession(cwd=tmp_path)
     try:
         await s.run("true")
         s._unkilled = {proc.pid: identity}
-        real_start_time = bash_session._process_start_time
-        monkeypatch.setattr(bash_session, "_process_start_time", lambda pid: None)
+        real_start_time = process_tree.process_identity
+        monkeypatch.setattr(process_tree, "process_identity", lambda pid: None)
         await s.close()  # e.g. /proc could not be read: no signal sent
         assert _alive(proc.pid)
-        monkeypatch.setattr(bash_session, "_process_start_time", real_start_time)
+        monkeypatch.setattr(process_tree, "process_identity", real_start_time)
         await s.run("true")
         await asyncio.wait_for(proc.wait(), 2)
-    finally:
-        await s.close()
-
-
-async def test_without_process_identities_the_next_call_kills_no_retained_pid(
-    tmp_path, reap, monkeypatch
-):
-    """Off Linux a PID has no recorded start time: by the next call it may name another process."""
-    monkeypatch.setattr(bash_session, "_SIGTERM_GRACE", 1.0)
-    monkeypatch.setattr(bash_session, "sys", SimpleNamespace(platform="darwin"))
-    s = BashSession(cwd=tmp_path)
-    pid_file = tmp_path / "child.pid"
-    ignores_term = (
-        "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-        f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
-    )
-    try:
-        child = f"{shlex.quote(sys.executable)} -c {shlex.quote(ignores_term)}"
-        parent = f"trap 'sleep 1; exit 0' TERM; {child} & wait; wait"
-        await _abandon(s, f"sh -c {shlex.quote(parent)}", ready=pid_file)
-        orphan = int(pid_file.read_text())
-        reap.append(orphan)
-        with pytest.raises(TimeoutError):  # cancelled within the SIGTERM grace
-            await asyncio.wait_for(s.run("echo second", timeout=10), timeout=0.5)
-        await asyncio.sleep(1.5)
-
-        out, err, code = await s.run("echo third", timeout=10)
-
-        assert (out, err, code) == ("third", "", 0)
-        assert _alive(orphan)  # as on main: not signalled, since its PID may have been reused
     finally:
         await s.close()
 

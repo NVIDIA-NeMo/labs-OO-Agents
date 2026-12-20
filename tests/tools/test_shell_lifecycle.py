@@ -161,7 +161,9 @@ def test_preservation_kill_does_not_kill_process_group(monkeypatch):
     import nooa.tools._bash_process as module
 
     session = BashSession(keep_background_on_close=True)
-    process = Mock(returncode=None)
+    process = Mock(pid=101, returncode=None)
+    session._process_owner.identity = 120
+    monkeypatch.setattr(module.process_tree, "process_identity", lambda pid: 120)
     killpg = Mock()
     drain = Mock()
     monkeypatch.setattr(module.os, "killpg", killpg)
@@ -170,3 +172,21 @@ def test_preservation_kill_does_not_kill_process_group(monkeypatch):
     drain.assert_called_once_with(process)
     process.kill.assert_called_once()
     killpg.assert_not_called()
+
+
+@pytest.mark.parametrize("current", [None, 121])
+async def test_group_escalation_rechecks_shell_identity(monkeypatch, current):
+    from unittest.mock import AsyncMock, Mock
+
+    import nooa.tools._bash_process as module
+
+    owner = BashSession()._process_owner
+    process = Mock(pid=101, returncode=None)
+    process.wait = AsyncMock(side_effect=TimeoutError)
+    owner.identity = 120
+    monkeypatch.setattr(module.process_tree, "process_identity", Mock(side_effect=[120, current]))
+    killpg = Mock()
+    monkeypatch.setattr(os, "killpg", killpg)
+    await owner._close_group(process)
+    killpg.assert_called_once_with(101, signal.SIGTERM)
+    process.kill.assert_not_called()

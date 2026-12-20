@@ -14,17 +14,9 @@ import time
 
 import pytest
 
-from nooa.tools._bash_session import BashSession
+from nooa.tools import BashSession, process_tree
 from nooa.tools.shell_lifecycle import preserve_background_services
-
-
-def _alive(pid: int) -> bool:
-    try:
-        with open(f"/proc/{pid}/status", encoding="utf-8") as f:
-            return "zombie" not in f.read()
-    except (FileNotFoundError, ProcessLookupError):
-        # The process can be reaped between open() and read().
-        return False
+from tests.process_liveness import alive as _alive
 
 
 async def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
@@ -40,17 +32,12 @@ async def _wait_group_gone(pgid: int, timeout: float = 5.0) -> bool:
     """Wait until no process (zombies aside) is left in the process group."""
 
     def members() -> list[int]:
-        pids = []
-        for pid in filter(str.isdigit, os.listdir("/proc")):
-            try:
-                with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
-                    # After "pid (comm)": state, ppid, pgrp, ...
-                    state, _, pgrp = f.read().rsplit(")", 1)[1].split()[:3]
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            if int(pgrp) == pgid and state != "Z":
-                pids.append(int(pid))
-        return pids
+        output = subprocess.check_output(["ps", "-A", "-o", "pid=,pgid=,stat="], timeout=3)
+        return [
+            int(pid)
+            for pid, group, state in (line.split() for line in output.splitlines())
+            if int(group) == pgid and not state.startswith(b"Z")
+        ]
 
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
@@ -117,7 +104,7 @@ async def test_timeout_spares_earlier_background_jobs(tmp_path, reap):
 
 @pytest.mark.parametrize("pipeline", [False, True])
 async def test_timeout_kills_nested_command_but_spares_earlier_job(
-    tmp_path, reap, pipeline, monkeypatch
+    tmp_path, reap, pipeline, monkeypatch, process_tree_backend
 ):
     """A TERM-resistant grandchild must not survive its parent's early exit."""
     spawn = asyncio.create_subprocess_exec
@@ -140,8 +127,9 @@ async def test_timeout_kills_nested_command_but_spares_earlier_job(
     if pipeline:
         command += " | cat"
     try:
-        earlier = await _start_job(session, "sleep 60")
-        reap.append(earlier)
+        earlier = await _start_job(session, "(sleep 60 & echo $! > service-child; wait)")
+        service_child = int((tmp_path / "service-child").read_text())
+        reap.extend((earlier, service_child))
         running = asyncio.create_task(session.run(command, timeout=1.0))
         try:
             for _ in range(100):
@@ -154,7 +142,7 @@ async def test_timeout_kills_nested_command_but_spares_earlier_job(
             _, _, code = await running
         assert code == 124
         assert await _wait_dead(nested)
-        assert _alive(earlier)
+        assert _alive(earlier) and _alive(service_child)
         stdout, _, code = await session.run("echo recovered")
         assert (stdout, code) == ("recovered", 0)
     finally:
@@ -202,7 +190,6 @@ async def test_foreground_handoff_never_overrides_default_cleanup_or_interrupt(
             await asyncio.gather(call, return_exceptions=True)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="uses /proc for process identity")
 async def test_cancelled_init_stops_exec_service_and_child(tmp_path, reap):
     # The shell is not ready yet: cancelling start() is not a service handoff.
     (tmp_path / "init.sh").write_text("sleep 60 & echo $$ $! > init.pids; wait\n")
@@ -226,42 +213,39 @@ async def test_cancelled_init_stops_exec_service_and_child(tmp_path, reap):
         await s.close()
 
 
-async def test_ps_reset_does_not_signal_old_pids_after_close(monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock
+@pytest.mark.parametrize("preserve", [True, False])
+async def test_reset_does_not_release_command_tail(tmp_path, reap, preserve, process_tree_backend):
+    session = BashSession(cwd=tmp_path, keep_background_on_close=preserve)
+    async with session:
+        await session.run("trap ':' TERM")  # a normal TERM group-close can resume the command
+        call = asyncio.create_task(
+            session.run("sh -c 'echo $$ > ready; exec sleep 60'; echo bad > tail")
+        )
+        try:
+            async with asyncio.timeout(5):
+                while not (tmp_path / "ready").exists() or not (tmp_path / "ready").read_text():
+                    await asyncio.sleep(0.01)
+            child = int((tmp_path / "ready").read_text())
+            reap.append(child)
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+        await session.reset()
+        assert await _wait_dead(child)
+        assert not (tmp_path / "tail").exists()
+        assert (await session.run("echo ready"))[0] == "ready"
 
-    from nooa.tools import _bash_session
 
-    s = BashSession(keep_background_on_close=True)
-    s._process_owner.process = Mock(pid=101, returncode=None)
-    s._outstanding_sentinel = "pending"
-    monkeypatch.setattr(_bash_session, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(s, "_command_descendants", AsyncMock(return_value={102: None}))
-    close = AsyncMock()
-    monkeypatch.setattr(s, "close", close)
-
-    # ps only told us 102 belonged to the command *before* close.
-    kill = Mock(side_effect=lambda *_: close.assert_not_awaited())
-    monkeypatch.setattr(os, "kill", kill)
-    await s._close_for_reset()
-    kill.assert_called_once_with(102, signal.SIGKILL)
-    close.assert_awaited_once_with(interrupt=True)
-
-
-async def test_ps_timeout_escalates_only_fresh_descendants(monkeypatch):
-    from types import SimpleNamespace
+async def test_escalation_skips_changed_identity(monkeypatch):
     from unittest.mock import AsyncMock, Mock, call
 
-    from nooa.tools import _bash_session
-
     s = BashSession()
-    monkeypatch.setattr(_bash_session, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(
-        s, "_command_descendants", AsyncMock(side_effect=[{102: None}, {103: None}])
-    )
+    monkeypatch.setattr(s, "_command_descendants", Mock(side_effect=[{102: 120}, {103: 130}]))
     s._control_reader = AsyncMock()
     s._control_reader.readline.return_value = b"done\n"
-    kill = Mock()
+    identities = {102: 120, 103: 130}
+    monkeypatch.setattr(process_tree, "process_identity", identities.get)
+    kill = Mock(side_effect=lambda pid, sig: identities.update({pid: identities[pid] + 1}))
     monkeypatch.setattr(os, "kill", kill)
     assert await s._interrupt_and_recover(Mock(pid=101), "done", 1.0)
     assert kill.call_args_list == [call(102, signal.SIGTERM), call(103, signal.SIGKILL)]
@@ -434,9 +418,9 @@ async def test_attach_detaches_an_earlier_finalizer():
         pass
 
     owner, session = _BashProcess(keep_background=False), Session()
-    owner.attach(session, Mock(returncode=None))
+    owner.attach(session, Mock(pid=os.getpid(), returncode=None))
     first = owner._finalizer
-    owner.attach(session, Mock(returncode=None))
+    owner.attach(session, Mock(pid=os.getpid(), returncode=None))
 
     assert not first.alive
     assert owner._finalizer.alive
@@ -470,7 +454,8 @@ def test_unclosed_session_ends_bash_at_interpreter_exit(tmp_path, keep):
     pids = tmp_path / "pids"
     owner = f"""
 import asyncio
-from nooa.tools._bash_session import BashSession
+from nooa.tools import BashSession, process_tree
+from tests.process_liveness import alive as _alive
 
 session = BashSession(cwd={str(tmp_path)!r}, keep_background_on_close={keep})
 asyncio.run(session.run("(while echo tick; do sleep 0.05; done) & echo $$ $! > {pids}"))
@@ -494,7 +479,8 @@ def test_kept_job_can_write_after_owner_exits(tmp_path):
     pid_file = tmp_path / "job.pid"
     owner = f"""
 import asyncio
-from nooa.tools._bash_session import BashSession
+from nooa.tools import BashSession, process_tree
+from tests.process_liveness import alive as _alive
 
 async def main():
     s = BashSession(cwd={str(tmp_path)!r}, keep_background_on_close=True)
@@ -519,3 +505,24 @@ asyncio.run(main())
             os.kill(job_pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def test_pipe_drainer_reports_spawn_outcome(monkeypatch):
+    from unittest.mock import Mock
+
+    from nooa.tools import drain_output_pipes
+
+    transport = Mock()
+    transport.get_extra_info.return_value.fileno.return_value = 10
+    spawn = Mock()
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    assert drain_output_pipes([transport]) is True
+    assert spawn.call_args.kwargs["pass_fds"] == [10]
+    spawn.side_effect = OSError("cannot adopt fd")
+    assert drain_output_pipes([transport]) is False
+
+
+def test_descendants_reject_a_recycled_root(monkeypatch):
+    monkeypatch.setattr(process_tree, "_process_rows", lambda: iter([(102, 101, 150)]))
+    monkeypatch.setattr(process_tree, "process_identity", lambda pid: 130)
+    assert process_tree.descendants((101, 120)) == {}

@@ -15,6 +15,8 @@ import weakref
 from collections.abc import Iterable
 from typing import BinaryIO
 
+from nooa.tools import process_tree
+
 logger = logging.getLogger(__name__)
 
 _CLOSE_GRACE = 3.0  # Seconds close() waits for bash to exit before SIGKILL
@@ -61,6 +63,7 @@ class _BashProcess:
     def __init__(self, *, keep_background: bool) -> None:
         self.keep_background = keep_background
         self.process: asyncio.subprocess.Process | None = None
+        self.identity: process_tree.ProcessIdentity | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._finalizer: weakref.finalize[..., object] | None = None
         self._program: str | None = None  # fallback if the original address space is not readable
@@ -72,6 +75,7 @@ class _BashProcess:
             # A bash started without close() first: only the newest one is owned.
             self._finalizer.detach()
         self.process = process
+        self.identity = process_tree.process_identity(process.pid)
         self._program = _program(process.pid)
         self._close_maps()
         # An open Linux maps file belongs to the address space at open(), not
@@ -100,12 +104,30 @@ class _BashProcess:
             _spawn_output_drainer(process)
             if not interrupt and self._replaced(process):
                 return
+            self._kill_shell(process)
         else:
+            self._signal_group(process, signal.SIGKILL)
+
+    def _matches(self, process: asyncio.subprocess.Process) -> bool:
+        return (
+            process.returncode is None
+            and self.identity is not None
+            and process_tree.process_identity(process.pid) == self.identity
+        )
+
+    def _kill_shell(self, process: asyncio.subprocess.Process) -> None:
+        if self._matches(process):
             with contextlib.suppress(OSError):
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                return
-        with contextlib.suppress(Exception):
-            process.kill()
+                process.kill()
+
+    def _signal_group(self, process: asyncio.subprocess.Process, sig: int) -> None:
+        # Bash was started as a session/group leader. Never resolve a new group
+        # from a stale PID, including on delayed escalation or cross-loop cleanup.
+        if self._matches(process):
+            try:
+                os.killpg(process.pid, sig)
+            except OSError:
+                self._kill_shell(process)
 
     def _replaced(self, process: asyncio.subprocess.Process) -> bool:
         """Whether ``process`` is no longer the bash that was started (it ran ``exec``)."""
@@ -132,6 +154,11 @@ class _BashProcess:
                 self.kill_now(process, interrupt=interrupt)
             elif self.keep_background:
                 await self._close_keeping_background(process, interrupt=interrupt)
+            elif interrupt:
+                # A reset must not let a TERM handler (or a waiting bash) run the tail.
+                self.kill_now(process, interrupt=True)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(process.wait(), timeout=_CLOSE_GRACE)
             else:
                 await self._close_group(process)
         # Only now: if this close() is cancelled above, a drop still ends bash.
@@ -143,16 +170,11 @@ class _BashProcess:
 
     async def _close_group(self, process: asyncio.subprocess.Process) -> None:
         """SIGTERM the process group, wait, then SIGKILL it on timeout."""
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-        except OSError:
-            with contextlib.suppress(Exception):
-                process.kill()
+        self._signal_group(process, signal.SIGTERM)
         try:
             await asyncio.wait_for(process.wait(), timeout=_CLOSE_GRACE)
         except TimeoutError:
-            with contextlib.suppress(OSError):
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            self._signal_group(process, signal.SIGKILL)
 
     async def _close_keeping_background(
         self, process: asyncio.subprocess.Process, *, interrupt: bool
@@ -171,13 +193,12 @@ class _BashProcess:
             # Not bash any more: a command replaced it with `exec`, and that program is what the
             # caller asked to keep. It is left running; nothing here waits for it.
             return
-        with contextlib.suppress(OSError):
-            os.kill(process.pid, signal.SIGKILL)
+        self._kill_shell(process)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(process.wait(), timeout=_CLOSE_GRACE)
 
 
-def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> None:
+def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> bool:
     """Keep reading bash's stdout/stderr pipes in a detached process.
 
     Background jobs inherit these pipes; once this process exits they would get
@@ -185,13 +206,14 @@ def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> None:
     """
     try:
         transport = proc._transport  # type: ignore[attr-defined]
-        drain_output_pipes(transport.get_pipe_transport(fd) for fd in (1, 2))
+        return drain_output_pipes(transport.get_pipe_transport(fd) for fd in (1, 2))
     except Exception:
         logger.warning("Could not get bash's output pipes", exc_info=True)
+        return False
 
 
-def drain_output_pipes(transports: Iterable[asyncio.BaseTransport]) -> None:
-    """Pass live read ends to a detached reader before their asyncio transports close."""
+def drain_output_pipes(transports: Iterable[asyncio.BaseTransport]) -> bool:
+    """Return whether a detached reader was successfully spawned with all the pipe FDs."""
     try:
         fds = [transport.get_extra_info("pipe").fileno() for transport in transports]
         subprocess.Popen(
@@ -204,3 +226,5 @@ def drain_output_pipes(transports: Iterable[asyncio.BaseTransport]) -> None:
         )
     except Exception:
         logger.warning("Could not start the background-output drainer", exc_info=True)
+        return False
+    return True
