@@ -109,6 +109,56 @@ async def test_staged_matches_track_selected_edition(skill_dir, no_procfs):
         await skill.detach()
 
 
+def test_staged_checked_open_flags_and_truncation(skill_dir, monkeypatch):
+    import os
+    from unittest.mock import Mock
+
+    from nooa._pinned_directory import FileIdentityChanged
+    from nooa.task_skills import stage_task_skills
+
+    directory = stage_task_skills(skill_dir.parent).declarations[0].directory
+    path = skill_dir / "note.txt"
+    path.write_text("original")
+    selected = directory.capture(path)
+    opener = Mock(wraps=directory.opener)
+    monkeypatch.setattr(directory, "opener", opener)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = selected.checked_opener(str(path), flags)
+    try:
+        _, open_flags = opener.call_args.args
+        assert open_flags & os.O_NONBLOCK
+        assert not open_flags & (os.O_CREAT | os.O_TRUNC)
+        assert os.get_blocking(fd)
+        assert path.read_text() == ""
+    finally:
+        os.close(fd)
+
+    other = skill_dir / "other.txt"
+    other.write_text("keep")
+    with pytest.raises(FileIdentityChanged):
+        selected.checked_opener(str(other), flags)
+    assert other.read_text() == "keep"
+
+
+async def test_staged_checked_open_reports_unavailable_selection(skill_dir, monkeypatch):
+    import errno
+    from unittest.mock import Mock
+
+    from nooa.task_skills import stage_task_skills
+    from nooa.tools.shell_tools import StaleMatchError
+
+    staged = stage_task_skills(skill_dir.parent)
+    (skill,) = staged.instantiate()
+    try:
+        match = await skill.shell.read("SKILL.md")
+        unavailable = Mock(side_effect=OSError(errno.ENXIO, "unavailable selection"))
+        monkeypatch.setattr(staged.declarations[0].directory, "opener", unavailable)
+        with pytest.raises(StaleMatchError, match="file identity changed"):
+            await skill.shell.replace(match, "updated")
+    finally:
+        await skill.detach()
+
+
 def test_staged_binding_rejects_mismatched_identity(skill_dir, monkeypatch):
     from nooa.task_skills import TaskSkillError, stage_task_skills
 

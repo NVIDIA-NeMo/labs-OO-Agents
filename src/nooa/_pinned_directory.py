@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """A directory descriptor shared by staged task skills, shells and file anchors."""
 
+import errno
 import os
+import stat
 import weakref
 from pathlib import Path
 
@@ -75,11 +77,22 @@ class CapturedFile:
         return os.dup(self._fd)
 
     def checked_opener(self, name: str, flags: int) -> int:
-        # Never create or truncate when opening: only edit through a checked descriptor.
-        fd = self.directory.opener(name, flags & ~(os.O_CREAT | os.O_TRUNC))
+        # Open without waiting for a peer or modifying the selection before validation.
+        open_flags = (flags & ~(os.O_CREAT | os.O_TRUNC)) | os.O_NONBLOCK | os.O_NOCTTY
         try:
-            if not os.path.samestat(os.fstat(fd), os.fstat(self._fd)):
+            fd = self.directory.opener(name, open_flags)
+        except OSError as error:
+            if error.errno in (errno.ENXIO, errno.EISDIR):
+                raise FileIdentityChanged(name) from error
+            raise
+        try:
+            selected = os.fstat(fd)
+            if not stat.S_ISREG(selected.st_mode) or not os.path.samestat(
+                selected, os.fstat(self._fd)
+            ):
                 raise FileIdentityChanged(name)
+            if not flags & os.O_NONBLOCK:
+                os.set_blocking(fd, True)
             if flags & os.O_TRUNC:
                 os.ftruncate(fd, 0)
         except BaseException:
