@@ -75,6 +75,26 @@ of `nooa_bench.harness`):
 | Report | Report each part with `nooa.setup_log.setup_event` and bound skills with `setup.report_skill_bindings`. A task's tools, required MCP servers or skills that the report does not account for end the rollout as an `error` |
 | Check | `nooa_bench.harness.check_harness(MyHarness)` must return an empty list |
 
+Prefer `HarnessBase` (`nooa_bench.harness`) to writing the three calls by hand: implement
+`build_agent(llm, setup, **settings)` and `run_turn(agent, task, attachments)`, and the
+base class binds, reports and closes in the right order. Override one step
+(`bind_tools`, `bind_mcp_servers`, `bind_skills`, `check_attachments`, `close_agent`) only
+where the agent does it its own way. Skills are refused unless the harness sets
+`bind_skills` (for a code-writing agent: `bind_skills = HarnessBase.bind_skills_as_attributes`).
+
+Then check the class with a real model, if the user has given a model endpoint and its
+key (ask; do not look for a key yourself):
+
+```sh
+export NOOA_HARNESS_CHECK_API_KEY=...   # set by the user, never printed
+uv run python -m nooa_bench.harness_check my_package.gym:MyHarness \
+  --model-url <URL> --model <NAME> --images
+```
+
+Every case must be `PASS`, or `REFUSED` for a part the harness refuses on purpose (skills,
+images). A `FAIL` line says whether the harness or the agent is at fault. This check uses no
+knowledge of the agent, so it is the one to trust; scripted tests of your agent are extra.
+
 Shipped classes to copy from, all in this repository:
 `nooa_bench.gym:ShellAgent` (a plain agent class, the smallest),
 `nooa_bench.gym:BenchAgentHarness` (a harness that wraps an existing agent and

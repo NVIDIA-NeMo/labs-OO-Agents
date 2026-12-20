@@ -134,6 +134,71 @@ class MyHarness:
 
 The set-up report of a rollout is in the result, under `runtime["setup"]`.
 
+### The base class: a harness in two methods
+
+Subclass `HarnessBase` and the steps above are done for you, in the right
+order, with each part accounted for:
+
+```python
+from nooa_bench.harness import HarnessBase
+
+
+class MyHarness(HarnessBase):
+    def build_agent(self, llm, setup, **settings):
+        return MyAgent(llm=llm, workdir=setup.workdir, **settings)
+
+    async def run_turn(self, agent, task, attachments):
+        return await agent.solve(task, attachments=attachments)
+```
+
+- **What it does in `solve`:** refuses attachments the turn cannot take, binds
+  the task's tools, connects and binds the MCP servers, binds the skills,
+  checks that every part was accounted for, then runs the turn. `close` runs
+  once and keeps the turn's own error if closing fails too.
+- **Each step is one method you can override:** `bind_tools`,
+  `bind_mcp_servers`, `bind_skills`, `check_attachments`, `close_agent`. An
+  agent that connects MCP servers itself overrides `bind_mcp_servers` and
+  reports each server as `given`.
+- **Skills are refused by default.** For an agent whose model writes Python
+  against the agent, opt in with one line:
+  `bind_skills = HarnessBase.bind_skills_as_attributes`. For a tool-calling
+  agent a skill put on the agent would never be readable, so write your own
+  `bind_skills` or leave the refusal.
+- **`run_turn` without an `attachments` parameter** means the harness refuses
+  a task that carries images.
+
+### Check a harness with a real model
+
+A harness is right when the agent can use what the task brings. That cannot be
+tested with a scripted model without knowing how the agent works. The check
+command therefore runs the agent's own loop with a real model on trivial
+tasks, and grades from the host's side:
+
+```sh
+export NOOA_HARNESS_CHECK_API_KEY=...   # never as an argument
+uv run python -m nooa_bench.harness_check my_package.gym:MyHarness \
+  --model-url https://my-endpoint/v1 --model my-model --images
+```
+
+| Case | The task | What the host checks |
+|---|---|---|
+| `workspace` | write a given word to `answer.txt` | the file, in the workspace |
+| `tool` | call the task's tool and write what it returns | the tool recorded the call, and the file holds the value only the tool knew |
+| `mcp` | the same with a tool of a granted MCP server | the server recorded the call, and the file holds its value |
+| `skill` | follow a skill whose text holds a value | the file holds it, or the task was refused before it ran |
+| `attachment` | name the colour of an image | the file names it, or the task was refused |
+| `close` | none | no process is left in any case's folder |
+
+Each case prints `PASS`, `FAIL`, `REFUSED` or `SKIP` with what the host saw. A
+failure says which half failed: "the tool was called, the file is wrong"
+points at the agent or the model; "the tool was never called" points at the
+harness. `--setting key=value` passes the class's own settings, `--case`
+selects cases, `--keep DIR` keeps the workspaces. The exit code is 0 when no
+case failed.
+
+NOOA runs this check every night for its three shipped classes
+(`.github/workflows/harness-check.yml`).
+
 ### The shipped classes
 
 | `agent` | What it is |
