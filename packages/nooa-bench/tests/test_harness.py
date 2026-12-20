@@ -9,6 +9,7 @@ import pytest
 from nooa_bench.harness import (
     DefaultHarness,
     Harness,
+    HarnessBase,
     TaskSetup,
     check_harness,
     is_harness,
@@ -491,3 +492,285 @@ def test_the_shell_agent_refuses_a_callers_shell_instead_of_ignoring_it():
 
     with pytest.raises(TypeError, match="no longer takes run_command"):
         ShellAgent(None, run_command=remote)
+
+
+# --- HarnessBase: two methods, and the protocol's duties are done ---------------------------------
+
+
+class Minimal(HarnessBase):
+    """All an author writes: how the agent is built and how its turn is run."""
+
+    def build_agent(self, llm, setup, **settings):
+        return Looping(llm, workdir=setup.workdir, **settings)
+
+    async def run_turn(self, agent, task):
+        return await agent.solve(task)
+
+
+def _events(report):
+    return [(e["step"], e["item"], e["outcome"]) for e in report]
+
+
+async def test_a_harness_of_two_methods_binds_and_reports_what_the_task_brings():
+    connections: list = []
+    setup = TaskSetup(
+        workdir="/work",
+        tools=_tools(),
+        mcp_servers={"docs": {"url": "http://x/mcp"}},
+        _connect=_connecting(connections),
+    )
+    assert is_harness(Minimal) and check_harness(Minimal) == []
+    with collect_setup() as report:
+        harness = Minimal("LLM", setup, style="long")
+        assert isinstance(harness, Harness)
+        # Nothing is bound or connected by the constructor: the host can close what it holds.
+        assert connections == [] and harness.agent.extra_tools == [] and report == []
+        assert unused_task_parts(setup) != []
+        assert await harness.solve("fix it") == "long:fix it"
+        # What the worker asks after the turn: nothing the task brought was left unused.
+        assert unused_task_parts(setup) == []
+        await harness.close()
+        await harness.close()  # a second close does nothing
+    agent = harness.agent
+    assert (agent.llm, agent.workdir, agent.closed) == ("LLM", "/work", 1)
+    assert await agent.task_tools.lookup(key="a") == "found:a"
+    assert await agent.docs.search(query="q") == "hit:q"
+    assert [tool.name for tool in agent.extra_tools] == ["lookup", "mcp__docs__search"]
+    assert _events(report) == [
+        ("tool", "task_tools", "bound"),
+        ("mcp_server", "docs", "connected"),
+        ("mcp_server", "docs", "bound"),
+    ]
+    # A second turn binds nothing again.
+    assert await harness.solve("again") == "long:again"
+    assert connections == [["docs"]] and len(agent.extra_tools) == 2
+
+
+async def test_a_subclass_overrides_one_step_and_the_rest_stays():
+    class Connects(Looping):
+        """An agent that connects MCP servers itself, once it is handed the grants."""
+
+        grants: dict = {}
+
+    class OwnServers(Minimal):
+        def build_agent(self, llm, setup, **settings):
+            return Connects(llm)
+
+        async def bind_mcp_servers(self, agent, grants):
+            agent.grants = dict(grants)
+            for name in grants:
+                self.setup.report_used("mcp_server", name, "given", detail="to the agent")
+
+    connections: list = []
+    setup = TaskSetup(
+        workdir="/w",
+        tools=_tools(),
+        mcp_servers={"docs": {"url": "http://x/mcp"}},
+        _connect=_connecting(connections),
+    )
+    with collect_setup() as report:
+        harness = OwnServers(None, setup)
+        await harness.solve("go")
+    assert harness.agent.grants == {"docs": {"url": "http://x/mcp"}}
+    assert connections == [] and not hasattr(harness.agent, "docs")
+    assert _events(report) == [("tool", "task_tools", "bound"), ("mcp_server", "docs", "given")]
+    assert unused_task_parts(setup) == []
+
+
+async def test_a_step_that_does_not_report_fails_before_the_turn_runs():
+    turns: list = []
+
+    class Forgets(Minimal):
+        def bind_tools(self, agent, tools):
+            agent.mine = tools  # bound, and not reported
+
+        async def run_turn(self, agent, task):
+            turns.append(task)
+
+    harness = Forgets(None, TaskSetup(workdir="/w", tools=_tools()))
+    with pytest.raises(RuntimeError, match=r"Forgets did not report .*lookup\) were not bound"):
+        await harness.solve("x")
+    # The failure stays: a second call neither binds again nor runs without the tools.
+    with pytest.raises(RuntimeError, match="could not be bound when the turn first started"):
+        await harness.solve("x")
+    assert turns == []
+    await harness.close()
+    assert harness.agent.closed == 1
+    # An optional server that did not connect is nobody's fault.
+    setup = TaskSetup(
+        workdir="/w", mcp_servers={"extra": {"required": False}}, _connect=_connecting_none
+    )
+    assert await Minimal(None, setup).solve("x") == "short:x"
+
+
+async def _connecting_none(grants):
+    return {}
+
+
+async def test_the_base_class_closes_once_and_keeps_the_turns_own_error(caplog):
+    class Breaks(Minimal):
+        closing = 0
+
+        async def run_turn(self, agent, task):
+            if task == "cancel":
+                raise asyncio.CancelledError
+            if task == "fail":
+                raise ValueError("the turn's own error")
+            return "fine"
+
+        async def close_agent(self, agent):
+            self.closing += 1
+            raise OSError("the shell would not stop")
+
+    for task, error in (("fail", ValueError), ("cancel", asyncio.CancelledError)):
+        harness = Breaks(None, TaskSetup(workdir="/w"))
+        with pytest.raises(error):
+            await harness.solve(task)
+        caplog.clear()
+        await harness.close()  # the turn's error is what the host reports; this one is logged
+        assert "closing Breaks after a failed turn failed" in caplog.text
+        await harness.close()
+        assert harness.closing == 1
+    # After a turn that succeeded, and when no turn ran, a failed close is the host's to see.
+    harness = Breaks(None, TaskSetup(workdir="/w"))
+    assert await harness.solve("go") == "fine"
+    with pytest.raises(OSError, match="would not stop"):
+        await harness.close()
+    await harness.close()
+    assert harness.closing == 1
+    unused = Breaks(None, TaskSetup(workdir="/w"))
+    with pytest.raises(OSError):
+        await unused.close()
+
+
+async def test_the_base_class_refuses_attachments_before_anything_is_bound_or_connected():
+    connections: list = []
+    setup = TaskSetup(
+        workdir="/w", tools=_tools(), mcp_servers={"docs": {}}, _connect=_connecting(connections)
+    )
+    harness = Minimal(None, setup)
+    with pytest.raises(ValueError, match="Minimal.run_turn takes no `attachments`"):
+        await harness.solve("look", ["image"])
+    assert connections == [] and harness.agent.extra_tools == []
+    assert await harness.solve("look") == "short:look"  # the same task without them still runs
+
+    class Seeing(Minimal):
+        async def run_turn(self, agent, task, attachments):
+            return f"{task}+{len(attachments)}"
+
+    setup = TaskSetup(workdir="/w", mcp_servers={"docs": {}}, _connect=_connecting(connections))
+    harness = Seeing(None, setup)
+    assert await harness.solve("look", ["i", "j"]) == "look+2"
+    assert await harness.solve("look") == "look+0"
+
+
+def _skills_folder(root, *names):
+    for name in names:
+        (root / name).mkdir(parents=True)
+        (root / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: The {name} guide.\n---\nUse the guide.\n",
+            encoding="utf-8",
+        )
+    return root
+
+
+async def test_a_task_with_skills_is_refused_unless_the_subclass_says_how_to_bind_them(tmp_path):
+    from nooa import Agent
+    from nooa.unifiedllm import FakeLLMClient
+
+    skills = _skills_folder(tmp_path / "skills", "guide", "task-tools")
+    built: list = []
+
+    class Counting(Minimal):
+        def build_agent(self, llm, setup, **settings):
+            built.append(setup)
+            return super().build_agent(llm, setup, **settings)
+
+    # Refused by the constructor, before the agent is built: the task starts nothing.
+    with pytest.raises(ValueError, match="brings skills .*Counting does not say how"):
+        Counting(None, TaskSetup(workdir="/w", skills_dir=str(skills)))
+    assert built == []
+
+    class Coding(Agent):
+        """An agent whose model writes Python against ``self``."""
+
+    class WithSkills(HarnessBase):
+        bind_skills = HarnessBase.bind_skills_as_attributes
+
+        def build_agent(self, llm, setup, **settings):
+            return Coding(llm=llm)
+
+        async def run_turn(self, agent, task):
+            return "done"
+
+    setup = TaskSetup(workdir=str(tmp_path), tools=_tools(), skills_dir=str(skills))
+    harness = WithSkills(FakeLLMClient([]), setup)
+    assert setup.skill_bindings == []  # loaded by the constructor, bound when the turn starts
+    assert await harness.solve("x") == "done"
+    # The tools were bound first and keep their name; the skill of that name moved aside.
+    assert setup.skill_bindings == [
+        {"source_folder": str(skills / "guide"), "declared_name": "guide", "binding": "guide"},
+        {
+            "source_folder": str(skills / "task-tools"),
+            "declared_name": "task-tools",
+            "binding": "skill_task_tools",
+        },
+    ]
+    agent = harness.agent
+    assert agent.guide.id == "guide" and agent.skill_task_tools.id == "task-tools"
+    assert await agent.task_tools.lookup(key="a") == "found:a"
+    assert "self.guide: The guide guide." in str(agent.context_manager["task_skills"])
+    assert unused_task_parts(setup) == []
+    await harness.close()
+    assert agent.guide._agent is None  # each skill's own shell is released with the harness
+
+
+def test_a_harness_on_the_base_class_is_not_an_agent():
+    from nooa import Agent
+
+    with pytest.raises(TypeError, match="methods would be visible to the model"):
+
+        class Both(HarnessBase, Agent):
+            pass
+
+    with pytest.raises(NotImplementedError, match="must define build_agent"):
+        HarnessBase(None, TaskSetup(workdir="/w"))
+
+
+async def test_a_harness_on_the_base_class_passes_the_workers_check_for_unused_parts(
+    tmp_path, monkeypatch
+):
+    """Through the worker, as a host runs it: tools and a required MCP server, nothing dropped."""
+    import json
+
+    from nooa_bench import gym_worker
+
+    class Worked(Minimal):
+        async def run_turn(self, agent, task):
+            return await agent.task_tools.lookup(key="a") + "+" + await agent.docs.search(query="q")
+
+    monkeypatch.setattr(gym_worker, "_import", lambda name: Worked)
+    monkeypatch.setattr(gym_worker, "resource_tools", lambda schemas, **access: list(_tools()))
+    monkeypatch.setattr(gym_worker, "connect_mcp_servers", _connecting([]))
+    monkeypatch.setattr("nooa.mcp.release_tool", lambda server: None)
+    episode = await gym_worker.run_payload(
+        {
+            "task": "do the task",
+            "agent": "probe:Worked",
+            "model_url": "http://policy.invalid/v1",
+            "workdir": str(tmp_path),
+            "payload_version": 1,
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}],
+            "tool_access": {"base_url": "http://resources.invalid"},
+            "mcp_servers": {"docs": {"url": "http://docs.invalid/mcp"}},
+        },
+        tmp_path / "result.json",
+        handle_sigterm=False,
+    )
+    assert episode.stop_reason == "completed", episode.error
+    assert episode.return_value == "found:a+hit:q"
+    assert [(e["step"], e["outcome"]) for e in json.loads(episode.runtime["setup"])] == [
+        ("tool", "bound"),
+        ("mcp_server", "connected"),
+        ("mcp_server", "bound"),
+    ]

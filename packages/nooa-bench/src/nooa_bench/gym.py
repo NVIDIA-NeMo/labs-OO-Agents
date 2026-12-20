@@ -48,7 +48,7 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel
 
-from nooa import Agent, Context, strategy
+from nooa import Agent, strategy
 from nooa.agents.summarization import summary_fork_active
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent, ToolResult
 from nooa.errors import (
@@ -63,7 +63,6 @@ from nooa.errors import (
 from nooa.events import BeforeTurn, Task
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.setup_log import setup_event
-from nooa.skill import TextSkill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
 from nooa.task_skills import (
@@ -73,7 +72,13 @@ from nooa.task_skills import (
     task_skill_records,
 )
 from nooa.unifiedllm import HttpConfig, ResponsesClient, RetryConfig, Tool
-from nooa_bench.harness import HARNESS_PROTOCOL, TaskSetup, ToolBinder, bind_mcp_servers
+from nooa_bench.harness import (
+    HARNESS_PROTOCOL,
+    TaskSetup,
+    ToolBinder,
+    bind_mcp_servers,
+    bind_task_skills,
+)
 from nooa_bench.harness import bind_tools as bind_gym_tools
 from nooa_bench.harness import tools_skill as gym_tools_skill
 
@@ -555,32 +560,6 @@ def _checkpointed(tool: Tool, checkpoint: Callable[[], None]) -> Tool:
 
 
 logger = logging.getLogger(__name__)
-
-
-def bind_task_skills(agent: Any, skills: Mapping[str, TextSkill]) -> None:
-    """Bind and advertise skills with the supplied names, without replacing agent attributes."""
-    for attr, skill in skills.items():
-        try:
-            if hasattr(agent, attr):
-                raise ValueError("the agent already defines it")
-            setattr(agent, attr, skill)
-            skill.attach(agent)
-            if getattr(agent, attr) is not skill:
-                raise ValueError("attribute does not hold the skill")
-        except Exception as error:
-            raise TaskSkillError(
-                f"cannot bind task skill {skill._source_folder} as self.{attr}: {error}"
-            ) from error
-    agent.context_manager["task_skills"] = _task_skills_block(skills)
-
-
-def _task_skills_block(skills: Mapping[str, TextSkill]) -> Context:
-    lines = [f"- self.{attr}: {skill.description}" for attr, skill in skills.items()]
-    return Context(
-        "Skills this task brings. Before you use one, read its instructions with "
-        "print(doc(self.<name>)); its files are in self.<name>.files.\n" + "\n".join(lines),
-        prefix=True,
-    )
 
 
 class BenchAgentHarness:
