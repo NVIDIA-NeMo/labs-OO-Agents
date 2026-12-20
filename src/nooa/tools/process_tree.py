@@ -15,10 +15,9 @@ _USE_PROCFS = sys.platform == "linux"
 ProcessIdentity = int | float  # Linux start ticks, or the native process creation time
 
 
-def _linux_record(pid: int) -> tuple[int, int]:
+def _linux_fields(pid: int) -> list[bytes]:
     # comm may contain parentheses, spaces, or non-UTF-8 bytes.
-    fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
-    return int(fields[1]), int(fields[19])
+    return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
 
 
 def process_identity(pid: int) -> ProcessIdentity | None:
@@ -26,7 +25,7 @@ def process_identity(pid: int) -> ProcessIdentity | None:
     require_posix("Shell process identity")
     if _USE_PROCFS:
         try:
-            return _linux_record(pid)[1]
+            return int(_linux_fields(pid)[19])
         except (OSError, IndexError, ValueError):
             return None
     import psutil
@@ -44,7 +43,8 @@ def _process_rows() -> Iterator[tuple[int, int, ProcessIdentity]]:
             if entry.name.isdecimal():
                 pid = int(entry.name)
                 try:
-                    yield pid, *_linux_record(pid)
+                    fields = _linux_fields(pid)
+                    yield pid, int(fields[1]), int(fields[19])
                 except (OSError, IndexError, ValueError):
                     continue
     else:
@@ -57,6 +57,59 @@ def _process_rows() -> Iterator[tuple[int, int, ProcessIdentity]]:
                     yield pid, proc.ppid(), proc.create_time()
             except psutil.Error:
                 continue
+
+
+def exited(pid: int) -> bool:
+    """Positive evidence of exit, including a zombie; unreadable is not exited."""
+    if _USE_PROCFS:
+        try:
+            return _linux_fields(pid)[0] in (b"Z", b"X")
+        except ProcessLookupError:
+            return True
+        except FileNotFoundError:
+            # A restricted procfs can hide live processes. Confirm absence with the kernel.
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except OSError:
+                pass
+            return False
+        except (OSError, IndexError):
+            return False
+    import psutil
+
+    try:
+        return psutil.Process(pid).status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error:
+        return False
+
+
+def group_members(pgid: int) -> dict[int, ProcessIdentity]:
+    """Snapshot live group members; the group number alone does not prove ownership."""
+    if _USE_PROCFS:
+        pids = (int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdecimal())
+    else:
+        import psutil
+
+        pids = iter(psutil.pids())
+    members = {}
+    for pid in pids:
+        try:
+            if os.getpgid(pid) != pgid:
+                continue
+            started = process_identity(pid)
+            if exited(pid):
+                continue
+            if started is None:
+                raise RuntimeError(f"could not identify member {pid} of bash group {pgid}")
+            if os.getpgid(pid) == pgid:  # bracket the identity read with membership checks
+                members[pid] = started
+        except ProcessLookupError:
+            continue
+    return members
 
 
 def descendants(

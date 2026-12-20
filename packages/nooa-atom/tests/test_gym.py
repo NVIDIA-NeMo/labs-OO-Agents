@@ -485,20 +485,26 @@ async def test_solve_names_the_incomplete_handoff(tmp_path, monkeypatch, guarded
     start = f"self.jobs.launch(Shell().run({command!r}), name='server')\n"
     llm = CellLLM([python_cell(start + _finish(["server"]), "call-1")])
     harness = (_harness if guarded else AtomHarness)(llm, workdir=tmp_path)
-    adopted = []
+    # Fail the first real transfer, not subsequent ordinary cleanup/retries.
     if fault == "stderr":
-        # Pumps are cancelled in stdout/stderr order. One real detached reader
-        # succeeds; the other returns the base drainer's failure indicator.
-        drain = work_shell.drain_output_pipes
+        from nooa.tools import _bash_session
 
-        def adopt_one(transports):
-            success = len(adopted) == 0 and drain(transports)
-            adopted.append(success)
-            return success
+        drain = _bash_session._drain_output_fds
 
-        monkeypatch.setattr(work_shell, "drain_output_pipes", adopt_one)
+        def refuse_fifos(fds):
+            monkeypatch.setattr(_bash_session, "_drain_output_fds", drain)
+            assert any(".err.fifo" in os.readlink(f"/proc/self/fd/{fd}") for fd in fds)
+            return False
+
+        monkeypatch.setattr(_bash_session, "_drain_output_fds", refuse_fifos)
     elif fault == "foreground":
-        monkeypatch.setattr(_bash_process, "_spawn_output_drainer", lambda process: False)
+        drain = _bash_process._spawn_output_drainer
+
+        def refuse_bash(proc):
+            monkeypatch.setattr(_bash_process, "_spawn_output_drainer", drain)
+            return False
+
+        monkeypatch.setattr(_bash_process, "_spawn_output_drainer", refuse_bash)
     else:
         # The turn's job was accepted and then ended before session teardown.
         accept = work_shell.ShellOwner.accept_handoff
@@ -511,16 +517,18 @@ async def test_solve_names_the_incomplete_handoff(tmp_path, monkeypatch, guarded
         monkeypatch.setattr(work_shell.ShellOwner, "accept_handoff", accept_then_cancel)
     try:
         async with asyncio.timeout(45):
-            missing = "foreground, stdout, stderr" if fault == "ended" else fault
+            reason = {
+                "ended": "command ended before transfer",
+                "foreground": "could not transfer bash output pipes",
+                "stderr": "could not transfer command output pipes",
+            }[fault]
             with pytest.raises(
                 RuntimeError,
-                match=rf"handoff failed for 'server' \(generation \d+: missing {missing}\)",
+                match=rf"handoff failed for 'server' \(generation \d+: {reason}\)",
             ):
                 await _solve(harness, "Start the service")
         if guarded:
             assert harness.benchmark_policy_receipt()["outcome"] == "error"
-        if fault == "stderr":
-            assert adopted == [True, False]
     finally:
         pidfile = tmp_path / "server.pid"
         if pidfile.exists():

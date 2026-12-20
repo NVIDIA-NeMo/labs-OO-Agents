@@ -14,7 +14,7 @@ from nooa_atom.agent.work_manager import WorkManager
 from nooa_atom.agent.work_shell import CommandResult, Shell, _rg_dir
 
 from nooa.runtime.channels import QueueManager
-from tests.process_liveness import alive
+from tests.process_liveness import alive, wait_pid
 
 
 @pytest.fixture
@@ -236,11 +236,7 @@ async def test_owned_shell_files_last_until_the_owner_closes():
 async def test_one_shot_cancel_kills_process_group(manager, tmp_path):
     marker = tmp_path / "pid"
     job = manager.launch(Shell().run(f"sleep 60 & echo $! > {marker}; wait"))
-    for _ in range(100):
-        if marker.exists() and marker.read_text(encoding="utf-8").strip():
-            break
-        await asyncio.sleep(0.05)
-    pid = int(marker.read_text(encoding="utf-8"))
+    pid = await wait_pid(marker)
     await job.cancel()
     await until_dead(pid)
 
@@ -998,7 +994,7 @@ async def until(predicate, timeout: float = 10.0) -> None:
 
 def running(sh: Shell) -> bool:
     """The command's own bash wrote its pid file: the command is running now."""
-    return sh._pidfile is not None and sh._pidfile.exists()
+    return sh._session is not None and sh._running_bash(sh._session) is not None
 
 
 def queued(sh: Shell, n: int = 1) -> bool:
@@ -1180,19 +1176,13 @@ async def test_interrupt_cleans_reparented_child_and_spares_service_tree(
 
     async with preserve_background_services(), Shell(tmp_path) as sh:
         service = int((await sh.run("(sleep 60 & echo $! > service-child; wait) & echo $!")).stdout)
-        await until(
-            lambda: (
-                (tmp_path / "service-child").exists()
-                and (tmp_path / "service-child").read_text().strip()
-            )
-        )
-        child = int((tmp_path / "service-child").read_text())
+        child = await wait_pid(tmp_path / "service-child")
         command = "sh -c '(trap \"\" TERM; echo ready > ready; exec sleep 60) & echo $! > target; wait'; touch tail"
         call = asyncio.create_task(sh.run(command))
         target = None
         try:
             await until(lambda: (tmp_path / "ready").exists())
-            target = int((tmp_path / "target").read_text())
+            target = await wait_pid(tmp_path / "target")
             call.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await call
@@ -1256,6 +1246,89 @@ async def test_scoped_writer_can_flush_both_streams_after_shell_close(tmp_path):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, 9)
             await until_dead(pid)
+
+
+@pytest.mark.parametrize("exec_host", [False, True])
+async def test_direct_busy_close_stops_foreground_but_spares_prior_service(tmp_path, exec_host):
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    async with preserve_background_services(), Shell(tmp_path) as sh:
+        bg = int((await sh.run("sleep 60 & echo $!")).stdout)
+        cmd = "echo $BASHPID > target; exec sleep 60"
+        if not exec_host:
+            cmd = f"( {cmd} ); touch tail"
+        call = asyncio.create_task(sh.run(cmd))
+        target = None
+        try:
+            target = await wait_pid(tmp_path / "target")
+            await sh.aclose()
+            with pytest.raises(RuntimeError, match="closed"):
+                await asyncio.wait_for(call, 5)
+            assert alive(bg) and not alive(target) and not (tmp_path / "tail").exists()
+        finally:
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            for pid in (bg, target):
+                if pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, 9)
+
+
+async def test_failed_close_keeps_session_and_blocks_new_commands(tmp_path, monkeypatch):
+    from nooa.tools import process_tree
+
+    sh = Shell(tmp_path)
+    old = int((await sh.run("echo $$")).stdout)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(process_tree, "process_identity", lambda pid: None)
+            with pytest.raises(RuntimeError, match="ownership"):
+                await sh.aclose()
+            with pytest.raises(RuntimeError, match="ownership"):
+                await sh.run("touch new-command")
+        assert sh._session._process.pid == old and alive(old)
+        assert not (tmp_path / "new-command").exists()
+        await sh.aclose()
+        assert not alive(old)
+        assert (await sh.run("echo fresh")).stdout == "fresh\n"
+    finally:
+        await sh.aclose()
+
+
+async def test_scoped_command_capture_stays_with_its_pump_across_restart(tmp_path):
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    async with preserve_background_services(), Shell(tmp_path) as sh:
+        assert (await sh.run("exit 5")).returncode == 5
+        # The command has opened its output FIFO before it discovers bash died.
+        assert (await sh.run("head -c 1048576 /dev/zero")).stdout == "\0" * 1048576
+
+
+async def test_scope_retries_failed_command_pipe_handoff_after_shell_close(tmp_path, monkeypatch):
+    from nooa.tools import _bash_process
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    bg = None
+    try:
+        async with preserve_background_services():
+            sh = Shell(tmp_path)
+            result = await sh.run(
+                "(while [ ! -f go ]; do sleep 0.02; done; "
+                "head -c 2097152 /dev/zero && head -c 2097152 /dev/zero >&2 && touch done) & echo $!"
+            )
+            bg = int(result.stdout)
+            with monkeypatch.context() as patch:
+                patch.setattr(_bash_process, "_DRAIN_SCRIPT", "raise SystemExit(1)")
+                with pytest.raises(RuntimeError, match="transfer command output pipes"):
+                    await sh.aclose()
+            del sh  # Retrying at scope exit uses only the adopted BashSession.
+        (tmp_path / "go").touch()
+        await until((tmp_path / "done").exists, timeout=4)
+    finally:
+        if bg is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(bg, 9)
+            await until_dead(bg)
 
 
 async def test_inherited_preserve_scope_keeps_background_past_shell_close(tmp_path):

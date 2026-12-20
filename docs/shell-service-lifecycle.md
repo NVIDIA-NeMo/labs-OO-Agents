@@ -40,12 +40,22 @@ The permission belongs to that launch: cancelling it still stops the command,
 and a new job using the same name does not inherit it.
 
 Scope exit closes all owned Bash sessions through the existing preservation
-path, including after an exception or cancellation. Except for an explicitly
-retained foreground command, bash exits.
-Detached readers drain inherited stdout and stderr, including Atom's per-command
+path, including after an exception or cancellation. If a session close raises
+an ordinary exception, the scope retries that session once. It releases only
+sessions that closed successfully. If cleanup still fails, scope exit raises
+the cleanup error, or logs it and adds a note to an existing invocation error
+without replacing it. A caller holding the scope can retry `await shells.aclose()`;
+otherwise the harness must tear down the remaining processes or sandbox.
+
+Except for a retained foreground or exec service, the shell exits. Detached
+readers drain inherited stdout and stderr, including Atom's per-command
 output pipes. Services do not have to redirect their output to stay alive.
-On Linux with readable `/proc`, normal close also keeps a service that replaced
-bash with `exec`, even another bash running a service script. Resetting the shell
+Closing a busy Atom Shell directly stops the current command, including an `exec`
+replacement, but spares earlier background jobs under preservation.
+If a raw BashSession call is cancelled, ordinary close stops the outstanding foreground
+and spares earlier background jobs. On Linux with readable `/proc`, ordinary close also
+keeps a service that replaced bash with `exec`, even another bash running a service script.
+Resetting the shell
 (explicitly, after a timeout, or on an event-loop change) stops the outgoing
 foreground instead; earlier background jobs are still spared. The services remain
 owned by the external harness, which must clean them up after verification or
@@ -63,6 +73,12 @@ PID/start-time pairs even if TERM reparents a child. Each signal to a saved
 PID is preceded by an identity check; an unreadable or changed identity is
 skipped. A start-time check and signal are not atomic. Processes that escape
 discovery still need external harness cleanup.
+
+A pipe transfer acknowledges that a detached reader registered its file descriptors,
+not that the service is listening or healthy. The BashSession keeps a duplicate command
+FIFO reader until EOF or acknowledged transfer, so a failed transfer can be retried even
+after the Atom Shell and its capture pumps are gone. If close cannot confirm termination
+of an owned process, it reports an error; retry close before starting another shell.
 
 A forced reset (including cleanup of a failed or cancelled start) ends the
 shell before killing any retained foreground children, so the outgoing shell

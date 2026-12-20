@@ -20,6 +20,7 @@ import pytest
 import nooa.tools._bash_session as bash_session
 from nooa.tools import BashSession, process_tree
 from tests.process_liveness import alive as _alive
+from tests.process_liveness import wait_pid
 
 
 async def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
@@ -34,10 +35,8 @@ async def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
 async def _abandon(session: BashSession, command: str, ready: Path | None = None) -> None:
     """Cancel a call while ``command`` runs (after it writes ``ready``), as a cell timeout does."""
     call = asyncio.create_task(session.run(command, timeout=60))
-    for _ in range(250):
-        await asyncio.sleep(0.02)
-        if ready is None or (ready.exists() and ready.read_text().strip()):
-            break
+    if ready is not None:
+        await wait_pid(ready)
     await asyncio.sleep(0.2)
     assert not call.done(), "the command finished before the cancel"
     call.cancel()
@@ -304,9 +303,14 @@ async def test_a_target_close_could_not_check_is_retried_by_the_next_call(
         s._unkilled = {proc.pid: identity}
         real_start_time = process_tree.process_identity
         monkeypatch.setattr(process_tree, "process_identity", lambda pid: None)
-        await s.close()  # e.g. /proc could not be read: no signal sent
-        assert _alive(proc.pid)
+        old = s._process
+        with pytest.raises(RuntimeError, match="ownership"):
+            await s.close()
+        with pytest.raises(RuntimeError, match="cleanup is incomplete"):
+            await s.run("true")
+        assert s._process is old and _alive(old.pid) and _alive(proc.pid)
         monkeypatch.setattr(process_tree, "process_identity", real_start_time)
+        await s.close()
         await s.run("true")
         await asyncio.wait_for(proc.wait(), 2)
     finally:

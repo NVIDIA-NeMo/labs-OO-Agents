@@ -98,6 +98,50 @@ async def test_scope_isolation_adoption_and_failure_cleanup(tmp_path):
     assert not BashSession(cwd=tmp_path).keep_background_on_close
 
 
+async def test_scope_retries_only_failed_sessions_and_retains_terminal_failures(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    success = AsyncMock()
+    transient = AsyncMock(side_effect=[RuntimeError("retry me"), None])
+    terminal = AsyncMock(side_effect=[RuntimeError("first"), RuntimeError("second"), None])
+    with pytest.raises(RuntimeError, match="second"):
+        async with preserve_background_services() as scope:
+            for close in (success, transient, terminal):
+                monkeypatch.setattr(BashSession(), "close", close)
+
+    assert [close.await_count for close in (success, transient, terminal)] == [1, 2, 2]
+    await scope.aclose()
+    assert [close.await_count for close in (success, transient, terminal)] == [1, 2, 3]
+    with pytest.raises(RuntimeError, match="already closed"):
+        scope.adopt(BashSession())
+
+
+async def test_scope_exit_succeeds_after_transient_cleanup_failure(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    close = AsyncMock(side_effect=[RuntimeError("first"), None])
+    async with preserve_background_services():
+        monkeypatch.setattr(BashSession(), "close", close)
+    assert close.await_count == 2
+
+
+@pytest.mark.parametrize("error", [ValueError("invocation failed"), asyncio.CancelledError()])
+async def test_scope_reports_terminal_failure_without_replacing_invocation_error(
+    monkeypatch, caplog, error
+):
+    from unittest.mock import AsyncMock
+
+    close = AsyncMock(side_effect=RuntimeError("pipe transfer failed"))
+    with pytest.raises(type(error)) as caught:
+        async with preserve_background_services():
+            monkeypatch.setattr(BashSession(), "close", close)
+            raise error
+    assert caught.value is error
+    assert any("pipe transfer failed" in note for note in error.__notes__)
+    assert "pipe transfer failed" in caplog.text
+    assert close.await_count == 2
+
+
 def _children(pid: int) -> list[int]:
     try:
         children = Path(f"/proc/{pid}/task/{pid}/children").read_text(encoding="utf-8")
@@ -124,33 +168,41 @@ def _alive(pid: int) -> bool:
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc to see what a pid runs")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replaces_bash", [True, False])
-async def test_a_command_that_replaced_bash_with_exec_is_kept_on_close(tmp_path, replaces_bash):
+async def test_scope_close_after_cancel_preserves_only_an_exec_replacement(tmp_path, replaces_bash):
     """`exec server` replaces bash with the server under bash's own process id. Ending the shell
     while keeping its processes used to kill that id, and with it the process to be kept."""
-    session = BashSession(cwd=tmp_path, keep_background_on_close=True)
-    await session.start()
-    pid = session._process.pid
-    command = ("exec " if replaces_bash else "") + "sleep 307"
-    call = asyncio.create_task(session.run(command, timeout=600))
-    kept: list[int] = []
+    session = BashSession(cwd=tmp_path)
+    cleanup = set()
     try:
-        async with asyncio.timeout(20):
-            while True:  # until the command runs: `sleep` is this pid (exec) or a child of it
-                kept = [p for p in (pid, *_children(pid)) if b"sleep" in _command_line(p)]
-                if kept:
-                    break
-                await asyncio.sleep(0.05)
-        call.cancel()
-        await asyncio.gather(call, return_exceptions=True)
-        await session.close()
-        # The command is still running either way.
-        assert all(_alive(p) and b"sleep" in _command_line(p) for p in kept)
+        async with preserve_background_services() as scope:
+            scope.adopt(session)
+            earlier = int((await session.run("sleep 307 & echo $!"))[0])
+            pid = session._process.pid
+            cleanup.update((pid, earlier))
+            command = ("exec " if replaces_bash else "") + "sleep 308"
+            call = asyncio.create_task(session.run(command, timeout=600))
+            try:
+                async with asyncio.timeout(10):
+                    while True:
+                        targets = [
+                            p
+                            for p in (pid, *_children(pid))
+                            if _command_line(p).split(b"\0")[:2] == [b"sleep", b"308"]
+                        ]
+                        if targets:
+                            break
+                        await asyncio.sleep(0.02)
+                cleanup.update(targets)
+            finally:
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+        assert _alive(earlier)
         if replaces_bash:
-            assert kept == [pid]  # it is the agent's program now, not bash, and was not killed
+            assert targets == [pid] and _alive(pid)
         else:
-            assert pid not in kept and not _alive(pid)  # bash itself is ended as before
+            assert pid not in targets and not any(_alive(p) for p in [pid, *targets])
     finally:
-        for process in {pid, *kept}:
+        for process in cleanup:
             with contextlib.suppress(OSError):
                 os.kill(process, signal.SIGKILL)
 
@@ -175,18 +227,20 @@ def test_preservation_kill_does_not_kill_process_group(monkeypatch):
 
 
 @pytest.mark.parametrize("current", [None, 121])
-async def test_group_escalation_rechecks_shell_identity(monkeypatch, current):
-    from unittest.mock import AsyncMock, Mock
+async def test_close_refuses_missing_or_stale_root(monkeypatch, current):
+    from unittest.mock import Mock
 
     import nooa.tools._bash_process as module
 
     owner = BashSession()._process_owner
-    process = Mock(pid=101, returncode=None)
-    process.wait = AsyncMock(side_effect=TimeoutError)
+    process = owner.process = Mock(pid=101, returncode=None)
     owner.identity = 120
-    monkeypatch.setattr(module.process_tree, "process_identity", Mock(side_effect=[120, current]))
+    monkeypatch.setattr(module.process_tree, "process_identity", lambda pid: current)
+    monkeypatch.setattr(module.process_tree, "exited", lambda pid: False)
     killpg = Mock()
     monkeypatch.setattr(os, "killpg", killpg)
-    await owner._close_group(process)
-    killpg.assert_called_once_with(101, signal.SIGTERM)
+    with pytest.raises(RuntimeError, match="ownership"):
+        await owner.close()
+    assert owner.process is process
+    killpg.assert_not_called()
     process.kill.assert_not_called()

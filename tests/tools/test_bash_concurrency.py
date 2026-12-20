@@ -102,6 +102,36 @@ class TestConcurrentStart:
         finally:
             await session.close()
 
+    async def test_waiting_start_does_not_replace_bash_after_failed_cleanup(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        session = BashSession()
+        starting, waiter = asyncio.Event(), asyncio.Event()
+
+        async def fail_start():
+            starting.set()
+            await waiter.wait()
+            raise RuntimeError("startup failed")
+
+        async def queued_start():
+            await starting.wait()
+            waiter.set()
+            # No yield between notifying the first start and queuing on its lock.
+            await session.start()
+
+        spawn = AsyncMock(side_effect=fail_start)
+        monkeypatch.setattr(session, "_start_bash", spawn)
+        cleanup = AsyncMock(side_effect=[RuntimeError("cleanup failed"), False])
+        monkeypatch.setattr(session._process_owner, "close", cleanup)
+        async with asyncio.timeout(5):
+            first, second = await asyncio.gather(
+                session.start(), queued_start(), return_exceptions=True
+            )
+        assert isinstance(first, RuntimeError) and str(first) == "cleanup failed"
+        assert isinstance(second, RuntimeError) and "retry close()" in str(second)
+        spawn.assert_awaited_once()
+        await session.close()
+
     async def test_shell_tools_gathered_runs_are_serialized(self, tmp_path):
         from nooa.tools.shell_tools import ShellTools
 

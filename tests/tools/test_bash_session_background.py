@@ -17,6 +17,7 @@ import pytest
 from nooa.tools import BashSession, process_tree
 from nooa.tools.shell_lifecycle import preserve_background_services
 from tests.process_liveness import alive as _alive
+from tests.process_liveness import wait_pid
 
 
 async def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
@@ -128,15 +129,11 @@ async def test_timeout_kills_nested_command_but_spares_earlier_job(
         command += " | cat"
     try:
         earlier = await _start_job(session, "(sleep 60 & echo $! > service-child; wait)")
-        service_child = int((tmp_path / "service-child").read_text())
+        service_child = await wait_pid(tmp_path / "service-child")
         reap.extend((earlier, service_child))
         running = asyncio.create_task(session.run(command, timeout=1.0))
         try:
-            for _ in range(100):
-                if pid_file.exists() and pid_file.read_text().strip():
-                    break
-                await asyncio.sleep(0.01)
-            nested = int(pid_file.read_text())
+            nested = await wait_pid(pid_file)
             reap.append(nested)
         finally:
             _, _, code = await running
@@ -507,19 +504,73 @@ asyncio.run(main())
             pass
 
 
-def test_pipe_drainer_reports_spawn_outcome(monkeypatch):
+def test_pipe_drainer_requires_registration_and_drains_high_fd(monkeypatch):
+    import fcntl
+    import resource
     from unittest.mock import Mock
 
-    from nooa.tools import drain_output_pipes
+    from nooa.tools import _bash_process, drain_output_pipes
 
-    transport = Mock()
-    transport.get_extra_info.return_value.fileno.return_value = 10
-    spawn = Mock()
-    monkeypatch.setattr(subprocess, "Popen", spawn)
-    assert drain_output_pipes([transport]) is True
-    assert spawn.call_args.kwargs["pass_fds"] == [10]
-    spawn.side_effect = OSError("cannot adopt fd")
-    assert drain_output_pipes([transport]) is False
+    if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 1050:
+        pytest.skip("needs an fd above FD_SETSIZE")
+    read, write = os.pipe()
+    high = fcntl.fcntl(read, fcntl.F_DUPFD, 1025)
+    os.close(read)
+    with os.fdopen(high, "rb") as reader, os.fdopen(write, "wb") as writer:
+        pipe = Mock()
+        pipe.get_extra_info.return_value = reader
+        with monkeypatch.context() as patch:
+            patch.setattr(_bash_process, "_DRAIN_SCRIPT", "raise SystemExit(1)")
+            assert not drain_output_pipes([pipe])
+        assert drain_output_pipes([pipe])
+        reader.close()  # only the adopted high fd remains; write more than pipe capacity
+        subprocess.run(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * 2097152)"],
+            stdout=writer,
+            timeout=3,
+            check=True,
+        )
+
+
+@pytest.mark.parametrize("redirect", ["", ">/dev/null 2>&1 3>&-"])
+async def test_group_close_stops_term_resistant_child_after_bash_exits(
+    tmp_path, reap, redirect, process_tree_backend
+):
+    session = BashSession(cwd=tmp_path)
+    unrelated = await asyncio.create_subprocess_exec("sleep", "60", start_new_session=True)
+    try:
+        child = await _start_job(
+            session, f"(trap '' TERM; echo $BASHPID > ready; exec sleep 60) {redirect}"
+        )
+        reap.append(child)
+        assert await wait_pid(tmp_path / "ready") == child
+        await session.close()
+        assert not _alive(child) and _alive(unrelated.pid)
+    finally:
+        unrelated.kill()
+        await unrelated.wait()
+        await session.close()
+
+
+async def test_explicit_foreground_transfer_is_not_a_readiness_check(tmp_path, reap):
+    s = BashSession(cwd=tmp_path, keep_background_on_close=True)
+    call = asyncio.create_task(
+        s.run("echo $$ > ready; while [ ! -f go ]; do sleep 0.02; done; touch done")
+    )
+    try:
+        reap.append(await wait_pid(tmp_path / "ready"))
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        assert await s.close(leave_foreground=True) is True
+        assert not (tmp_path / "done").exists()
+        (tmp_path / "go").touch()
+        async with asyncio.timeout(3):
+            while not (tmp_path / "done").exists():
+                await asyncio.sleep(0.02)
+    finally:
+        call.cancel()
+        await asyncio.gather(call, return_exceptions=True)
+        await s.close()
 
 
 def test_descendants_reject_a_recycled_root(monkeypatch):

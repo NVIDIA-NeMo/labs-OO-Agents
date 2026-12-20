@@ -69,6 +69,7 @@ import shlex
 import signal
 import tempfile
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -80,7 +81,7 @@ from nooa.interactive import TaskResult
 from nooa.overflow import OverflowDir
 from nooa.runtime.cell_deadline import deadline_cancel
 from nooa.snapshot import Text, TextStream, cut, render_output, render_python
-from nooa.tools import BashSession, drain_output_pipes, process_tree
+from nooa.tools import BashSession, process_tree
 from nooa_atom.agent.metrics import atom_metrics
 from nooa_atom.agent.work_manager import (
     Job,
@@ -200,28 +201,23 @@ class _Capture:
         # written: it names no file, so a file the stream opens later is
         # deleted on close (else it would hold a slot in the shared folder).
         self.unnamed = False
-        self.reader_transferred = False
 
     def feed(self, chunk: bytes) -> None:
         with contextlib.suppress(ValueError):  # closed: late output has no reader
             self.stream.write(chunk)
 
     async def pump(
-        self, stream: asyncio.StreamReader, transport: asyncio.BaseTransport, keep_background: bool
+        self, stream: asyncio.StreamReader, release_at_eof: Callable[[], None] | None
     ) -> None:
         try:
             while chunk := await stream.read(_CHUNK_BYTES):
                 self.feed(chunk)
                 if self.progress is not None:
                     self.progress.feed(chunk)
+            if release_at_eof is not None:
+                release_at_eof()
             if self.progress is not None:
                 self.progress.feed(b"", final=True)
-        except asyncio.CancelledError:
-            # A background writer inherited this command FIFO, not bash's stdout/stderr.
-            # Hand off before Shell.close (or loop shutdown) closes our last reader.
-            if keep_background and not transport.is_closing():
-                self.reader_transferred = drain_output_pipes([transport])
-            raise
         except Exception:
             pass
 
@@ -399,9 +395,8 @@ def _check_timeout(value: Any) -> float:
 @dataclass
 class _HandoffReceipt:
     generation: int
-    foreground: bool = False
-    stdout: bool = False
-    stderr: bool = False
+    transferred: bool = False
+    error: str = "command ended before transfer"
 
 
 class ShellOwner:
@@ -498,16 +493,8 @@ class ShellOwner:
             receipt = self._receipts.get(name) if self._accepted_result is result else None
             if receipt is None:
                 failures.append(f"{name!r} (no accepted generation)")
-            else:
-                missing = [
-                    part
-                    for part in ("foreground", "stdout", "stderr")
-                    if not getattr(receipt, part)
-                ]
-                if missing:
-                    failures.append(
-                        f"{name!r} (generation {receipt.generation}: missing {', '.join(missing)})"
-                    )
+            elif not receipt.transferred:
+                failures.append(f"{name!r} (generation {receipt.generation}: {receipt.error})")
         if failures:
             raise RuntimeError("leave_running handoff failed for " + "; ".join(failures))
 
@@ -832,34 +819,47 @@ class Shell:
             own_dir, self._own_dir = self._own_dir, None
             overflow, self._overflow = self._overflow, None
             closing = self._closing = asyncio.ensure_future(
-                self._cleanup(start, session, pumps, own_dir, overflow)
+                self._cleanup(
+                    start, session, pumps, own_dir, overflow, interrupt=self._busy_task is not None
+                )
             )
         await asyncio.shield(closing)
 
-    @staticmethod
     async def _cleanup(
+        self,
         start: asyncio.Task[int] | None,
         session: BashSession | None,
         pumps: set[asyncio.Task[None]],
         own_dir: tempfile.TemporaryDirectory[str] | None,
-        overflow: OverflowDir | None = None,
+        overflow: OverflowDir | None,
+        *,
+        interrupt: bool,
     ) -> None:
         for pump in pumps:
             pump.cancel()
-        await asyncio.gather(*pumps, return_exceptions=True)
+        pump_results = await asyncio.gather(*pumps, return_exceptions=True)
         if overflow is not None:
             overflow.close()
         if start is not None:
             await asyncio.gather(start, return_exceptions=True)  # it closes what it started
         if session is not None:
-            await session.close()
+            try:
+                await session.close(interrupt=interrupt)
+            except BaseException:
+                self._session = session  # retain the owner for aclose() to retry
+                raise
         if own_dir is not None:
             own_dir.cleanup()
+        for result in pump_results:
+            if isinstance(result, Exception):
+                raise result
 
     async def _closed(self) -> None:
         """Wait for a close under way to finish (its outcome is the closers')."""
-        while (closing := self._closing) is not None and not closing.done():
-            await asyncio.wait({closing})
+        while (closing := self._closing) is not None:
+            await asyncio.shield(closing)  # propagate a failed cleanup; never start beside it
+            if closing is self._closing:
+                return
 
     @staticmethod
     async def _bash_pid(session: BashSession) -> int:
@@ -937,7 +937,12 @@ class Shell:
                 opened.append(await _open_fifo(fifo))
                 write_fds.add(opened[-1][2])
             for capture, (reader, transport, _) in zip((out, err), opened, strict=True):
-                pump = capture.pump(reader, transport, session.keep_background_on_close)
+                release = (
+                    session.retain_output_pipe(transport)
+                    if session.keep_background_on_close
+                    else None
+                )
+                pump = capture.pump(reader, release)
                 pumps.append((asyncio.create_task(pump), transport, capture))
             statusfile = directory / f"{stem}.status"
             fifos.append(statusfile)  # removed with the FIFOs
@@ -994,18 +999,14 @@ class Shell:
                         and not statusfile.exists()
                         and self._running_bash(session) is not None
                     ):
-                        receipt.foreground = await session.close(leave_foreground=True) is True
-                        # These pumps belong to this command, not a previous command
-                        # that left a background writer on the same Shell.
-                        for pump, _, _ in pumps:
-                            pump.cancel()
-                        await asyncio.gather(
-                            *(pump for pump, _, _ in pumps), return_exceptions=True
-                        )
-                        receipt.stdout, receipt.stderr = (
-                            out.reader_transferred,
-                            err.reader_transferred,
-                        )
+                        # BashSession.close now acknowledges all command FIFOs as a batch
+                        # before it can transfer the foreground. Never infer adoption from
+                        # pump cancellation or from an earlier command on this Shell.
+                        try:
+                            receipt.transferred = await session.close(leave_foreground=True) is True
+                        except Exception as exc:
+                            receipt.error = str(exc)
+                            raise
                     raise
                 if await self._interrupt(inner, before, session, generation):
                     raise asyncio.CancelledError(self._note) from None
