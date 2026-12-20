@@ -50,6 +50,7 @@ from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViol
 from nooa_atom.session.loader import ATOM_AGENT
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
+from nooa_atom.session.session import _CleanupErrors
 from nooa_atom.session.store import SessionStore, sessions_root
 from nooa_atom.session.tracing import trace_under_caller
 
@@ -787,10 +788,14 @@ class AtomHarness(Agent):
 
         harness = self
         children: list[tuple[str, ShellOwner]] = []
+        # Session.close logs failing steps and continues. Keep their bounded evidence
+        # even for one-shot children removed from the registry before the root finishes.
+        cleanup_reports: list[tuple[str, _CleanupErrors]] = []
 
         class HookedRegistry(SessionRegistry):
             async def _build(self, options, handle, *, restore=False):
                 session = await super()._build(options, handle, restore=restore)
+                cleanup_reports.append((session.id, session._cleanup_errors))
                 harness._note_task_tools_scope(session)
                 if session.parent_id is not None:
                     children.append((session.id, session._agent._shells))
@@ -813,11 +818,15 @@ class AtomHarness(Agent):
             agent_factory=_with_harness_context(create_session_agent, outer_trust, services),
             llm_factory=refuse_alias,
         )
+        primary: BaseException | None = None
         try:
             root = await registry.create(self.options, prepare=self._prepare_root)
             # The task's images go with its text, as one message (episode -> session.prompt).
             outcome = await self.episode(root, task)
             await self._settle_children(registry, root)
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
             # Own teardown to completion even if the caller cancels again.
             cleanup = asyncio.create_task(registry.close_all())
@@ -827,12 +836,28 @@ class AtomHarness(Agent):
                     try:
                         await asyncio.shield(cleanup)
                     except asyncio.CancelledError as exc:
-                        cancelled = cancelled or exc
+                        if not cleanup.cancelled():
+                            cancelled = cancelled or exc
                 cleanup.result()
+                for session_id, evidence in cleanup_reports:
+                    report = evidence.report()
+                    if report is None:
+                        raise RuntimeError(f"Session {session_id} cleanup evidence is invalid")
+                    if report["error_count"]:
+                        first = report["errors"][0]
+                        raise RuntimeError(
+                            f"Session {session_id} cleanup failed: "
+                            f"{first['operation']} ({first['exception_type']})"
+                        )
+            except BaseException as exc:
+                preceding = primary if primary is not None else cancelled
+                if preceding is None:
+                    raise
+                preceding.add_note(f"Session cleanup also failed: {exc!r}")
             finally:
                 if self._owned_root is not None:
                     shutil.rmtree(self._owned_root, ignore_errors=True)
-            if cancelled is not None:
+            if primary is None and cancelled is not None:
                 raise cancelled
         _verify_handoff(root, outcome, children)
         if not isinstance(outcome, Done) or not isinstance(outcome.result, TaskResult):

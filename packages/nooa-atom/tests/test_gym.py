@@ -471,6 +471,39 @@ async def test_a_job_named_in_leave_running_outlives_the_episode(tmp_path, monke
                 os.killpg(os.getpgid(int(pidfile.read_text())), signal.SIGKILL)
 
 
+@pytest.mark.parametrize("ending", ["handoff", "turn_error"])
+async def test_plain_solve_reports_session_cleanup_failure(tmp_path, monkeypatch, ending):
+    from nooa_atom.agent.work_shell import ShellOwner
+
+    close = ShellOwner.aclose
+
+    async def fail_close(owner):
+        await close(owner)
+        raise OSError("injected close failure")
+
+    monkeypatch.setattr(ShellOwner, "aclose", fail_close)
+    monkeypatch.chdir(tmp_path)
+    command = "echo $$ > server.pid; exec sleep 60"
+    start = f"self.jobs.launch(Shell().run({command!r}), name='server')\n"
+    replies = [python_cell(start + _finish(["server"]), "start")] if ending == "handoff" else []
+    harness = AtomHarness(CellLLM(replies), workdir=tmp_path)
+    try:
+        if ending == "handoff":
+            with pytest.raises(RuntimeError, match="closing the agent.*OSError"):
+                await _solve(harness, "Start the service")
+        else:
+            with pytest.raises(TurnFailedError) as raised:
+                await _solve(harness, "task")
+            assert any(
+                "closing the agent" in note and "OSError" in note for note in raised.value.__notes__
+            )
+    finally:
+        pidfile = tmp_path / "server.pid"
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
 @pytest.mark.parametrize("guarded", [False, True], ids=["plain", "guarded"])
 @pytest.mark.parametrize("fault", ["stderr", "foreground", "ended"])
 async def test_solve_names_the_incomplete_handoff(tmp_path, monkeypatch, guarded, fault):
