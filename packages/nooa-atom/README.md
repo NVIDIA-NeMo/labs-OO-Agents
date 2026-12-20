@@ -481,6 +481,14 @@ Tests against fake/local model servers
 are not a benchmark result, sealed dependency parity or raw-capture reconciliation.
 The separate HCB adapter is **not certified** by this native guard.
 
+Set `task_execution_tool: true` in `AtomHarness` `agent_kwargs` to offer the
+root agent `task_exec` alongside `python_cell`. `task_exec` takes a Bash or
+Python script as a separate argument and runs it through Atom's existing Shell
+in the task workspace. Python uses that workspace's `python3`. Each call uses
+a fresh shell and files persist across calls. Use `python_cell` for Atom APIs,
+persistent shells, background jobs, and `return_result`. The setting defaults
+to off.
+
 ## Skills and MCP servers
 
 The Atom agent reaches all its capabilities through one `SkillManager`,

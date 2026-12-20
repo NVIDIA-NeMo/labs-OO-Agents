@@ -352,10 +352,14 @@ class AtomHarness(Agent):
         mcp_servers: Mapping[str, Mapping[str, Any]] | None = None,
         trust_workspace: bool | None = None,
         task_tools_presentation: str = "prefix",
+        task_execution_tool: bool = False,
         **extra: Any,
     ) -> None:
         if turn_method not in TURN_METHODS:
             raise ValueError(f"turn_method must be one of {TURN_METHODS}, got {turn_method!r}")
+        if type(task_execution_tool) is not bool:
+            raise ValueError("task_execution_tool must be True or False")
+        self._task_execution_tool = task_execution_tool
         # Validated before any benchmark receipt work, so bad inputs fail construction.
         mcp_grants = _parse_mcp_grants(mcp_servers)
         workspace = Path(workdir or Path.cwd()).resolve()
@@ -408,6 +412,8 @@ class AtomHarness(Agent):
                 }
                 if parsed_skills_dirs:
                     inputs["additional_skills_dirs"] = [str(p) for p in parsed_skills_dirs]
+                if self._task_execution_tool:
+                    inputs["task_execution_tool"] = True
                 self.benchmark_guard.record_inputs(**inputs)
             except BaseException:
                 self.benchmark_guard.violate("construction_configuration_invalid")
@@ -503,6 +509,8 @@ class AtomHarness(Agent):
     async def _prepare_root(self, session: Any) -> None:
         """The root's ``prepare`` step: trace under the harness, attach tools, connect MCP grants."""
         await _trace_root_under_harness(session)
+        if self._task_execution_tool:
+            session._agent._task_execution_tool = True
         if self._gym_skill is not None:
             skill, attr = self._gym_skill
             agent = session._agent

@@ -52,6 +52,8 @@ with hidden:
     import time
     import types
 
+    from pydantic import ValidationError
+
     from nooa import no_trace
     from nooa.config import CodeActConfig, PredictConfig, TruncationConfig
     from nooa.config.truncation_config import CaptureConfig, FormatConfig
@@ -61,7 +63,7 @@ with hidden:
     from nooa.runtime.harness_metrics import HarnessMetrics, get_harness_metrics
     from nooa.runtime.pprint import pprint as runtime_pprint
     from nooa.storage.markers import nosnapshot
-    from nooa.strategies.codeact import current_cell_tag
+    from nooa.strategies.codeact import _ToolCallsResult, current_cell_tag
     from nooa.strategy_validation import InvariantError
     from nooa.tools import TodoManager
     from nooa.tools.shell_lifecycle import shell_service_scope
@@ -78,6 +80,7 @@ with hidden:
     from nooa_atom.agent.preload import Preload, normalize_preload, resolve_preload
     from nooa_atom.agent.reflection_gate import _ReflectionGate
     from nooa_atom.agent.roles import CONTRACTS, TurnPolicy, contract_for
+    from nooa_atom.agent.task_execution import TaskExecution, task_execution_tool
 
 __all__ = ["AtomAgent", "Files"]
 
@@ -252,6 +255,7 @@ def _preloaded_names(agent: Any) -> dict[str, Any]:
 
 # The hints a failed cell can get; the first that applies is the only one added.
 _CELL_ERROR_HINTS = (_mcp_tool_hint, _name_error_hint, _module_not_found_hint)
+_TASK_EXECUTION_ENABLED = contextvars.ContextVar("atom_task_execution_enabled", default=False)
 
 
 @hidden
@@ -271,6 +275,15 @@ class AtomCodeAct(CodeActV2):
         # a nested generation (a child agent awaited inside a cell) cannot leave
         # its own context installed for the parent's later cells.
         tokens: list[tuple[contextvars.ContextVar[Any], contextvars.Token[Any]]] = []
+        tokens.append(
+            (
+                _TASK_EXECUTION_ENABLED,
+                _TASK_EXECUTION_ENABLED.set(
+                    call.method_name == "handle"
+                    and getattr(runtime.agent, "_task_execution_tool", False)
+                ),
+            )
+        )
         cwd = getattr(runtime.agent, "cwd", None)
         if cwd is not None:
             tokens.append((work_shell.default_cwd, work_shell.default_cwd.set(str(cwd))))
@@ -401,7 +414,56 @@ class AtomCodeAct(CodeActV2):
     def _build_execute_python_tool(self) -> Any:
         tool = super()._build_execute_python_tool()
         tool.description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
+        if _TASK_EXECUTION_ENABLED.get():
+            tool.description = tool.description.replace(
+                "This is your only provider tool: call it on every turn because\n"
+                "plain-text replies do not execute work or finish the task.",
+                "Use task_exec for shell commands and Python scripts that use the task's packages. "
+                "Use this cell for Atom APIs, retained Python state, and return_result.",
+            )
         return tool
+
+    def _build_tools(self, return_type: Any, method_name: str) -> list[Any]:
+        tools = super()._build_tools(return_type, method_name)
+        if _TASK_EXECUTION_ENABLED.get():
+            tools.append(task_execution_tool())
+        return tools
+
+    def _available_tool_names(self) -> str:
+        if _TASK_EXECUTION_ENABLED.get():
+            return "python_cell, task_exec"
+        return super()._available_tool_names()
+
+    async def _execute_recorded_tool_call(
+        self, tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
+    ):
+        if tool_call.name != "task_exec" or not _TASK_EXECUTION_ENABLED.get():
+            return await super()._execute_recorded_tool_call(
+                tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
+            )
+        try:
+            request = TaskExecution.model_validate(args)
+        except ValidationError:
+            # Use the regular cell error path, with a fixed diagnostic and no user input in code.
+            code = (
+                'raise ValueError("task_exec requires language (shell or python) and a nonempty '
+                'script. The optional cwd is a string and timeout is a positive number.")'
+            )
+        else:
+            code = request.cell_code(runtime.agent.cwd)
+        result = await self._handle_execute_python(
+            runtime,
+            tool_call,
+            {"code": code},
+            builtins,
+            session,
+            call,
+            return_type,
+            tool_call_event_id=tool_call_event_id,
+        )
+        if result is None or getattr(result, "error", None) is not None:
+            return _ToolCallsResult()
+        return None
 
 
 # ---- turn conditions ---------------------------------------------------------
@@ -743,6 +805,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     jobs: Annotated[WorkManager, nosnapshot]
     files: Annotated[Files, nosnapshot]
     todo: TodoList
+    _task_execution_tool: Annotated[bool, hidden, nosnapshot] = False
     # Small records of the running jobs, saved with the snapshot so a resumed
     # session reports the ones that did not survive (``after_restore``).
     _work_records: Annotated[list, hidden]
