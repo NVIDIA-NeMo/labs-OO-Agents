@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The harness protocol: one set-up object, three calls, and the default harness for a plain agent."""
 
+import inspect
+
 import pytest
 from nooa_bench.harness import (
     DefaultHarness,
@@ -337,3 +339,48 @@ def test_the_check_names_each_gap():
     assert "takes no `attachments`" in check_harness(NoAttachments)[0]
     assert "no `benchmark_policy_receipt()` method" in check_harness(PolicyWithoutReceipt)[0]
     assert check_harness("x") == ["'x' is not a class"]
+
+
+def test_a_tool_without_a_parameter_model_shows_the_parameters_of_its_callable():
+    async def search(query: str, limit: int = 5) -> str:
+        return f"{query}:{limit}"
+
+    tool = Tool(name="search", description="Search the notes.", callable=search)
+    method = type(TaskSetup(workdir="/w", tools=[tool]).tools_skill()).search
+    parameters = inspect.signature(method).parameters
+    assert list(parameters) == ["self", "query", "limit"]
+    assert parameters["query"].default is inspect.Parameter.empty
+    assert parameters["limit"].default == 5
+    assert method.__doc__ == "Search the notes."  # a callable carries no argument texts
+
+
+async def test_an_agents_own_skill_at_the_tools_name_is_refused_not_replaced():
+    class WithSkill(Plain):
+        def __init__(self, llm, **kwargs):
+            super().__init__(llm, **kwargs)
+            self.task_tools = Skill(content="The agent's own notes.")
+
+    harness = DefaultHarness.for_agent(WithSkill)(None, TaskSetup(workdir="/w", tools=_tools()))
+    own = harness.agent.task_tools
+    with pytest.raises(ValueError, match="cannot bind the task's tools as agent.task_tools"):
+        await harness.solve("x")
+    assert harness.agent.task_tools is own
+
+
+def test_grants_named_twice_are_refused_with_the_reason():
+    class Connects(Plain):
+        def __init__(self, llm, mcp_servers=None, **kwargs):
+            super().__init__(llm, **kwargs)
+
+    setup = TaskSetup(workdir="/w", mcp_servers={"docs": {}})
+    with pytest.raises(ValueError, match="given by the task's grants"):
+        DefaultHarness.for_agent(Connects)(None, setup, mcp_servers={"other": {}})
+
+
+async def test_a_set_up_without_a_connector_connects_nothing():
+    """A harness under a benchmark policy gets no connector from the worker: it cannot open a
+    granted server outside the policy's sight."""
+    setup = TaskSetup(workdir="/w", mcp_servers={"docs": {}}, _connect=None)
+    with pytest.raises(RuntimeError, match="connects no MCP servers"):
+        await setup.connect_mcp_servers()
+    assert setup.connected_mcp_servers == {}
