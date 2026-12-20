@@ -41,6 +41,7 @@ from nooa.runtime.hooks import compose_hooks, get_hooks, set_hooks
 from nooa.tools.shell_lifecycle import preserve_background_services, shell_service_scope
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
+from nooa_atom.agent.work_shell import ShellOwner
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
 from nooa_atom.session.loader import ATOM_AGENT
 from nooa_atom.session.options import SessionOptions
@@ -61,8 +62,13 @@ _GRANT_TRANSPORTS = ("streamable-http", "sse")
 _GRANT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 
-def _verify_handoff(root: Any, outcome: Any) -> None:
-    """Reject an unfulfilled root result after the registry has closed its jobs and shells."""
+def _verify_handoff(root: Any, outcome: Any, children: list[tuple[str, ShellOwner]]) -> None:
+    """Check even one-shot children already removed from this invocation's registry."""
+    for child_id, owner in children:
+        try:
+            owner.verify_handoff()
+        except RuntimeError as exc:
+            raise RuntimeError(f"child {child_id}: {exc}") from exc
     if (
         isinstance(outcome, Done)
         and isinstance(outcome.result, TaskResult)
@@ -622,6 +628,7 @@ class AtomHarness(Agent):
         services = shell_service_scope.get()
 
         harness = self
+        children: list[tuple[str, ShellOwner]] = []
 
         class HookedRegistry(SessionRegistry):
             def _publish(self, session, reservation):
@@ -636,6 +643,8 @@ class AtomHarness(Agent):
                 guard.expect(handle, options)
                 session = await super()._build(options, handle, restore=restore)
                 harness._note_task_tools_scope(session)
+                if session.parent_id is not None:
+                    children.append((session.id, session._agent._shells))
                 try:
                     guard.install(session)
                     guard.check_session(session, require_ready=False)
@@ -691,7 +700,7 @@ class AtomHarness(Agent):
                 error = error or exc
             if error is None:
                 try:
-                    _verify_handoff(root, outcome)
+                    _verify_handoff(root, outcome, children)
                 except BaseException as exc:
                     error = exc
             try:
@@ -749,11 +758,14 @@ class AtomHarness(Agent):
         services = shell_service_scope.get()
 
         harness = self
+        children: list[tuple[str, ShellOwner]] = []
 
         class HookedRegistry(SessionRegistry):
             async def _build(self, options, handle, *, restore=False):
                 session = await super()._build(options, handle, restore=restore)
                 harness._note_task_tools_scope(session)
+                if session.parent_id is not None:
+                    children.append((session.id, session._agent._shells))
 
                 # Atom starts each session loop in a fresh Context; carry the
                 # harness hooks (tool records, invocation ids) into it.
@@ -794,7 +806,7 @@ class AtomHarness(Agent):
                     shutil.rmtree(self._owned_root, ignore_errors=True)
             if cancelled is not None:
                 raise cancelled
-        _verify_handoff(root, outcome)
+        _verify_handoff(root, outcome, children)
         if not isinstance(outcome, Done) or not isinstance(outcome.result, TaskResult):
             ended_with = (
                 f"{type(outcome).__name__} carrying {type(outcome.result).__name__}"

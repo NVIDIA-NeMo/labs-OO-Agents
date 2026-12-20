@@ -37,7 +37,11 @@ A job that is not named is refused as before, and the refusal names the field.
 A name that is not a running job is refused too. Outside such a scope
 `leave_running` is refused, because jobs stop when the session closes.
 The permission belongs to that launch: cancelling it still stops the command,
-and a new job using the same name does not inherit it.
+and a new job using the same name does not inherit it. A worker's result is
+provisional: its services transfer only when its own session closes. A kept
+worker can take another request, cancel a selected job or replace its selection
+with a new `TaskResult`. Gym verifies unrevoked child transfers before returning
+success, including transfers from one-shot workers already closed.
 
 Scope exit closes all owned Bash sessions through the existing preservation
 path, including after an exception or cancellation. If a session close raises

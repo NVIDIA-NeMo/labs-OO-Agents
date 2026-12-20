@@ -1180,9 +1180,9 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
             raise RuntimeError("an executing turn cannot close its own agent")
         try:
             try:
-                # The commands of the jobs the last TaskResult named in ``leave_running`` are
-                # handed to the host first: cancelling such a job then ends only its await.
-                self._shells.handoff_on_close()
+                # A selected command may itself be running on a resource job's Shell.
+                # Transfer it before ordinary resource-first cancellation closes that bash.
+                await self._shells.handoff_on_close()
                 await self.jobs.aclose()
             finally:
                 await self._shells.aclose()

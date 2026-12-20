@@ -493,7 +493,7 @@ async def test_solve_names_the_incomplete_handoff(tmp_path, monkeypatch, guarded
 
         def refuse_fifos(fds):
             monkeypatch.setattr(_bash_session, "_drain_output_fds", drain)
-            assert any(".err.fifo" in os.readlink(f"/proc/self/fd/{fd}") for fd in fds)
+            assert len(fds) == 2  # stdout and stderr of this command are adopted together
             return False
 
         monkeypatch.setattr(_bash_session, "_drain_output_fds", refuse_fifos)
@@ -534,6 +534,116 @@ async def test_solve_names_the_incomplete_handoff(tmp_path, monkeypatch, guarded
         if pidfile.exists():
             with contextlib.suppress(ProcessLookupError):
                 os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["plain", "guarded"])
+@pytest.mark.parametrize("healthy", [True, False], ids=["transferred", "rejected"])
+async def test_one_shot_child_transfers_resource_command_before_gym_success(
+    tmp_path, monkeypatch, guarded, healthy
+):
+    import asyncio
+
+    from nooa_atom.session.registry import SessionRegistry
+    from test_work_shell import until
+
+    from nooa.tools import _bash_session
+
+    # Ensure verification runs after the one-shot session has left the registry.
+    # The root names no jobs; it cannot verify a child's job against its own manager.
+    close = SessionRegistry.close
+
+    async def close_and_record(registry, session_id):
+        await close(registry, session_id)
+        if session_id not in registry.sessions:
+            (tmp_path / "child-closed").touch()
+
+    monkeypatch.setattr(SessionRegistry, "close", close_and_record)
+    monkeypatch.chdir(tmp_path)
+    command = _SERVERS["builtin"]
+    child = (
+        "sh = Shell()\n"
+        "resource = self.jobs.launch(sh, name='host')\n"
+        "await resource.send('true')\n"
+        f"self.jobs.launch(sh.run({command!r}), name='server')\n" + _finish(["server"])
+    )
+    parent = (
+        "from pathlib import Path\n"
+        "result = await Subagent('serve').run('Start the service')\n"
+        "assert result.leave_running == ['server']\n"
+        "while not Path('child-closed').exists(): await asyncio.sleep(0.02)\n" + FINISH
+    )
+    if not healthy:
+        drain = _bash_session._drain_output_fds
+
+        def refuse_once(fds):
+            monkeypatch.setattr(_bash_session, "_drain_output_fds", drain)
+            return False
+
+        monkeypatch.setattr(_bash_session, "_drain_output_fds", refuse_once)
+    llm = CellLLM([python_cell(parent, "parent"), python_cell(child, "child")])
+    harness = (_harness if guarded else AtomHarness)(llm, workdir=tmp_path)
+    try:
+        async with asyncio.timeout(45):
+            if healthy:
+                assert (await _solve(harness, "Delegate the service")).report == "done"
+                (tmp_path / "go").touch()
+                await until((tmp_path / "done").exists, timeout=5)
+            else:
+                with pytest.raises(RuntimeError, match="child .*handoff failed for 'server'"):
+                    await _solve(harness, "Delegate the service")
+            if guarded:
+                expected = "completed" if healthy else "error"
+                assert harness.benchmark_policy_receipt()["outcome"] == expected
+    finally:
+        pidfile = tmp_path / "server.pid"
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(int(pidfile.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("replace", [True, False], ids=["accepted-replacement", "expired"])
+async def test_kept_child_transfer_is_provisional_until_close(tmp_path, monkeypatch, replace):
+    import asyncio
+
+    from test_work_shell import until
+
+    monkeypatch.chdir(tmp_path)
+    parent = (
+        "kid = self.jobs.launch(Subagent('serve'), name='kid')\n"
+        "assert (await kid.send('first')).leave_running == ['server']\n"
+        "second = await kid.send('follow up')\n" + FINISH
+    )
+    first = (
+        "sh = Shell()\n"
+        "job = self.jobs.launch(sh.run('until [ -f end ]; do sleep 0.02; done'), name='server')\n"
+        + _finish(["server"])
+    )
+    # A follow-up is possible before the transfer. Natural completion is not
+    # revocation, but another accepted result can select a new generation.
+    second = "await Shell().run('touch end')\nawait job\n"
+    if replace:
+        second += f"self.jobs.launch(sh.run({_SERVERS['builtin']!r}), name='server')\n" + _finish(
+            ["server"]
+        )
+    else:
+        second += "return_result(NeedInput(question='Should I start another?'))"
+    llm = CellLLM([python_cell(text, str(i)) for i, text in enumerate((parent, first, second))])
+    harness = _harness(llm, workdir=tmp_path)
+    try:
+        async with asyncio.timeout(45):
+            if replace:
+                assert (await _solve(harness, "Coordinate the service")).report == "done"
+                (tmp_path / "go").touch()
+                await until((tmp_path / "done").exists, timeout=5)
+            else:
+                with pytest.raises(RuntimeError, match="child .*generation 1: command ended"):
+                    await _solve(harness, "Coordinate the service")
+                assert harness.benchmark_policy_receipt()["outcome"] == "error"
+    finally:
+        pidfile = tmp_path / "server.pid"
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(int(pidfile.read_text()), signal.SIGKILL)
 
 
 async def test_kept_child_cannot_leave_a_replacement_job_by_reusing_its_name(tmp_path, monkeypatch):

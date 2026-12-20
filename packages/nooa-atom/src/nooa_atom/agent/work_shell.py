@@ -395,6 +395,7 @@ def _check_timeout(value: Any) -> float:
 @dataclass
 class _HandoffReceipt:
     generation: int
+    revoked: bool = False
     transferred: bool = False
     error: str = "command ended before transfer"
 
@@ -486,11 +487,18 @@ class ShellOwner:
         self._accepted_result = result if jobs else None
         self._receipts = {job.name: receipt for job, (_, receipt) in self._handoff.items()}
 
-    def verify_handoff(self, result: TaskResult) -> None:
-        """Check the returned turn's transfers after teardown, not the earlier permission."""
+    def verify_handoff(self, result: TaskResult | None = None) -> None:
+        """Check a returned root result, or the unrevoked obligations of a closed child."""
         failures = []
-        for name in dict.fromkeys(result.leave_running):
-            receipt = self._receipts.get(name) if self._accepted_result is result else None
+        names = self._receipts.keys() if result is None else dict.fromkeys(result.leave_running)
+        for name in names:
+            receipt = (
+                self._receipts.get(name)
+                if result is None or self._accepted_result is result
+                else None
+            )
+            if result is None and receipt is not None and receipt.revoked:
+                continue
             if receipt is None:
                 failures.append(f"{name!r} (no accepted generation)")
             elif not receipt.transferred:
@@ -498,16 +506,23 @@ class ShellOwner:
         if failures:
             raise RuntimeError("leave_running handoff failed for " + "; ".join(failures))
 
-    def handoff_on_close(self) -> None:
+    async def handoff_on_close(self) -> None:
+        """Transfer selected commands while their Shell resources are still open."""
+        selected = []
         for job, (shell, receipt) in self._handoff.items():
-            if job._task is not None and shell._can_handoff(job):
+            # An owner cancellation before teardown explicitly withdraws this launch.
+            # A natural exit/failure does not. Inspect before our own cancel() below.
+            if job._silent:
+                receipt.revoked = True
+            elif job._task is not None and shell._can_handoff(job):
                 shell._leaving = job._task, receipt
+                selected.append(job)
+        await asyncio.gather(*(job.cancel() for job in selected))
 
     async def aclose(self) -> None:
         """Close every open Shell this owner adopted (also one still starting); final."""
         self._closed = True
-        # The retained job may have been the last reference to its Shell. Keep
-        # it through jobs.aclose() so its FIFO pumps get their normal handoff.
+        # The retained job may have been the last reference to its Shell.
         shells = list(self._shells)
         self._handoff.clear()
         self._candidate.clear()
