@@ -175,11 +175,17 @@ command therefore runs the agent's own loop with a real model on trivial
 tasks, and grades from the host's side:
 
 ```sh
-# Read the key without echoing it, so it is in neither the shell history nor an argument.
-read -rs NOOA_HARNESS_CHECK_API_KEY && export NOOA_HARNESS_CHECK_API_KEY
 uv run python -m nooa_bench.harness_check my_package.gym:MyHarness \
   --model-url https://my-endpoint/v1 --model my-model --images
 ```
+
+The command asks for the model key at a prompt that does not echo. From a
+script, pipe it in and add `--api-key-stdin`. It never takes the key from the
+environment, and it refuses to start when the environment holds variables that
+look like credentials: every command the agent runs inherits that environment,
+and the model sees the output. For the same reason the agent gets an empty
+home folder, and you should run the check in a throwaway environment (a
+container or a CI runner), not in a shell that holds your other secrets.
 
 | Case | The task | What the host checks |
 |---|---|---|
@@ -203,9 +209,6 @@ the model, the harness or the agent dropped it; if it is there, the model did
 not use it. `--setting key=value` passes the class's own settings, `--case`
 selects cases, `--keep DIR` keeps the workspaces. The exit code is 0 when no
 case failed.
-
-NOOA runs this check every night for its three shipped classes
-(`.github/workflows/harness-check.yml`).
 
 ### The shipped classes
 

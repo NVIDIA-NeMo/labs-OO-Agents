@@ -82,18 +82,17 @@ base class binds, reports and closes in the right order. Override one step
 where the agent does it its own way. Skills are refused unless the harness sets
 `bind_skills` (for a code-writing agent: `bind_skills = HarnessBase.bind_skills_as_attributes`).
 
-Then check the class with a real model, if the user has given a model endpoint and its
-key (ask; do not look for a key yourself):
+Then have the user check the class with a real model, if they have a model endpoint:
 
 ```sh
-# The key must be in the environment of the process that runs the check. A key the user
-# exports in another terminal does not reach a coding agent that is already running. So
-# either the user runs these two lines and the command below in their own terminal, or
-# they start the coding agent from a shell where the key is already exported.
-#   read -rs NOOA_HARNESS_CHECK_API_KEY && export NOOA_HARNESS_CHECK_API_KEY
 uv run python -m nooa_bench.harness_check my_package.gym:MyHarness \
   --model-url <URL> --model <NAME> --images
 ```
+
+The command asks for the key at a prompt that does not echo, so the user must run it
+themselves in a terminal; do not ask them for the key and do not put it in the
+environment, a file or an argument. The command refuses to start when its environment
+holds credential-like variables, because the agent's commands inherit that environment.
 
 Every case must be `PASS`, or `REFUSED` for a part the harness refuses on purpose (skills,
 images). A `FAIL` line says which half failed; when a tool was never called, read the
