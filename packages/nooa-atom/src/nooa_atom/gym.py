@@ -29,7 +29,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlsplit
 
 from nooa import Agent, Context
@@ -372,7 +372,7 @@ class AtomHarness(Agent):
     ``benchmark_policy_receipt()``.
     """
 
-    harness_protocol = 1
+    harness_protocol: Annotated[int, hidden] = 1
     benchmark_policy_required = True
 
     def __init__(

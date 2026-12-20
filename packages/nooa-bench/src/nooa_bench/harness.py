@@ -20,6 +20,9 @@ The whole contract is three calls and one object:
 * ``await harness.close()`` releases what the harness started. The host calls it once, also
   when ``solve`` raised or was never called; a second call must do nothing.
 
+A constructor builds the agent and nothing that can be refused later: the host can close only
+a harness it holds, so a harness binds the task's tools and skills when ``solve`` starts.
+
 A harness class says that it is one with the class attribute ``harness_protocol = 1``. A
 class without it is a plain agent, and a host runs it through :class:`DefaultHarness`.
 
@@ -506,10 +509,8 @@ class DefaultHarness:
             setup_event("constructor", name, "given", detail="from agent_kwargs")
         self.setup = setup
         self._closed = False
+        self._prepared = False
         self.agent = agent_class(llm=llm, **given, **agent_kwargs)
-        if setup.tools:
-            (type(self).tool_binder or bind_tools)(self.agent, list(setup.tools))
-            setup_event("tool", "task_tools", "bound", detail=_describe(setup.tools))
         unused = {"metadata": bool(setup.metadata)}
         unused["sessions_dir"] = setup.sessions_dir is not None and "sessions_dir" not in given
         for name, skipped in unused.items():
@@ -532,6 +533,13 @@ class DefaultHarness:
                 f"{type(self.agent).__name__}.{self.turn_method} takes no `attachments`; running "
                 "it without them would be a different task"
             )
+        if not self._prepared:
+            # Bound here and not in the constructor: a binding can be refused, and only a
+            # harness that exists can be closed by the host.
+            self._prepared = True
+            if self.setup.tools:
+                (type(self).tool_binder or bind_tools)(self.agent, list(self.setup.tools))
+                setup_event("tool", "task_tools", "bound", detail=_describe(self.setup.tools))
         servers = await self.setup.connect_mcp_servers()
         if servers:
             bind_mcp_servers(self.agent, servers)

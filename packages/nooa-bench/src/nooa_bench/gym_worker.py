@@ -55,7 +55,8 @@ Payload keys (all but ``task``, ``agent`` and ``model_url`` optional):
 
   What the task says is never overridden: ``agent_kwargs`` that name ``skills_dir``,
   ``task_metadata``, ``task_context`` or ``mcp_servers`` are refused when the task says
-  something under that name, and are left as they are when it does not. The result's
+  something under that name, and are left to the harness when it does not (Atom's refuses the
+  ones its set-up carries). The result's
   ``runtime`` names the non-empty parts the task brought (``task_information``: of
   ``skills_dir``, ``task_context``, ``task_metadata``, joined by commas), once construction
   starts, even if it then fails. ``task_skill_bindings`` is a JSON array (in the string-valued
@@ -475,8 +476,8 @@ async def _run_payload(
         # The default harness has the worker connect the grants, which a policy knows nothing
         # of. A harness written for the policy takes the grants from its set-up instead.
         raise ValueError("this benchmark-policy harness does not take MCP servers")
-    if policy_required and payload.get("tools") and not payload.get("tool_access"):
-        # Under a policy no offered tool may be dropped silently: bind them all or refuse.
+    if payload.get("tools") and not payload.get("tool_access"):
+        # No offered tool may be dropped silently: without the access they cannot be called.
         raise ValueError("Gym tools were offered without tool_access, so they cannot be bound")
     policy_path = (
         output_path.with_name(output_path.name + ".atom-policy.json") if policy_required else None
@@ -656,9 +657,9 @@ async def _run_payload(
         )
         handed_off = ",".join(task_information)
         if staged is None:
-            return harness_cls(llm, setup, **settings)
+            return harness_cls(llm=llm, setup=setup, **settings)
         with use_staged_task_skills(Path(skills_dir), staged):
-            return harness_cls(llm, setup, **settings)
+            return harness_cls(llm=llm, setup=setup, **settings)
 
     checkpointed = False
     deadline_saved = False  # the stop's own result reached the file

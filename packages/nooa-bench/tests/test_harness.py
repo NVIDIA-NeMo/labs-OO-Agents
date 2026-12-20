@@ -118,7 +118,7 @@ async def test_a_tool_calling_agent_gets_the_tools_and_mcp_tools_as_function_too
         workdir="/w", tools=_tools(), mcp_servers={"my-docs": {}}, _connect=_connecting([])
     )
     harness = DefaultHarness.for_agent(Looping)(None, setup)
-    assert [tool.name for tool in harness.agent.extra_tools] == ["lookup"]
+    assert harness.agent.extra_tools == []  # bound when the turn starts, not by the constructor
     await harness.solve("go")
     assert [tool.name for tool in harness.agent.extra_tools] == ["lookup", "mcp__my_docs__search"]
 
@@ -201,8 +201,11 @@ async def test_a_name_the_agent_already_uses_is_refused_not_shadowed():
         task_tools = "mine"
         docs = "mine too"
 
+    # Refused when the turn starts: the harness exists by then, so the host can close it.
+    refused = DefaultHarness.for_agent(Taken)(None, TaskSetup(workdir="/w", tools=_tools()))
     with pytest.raises(ValueError, match="cannot bind the task's tools as agent.task_tools"):
-        DefaultHarness.for_agent(Taken)(None, TaskSetup(workdir="/w", tools=_tools()))
+        await refused.solve("x")
+    await refused.close()
     setup = TaskSetup(workdir="/w", mcp_servers={"docs": {}}, _connect=_connecting([]))
     with pytest.raises(ValueError, match="cannot bind MCP server 'docs'"):
         await DefaultHarness.for_agent(Taken)(None, setup).solve("x")

@@ -2966,6 +2966,56 @@ async def test_a_failed_required_grant_releases_the_servers_already_connected(
     assert released == ["docs"]
 
 
+async def test_a_stop_while_a_grant_connects_releases_the_servers_already_connected(
+    mcp_urls, monkeypatch
+):
+    """The caller of a cancelled connection receives no servers, so nobody else can close them."""
+    import nooa.mcp
+
+    released: list[str] = []
+    release = nooa.mcp.release_tool
+
+    def recording_release(tool):
+        released.append(tool._server_name)
+        release(tool)
+
+    create = nooa.mcp.MCPManager.create_url_server
+
+    async def stopped_at_the_second(name, *args, **kwargs):
+        if name == "slow":
+            raise asyncio.CancelledError
+        return await create(name, *args, **kwargs)
+
+    monkeypatch.setattr(nooa.mcp, "release_tool", recording_release)
+    monkeypatch.setattr(nooa.mcp.MCPManager, "create_url_server", stopped_at_the_second)
+    with pytest.raises(asyncio.CancelledError):
+        await connect_mcp_servers(
+            {"docs": {"url": mcp_urls["docs"]}, "slow": {"url": mcp_urls["docs"]}}
+        )
+    assert released == ["docs"]
+
+
+async def test_tools_offered_without_the_access_to_call_them_are_refused(tmp_path):
+    """Without ``tool_access`` the tools cannot be called. Running the task without them would
+    be a different task, so the worker refuses it for every agent, before any model call."""
+    from nooa_bench import gym_worker
+
+    output = tmp_path / "result.json"
+    with pytest.raises(ValueError, match="without tool_access"):
+        await gym_worker.run_payload(
+            {
+                "task": "use the tool",
+                "agent": "nooa_bench.gym:ShellAgent",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+                "tools": [{"type": "function", "name": "wait", "description": "Wait."}],
+            },
+            output,
+            handle_sigterm=False,
+        )
+    assert not output.exists()
+
+
 # --- media the task itself carries ---------------------------------------------------------------
 
 _PNG = bytes.fromhex(
@@ -3522,6 +3572,7 @@ async def test_bench_agent_harness_puts_the_tasks_skills_on_the_agent(tmp_path):
     setup = TaskSetup(workdir=str(tmp_path), skills_dir=str(skills))
     harness = BenchAgentHarness(llm, setup)
     agent = harness.agent
+    harness._prepare()  # the turn's first step: what the task brings is bound
     assert sorted(harness._task_skills) == ["charts", "pdf_forms"]
     # The host is told which skills are bound, and under which names.
     assert [(r["declared_name"], r["binding"]) for r in setup.skill_bindings] == [
@@ -3573,6 +3624,7 @@ async def test_every_task_skill_is_closed_when_closing_one_fails(tmp_path):
     async def recording_detach():
         closed.append("beta")
 
+    harness._prepare()  # the turn's first step: what the task brings is bound
     harness._task_skills["alpha"].detach = failing_detach
     harness._task_skills["beta"].detach = recording_detach
     with pytest.raises(RuntimeError, match="alpha did not close"):
@@ -3596,6 +3648,7 @@ async def test_a_bench_agent_harness_whose_turn_never_ran_is_closed_by_close(tmp
     async def recording_detach():
         closed.append("alpha")
 
+    harness._prepare()  # the turn's first step: what the task brings is bound
     harness._task_skills["alpha"].detach = recording_detach
     await harness.close()
     await harness.close()  # safe to call again
@@ -3677,6 +3730,7 @@ async def test_a_task_skill_moves_to_a_name_no_grant_holds_whatever_the_order(tm
         _connect=_granting(servers),
     )
     harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), setup)
+    harness._prepare()  # the turn's first step: what the task brings is bound
     assert isinstance(harness.agent.skill_docs_2, TextSkill)
     assert list(harness._task_skills) == ["skill_docs_2"]
     with pytest.raises(Exception, match="no scripted response"):
@@ -3812,7 +3866,8 @@ async def test_bench_task_skill_error_names_the_folder_before_the_turn(
         lambda llm, tools: BenchAgentHarness(
             llm, TaskSetup(workdir=str(tmp_path), skills_dir=str(tmp_path))
         ),
-        lambda agent: pytest.fail("turn must not start"),
+        # A skill that cannot be bound is refused by the turn's first step, before any model call.
+        lambda agent: agent.solve("anything"),
         model_url="http://example.invalid/v1",
     )
     assert episode.stop_reason == "error" and not episode.model_calls

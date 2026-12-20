@@ -614,8 +614,22 @@ class BenchAgentHarness:
         task_skills = load_task_skills(setup.skills_dir) if setup.skills_dir is not None else {}
         self.setup = setup
         self._closed = False
+        self._loaded_task_skills = task_skills
+        self._task_skills: dict[str, Any] = {}
+        self._prepared = False
         self.agent = BenchAgent(llm=llm, working_dir=setup.workdir, **bench_agent_kwargs)
         setup_event("workspace", "working_dir", "given", detail=setup.workdir)
+
+    def _prepare(self) -> None:
+        """Bind what the task brings, once, when the turn starts.
+
+        Not in the constructor: a binding can be refused, and only a harness that exists can
+        be closed by the host.
+        """
+        if self._prepared:
+            return
+        self._prepared = True
+        setup = self.setup
         tools = setup.tools_skill()
         if tools is not None and hasattr(self.agent, "task_tools"):
             raise ValueError(
@@ -625,7 +639,9 @@ class BenchAgentHarness:
         granted = {name.replace("-", "_") for name in setup.mcp_servers}
         if tools is not None:
             granted.add("task_tools")
-        self._task_skills = allocate_task_skills(task_skills.values(), {*dir(self.agent), *granted})
+        self._task_skills = allocate_task_skills(
+            self._loaded_task_skills.values(), {*dir(self.agent), *granted}
+        )
         if self._task_skills:
             bind_task_skills(self.agent, self._task_skills)
             setup.report_skill_bindings(task_skill_records(self._task_skills))
@@ -651,6 +667,7 @@ class BenchAgentHarness:
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         from nooa.tools.shell_lifecycle import preserve_background_services
 
+        self._prepare()
         # Connected here, inside the running task: a stop that lands during a slow discovery
         # still leaves a result. The host closes the servers it connected.
         servers = await self.setup.connect_mcp_servers()
@@ -683,7 +700,9 @@ class BenchAgentHarness:
             # Each of the task's skills has a shell of its own in its folder. Every one
             # is closed, also when closing another failed; the first failure is raised.
             failures: list[BaseException] = []
-            for skill in self._task_skills.values():
+            # Before the turn starts the skills are loaded and not yet bound.
+            skills = self._task_skills or self._loaded_task_skills
+            for skill in skills.values():
                 try:
                     closing = skill.detach()
                     if inspect.isawaitable(closing):
@@ -855,6 +874,11 @@ async def connect_mcp_servers(
                     use_oauth_cache=False,
                 )
             connected[attr] = server
+        except asyncio.CancelledError:
+            # A stop while a server connects: the caller never receives the earlier ones.
+            for earlier in connected.values():
+                release_tool(earlier)
+            raise
         except Exception as error:
             # The message may quote the URL or a header: name the server and the error type only.
             reason = type(error).__name__
@@ -1238,6 +1262,9 @@ async def _local_shell(command: str, *, cwd: str, timeout: float) -> str:
     Its output goes to a pipe this function owns rather than an asyncio subprocess
     pipe, so reaping the shell never waits for that pipe to drain or to close.
     """
+    from nooa._platform import require_posix
+
+    require_posix("the task workspace shell")
     loop = asyncio.get_running_loop()
     read_fd, write_fd = os.pipe()
     reader = asyncio.StreamReader()
