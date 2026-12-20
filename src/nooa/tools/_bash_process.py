@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import BinaryIO
 
+from nooa._platform import require_posix
 from nooa.tools import process_tree
 
 logger = logging.getLogger(__name__)
@@ -447,6 +448,7 @@ def _spawn_output_drainer(proc: asyncio.subprocess.Process) -> bool:
 
 def drain_output_pipes(transports: Iterable[asyncio.BaseTransport]) -> bool:
     """Confirm that a detached reader registered every inherited FD (not service readiness)."""
+    require_posix("The bash output pipe drainer")
     try:
         fds = [transport.get_extra_info("pipe").fileno() for transport in transports]
     except Exception:
