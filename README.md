@@ -97,6 +97,8 @@ uv add nooa-memory              # or: uv add "nooa[memory]"
 uv add nooa-bench               # or: uv add "nooa[bench]"
 
 uv add "nooa[cli,memory]"       # several at once
+
+uv add "nooa[anthropic]"        # the Anthropic SDK, for models on the Anthropic Messages API
 ```
 
 | Package | Extra | What it adds |

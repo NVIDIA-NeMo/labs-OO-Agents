@@ -162,9 +162,12 @@ async def test_replace_match_rejects_old_new_without_modifying_file(
         else:
             await sh.replace(match, "return a * b", replacement)
     assert path.read_bytes() == original.encode()
-    assert "replace(match, new_text)" in str(error.value)
-    assert "replace(path, old, new)" in str(error.value)
-    assert "no file was changed" in str(error.value)
+    hint = str(error.value)
+    assert "replace(match, new_text)" in hint
+    assert "replace(path, old, new)" in hint
+    assert "identity-checked staged edit" in hint
+    assert "match.resolved_path keeps the pathname, not the captured file identity" in hint
+    assert "no file was changed" in hint
 
 
 @pytest.mark.asyncio

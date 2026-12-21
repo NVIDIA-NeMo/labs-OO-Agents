@@ -1552,7 +1552,6 @@ wheels = [
 name = "nooa"
 source = { editable = "." }
 dependencies = [
-    { name = "anthropic" },
     { name = "anyio" },
     { name = "filelock", marker = "sys_platform == 'win32'" },
     { name = "httpx" },
@@ -1567,6 +1566,9 @@ dependencies = [
 [package.optional-dependencies]
 acp = [
     { name = "nooa-acp" },
+]
+anthropic = [
+    { name = "anthropic" },
 ]
 arc = [
     { name = "arc-agi" },
@@ -1653,7 +1655,7 @@ trace-viewer = [
 
 [package.metadata]
 requires-dist = [
-    { name = "anthropic", specifier = ">=2.8.0" },
+    { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=2.8.0" },
     { name = "anyio", specifier = ">=4.15.1" },
     { name = "arc-agi", marker = "extra == 'arc'", specifier = ">=0.9.8" },
     { name = "arcengine", marker = "extra == 'arc'", specifier = ">=0.9.3" },
@@ -1670,7 +1672,7 @@ requires-dist = [
     { name = "nooa-bench", marker = "extra == 'bench'", editable = "packages/nooa-bench" },
     { name = "nooa-cli", marker = "extra == 'cli'", editable = "packages/nooa-cli" },
     { name = "nooa-memory", marker = "extra == 'memory'", editable = "packages/nooa-memory" },
-    { name = "openai", specifier = ">=2.54.0" },
+    { name = "openai", specifier = ">=2.45.0" },
     { name = "openinference-instrumentation", marker = "extra == 'tracing'", specifier = ">=0.1.42" },
     { name = "openinference-instrumentation-litellm", specifier = ">=0.1.30" },
     { name = "openinference-instrumentation-litellm", marker = "extra == 'tracing'", specifier = ">=0.1.28" },
@@ -1688,7 +1690,7 @@ requires-dist = [
     { name = "urllib3", specifier = ">=2.8.0" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'viewer'", specifier = ">=0.20.0" },
 ]
-provides-extras = ["acp", "arc", "atom", "bench", "cli", "mcp", "memory", "nemo-relay", "sandbox", "tracing", "viewer"]
+provides-extras = ["acp", "anthropic", "arc", "atom", "bench", "cli", "mcp", "memory", "nemo-relay", "sandbox", "tracing", "viewer"]
 
 [package.metadata.requires-dev]
 dev = [

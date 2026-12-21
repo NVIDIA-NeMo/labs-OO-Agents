@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import sys
 
 import pytest
 
@@ -150,6 +151,27 @@ def test_missing_module_is_a_config_failure_naming_the_adapter(registered):
     assert "nooa.llm.adapters.not_there" in info.value.message
 
 
+def test_an_adapter_whose_optional_sdk_is_missing_says_how_to_install_it(monkeypatch):
+    """The Anthropic SDK is an extra. Without it the adapter refuses to load, by name, with
+    the command that installs it, and not with a bare import error."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def without_anthropic(name, *args, **kwargs):
+        if name == "anthropic" or name.startswith("anthropic."):
+            raise ModuleNotFoundError("No module named 'anthropic'", name="anthropic")
+        return real_import(name, *args, **kwargs)
+
+    for module in [m for m in sys.modules if m.endswith("adapters.anthropic_messages")]:
+        monkeypatch.delitem(sys.modules, module)
+    monkeypatch.setattr(builtins, "__import__", without_anthropic)
+    with pytest.raises(ConfigError) as info:
+        load_adapter_classes("anthropic-messages")
+    assert "needs the `anthropic` package" in info.value.message
+    assert 'uv add "nooa[anthropic]"' in info.value.message
+
+
 def test_missing_class_is_a_config_failure(registered):
     registered(
         "fake-noclass",
@@ -158,3 +180,40 @@ def test_missing_class_is_a_config_failure(registered):
     )
     with pytest.raises(ModelError, match="tests.llm.loader_fakes:Missing does not exist"):
         load_adapter_classes("fake-noclass")
+
+
+def test_nooa_imports_and_names_the_extra_in_a_process_without_the_anthropic_sdk():
+    """In a fresh interpreter where ``anthropic`` cannot be imported, nooa and its model layer
+    still import, and loading the Anthropic adapter fails with the install hint."""
+    import subprocess
+    import textwrap
+
+    script = textwrap.dedent(
+        """
+        import importlib.abc, sys
+
+        class Block(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name == "anthropic" or name.startswith("anthropic."):
+                    raise ModuleNotFoundError("No module named 'anthropic'", name="anthropic")
+                return None
+
+        sys.meta_path.insert(0, Block())
+        import nooa, nooa.llm
+        from nooa.llm.errors import ConfigError
+        from nooa.llm.registry import load_adapter_classes
+
+        assert "anthropic" not in sys.modules
+        try:
+            load_adapter_classes("anthropic-messages")
+        except ConfigError as error:
+            print(error.message)
+        else:
+            raise SystemExit("the adapter loaded without its SDK")
+        """
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert 'uv add "nooa[anthropic]"' in done.stdout

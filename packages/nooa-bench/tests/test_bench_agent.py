@@ -1003,46 +1003,49 @@ def test_constructor_failure_releases_session_storage(tmp_path, monkeypatch, fai
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "agent,turn_method,task,error",
+    "agent,turn_method",
     [
-        (
-            "nooa_bench.bench_agent:BenchAgent",
-            "missing",
-            "task",
-            "AttributeError: 'BenchAgent' object has no attribute 'missing'",
-        ),
-        ("nooa_bench.gym:BenchAgentHarness", "missing", "task", "missing"),
-        ("nooa_bench.gym:BenchAgentHarness", "solve", None, "'task'"),
-        ("nooa_bench.gym:BenchAgentHarness", "agent", "task", "not callable"),
-        ("nooa_bench.gym:BenchAgentHarness", "bind_mcp_servers", {}, "must return an awaitable"),
+        ("nooa_bench.gym:BenchAgentHarness", None),
+        ("nooa_bench.bench_agent:BenchAgent", "_solve_task"),  # run directly, as a plain agent
     ],
 )
-async def test_worker_discards_bench_storage_before_turn(tmp_path, agent, turn_method, task, error):
+async def test_worker_closes_bench_storage_when_the_turn_fails(
+    tmp_path, monkeypatch, agent, turn_method
+):
+    """A turn that fails before any model call still ends with the host closing the harness,
+    which releases the session database."""
     from nooa_bench.gym_worker import run_payload
 
     from nooa.storage import SQLiteStorageManager
 
+    async def refuse(self, task, **kwargs):
+        raise RuntimeError("the turn cannot start")
+
+    monkeypatch.setattr(BenchAgent, "_solve_task", refuse)
     sessions = tmp_path / "sessions"
     episode = await run_payload(
         {
             "agent": agent,
+            **({"turn_method": turn_method} if turn_method else {}),
             "agent_kwargs": {"sessions_dir": str(sessions)},
-            "turn_method": turn_method,
-            **({"task": task} if task is not None else {}),
+            "task": "task",
             "model_url": "http://127.0.0.1:1/v1",
+            "workdir": str(tmp_path),
         },
         tmp_path / "result.json",
         handle_sigterm=False,
     )
-    assert episode.stop_reason == "error" and error in (episode.error or "")
+    assert episode.stop_reason == "error" and "the turn cannot start" in (episode.error or "")
     assert not episode.model_calls
     (database,) = sessions.glob("*.db")
     with SQLiteStorageManager(database, must_exist=True):
-        pass
+        pass  # An open manager would still hold the session lock.
 
 
 @pytest.mark.asyncio
-async def test_worker_reports_lookup_and_discard_failures(tmp_path, monkeypatch, capsys):
+async def test_a_failed_turn_and_a_failed_close_are_both_reported(tmp_path, monkeypatch, caplog):
+    """When the turn fails and closing the recording fails too, the episode keeps the turn's
+    error and the close failure is logged; neither hides the other."""
     from nooa_bench.gym_worker import run_payload
 
     from nooa.storage import SQLiteStorageManager
@@ -1056,47 +1059,56 @@ async def test_worker_reports_lookup_and_discard_failures(tmp_path, monkeypatch,
         close(storage)
         raise OSError("injected recording close failure")
 
+    async def refuse(self, task, **kwargs):
+        raise RuntimeError("the turn cannot start")
+
     monkeypatch.setattr(SQLiteStorageManager, "close", failing_close)
-    episode = await run_payload(
-        {
-            "agent": "nooa_bench.bench_agent:BenchAgent",
-            "agent_kwargs": {"sessions_dir": str(tmp_path)},
-            "turn_method": "missing",
-            "task": "task",
-            "model_url": "http://127.0.0.1:1/v1",
-        },
-        tmp_path / "result.json",
-        handle_sigterm=False,
-    )
-    assert episode.stop_reason == "error"
-    assert episode.error == "AttributeError: 'BenchAgent' object has no attribute 'missing'"
+    monkeypatch.setattr(BenchAgent, "_solve_task", refuse)
+    with caplog.at_level("WARNING"):
+        episode = await run_payload(
+            {
+                "agent": "nooa_bench.gym:BenchAgentHarness",
+                "agent_kwargs": {"sessions_dir": str(tmp_path / "sessions")},
+                "task": "task",
+                "model_url": "http://127.0.0.1:1/v1",
+                "workdir": str(tmp_path),
+            },
+            tmp_path / "result.json",
+            handle_sigterm=False,
+        )
+    assert episode.stop_reason == "error" and "the turn cannot start" in (episode.error or "")
     assert attempts == 1
-    assert "discard failed: OSError: injected recording close failure" in capsys.readouterr().err
+    assert "injected recording close failure" in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_caller_storage_survives_failure_discard_and_close(tmp_path):
+async def test_caller_storage_survives_failure_and_close(tmp_path):
     from nooa_bench.gym import BenchAgentHarness
+    from nooa_bench.harness import TaskSetup
 
     from nooa.storage import SQLiteStorageManager
 
     with SQLiteStorageManager(tmp_path / "caller.db") as storage:
         with pytest.raises(TypeError, match="unknown_argument"):
             BenchAgent(storage=storage, unknown_argument=True)
-        harness = BenchAgentHarness(FakeLLMClient(), storage=storage)
-        harness.discard()
-        harness.discard()
-        await harness.agent.aclose()
+        harness = BenchAgentHarness(
+            FakeLLMClient(), TaskSetup(workdir=str(tmp_path)), storage=storage
+        )
+        await harness.close()
+        await harness.close()
         assert storage.get_latest_snapshot_id() is None
 
 
 @pytest.mark.asyncio
-async def test_discard_after_solve_does_not_close_storage_twice(tmp_path, monkeypatch):
+async def test_close_after_solve_does_not_close_storage_twice(tmp_path, monkeypatch):
     from unittest.mock import Mock
 
     from nooa_bench.gym import BenchAgentHarness
+    from nooa_bench.harness import TaskSetup
 
-    harness = BenchAgentHarness(FakeLLMClient(), sessions_dir=tmp_path)
+    harness = BenchAgentHarness(
+        FakeLLMClient(), TaskSetup(workdir=str(tmp_path), sessions_dir=str(tmp_path / "s"))
+    )
     storage = harness.agent._session_storage
     close = Mock(wraps=storage.close)
     monkeypatch.setattr(storage, "close", close)
@@ -1107,8 +1119,7 @@ async def test_discard_after_solve_does_not_close_storage_twice(tmp_path, monkey
     monkeypatch.setattr(harness.agent, "_solve_task", solve)
     assert await harness.solve("ok") == "ok"
     close.assert_called_once_with()
-    harness.discard()
-    await harness.agent.aclose()
+    await harness.close()
     close.assert_called_once_with()
 
 
