@@ -140,7 +140,8 @@ class Check:
     ``DecisionRequest`` for a decision adapter; ``judge`` reads the reply.
     ``reasoning_level`` and ``reply_cap`` are the standard load settings
     for the call (LLM adapters only). ``token_estimate`` counts against the
-    run's budget until the reply reports its usage. ``timeout_seconds`` is
+    run's budget until the reply reports its usage; with a ``follow_up`` it
+    covers both calls, and a call without usage is charged half of it. ``timeout_seconds`` is
     the adapter's request timeout for the call. A check runs only if every
     check named in ``needs`` passed, and is skipped when every check named
     in ``unless`` passed, or when any check named in ``unless_any`` passed

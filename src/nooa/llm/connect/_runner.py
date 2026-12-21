@@ -311,6 +311,10 @@ async def _run_one(
     except ConfigError as exc:
         return result("invalid", detail=f"the candidate does not load: {exc.message}")
 
+    # With a follow-up the estimate covers both calls: a call without usage is charged its half.
+    calls = 2 if check.follow_up is not None and again is not None else 1
+    leg_estimate = -(-check.token_estimate // calls)
+
     async def send(call: Any) -> tuple[Any, CheckResult | None]:
         """The reply, or the result that ends the check because the call failed."""
         try:
@@ -330,7 +334,7 @@ async def _run_one(
             detail=finding.detail,
             finding=finding,
             error=type(exc).__name__,
-            tokens=check.token_estimate,
+            tokens=leg_estimate,
             stopped=isinstance(exc, AuthError),
         )
 
@@ -348,7 +352,7 @@ async def _run_one(
     reported: _Reported = {
         "usage": usage,
         "model_name": model_name,
-        "tokens": check.token_estimate if tokens is None else tokens,
+        "tokens": leg_estimate if tokens is None else tokens,
     }
     if check.follow_up is not None and again is not None:
         try:
@@ -372,7 +376,7 @@ async def _run_one(
             "usage": second,
             "model_name": reply.model_name,
             "tokens": reported["tokens"]
-            + (check.token_estimate if second_tokens is None else second_tokens),
+            + (leg_estimate if second_tokens is None else second_tokens),
         }
     try:
         finding = check.judge(reply)

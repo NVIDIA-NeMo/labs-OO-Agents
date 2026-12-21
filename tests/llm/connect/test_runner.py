@@ -943,3 +943,16 @@ def test_a_partial_usage_is_charged_its_estimate():
     checks = [text_check("a", token_estimate=900), text_check("b", token_estimate=200)]
     results = run(ScriptPlugin(), SETTINGS, checks, budget_tokens=1_000)
     assert [(r.status, r.tokens) for r in results] == [("passed", 900), ("skipped", 0)]
+
+
+def test_a_follow_up_without_usage_is_charged_its_estimate_once():
+    ScriptAdapter.script.extend([reply(usage=None), reply(usage=None)])
+    check = text_check(token_estimate=6_000, follow_up=again)
+    [result] = run(ScriptPlugin(), SETTINGS, [check])
+    assert (result.status, result.tokens) == ("passed", 6_000)
+    ScriptAdapter.script.extend([reply(tokens=(100, 20)), reply(usage=None)])
+    [result] = run(ScriptPlugin(), SETTINGS, [check])
+    assert result.tokens == 120 + 3_000
+    ScriptAdapter.script.extend([reply(usage=None), BadRequest("no")])
+    [result] = run(ScriptPlugin(), SETTINGS, [check])
+    assert (result.error, result.tokens) == ("BadRequest", 6_000)
