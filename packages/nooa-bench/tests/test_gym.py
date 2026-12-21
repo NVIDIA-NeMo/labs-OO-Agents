@@ -3916,6 +3916,26 @@ async def test_a_cancellation_during_the_close_lets_the_close_finish_first():
     assert steps == ["started", "released"]
 
 
+async def test_a_cancellation_that_arrives_as_the_close_finishes_still_goes_on():
+    """The release can finish in the same moment the caller is cancelled. The cancellation is
+    not lost for that: the close returns nothing, the caller is still cancelled."""
+    from nooa_bench.gym import _close
+
+    released: list[str] = []
+    caller: list[asyncio.Task] = []
+
+    class CancelsItsCaller:
+        async def close(self):
+            await asyncio.sleep(0)
+            caller[0].cancel()  # arrives while the release is on its last step
+            released.append("released")
+
+    caller.append(asyncio.ensure_future(_close(CancelsItsCaller())))
+    with pytest.raises(asyncio.CancelledError):
+        await caller[0]
+    assert released == ["released"]
+
+
 async def test_a_bench_agent_harness_whose_turn_never_ran_is_closed_by_close(tmp_path):
     from nooa_bench.gym import BenchAgentHarness
 

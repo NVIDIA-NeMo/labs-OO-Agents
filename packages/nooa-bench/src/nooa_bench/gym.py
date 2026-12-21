@@ -1685,11 +1685,13 @@ async def _close(harness: Any) -> None:
             await asyncio.shield(release)
             break
         except asyncio.CancelledError as exc:
-            if release.done():
-                if release.cancelled():
-                    raise  # the close itself was cancelled
-                break
+            if release.done() and release.cancelled():
+                raise  # the close itself was cancelled
+            # The caller was cancelled. Recorded first, also when the release has just
+            # finished: the cancellation must go on in either case.
             cancelled = exc
+            if release.done():
+                break
         except Exception:
             break  # the close failed: reported below
     if cancelled is not None:
