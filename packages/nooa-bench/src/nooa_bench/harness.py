@@ -26,11 +26,6 @@ a harness it holds, so a harness binds the task's tools and skills when ``solve`
 A harness class says that it is one with the class attribute ``harness_protocol = 1``. A
 class without it is a plain agent, and a host runs it through :class:`DefaultHarness`.
 
-The short way to write a harness is to subclass :class:`HarnessBase` and write two methods:
-one that builds the agent and one that runs its turn. The base class binds what the task
-brings when ``solve`` starts, in the right order, checks that each part was reported, and
-closes once.
-
 There is no separate step that binds tools, and no shell is handed in. The task's tools and
 MCP grants are in the :class:`TaskSetup`, and an agent opens its own shell in
 ``setup.workdir``: the harness runs on the machine the task lives on.
@@ -61,34 +56,23 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
-from nooa import Context
 from nooa.setup_log import setup_event
-from nooa.skill import Skill, TextSkill
-from nooa.task_skills import (
-    TaskSkillError,
-    allocate_task_skills,
-    task_declarations,
-    task_skill_records,
-)
+from nooa.skill import Skill
 from nooa.unifiedllm import Tool
 
 __all__ = [
     "HARNESS_PROTOCOL",
     "DefaultHarness",
     "Harness",
-    "HarnessBase",
     "TaskSetup",
     "ToolBinder",
     "bind_mcp_servers",
-    "bind_task_skills",
     "bind_tools",
     "check_harness",
     "is_harness",
     "tools_skill",
     "unused_task_parts",
 ]
-
-logger = logging.getLogger(__name__)
 
 # The version of this contract, and the value of a harness class's ``harness_protocol``.
 HARNESS_PROTOCOL = 1
@@ -504,32 +488,6 @@ def bind_mcp_servers(agent: Any, servers: Mapping[str, Any]) -> None:
             extra.append(Tool(name=name, description=description, callable=call))
 
 
-def bind_task_skills(agent: Any, skills: Mapping[str, TextSkill]) -> None:
-    """Bind and advertise skills with the supplied names, without replacing agent attributes."""
-    for attr, skill in skills.items():
-        try:
-            if hasattr(agent, attr):
-                raise ValueError("the agent already defines it")
-            setattr(agent, attr, skill)
-            skill.attach(agent)
-            if getattr(agent, attr) is not skill:
-                raise ValueError("attribute does not hold the skill")
-        except Exception as error:
-            raise TaskSkillError(
-                f"cannot bind task skill {skill._source_folder} as self.{attr}: {error}"
-            ) from error
-    agent.context_manager["task_skills"] = _task_skills_block(skills)
-
-
-def _task_skills_block(skills: Mapping[str, TextSkill]) -> Context:
-    lines = [f"- self.{attr}: {skill.description}" for attr, skill in skills.items()]
-    return Context(
-        "Skills this task brings. Before you use one, read its instructions with "
-        "print(doc(self.<name>)); its files are in self.<name>.files.\n" + "\n".join(lines),
-        prefix=True,
-    )
-
-
 class DefaultHarness:
     """The harness for a plain agent class: ``Agent(llm=...)`` with an ``async`` turn method.
 
@@ -697,297 +655,3 @@ class DefaultHarness:
             result = closing()
             if inspect.isawaitable(result):
                 await result
-
-
-class HarnessBase:
-    """A harness with the protocol's duties done: subclass it and write two methods.
-
-    ``build_agent(llm, setup, **settings)``
-        Build and return the agent. Called once, by the constructor.
-    ``run_turn(agent, task)`` or ``run_turn(agent, task, attachments)``
-        Await the agent's turn and return its result.
-
-    ::
-
-        class MyHarness(HarnessBase):
-            def build_agent(self, llm, setup, **settings):
-                return MyAgent(llm=llm, workdir=setup.workdir, **settings)
-
-            async def run_turn(self, agent, task):
-                return await agent.solve(task)
-
-    The base class is the rest of the protocol. ``solve`` does these steps, in this order,
-    and each is a method a subclass can override on its own:
-
-    1. :meth:`check_attachments`, when the task carries any: refuse them if the turn cannot
-       take them. Nothing is bound or connected before this.
-    2. :meth:`bind_tools`, when the task brings tools.
-    3. :meth:`bind_mcp_servers`, when MCP servers are granted.
-    4. :meth:`bind_skills`, when the task brings a skills folder. It comes last, so every
-       name a tool or a server took is already on the agent and a skill never shadows one.
-    5. A check that every part was reported as used (:func:`unused_task_parts`). A step that
-       forgot to report fails here, before the first model call, and not in the host's
-       check after the turn.
-    6. :meth:`run_turn`.
-
-    The steps 2 to 5 run once, also when ``solve`` is called again. ``close`` calls
-    :meth:`close_agent` once and releases the skills the base class loaded; a second call
-    does nothing. When the last turn failed or was cancelled and closing fails too, the
-    closing failure is logged and kept as ``cleanup_failure`` and not raised, so the host sees
-    the turn's own error and records that the clean-up is unconfirmed.
-
-    The default of each step fits an agent that the default harness could run: the tools as
-    ``agent.task_tools`` and as function tools in ``agent.extra_tools``, each server the host
-    connected as ``agent.<server>``. A task's skills are refused unless the subclass says
-    how its agent takes them (see :meth:`bind_skills`).
-
-    The harness holds its agent (``self.agent``); it is not one. A subclass that is also a
-    NOOA ``Agent`` is refused: the methods of this class would be capabilities of the agent
-    and visible to its model.
-    """
-
-    harness_protocol = HARNESS_PROTOCOL
-
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        super().__init_subclass__(**kwargs)
-        from nooa import Agent
-
-        if issubclass(cls, Agent):
-            raise TypeError(
-                f"{cls.__name__} is a HarnessBase and an Agent: the harness's methods would be "
-                "visible to the model. Keep the agent a class of its own and build it in "
-                "build_agent()"
-            )
-
-    def __init__(self, llm: Any, setup: TaskSetup, **settings: Any) -> None:
-        self.setup = setup
-        self._closed = False
-        self._bound = False
-        self._bind_failure: BaseException | None = None
-        # Whether the last turn failed or was cancelled: only then is a failed close logged
-        # and not raised.
-        self._turn_failed = False
-        # Set when closing failed after such a turn; the host records it with the episode
-        # (``runtime["cleanup_unconfirmed"]``), as it does for ``BenchAgentHarness``.
-        self.cleanup_failure: str | None = None
-        # The task's skills, loaded here and bound when the turn starts. Each has a shell of
-        # its own, which close() releases.
-        self._task_skills: list[TextSkill] = []
-        if setup.skills_dir is not None:
-            if type(self).bind_skills is HarnessBase.bind_skills:
-                # Refused before anything is built: a task that cannot run starts nothing.
-                raise ValueError(self._skills_refusal())
-            # Read before the agent exists, and where the host staged the folder for the
-            # constructor: a task whose skills cannot be loaded starts nothing either.
-            self._task_skills = task_declarations(setup.skills_dir).instantiate()
-        self.agent = self.build_agent(llm, setup, **settings)
-
-    # --- the two methods a subclass writes --------------------------------------------------
-
-    def build_agent(self, llm: Any, setup: TaskSetup, **settings: Any) -> Any:
-        """Build and return the agent for this task. A subclass must write this.
-
-        ``llm`` is the model client, ``settings`` are the run's own settings. Take from
-        ``setup`` what the agent's constructor needs (``setup.workdir``, ``setup.sessions_dir``,
-        ``setup.command_timeout_seconds``). Do not bind tools, servers or skills here: a
-        binding can be refused, and the host can close only a harness that was built.
-
-        It has nothing it must report. A part of the set-up the agent cannot use (the
-        metadata, a session folder) is best reported as a set-up event with the outcome
-        ``skipped`` (:func:`nooa.setup_log.setup_event`), so the run's report shows it.
-        """
-        raise NotImplementedError(f"{type(self).__name__} must define build_agent()")
-
-    async def run_turn(self, agent: Any, task: str) -> Any:
-        """Run the agent's turn on ``task`` and return its result. A subclass must write this.
-
-        Everything the task brings is bound and reported when this is called. A turn that
-        can take the task's media names a third parameter, ``attachments`` (a list, empty
-        when the task carries none); for a turn without it, a task with attachments is
-        refused (:meth:`check_attachments`). It has nothing it must report.
-        """
-        raise NotImplementedError(f"{type(self).__name__} must define run_turn()")
-
-    # --- the steps, each overridable on its own ---------------------------------------------
-
-    def check_attachments(self, agent: Any, attachments: list[Any]) -> None:
-        """Raise when the turn cannot take ``attachments``; called only when there are some.
-
-        The default refuses them unless :meth:`run_turn` names ``attachments``. It runs
-        before anything is bound or connected, so a grant's headers are never sent for a
-        turn that cannot start. Nothing to report.
-        """
-        if "attachments" not in _keywords(self.run_turn):
-            raise ValueError(
-                f"the task carries {len(attachments)} attachment(s), but "
-                f"{type(self).__name__}.run_turn takes no `attachments`; running it without "
-                "them would be a different task"
-            )
-
-    def bind_tools(self, agent: Any, tools: list[Tool]) -> None:
-        """Put the task's tools on the agent; called only when the task brings tools.
-
-        The default is :func:`bind_tools`: ``agent.task_tools``, and function tools in
-        ``agent.extra_tools`` when the agent keeps that list.
-
-        Must report: ``self.setup.report_used("tool", <attribute>)`` once the tools are on
-        the agent, or with the outcome ``"given"`` when the agent was handed them and binds
-        them itself.
-        """
-        bind_tools(agent, tools)
-        self.setup.report_used("tool", "task_tools", detail=_describe(tools))
-
-    async def bind_mcp_servers(self, agent: Any, grants: Mapping[str, Mapping[str, Any]]) -> None:
-        """Give the agent the granted MCP servers; called only when there are grants.
-
-        The default asks the host to connect them (:meth:`TaskSetup.connect_mcp_servers`,
-        which reports each as ``connected``) and puts each on the agent
-        (:func:`bind_mcp_servers`). The host closes what it connected.
-
-        Must report, for every required server:
-        ``self.setup.report_used("mcp_server", <name>)`` once it is on the agent. An agent
-        that connects servers itself is handed ``grants`` instead, and the step reports each
-        with the outcome ``"given"``.
-        """
-        servers = await self.setup.connect_mcp_servers()
-        bind_mcp_servers(agent, servers)
-        for name in servers:
-            self.setup.report_used("mcp_server", name, detail=f"agent.{name}")
-
-    def bind_skills(self, agent: Any, skills: list[TextSkill]) -> None:
-        """Put the task's skills on the agent; called only when the task brings a skills folder.
-
-        ``skills`` are the folder's skills, loaded by the constructor in source folder order.
-        The base class releases each one's shell in ``close``.
-
-        The default refuses the task, and it does so in the constructor, before the agent is
-        built. There is no way to bind a skill that is right for every agent: a skill is
-        usable only if the agent's model can reach it, and how it does is the agent family's
-        own business. An attribute on an agent whose model only calls function tools would
-        be reported as bound and never be read, which is the silent drop this protocol
-        forbids. A subclass therefore says how its agent takes skills by overriding this.
-        For a NOOA agent whose model writes Python against ``self``, the ready-made way is
-        one line in the class body::
-
-            bind_skills = HarnessBase.bind_skills_as_attributes
-
-        Must report: ``self.setup.report_skill_bindings(records)`` with one record for each
-        skill bound (:func:`nooa.task_skills.task_skill_records` makes them from the mapping
-        of attribute name to skill that :func:`nooa.task_skills.allocate_task_skills` returns).
-        """
-        raise ValueError(self._skills_refusal())
-
-    def bind_skills_as_attributes(self, agent: Any, skills: list[TextSkill]) -> None:
-        """A :meth:`bind_skills` for a NOOA agent whose model writes Python against ``self``.
-
-        Each skill becomes ``agent.<name>`` and is named in the agent's context with how to
-        read it (:func:`bind_task_skills`). A skill gets its declared name when that is free
-        on the agent, else ``skill_<name>``; the task's tools and servers are bound before
-        the skills, so they keep their names. Reports each binding.
-        """
-        bound = allocate_task_skills(skills, dir(agent))
-        bind_task_skills(agent, bound)
-        self.setup.report_skill_bindings(task_skill_records(bound))
-
-    async def close_agent(self, agent: Any) -> None:
-        """Release what the agent started; called once, from ``close``.
-
-        The default awaits ``agent.aclose()`` when the agent has one. Services the agent
-        left running on purpose are kept. Nothing to report.
-        """
-        closing = getattr(agent, "aclose", None)
-        if callable(closing):
-            result = closing()
-            if inspect.isawaitable(result):
-                await result
-
-    # --- the protocol: a subclass leaves these alone ----------------------------------------
-
-    def _skills_refusal(self) -> str:
-        return (
-            f"the task brings skills ({self.setup.skills_dir}), and {type(self).__name__} does "
-            "not say how its agent takes them (HarnessBase.bind_skills); running it without "
-            "them would be a different task"
-        )
-
-    async def _bind(self) -> None:
-        """Bind what the task brings, once, and check that each part was reported."""
-        if self._bind_failure is not None:
-            raise RuntimeError(
-                "the task's parts could not be bound when the turn first started"
-            ) from self._bind_failure
-        if self._bound:
-            return
-        setup = self.setup
-        try:
-            if setup.tools:
-                self.bind_tools(self.agent, list(setup.tools))
-            if setup.mcp_servers:
-                await self.bind_mcp_servers(self.agent, setup.mcp_servers)
-            if setup.skills_dir is not None:
-                self.bind_skills(self.agent, list(self._task_skills))
-            unused = unused_task_parts(setup)
-            if unused:
-                raise RuntimeError(
-                    f"{type(self).__name__} did not report what it bound: "
-                    + "; ".join(unused)
-                    + ". The step that binds a part reports it (TaskSetup.report_used, "
-                    "TaskSetup.report_skill_bindings)"
-                )
-        except BaseException as error:
-            # Kept: a second solve() must not bind half of the task again, nor run without it.
-            self._bind_failure = error
-            raise
-        self._bound = True
-
-    async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
-        try:
-            if attachments:
-                self.check_attachments(self.agent, list(attachments))
-            # Bound here and not in the constructor: a binding can be refused, and only a
-            # harness that exists can be closed by the host.
-            await self._bind()
-            if "attachments" in _keywords(self.run_turn):
-                result = await self.run_turn(self.agent, task, attachments=list(attachments or ()))
-            else:
-                result = await self.run_turn(self.agent, task)
-        except BaseException:
-            self._turn_failed = True
-            raise
-        # The last turn succeeded: an earlier failure (a refused attachment, say) must not
-        # make close() hide a failed release.
-        self._turn_failed = False
-        return result
-
-    async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            await self._release()
-        except Exception as error:
-            if not self._turn_failed:
-                raise
-            # The turn's own failure (or its cancellation) is what the host must see; the
-            # failed release is kept for the episode and logged beside it.
-            self.cleanup_failure = f"{type(error).__name__}: {error}"
-            logger.warning(
-                "closing %s after a failed turn failed", type(self).__name__, exc_info=True
-            )
-
-    async def _release(self) -> None:
-        """Close the agent, then the shell of each of the task's skills, whatever fails."""
-        failures: list[BaseException] = []
-        try:
-            await self.close_agent(self.agent)
-        except Exception as error:
-            failures.append(error)
-        for skill in self._task_skills:
-            try:
-                closing = skill.detach()
-                if inspect.isawaitable(closing):
-                    await closing
-            except Exception as error:
-                failures.append(error)
-        if failures:
-            raise failures[0]

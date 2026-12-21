@@ -8,10 +8,6 @@ Every class a Gym run can name is put through the same checks, against a scripte
 the worker (``run_payload``), the way Gym runs a harness: a payload names the class, and the
 result is what Gym reads. A harness written elsewhere can be held against the same checks by
 adding a case.
-
-These are tests of the three shipped agents: each case scripts the model the way that agent
-works. The check that knows nothing of the agent, with a real model, is the command
-``python -m nooa_bench.harness_check module:Class``.
 """
 
 from __future__ import annotations
