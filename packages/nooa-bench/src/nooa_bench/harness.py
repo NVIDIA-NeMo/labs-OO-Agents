@@ -339,6 +339,16 @@ def is_harness(candidate: Any) -> bool:
     )
 
 
+def _parameter(callable_: Callable[..., Any], name: str) -> inspect.Parameter | None:
+    """The parameter ``name`` of ``callable_`` when it can be passed by keyword, else ``None``."""
+    try:
+        parameter = inspect.signature(callable_).parameters.get(name)
+    except (TypeError, ValueError):
+        return None
+    kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return parameter if parameter is not None and parameter.kind in kinds else None
+
+
 def _keywords(callable_: Callable[..., Any]) -> set[str]:
     """Parameters that explicitly accept a keyword of their own name."""
     try:
@@ -588,6 +598,7 @@ class DefaultHarness:
         self.setup = setup
         self._closed = False
         self._prepared = False
+        self._mcp_bound = False
         self.agent = agent_class(llm=llm, **given, **agent_kwargs)
         unused = {"metadata": bool(setup.metadata)}
         unused["sessions_dir"] = setup.sessions_dir is not None and "sessions_dir" not in given
@@ -634,18 +645,21 @@ class DefaultHarness:
                 (type(self).tool_binder or bind_tools)(self.agent, list(self.setup.tools))
                 self.setup.report_used("tool", "task_tools", detail=_describe(self.setup.tools))
         servers = {} if self._agent_connects else await self.setup.connect_mcp_servers()
-        if servers:
+        if servers and not self._mcp_bound:
+            # Once: the connected servers are cached, and a second turn finds them bound.
             bind_mcp_servers(self.agent, servers)
+            self._mcp_bound = True
             for name in servers:
                 self.setup.report_used("mcp_server", name, detail=f"agent.{name}")
-        if attachments:
-            return await method(task, attachments=attachments)
+        parameter = _parameter(method, "attachments")
+        if attachments or (parameter is not None and parameter.default is inspect.Parameter.empty):
+            # A method that requires ``attachments`` gets an empty list for a task without any.
+            return await method(task, attachments=list(attachments or ()))
         return await method(task)
 
     async def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
         # An agent releases what it started in ``aclose()``. One that has only ``discard()``
         # (the earlier name for taking down what the constructor set up) is asked that way.
         closing = getattr(self.agent, "aclose", None)
@@ -655,3 +669,6 @@ class DefaultHarness:
             result = closing()
             if inspect.isawaitable(result):
                 await result
+        # Marked closed only once the release has finished: a close that was cancelled half
+        # way can be called again and then completes it.
+        self._closed = True

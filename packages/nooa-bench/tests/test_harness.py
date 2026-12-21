@@ -491,3 +491,50 @@ def test_the_shell_agent_refuses_a_callers_shell_instead_of_ignoring_it():
 
     with pytest.raises(TypeError, match="no longer takes run_command"):
         ShellAgent(None, run_command=remote)
+
+
+async def test_a_second_turn_finds_the_mcp_servers_bound_and_does_not_bind_them_again():
+    connections: list = []
+    setup = TaskSetup(workdir="/w", mcp_servers={"docs": {}}, _connect=_connecting(connections))
+    harness = DefaultHarness.for_agent(Plain)(None, setup)
+    await harness.solve("first")
+    server = harness.agent.docs
+    await harness.solve("second")  # used to raise: agent.docs already defined
+    assert harness.agent.docs is server and connections == [["docs"]]
+
+
+async def test_a_turn_method_that_requires_attachments_gets_an_empty_list():
+    class NeedsAttachments:
+        def __init__(self, llm):
+            pass
+
+        async def solve(self, task, attachments):
+            return f"{task}:{attachments!r}"
+
+    harness = DefaultHarness.for_agent(NeedsAttachments)(None, TaskSetup(workdir="/w"))
+    assert await harness.solve("x") == "x:[]"
+    assert await harness.solve("x", ["image"]) == "x:['image']"
+
+
+async def test_a_close_that_was_cancelled_can_be_called_again_and_completes():
+    calls: list[str] = []
+
+    class Slow:
+        def __init__(self, llm):
+            pass
+
+        async def solve(self, task):
+            return task
+
+        async def aclose(self):
+            calls.append("start")
+            if len(calls) == 1:
+                raise asyncio.CancelledError
+            calls.append("done")
+
+    harness = DefaultHarness.for_agent(Slow)(None, TaskSetup(workdir="/w"))
+    with pytest.raises(asyncio.CancelledError):
+        await harness.close()
+    await harness.close()
+    await harness.close()  # closed now: nothing more happens
+    assert calls == ["start", "start", "done"]
