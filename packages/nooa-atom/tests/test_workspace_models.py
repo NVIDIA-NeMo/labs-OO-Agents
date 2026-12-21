@@ -42,9 +42,13 @@ def workspace_file(workspace: Path) -> Path:
 
 @pytest.fixture(autouse=True)
 def _no_outside_config(tmp_path, monkeypatch):
-    """No env file and an empty package-project directory unless a test adds one."""
+    """No env file and an empty package-project directory unless a test adds one.
+
+    The ``openai-chat`` models these tests build read ``OPENAI_API_KEY``; CI has none.
+    """
     monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
     monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path / "package-project"))
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
 
 @pytest.fixture
