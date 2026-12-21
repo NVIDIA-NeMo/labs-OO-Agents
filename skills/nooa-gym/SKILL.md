@@ -89,7 +89,11 @@ Write a payload and run the worker in a scratch folder. `model_url` is the
 base URL of a server that implements the OpenAI Responses API. The worker sends
 a fixed placeholder as the API key. If the user's server needs its own key, the
 user adds `"headers": {"Authorization": "Bearer ..."}` to the payload
-themselves; do not ask for the key, print the payload, or commit it.
+themselves; do not ask for the key, print the payload, or commit it. Create
+the file readable by its owner only before the key goes in
+(`(umask 077 && touch payload.json)`), and with a key use an `https://` URL
+for any server on another machine: the worker sends the header as it is, and
+plain `http://` shows the key to the network.
 
 ```json
 {

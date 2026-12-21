@@ -133,8 +133,10 @@ class MyHarness:
   `setup.report_skill_bindings(...)` for the skills you bound. If the task
   brought tools, a required MCP server or skills and the harness did not say
   it used them, the rollout ends as an `error` that names the part. Each
-  call also adds a line to the set-up report. Know the limits of this check:
-  it sees that the tools were reported at all, each required server by name,
+  call also adds a line to the set-up report. The check reads what the
+  harness told it, not the report. The report is a diagnostic that can be
+  cut short or filtered by logging settings, so a missing line there does not
+  prove that a part was left unbound. Know the limits of this check: it sees that the tools were reported at all, each required server by name,
   and that at least one skill was bound. It does not compare tool by tool or
   skill by skill. A harness that binds one of two skills passes it, so check
   every binding in your own code and tests.
@@ -165,7 +167,12 @@ of any server that implements the OpenAI Responses API. The worker sends a
 fixed placeholder as the API key, because in Gym the model server holds the
 real one. For a server that needs a key of its own, add the header to the
 payload, for example `"headers": {"Authorization": "Bearer ..."}`, and keep
-that payload file out of version control and out of anything you share.
+that payload file out of version control and out of anything you share. The
+worker sends these headers as they are and does not check the URL, so a
+server on another machine that receives a key must have an `https://` URL:
+over plain `http://` anyone on the network path can read the key. Create
+that file so that only you can read it, before the key goes in:
+`(umask 077 && touch payload.json)`.
 
 ```json
 {
