@@ -9,6 +9,7 @@ process invariants.
 """
 
 from collections.abc import Callable, Iterable
+from inspect import isawaitable
 from typing import Any
 
 MethodPrecondition = Callable[..., Any]
@@ -59,8 +60,23 @@ def run_preconditions(agent: Any, call: Any, preconditions: Iterable[Any]) -> No
         _run_condition("precondition", precondition, agent, call)
 
 
-def run_postconditions(agent: Any, result: Any, call: Any, postconditions: Iterable[Any]) -> None:
-    """Run post-result conditions for ``result``."""
+async def run_postconditions(
+    agent: Any, result: Any, call: Any, postconditions: Iterable[Any]
+) -> Any:
+    """Run ordered sync/async checks, returning the last non-None replacement.
 
+    ``None`` accepts the current value; ``InvariantError`` requests a retry.
+    Other exceptions are programming errors and are wrapped in ``RuntimeError``.
+    """
     for postcondition in normalize_conditions("postconditions", postconditions):
-        _run_condition("postcondition", postcondition, agent, result, call)
+        try:
+            replacement = postcondition(agent, result, call)
+            if isawaitable(replacement):
+                replacement = await replacement
+            if replacement is not None:
+                result = replacement
+        except InvariantError:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"method postcondition {postcondition.__name__!r} failed") from e
+    return result

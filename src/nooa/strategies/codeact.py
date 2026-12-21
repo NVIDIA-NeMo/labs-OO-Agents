@@ -1324,7 +1324,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         # telemetry or passed to its string-only API.
                         result_preview = action.value if isinstance(action.value, str) else None
                         get_harness_metrics().stop_to_return_result(result_preview)
-                        validated, validation_error = self._handle_return_result(
+                        validated, validation_error = await self._handle_return_result(
                             runtime,
                             {"result": action.value},
                             return_type,
@@ -2013,7 +2013,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 args = alias
                 get_harness_metrics().return_result_tool_alias()
             try:
-                validated, error_msg = self._handle_return_result(
+                validated, error_msg = await self._handle_return_result(
                     runtime,
                     args,
                     return_type,
@@ -2241,7 +2241,7 @@ Standard Python builtins and agent instance (`self`) are available."""
 
             # Validate the return_result (called inline within execute_python, not as separate tool)
             try:
-                validated, validation_error = self._handle_return_result(
+                validated, validation_error = await self._handle_return_result(
                     runtime,
                     result.signal.result,  # Extract the result dict from the signal
                     return_type,
@@ -2429,7 +2429,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
-    def _handle_return_result(
+    async def _handle_return_result(
         self,
         runtime: RuntimeServices,
         args: dict[str, Any],
@@ -2489,8 +2489,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                         f"Call return_result() with no arguments."
                     )
                     return (None, error_msg)
-                run_postconditions(runtime.agent, None, call, self.config.postconditions)
-                return (None, None)  # Success - return None
+                validated = await run_postconditions(
+                    runtime.agent, None, call, self.config.postconditions
+                )
+                return (validated, None)
 
             # Normalize args to always have "result" key
             # ── Return result normalization ──────────────────────────
@@ -2580,7 +2582,9 @@ Standard Python builtins and agent instance (`self`) are available."""
             # express (e.g. live agent state). An ``InvariantError`` is caught by
             # the handler below and routed as model-correctable retry feedback;
             # any other exception surfaces as an infrastructure error.
-            run_postconditions(runtime.agent, validated, call, self.config.postconditions)
+            validated = await run_postconditions(
+                runtime.agent, validated, call, self.config.postconditions
+            )
 
             return (validated, None)
 

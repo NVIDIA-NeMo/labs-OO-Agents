@@ -39,6 +39,7 @@ from nooa.strategies.base import (
     RuntimeServices,
 )
 from nooa.strategies.template import TemplateStrategy
+from nooa.strategy_validation import run_postconditions
 
 if TYPE_CHECKING:
     from nooa.config.strategy_config import PredictConfig
@@ -307,6 +308,10 @@ class PredictStrategy(GenerationStrategy):
                 # Step 4: Validate the parsed response (this may throw PydanticValidationError)
                 validated_data = self._validate_response(
                     parsed_response, response_model, return_type
+                )
+
+                validated_data = await run_postconditions(
+                    runtime.agent, validated_data, call, self.config.postconditions
                 )
 
                 logger.debug(f"[PREDICT attempt={attempt}] Validation successful")
