@@ -550,7 +550,9 @@ calibrated probability distribution over the options of each question.
 
 ### Use OpenAI's Decisions API
 
-There are two decision adapters. `systemone-decisions` speaks the System One
+NOOA ships two decision adapters; more can be added like any other adapter (a
+`DecisionAdapter` registered with `register_adapter(..., kind="decision")`).
+`systemone-decisions` speaks the System One
 API used by TypeSafe's Jev; its `endpoint` is the complete decisions URL.
 `openai-decisions` speaks OpenAI's `/v1/decisions`; its `base_url` is the API
 root (default `https://api.openai.com/v1`):
