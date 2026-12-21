@@ -2,11 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """The playground re-runs a traced conversation on a model loaded with ``nooa.llm``."""
 
-import pytest
+import base64
 
-from nooa.llm import Input, Instructions, Output, Text, ToolCall, ToolResult
+import pytest
+from fastapi import HTTPException
+
+from nooa.llm import Capabilities, Input, Instructions, Output, Text, ToolCall, ToolResult
 from nooa.llm.testing import fake_llm, tool_reply
+from nooa.media import Image
 from nooa.viewer import trace_routes
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 
 
 @pytest.fixture
@@ -16,7 +22,9 @@ def loaded(monkeypatch):
 
     def load_llm(alias, *, config, max_output_tokens):
         seen.update(alias=alias, entry=config[alias], max_output_tokens=max_output_tokens)
-        seen["llm"] = fake_llm(seen.pop("reply", "ok"), model="model-x")
+        # The fake model claims what the entry claims, so the request check runs as for real.
+        capabilities = Capabilities.model_validate(config[alias]["capabilities"])
+        seen["llm"] = fake_llm(seen.pop("reply", "ok"), model="model-x", capabilities=capabilities)
         return seen["llm"]
 
     monkeypatch.setattr("nooa.llm.load_llm", load_llm)
@@ -62,7 +70,7 @@ async def test_playground_declares_historical_python_tool(monkeypatch, loaded, t
         "adapter": "litellm-chat",
         "model": "openai/model",
         "temperature": 0.7,
-        "capabilities": {"tools": True},
+        "capabilities": {"tools": True, "media_input": {"image/*": {"url": True}}},
     }
     assert loaded["max_output_tokens"] == 4096
 
@@ -146,3 +154,89 @@ def test_tool_results_and_the_next_user_message_are_one_input():
             "and now?",
         )
     )
+
+
+async def _replay(content):
+    """Run the playground on one user message with ``content``."""
+    return await trace_routes.run_inference(
+        trace_routes.InferenceRequest(model="m", messages=[{"role": "user", "content": content}])
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_user_message_with_an_inline_image_reaches_the_model(monkeypatch, loaded):
+    monkeypatch.setattr(trace_routes, "get_model_config", lambda model: None)
+    data_url = "data:image/png;base64," + base64.b64encode(PNG).decode()
+    result = await _replay(
+        [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": data_url}},
+        ]
+    )
+    assert result["status"] == "success"
+    (turn,) = loaded["llm"].requests[0].turns
+    text, image = turn.parts
+    assert text == "what is this?"
+    assert isinstance(image, Image)
+    assert image.media_type == "image/png"
+    assert image.data_url == data_url
+
+
+@pytest.mark.asyncio
+async def test_a_linked_image_reaches_the_model_as_a_link(monkeypatch, loaded):
+    monkeypatch.setattr(trace_routes, "get_model_config", lambda model: None)
+    await _replay([{"type": "image_url", "image_url": {"url": "https://example.com/cat.jpg"}}])
+    (turn,) = loaded["llm"].requests[0].turns
+    (image,) = turn.parts
+    assert isinstance(image, Image)
+    assert image.data_url == "https://example.com/cat.jpg"
+    assert image.media_type == "image/jpeg"
+
+
+def test_a_tool_result_keeps_its_image():
+    data_url = "data:image/png;base64," + base64.b64encode(PNG).decode()
+    turns = trace_routes.messages_to_turns(
+        [
+            {
+                "role": "tool",
+                "tool_call_id": "a",
+                "content": [
+                    {"type": "text", "text": "the plot"},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ],
+            }
+        ]
+    )
+    (result,) = turns[0].parts
+    text, image = result.content
+    assert text == "the plot"
+    assert isinstance(image, Image)
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ([{"type": "input_audio", "input_audio": {}}], "'input_audio'"),
+        ([{"type": "image_url", "image_url": {"url": "file:///etc/passwd"}}], "data: or http(s)"),
+        ([{"type": "image_url", "image_url": {"url": "data:image/png;base64,@@"}}], "base64"),
+    ],
+)
+def test_a_block_the_playground_cannot_replay_is_a_clear_400(content, message):
+    with pytest.raises(HTTPException) as caught:
+        trace_routes.messages_to_turns([{"role": "user", "content": content}])
+    assert caught.value.status_code == 400
+    assert message in caught.value.detail
+
+
+def test_an_image_in_an_assistant_message_is_a_clear_400():
+    with pytest.raises(HTTPException) as caught:
+        trace_routes.messages_to_turns(
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}],
+                }
+            ]
+        )
+    assert caught.value.status_code == 400
+    assert "assistant" in caught.value.detail

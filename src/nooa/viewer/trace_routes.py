@@ -731,18 +731,68 @@ def _sandbox_tool(spec: Mapping[str, Any]) -> "Tool":
     )
 
 
-def _text_of(content: Any) -> str:
-    """The text of a chat message's content: a string or a list of text parts."""
+def _image_of(block: Mapping[str, Any]) -> Any:
+    """The ``nooa.media.Image`` of an ``image_url`` block: a base64 ``data:`` URL or a link."""
+    import base64
+    import binascii
+
+    from nooa.media import Image
+
+    image_url = block.get("image_url")
+    url = image_url.get("url") if isinstance(image_url, Mapping) else image_url
+    if not isinstance(url, str) or not url:
+        raise HTTPException(status_code=400, detail="An image_url block needs a URL")
+    if url[:5].lower() == "data:":
+        header, comma, payload = url.partition(",")
+        if not (comma and header.lower().endswith(";base64")):
+            raise HTTPException(status_code=400, detail="An image data URL must be base64")
+        try:
+            data = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError) as e:
+            raise HTTPException(status_code=400, detail="An image data URL has bad base64") from e
+        media_type = header[5:].split(";", 1)[0].strip()
+        return Image.from_bytes(data, media_type=media_type)
+    if url.split(":", 1)[0].lower() in {"http", "https"}:
+        return Image.from_url(url)
+    raise HTTPException(status_code=400, detail="An image URL must be a data: or http(s) URL")
+
+
+def _content_of(content: Any) -> str | tuple[Any, ...]:
+    """A chat message's content as input: its text, or text and images in order.
+
+    ``content`` is a string or a list of ``text`` and ``image_url`` blocks;
+    content with only text comes back as one string.
+    """
     if content is None:
         return ""
     if isinstance(content, str):
         return content
-    texts = []
-    for part in content:
-        if not isinstance(part, Mapping) or part.get("type") != "text":
-            raise HTTPException(status_code=400, detail="The playground replays text only")
-        texts.append(str(part.get("text", "")))
-    return "".join(texts)
+    parts: list[Any] = []
+    for block in content:
+        kind = block.get("type") if isinstance(block, Mapping) else type(block).__name__
+        if kind == "text":
+            parts.append(str(block.get("text", "")))
+        elif kind == "image_url":
+            parts.append(_image_of(block))
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"The playground replays text and image_url blocks, not {kind!r}",
+            )
+    if all(isinstance(part, str) for part in parts):
+        return "".join(parts)
+    return tuple(parts)
+
+
+def _text_of(content: Any, role: str) -> str:
+    """The text of a system or assistant message, which can't carry images."""
+    text = _content_of(content)
+    if not isinstance(text, str):
+        raise HTTPException(
+            status_code=400,
+            detail=f"The playground replays images in user and tool messages only, not in a {role} message",
+        )
+    return text
 
 
 def messages_to_turns(messages: list[dict[str, Any]]) -> tuple[Any, ...]:
@@ -753,12 +803,12 @@ def messages_to_turns(messages: list[dict[str, Any]]) -> tuple[Any, ...]:
     for message in messages:
         role = message.get("role")
         if role in {"system", "developer"}:
-            turns.append(Instructions(text=_text_of(message.get("content"))))
+            turns.append(Instructions(text=_text_of(message.get("content"), role)))
         elif role == "assistant":
             parts: list[Any] = []
             if message.get("reasoning_content"):
                 parts.append(Reasoning(text=str(message["reasoning_content"])))
-            if text := _text_of(message.get("content")):
+            if text := _text_of(message.get("content"), role):
                 parts.append(Text(text=text))
             for call in message.get("tool_calls") or []:
                 function = call["function"]
@@ -768,11 +818,13 @@ def messages_to_turns(messages: list[dict[str, Any]]) -> tuple[Any, ...]:
             turns.append(Output(parts=tuple(parts) or (Text(text=""),)))
         elif role == "tool":
             result = ToolResult(
-                tool_call_id=message["tool_call_id"], content=_text_of(message.get("content"))
+                tool_call_id=message["tool_call_id"], content=_content_of(message.get("content"))
             )
             _add_input(turns, result)
         else:
-            _add_input(turns, _text_of(message.get("content")))
+            content = _content_of(message.get("content"))
+            for part in (content,) if isinstance(content, str) else content:
+                _add_input(turns, part)
     return tuple(turns)
 
 
@@ -802,7 +854,9 @@ def _playground_entry(request: InferenceRequest) -> dict[str, Any]:
         "adapter": "litellm-chat",
         "model": request.model,
         "temperature": request.temperature,
-        "capabilities": {"tools": True},
+        # The endpoint decides whether it takes an image: a refusal comes
+        # back as the provider's error, shown in the playground.
+        "capabilities": {"tools": True, "media_input": {"image/*": {"url": True}}},
     }
     model_config = get_model_config(request.model)
     if not model_config:
