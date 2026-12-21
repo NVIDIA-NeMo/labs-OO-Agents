@@ -213,7 +213,8 @@ can reach: for a task text you do not trust (for example one copied from a
 benchmark rollout), run the worker in a container that can reach only the
 model server, start it with an environment that holds no credentials (for
 example `env -i PATH="$PATH" HOME="$HOME" ...`: the agent's commands inherit
-the worker's environment), keep real keys out of the payload,
+the worker's environment), mount no folder that holds credential files
+into it, keep real keys out of the payload,
 and copy only the task text from the rollout, not its tool or server grants
 (`tools`, `tool_access`, `mcp_servers`). All payload keys are listed in the module text of
 `nooa_bench.gym_worker`.
