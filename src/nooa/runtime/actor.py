@@ -58,7 +58,7 @@ from nooa.events import (
     LLMCallStart,
     SystemPrompt,
 )
-from nooa.llm.errors import ContextExceeded, InvalidOutput, MediaRejected, OutputLimit, Refused
+from nooa.llm.errors import ContextExceeded, InvalidOutput, OutputLimit, Refused
 from nooa.llm.types import Text
 from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.cell_deadline import run_with_deadline
@@ -529,13 +529,9 @@ class ActorRuntime:
         """``await call()``, recovering once each with the registered recoveries, then the window.
 
         The registered recoveries (:mod:`nooa.runtime.request_recovery`, e.g.
-        media's image limit) are asked in order, then the history compaction:
-        on ``ContextExceeded`` (the request is too long) or ``MediaRejected``
-        (the provider refused an attachment, e.g. an expired image URL, which
-        every later request would send again) the agent's summarizers compact
-        the history (``_compact_for_overflow``; after ``MediaRejected`` the
-        kept recent events also lose their attachments); without one the
-        failure propagates. Both share one compaction per request.
+        media's image limit) are asked in order, then the context window: on
+        ``ContextExceeded`` the agent's summarizers compact the history
+        (``_compact_for_overflow``); without one the failure propagates.
         After a recovery the request is rebuilt and the call made again, so
         each retry is covered by the other recoveries. A
         ``SummarizationError`` (a failed history summary the caller asked to
@@ -543,9 +539,9 @@ class ActorRuntime:
         """
 
         async def context_window(exc: BaseException) -> bool | None:
-            if not isinstance(exc, (ContextExceeded, MediaRejected)):
+            if not isinstance(exc, ContextExceeded):
                 return None
-            return await self._compact_for_overflow(drop_media=isinstance(exc, MediaRejected))
+            return await self._compact_for_overflow()
 
         handlers: list[Callable[[BaseException], Any]] = [
             recovery.recover for recovery in self._request_recoveries
@@ -574,27 +570,20 @@ class ActorRuntime:
                     raise
                 await rebuild()
 
-    async def _compact_for_overflow(self, *, drop_media: bool = False) -> bool:
+    async def _compact_for_overflow(self) -> bool:
         """Ask the agent's summarizers to compact the history now; True if one did.
 
         Called once per request when the model refused it as too long for its
-        context window, or refused an attachment in it. The agent's summarizers
-        (``SummarizationAgent.install``) compact on demand (``compact_now``):
-        the older history is summarized at once from a text rendering (the
-        summary request carries no attachments) and the summarized events,
-        their attachments included, leave the history; the request is rebuilt
-        and sent again. The most recent events are kept as they are; with
-        ``drop_media`` (the provider refused an attachment) their attachments
-        are removed too, each replaced by a note in its event's text, so the
-        retry carries none. An overflow keeps them. Without a summarizer
+        context window. The agent's summarizers (``SummarizationAgent.install``)
+        compact on demand (``compact_now``): the older history is summarized at
+        once, and the request is rebuilt and sent again. Without a summarizer
         there is no recovery and the failure propagates.
         """
         for summarizer in getattr(self.agent, "_summarizers", ()) or ():
             try:
-                if await summarizer.compact_now(drop_media=drop_media):
+                if await summarizer.compact_now():
                     logger.warning(
-                        "request refused (too long or an attachment): "
-                        "%s compacted the history; retrying once",
+                        "context window exceeded: %s compacted the history; retrying once",
                         type(summarizer).__name__,
                     )
                     return True
@@ -908,9 +897,8 @@ class ActorRuntime:
 
         # Build the request from context + events (timers inside _build_request).
         # No proactive clamping: recovery is error-driven. If the model refuses
-        # the request as too long or refuses an attachment in it, the
-        # summarizer compacts the history, the request is rebuilt and sent
-        # once more.
+        # the request as too long, the summarizer compacts the history, the
+        # request is rebuilt and sent once more.
         # Each build replaces the whole request: turns, event ids, trailing
         # context and stats always come from the same render.
         async def build() -> _BuiltRequest:

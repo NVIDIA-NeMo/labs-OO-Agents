@@ -925,7 +925,7 @@ async def test_only_summarization_errors_skip_the_request_recoveries():
     class Runtime:
         _request_recoveries = [Recovery()]
 
-        async def _compact_for_overflow(self, *, drop_media=False):
+        async def _compact_for_overflow(self):
             pytest.fail("window recovery ran")
 
     async def rebuild():

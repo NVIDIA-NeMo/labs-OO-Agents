@@ -65,7 +65,7 @@ async def test_other_failures_are_not_recovered():
     agent = _A(llm=llm)
     compactions = []
 
-    async def compact_now(*, drop_media=False):
+    async def compact_now():
         compactions.append(True)
         return True
 
@@ -84,7 +84,7 @@ async def test_the_summarizer_compacts_and_the_rebuilt_request_is_sent_once_more
     old = [key for key, _event in agent.event_manager.items()]
     agent.event_manager.add(Message(content="recent message"))
 
-    async def compact_now(*, drop_media=False):
+    async def compact_now():
         agent.event_manager.collapse(old[0], old[-1], "SUMMARY OF OLD MESSAGES")
         return True
 
@@ -106,14 +106,14 @@ async def test_a_second_overflow_propagates():
     agent.event_manager.add(Message(content="hello"))
     compactions = []
 
-    async def compact_now(*, drop_media=False):
-        compactions.append(drop_media)
+    async def compact_now():
+        compactions.append(True)
         return True
 
     agent._summarizers = [_Summarizer(compact_now)]
     with pytest.raises(ContextExceeded, match="still too long"):
         await _generate(agent, llm)
-    assert compactions == [False]  # an overflow keeps the kept attachments
+    assert compactions == [True]
     assert len(llm.requests) == 2
 
 
@@ -122,7 +122,7 @@ async def test_nothing_to_compact_propagates_the_overflow():
     llm = fake_llm(ContextExceeded("too long"), "unused")
     agent = _A(llm=llm)
 
-    async def compact_now(*, drop_media=False):
+    async def compact_now():
         return False
 
     agent._summarizers = [_Summarizer(compact_now)]
@@ -357,369 +357,3 @@ async def test_applying_a_finished_summary_counts_as_a_compaction():
     finally:
         await summarizer.aclose()
     assert "SUMMARY OF OLD MESSAGES" in str(list(agent.event_manager.items()))
-
-
-# --- A refused attachment (MediaRejected) takes the same path -----------------
-#
-# A provider that cannot read an attachment in the history (an image URL that
-# expired, a file it cannot open) refuses every request that still carries it.
-# The runtime treats it like an overflow: the summarizer compacts the older
-# history from text, the stale attachment leaves with it, the recent events it
-# keeps lose their attachments (a note in each event's text says so), and the
-# request is sent once more. An overflow keeps the recent attachments.
-
-PNG_BAD = b"\x89PNG-expired-image"
-PNG_OK = b"\x89PNG-fine-image"
-
-
-def _media_parts(request) -> list:
-    """Every media part a request sends: in the turns and in tool results."""
-    from nooa.llm import ToolResult as WireToolResult
-    from nooa.media import Audio, File, Image, Video
-
-    media = (Image, Audio, Video, File)
-    found = []
-    for turn in request.turns:
-        for part in getattr(turn, "parts", ()):
-            items = part.content if isinstance(part, WireToolResult) else (part,)
-            found.extend(item for item in items if isinstance(item, media))
-    return found
-
-
-class _RejectsOneImageAdapter:
-    """A model that refuses any request carrying the ``bad`` image, like an expired URL.
-
-    Main requests answer ``"answer"``; summary requests (they have an output
-    type) answer a summary. Every request is recorded.
-    """
-
-    connection_settings = ()  # it makes no connections
-
-    def __init__(self, bad, *, overflow_first: bool = False) -> None:
-        from nooa.llm.testing import FAKE_CAPABILITIES
-
-        self.bad_url = bad.data_url
-        self.overflow_first = overflow_first
-        self.max_output_tokens = None
-        self.capabilities = FAKE_CAPABILITIES
-        self.main_requests: list = []
-        self.summary_requests: list = []
-        self.rejected = 0
-
-    async def asend(self, request):
-        from nooa.llm import LLMResponse, MediaRejected, Output, Text
-
-        summary = request.output_type is not None
-        (self.summary_requests if summary else self.main_requests).append(request)
-        if not summary and self.overflow_first:
-            self.overflow_first = False
-            raise ContextExceeded("too long")
-        if any(getattr(item, "data_url", None) == self.bad_url for item in _media_parts(request)):
-            self.rejected += 1
-            raise MediaRejected("failed to download image")
-        if summary:
-            parsed = request.output_type(value="SUMMARY OF OLD EVENTS")
-            text = parsed.model_dump_json()
-        else:
-            parsed, text = None, "answer"
-        return LLMResponse(
-            output=Output(parts=(Text(text=text),)),
-            parsed=parsed,
-            model_name="rejects-one-image",
-        )
-
-    def send(self, request):  # pragma: no cover - async only
-        raise NotImplementedError
-
-
-def _image_task(prompt: str, image):
-    from nooa.events import Task
-    from nooa.runtime.media_capture import media_to_content_block
-
-    return Task(prompt=prompt, images=[media_to_content_block(image)])
-
-
-def _image_output(stdout: str, image):
-    """A cell's output with an image from ``show()`` (a screenshot, say)."""
-    from nooa.events import PythonOutput, ResultStatus
-    from nooa.runtime.media_capture import media_to_content_block
-
-    return PythonOutput(
-        tool_call_id="call_1",
-        execution_status=ResultStatus.COMPLETE,
-        execution_count=1,
-        stdout=stdout,
-        images=[media_to_content_block(image)],
-    )
-
-
-NOTE = "[1 attachment removed: the provider could not read an attachment]"
-
-
-def _rejecting_agent(preserve_recent=2, overflow_first=False, **config):
-    from nooa.agents import TokenBudgetSummarizer
-    from nooa.llm import LLM
-    from nooa.media import Image
-
-    bad = Image.from_bytes(PNG_BAD, media_type="image/png")
-    adapter = _RejectsOneImageAdapter(bad, overflow_first=overflow_first)
-    llm = LLM(adapter, model="rejects-one-image")
-    agent = _A(llm=llm)
-    install_summarizer(SummarizationConfig(preserve_recent=preserve_recent, **config), agent)
-    summarizer = agent._summarizers[0]
-    assert isinstance(summarizer, TokenBudgetSummarizer)
-    return agent, llm, adapter, bad, summarizer
-
-
-@pytest.mark.asyncio
-async def test_an_old_rejected_image_is_compacted_away_and_the_retry_succeeds():
-    agent, llm, adapter, bad, summarizer = _rejecting_agent()
-    agent.event_manager.add(_image_task("look at this old picture", bad))
-    for index in range(3):
-        agent.event_manager.add(Message(content=f"old message {index}"))
-    agent.event_manager.add(Message(content="recent message"))
-    try:
-        response, _event_id = await _generate(agent, llm)
-    finally:
-        await summarizer.aclose()
-
-    assert response.content == "answer"
-    # Refused once with the image; compacted; sent once more without it.
-    assert len(adapter.main_requests) == 2
-    assert adapter.rejected == 1
-    first, retried = adapter.main_requests
-    assert [item.data_url for item in _media_parts(first)] == [bad.data_url]
-    assert _media_parts(retried) == []
-    assert "SUMMARY OF OLD EVENTS" in _text(retried)
-    assert "recent message" in _text(retried)
-    assert "old message 0" not in _text(retried)
-    # The image is gone from the stored history, not only from the request.
-    assert not any(getattr(event, "images", None) for event in agent.event_manager.values())
-
-
-@pytest.mark.asyncio
-async def test_the_summary_request_carries_text_only():
-    agent, llm, adapter, bad, summarizer = _rejecting_agent()
-    agent.event_manager.add(_image_task("look at this old picture", bad))
-    for index in range(3):
-        agent.event_manager.add(Message(content=f"old message {index}"))
-    agent.event_manager.add(Message(content="recent message"))
-    try:
-        await _generate(agent, llm)
-    finally:
-        await summarizer.aclose()
-
-    from nooa.llm import Text
-
-    assert adapter.summary_requests
-    for request in adapter.summary_requests:
-        assert _media_parts(request) == []
-        parts = [part for turn in request.turns for part in getattr(turn, "parts", ())]
-        assert parts and all(isinstance(part, (str, Text)) for part in parts)
-    # The summarized source still names the task the image came with.
-    assert "look at this old picture" in _text(adapter.summary_requests[0])
-
-
-def _assert_heals_in_one_retry(agent, adapter, bad, event_text):
-    """The first request carries the bad image and is refused; the retry has none, and the note."""
-    assert len(adapter.main_requests) == 2
-    assert adapter.rejected == 1
-    first, retried = adapter.main_requests
-    assert bad.data_url in [item.data_url for item in _media_parts(first)]
-    assert _media_parts(retried) == []
-    assert NOTE in _text(retried)
-    assert event_text in _text(retried)
-    # The stored event lost its image and carries the note instead.
-    [event] = [event for event in agent.event_manager.values() if event_text in str(event)]
-    assert event.images == []
-    assert NOTE in str(event)
-
-
-@pytest.mark.asyncio
-async def test_a_rejected_image_in_the_newest_message_of_a_new_session_heals_in_the_same_turn():
-    agent, llm, adapter, bad, summarizer = _rejecting_agent(preserve_recent=10)
-    agent.event_manager.add(_image_task("what is in this picture?", bad))
-    try:
-        response, _ = await _generate(agent, llm)
-    finally:
-        await summarizer.aclose()
-
-    # Nothing older to summarize: only the kept message's image is dropped.
-    assert response.content == "answer"
-    assert adapter.summary_requests == []
-    _assert_heals_in_one_retry(agent, adapter, bad, "what is in this picture?")
-    [task] = [event for event in agent.event_manager.values() if hasattr(event, "prompt")]
-    assert task.prompt == "what is in this picture?\n" + NOTE
-
-
-@pytest.mark.asyncio
-async def test_a_rejected_image_in_an_older_kept_event_heals_in_the_same_turn():
-    agent, llm, adapter, bad, summarizer = _rejecting_agent(preserve_recent=10)
-    agent.event_manager.add(_image_task("look at this earlier picture", bad))
-    for index in range(3):
-        agent.event_manager.add(Message(content=f"message {index}"))
-    try:
-        response, _ = await _generate(agent, llm)
-        assert response.content == "answer"
-        _assert_heals_in_one_retry(agent, adapter, bad, "look at this earlier picture")
-        assert "message 2" in _text(adapter.main_requests[-1])
-
-        # The next turn sends one request, accepted.
-        agent.event_manager.add(Message(content="next question"))
-        response, _ = await _generate(agent, llm)
-        assert response.content == "answer"
-        assert len(adapter.main_requests) == 3
-        assert adapter.rejected == 1
-    finally:
-        await summarizer.aclose()
-
-
-@pytest.mark.asyncio
-async def test_a_rejected_image_in_a_cell_output_heals_in_the_same_turn():
-    """A screenshot from ``show()`` in a cell's output is dropped the same way."""
-    agent, llm, adapter, bad, summarizer = _rejecting_agent(preserve_recent=10)
-    agent.event_manager.add(Message(content="take a screenshot"))
-    agent.event_manager.add(_image_output("screenshot taken", bad))
-    try:
-        response, _ = await _generate(agent, llm)
-    finally:
-        await summarizer.aclose()
-
-    assert response.content == "answer"
-    _assert_heals_in_one_retry(agent, adapter, bad, "screenshot taken")
-    [output] = [event for event in agent.event_manager.values() if hasattr(event, "stdout")]
-    assert output.stdout == "screenshot taken\n" + NOTE
-
-
-@pytest.mark.asyncio
-async def test_an_overflow_keeps_the_images_of_the_kept_events():
-    from nooa.media import Image
-
-    agent, llm, adapter, _bad, summarizer = _rejecting_agent(preserve_recent=3, overflow_first=True)
-    fine = Image.from_bytes(PNG_OK, media_type="image/png")
-    for index in range(3):
-        agent.event_manager.add(Message(content=f"old message {index}"))
-    agent.event_manager.add(_image_task("a picture that is fine", fine))
-    agent.event_manager.add(Message(content="recent message"))
-    try:
-        response, _ = await _generate(agent, llm)
-    finally:
-        await summarizer.aclose()
-
-    assert response.content == "answer"
-    assert len(adapter.main_requests) == 2  # too long, compacted, sent once more
-    assert adapter.rejected == 0
-    assert "SUMMARY OF OLD EVENTS" in _text(adapter.main_requests[-1])
-    for request in adapter.main_requests:
-        assert [item.data_url for item in _media_parts(request)] == [fine.data_url]
-    assert NOTE not in _text(adapter.main_requests[-1])
-    [task] = [event for event in agent.event_manager.values() if getattr(event, "images", None)]
-    assert task.prompt == "a picture that is fine"
-
-
-@pytest.mark.asyncio
-async def test_compact_now_drops_kept_attachments_only_when_asked():
-    agent, _llm, _adapter, bad, summarizer = _rejecting_agent(preserve_recent=10)
-    agent.event_manager.add(_image_task("what is in this picture?", bad))
-    try:
-        assert await summarizer.compact_now() is False
-        [task] = agent.event_manager.values()
-        assert len(task.images) == 1
-        assert await summarizer.compact_now(drop_media=True) is True
-        assert task.images == [] and task.prompt.endswith(NOTE)
-        assert await summarizer.compact_now(drop_media=True) is False  # nothing left
-    finally:
-        await summarizer.aclose()
-
-
-@pytest.mark.asyncio
-async def test_without_a_summarizer_a_rejected_image_propagates_after_one_call():
-    from nooa.llm import MediaRejected
-
-    llm = fake_llm(MediaRejected("failed to download image"), "unused")
-    agent = _A(llm=llm)
-    agent.event_manager.add(Message(content="hello"))
-
-    with pytest.raises(MediaRejected):
-        await _generate(agent, llm)
-    assert len(llm.requests) == 1
-
-
-@pytest.mark.asyncio
-async def test_a_rejected_image_compacts_and_the_rebuilt_request_is_sent_once_more():
-    from nooa.llm import MediaRejected
-
-    llm = fake_llm(MediaRejected("failed to download image"), "answer")
-    agent = _A(llm=llm)
-    agent.event_manager.add(Message(content="hello"))
-    compactions = []
-
-    async def compact_now(*, drop_media=False):
-        compactions.append(drop_media)
-        return True
-
-    agent._summarizers = [_Summarizer(compact_now)]
-    response, _ = await _generate(agent, llm)
-    assert response.content == "answer"
-    assert compactions == [True]  # asked to drop the kept attachments
-    assert len(llm.requests) == 2
-
-
-@pytest.mark.asyncio
-async def test_a_second_rejection_propagates():
-    from nooa.llm import MediaRejected
-
-    llm = fake_llm(MediaRejected("first"), MediaRejected("again"), "unused")
-    agent = _A(llm=llm)
-    agent.event_manager.add(Message(content="hello"))
-    compactions = []
-
-    async def compact_now(*, drop_media=False):
-        compactions.append(True)
-        return True
-
-    agent._summarizers = [_Summarizer(compact_now)]
-    with pytest.raises(MediaRejected, match="again"):
-        await _generate(agent, llm)
-    assert compactions == [True]
-    assert len(llm.requests) == 2
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("order", ["overflow-then-media", "media-then-overflow"])
-async def test_an_overflow_and_a_rejection_share_one_compaction(order):
-    from nooa.llm import MediaRejected
-
-    failures = [ContextExceeded("too long"), MediaRejected("failed to download image")]
-    if order == "media-then-overflow":
-        failures.reverse()
-    llm = fake_llm(*failures, "unused")
-    agent = _A(llm=llm)
-    agent.event_manager.add(Message(content="hello"))
-    compactions = []
-
-    async def compact_now(*, drop_media=False):
-        compactions.append(True)
-        return True
-
-    agent._summarizers = [_Summarizer(compact_now)]
-    with pytest.raises(type(failures[1])):
-        await _generate(agent, llm)
-    assert compactions == [True]
-    assert len(llm.requests) == 2
-
-
-@pytest.mark.asyncio
-async def test_nothing_to_compact_propagates_the_rejection():
-    from nooa.llm import MediaRejected
-
-    llm = fake_llm(MediaRejected("failed to download image"), "unused")
-    agent = _A(llm=llm)
-
-    async def compact_now(*, drop_media=False):
-        return False
-
-    agent._summarizers = [_Summarizer(compact_now)]
-    with pytest.raises(MediaRejected):
-        await _generate(agent, llm)
-    assert len(llm.requests) == 1

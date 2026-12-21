@@ -601,24 +601,14 @@ class SummarizationAgent(Agent):
 
     @hidden
     @no_trace
-    async def compact_now(self, *, drop_media: bool = False) -> bool:
+    async def compact_now(self) -> bool:
         """Summarize the older history now and apply it at once; True if the history changed.
 
         The runtime calls this when the model refused a request as too long
-        for its context window, or refused an attachment in it (forced
-        compaction; the summaries are made from text, so the collapsed events'
-        attachments leave the history); it then rebuilds the
+        for its context window (forced compaction); it then rebuilds the
         request and sends it once more. Every event older than the most
         recent ones (``preserve_recent`` of the config, else 2) collapses
         into summaries. A summary still running is awaited and applied first.
-
-        With ``drop_media`` (the provider refused an attachment), the events
-        the compaction leaves as they are lose their attachments too: each
-        event's ``images`` are removed from the stored event and a short note
-        saying so is added to its text (a task's prompt, a cell's output), so
-        the rebuilt request carries no attachment and the model reads why.
-        Dropping attachments alone counts as a change. Without it (a request
-        too long) the kept events keep their attachments.
 
         The older history is usually too long for one summary request too, so
         it is summarized in passes, oldest first: each pass takes the oldest
@@ -677,8 +667,6 @@ class SummarizationAgent(Agent):
             changed = True
             if end == selected[-1][0]:
                 break
-        if drop_media and _drop_attachments(manager):
-            changed = True
         return changed or applied
 
     @hidden
@@ -946,34 +934,6 @@ class SummarizationAgent(Agent):
 # =============================================================================
 # Helper Functions
 # =============================================================================
-def _drop_attachments(manager: Any) -> bool:
-    """Remove the attachments of the active events, with a note in each one's text.
-
-    The events that store attachments are a ``Task`` (the user's message;
-    the note goes in its ``prompt``) and a ``PythonOutput`` (``show()`` in a
-    cell, a screenshot; the note goes in its ``stdout``): the request renderer
-    turns their ``images`` into media and renders the text field with them.
-    True if any attachment was removed.
-    """
-    from nooa.events import PythonOutput, Task
-
-    changed = False
-    for tag, event in list(manager.items()):
-        images = getattr(event, "images", None)
-        if not images or not isinstance(event, (Task, PythonOutput)):
-            continue
-        count = len(images)
-        note = (
-            f"[{count} attachment{'s' if count != 1 else ''} removed: "
-            "the provider could not read an attachment]"
-        )
-        field = "prompt" if isinstance(event, Task) else "stdout"
-        text = getattr(event, field) or ""
-        if manager.update(tag, images=[], **{field: f"{text}\n{note}" if text else note}):
-            changed = True
-    return changed
-
-
 def _turn_safe_cut(pairs: "Sequence[tuple[str, EventBase]]", cut: int) -> int:
     """``cut`` moved back so that ``pairs[:cut]`` never splits a tool-call turn.
 

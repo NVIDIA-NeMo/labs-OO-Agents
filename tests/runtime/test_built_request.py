@@ -34,7 +34,7 @@ async def test_rebuild_after_compaction_sends_one_consistent_request(middleware)
     old = [key for key, _event in agent.event_manager.items()][:-2]
 
     class Summarizer:
-        async def compact_now(self, *, drop_media=False):
+        async def compact_now(self):
             agent.event_manager.collapse(old[0], old[-1], "summary of the older messages")
             return True
 
