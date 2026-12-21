@@ -254,6 +254,7 @@ async def _three_image_events() -> ImageAgent:
     "error,kept,session_limit",
     [
         (MediaLimit("Too many images: 3 (max 2)", limit=2), 2, 2),  # kept for the session
+        (MediaLimit("No images allowed", limit=0), 0, 0),  # a stated 0 is kept as 0
         (MediaLimit("the request has too much media"), 1, None),  # no limit: the newest half
         # the runtime does not read the message: only the adapter sets the limit
         (MediaLimit("Too many images: 3 (max 2)"), 1, None),

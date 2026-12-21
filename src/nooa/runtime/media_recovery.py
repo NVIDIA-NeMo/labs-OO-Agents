@@ -171,7 +171,7 @@ class ImageLimitRecovery:
     is the image count one request may hold when the provider stated one
     (the adapter reads it). The recovery keeps the newest images up to that
     count, collapses older image events and retries; later requests of the
-    session stay under it (at least one image). Without a ``limit``, this
+    session stay under it; a stated limit of 0 collapses every image. Without a ``limit``, this
     one retry keeps the newest half of the images the request sent, and no
     limit is remembered.
     """
@@ -201,7 +201,7 @@ class ImageLimitRecovery:
         if self.collapse(limit) == 0:
             return None  # nothing left to collapse: the same request would fail again
         if stated is not None:
-            self.limit = max(stated, 1)  # the session's later requests stay under it
+            self.limit = stated  # the session's later requests stay under it (0: no images)
         logger.warning(
             "Provider media limit: kept the newest %d images and retrying: %s",
             limit,
