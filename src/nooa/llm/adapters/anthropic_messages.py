@@ -56,6 +56,7 @@ from nooa.llm.adapters._shared import (
     check_tool_name,
     effective_settings,
     has_media,
+    invalid_output,
     json_instruction,
     merge_fields,
     read_api_key,
@@ -462,7 +463,8 @@ class AnthropicMessagesAdapter:
             # A turn that calls tools is not the answer yet. With "must_not"
             # the LLM class removes the calls, and reports a reply of calls only.
             return response
-        return response.model_copy(update={"parsed": _parse(request.output_type, parts)})
+        parsed = _parse(request.output_type, parts, response)
+        return response.model_copy(update={"parsed": parsed})
 
 
 # ---- capabilities ----
@@ -803,16 +805,15 @@ def _check_stop(
         )
 
 
-def _parse(output_type: type[BaseModel], parts: list[Text | ToolCall | Reasoning]) -> BaseModel:
-    """The answer validated into ``output_type``; an answer that does not fit is ``BadRequest``."""
+def _parse(
+    output_type: type[BaseModel], parts: list[Text | ToolCall | Reasoning], response: LLMResponse
+) -> BaseModel:
+    """The answer validated into ``output_type``; ``InvalidOutput`` (with ``response``) if it does not fit."""
     text = "".join(part.text for part in parts if isinstance(part, Text))
     try:
         return output_type.model_validate_json(strip_fence(text))
     except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
+        raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
 def _usage(usage: Any) -> LLMUsage | None:

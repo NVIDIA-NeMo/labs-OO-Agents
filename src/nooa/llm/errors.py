@@ -24,6 +24,7 @@ __all__ = [
     "CallTimeout",
     "ConfigError",
     "ContextExceeded",
+    "InvalidOutput",
     "MediaLimit",
     "MediaRejected",
     "ModelError",
@@ -170,6 +171,40 @@ class Refused(ModelError):
         return (_rebuild_with, (type(self), self.message, {**_state(self), "reason": self.reason}))
 
 
+class InvalidOutput(ModelError):
+    """The reply came back, but its answer does not fit the request's ``output_type``.
+
+    ``partial`` is the whole response (its text, and its usage: the reply was
+    paid for), without ``parsed``. ``validation_error`` is the validation
+    message, which says what did not fit, so a caller can ask the model to
+    repair its answer; the ``pydantic.ValidationError`` itself, when there is
+    one, is the ``__cause__``. Not retried by the ``LLM``: whether to ask
+    again, and with what feedback, is the caller's choice.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial: LLMResponse | None = None,
+        validation_error: str = "",
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, retry_after=retry_after)
+        self.partial = partial
+        self.validation_error = validation_error
+
+    def __reduce__(self) -> _Reduced:
+        return (
+            _rebuild_with,
+            (
+                type(self),
+                self.message,
+                {**_state(self), "validation_error": self.validation_error},
+            ),
+        )
+
+
 class BadRequest(ModelError):
     """The provider rejected the request, or the call failed in an unexpected way."""
 
@@ -182,7 +217,7 @@ class ConfigError(ModelError):
     """The model is configured wrongly or can't be used as configured."""
 
 
-def _state(error: OutputLimit | Refused) -> dict[str, object]:
+def _state(error: OutputLimit | Refused | InvalidOutput) -> dict[str, object]:
     partial = error.partial
     if partial is not None:  # live objects: the provider reply, and a parsed model of any class
         partial = partial.model_copy(update={"raw_response": None, "parsed": None})

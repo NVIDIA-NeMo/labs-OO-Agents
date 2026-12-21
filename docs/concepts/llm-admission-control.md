@@ -36,7 +36,9 @@ slots in the same limiter.
   and a `SummarizationError` (see
   [Summarizing history](../summarizing-history.md)), end the strategy's call:
   CodeAct and PurePython re-raise it, from model requests and from prefill,
-  instead of sending another request.
+  instead of sending another request. Predict handles one itself: an answer
+  that does not fit the return type (`InvalidOutput`) is sent back with the
+  validation error, up to `PredictConfig.max_retries` attempts.
 
 `ConcurrencyLimiter` is in-process: use one instance within one event loop.
 It does not coordinate separate processes or hosts.

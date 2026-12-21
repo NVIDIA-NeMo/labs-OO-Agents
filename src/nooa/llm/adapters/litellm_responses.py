@@ -73,6 +73,7 @@ from nooa.llm.adapters._shared import (
     check_tool_name,
     effective_settings,
     has_media,
+    invalid_output,
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
@@ -551,7 +552,7 @@ class LiteLLMResponsesAdapter:
             # done; under must_not the LLM class drops the calls, and a reply
             # holding only calls fails there
             return result
-        parsed = _parse_answer(request.output_type, _answer_text(answer))
+        parsed = _parse_answer(request.output_type, _answer_text(answer), result)
         return result.model_copy(update={"parsed": parsed})
 
 
@@ -1098,8 +1099,10 @@ def _usage(usage: Any, response: Any) -> LLMUsage | None:
     )
 
 
-def _parse_answer(output_type: type[BaseModel], content: str | None) -> BaseModel:
-    """The answer validated into ``output_type``; an answer that does not fit is ``BadRequest``.
+def _parse_answer(
+    output_type: type[BaseModel], content: str | None, response: LLMResponse
+) -> BaseModel:
+    """The answer validated into ``output_type``; ``InvalidOutput`` (with ``response``) if it does not fit.
 
     Cut-off and refused replies never get here: the adapter raises
     ``OutputLimit`` and ``Refused`` for them first.
@@ -1107,10 +1110,7 @@ def _parse_answer(output_type: type[BaseModel], content: str | None) -> BaseMode
     try:
         return output_type.model_validate_json(strip_fence(content or ""))
     except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
+        raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
 def _cost(response: Any) -> float | None:

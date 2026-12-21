@@ -62,6 +62,7 @@ from nooa.llm.adapters._shared import (
     check_tool_name,
     effective_settings,
     has_media,
+    invalid_output,
     keep_last_breakpoints,
     merge_fields,
     request_fields,
@@ -768,20 +769,17 @@ def _finish(
         return response
     if has_calls and (request.tool_use != "must_not" or not answer):
         return response
-    parsed = _parse_answer(request.output_type, answer)
+    parsed = _parse_answer(request.output_type, answer, response)
     return response.model_copy(update={"parsed": parsed})
 
 
-def _parse_answer(output_type: type[BaseModel], text: str) -> BaseModel:
-    """The answer validated into ``output_type``; ``BadRequest`` when it does not fit."""
+def _parse_answer(output_type: type[BaseModel], text: str, response: LLMResponse) -> BaseModel:
+    """The answer validated into ``output_type``; ``InvalidOutput`` (with ``response``) if it does not fit."""
     answer = strip_fence(text)
     try:
         return output_type.model_validate_json(answer)
     except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
+        raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
 def _native(item: Any) -> dict[str, Any]:

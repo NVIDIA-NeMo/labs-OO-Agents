@@ -42,6 +42,7 @@ from nooa.llm.errors import (
     CallTimeout,
     ConfigError,
     ContextExceeded,
+    InvalidOutput,
     MediaLimit,
     MediaRejected,
     ModelError,
@@ -74,6 +75,8 @@ def default_failure(check: Check, exc: ModelError) -> Finding:
 
     - ``BadRequest``, ``MediaRejected`` and ``MediaLimit``: ``failed``, the
       feature is left out.
+    - ``InvalidOutput`` (the answer does not fit the check's output type):
+      ``failed``, the feature is left out.
     - ``ContextExceeded``: ``failed``, and the context window may be wrong.
     - ``RateLimited``, ``Transient`` and ``CallTimeout``: ``unclear``, the
       feature is left out and the check should be run again.
@@ -95,6 +98,8 @@ def default_failure(check: Check, exc: ModelError) -> Finding:
         )
     if isinstance(exc, (BadRequest, MediaRejected, MediaLimit)):
         return Finding("failed", detail=f"the endpoint rejected the check: {message}")
+    if isinstance(exc, InvalidOutput):
+        return Finding("failed", detail=f"the answer does not fit the check's type: {message}")
     if isinstance(exc, (RateLimited, Transient, CallTimeout)):
         return Finding(
             "unclear",

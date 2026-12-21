@@ -388,3 +388,46 @@ async def test_an_unreadable_200_reply_is_a_bad_request(content: bytes, mode: st
             await adapter.asend(request)
     assert type(caught.value) is BadRequest
     assert "invalid reply" in caught.value.message
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_an_answer_that_does_not_fit_is_invalid_output_with_the_reply(mode: str) -> None:
+    from nooa.llm import InvalidOutput, ModelError
+
+    body = {
+        **_RESPONSE,
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                    {"type": "output_text", "text": '{"value": "four"}', "annotations": []}
+                ],
+            }
+        ],
+        "usage": {
+            "input_tokens": 5,
+            "output_tokens": 3,
+            "total_tokens": 8,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        },
+    }
+    adapter, _clients = _replying(200, body)
+    request = LLMRequest(turns=[Input(parts=["2+2"])], output_type=Answer)
+    with pytest.raises(ModelError) as caught:
+        if mode == "sync":
+            adapter.send(request)
+        else:
+            await adapter.asend(request)
+    failure = caught.value
+    assert type(failure) is InvalidOutput and failure.message.startswith("gym-responses")
+    assert failure.partial is not None and failure.partial.parsed is None
+    assert [p.text for p in failure.partial.output.parts if isinstance(p, Text)] == [
+        '{"value": "four"}'
+    ]
+    assert failure.partial.usage is not None and failure.partial.usage.output_tokens == 3
+    assert "value" in failure.validation_error

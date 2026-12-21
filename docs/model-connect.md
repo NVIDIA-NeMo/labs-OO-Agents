@@ -98,6 +98,7 @@ is told apart by its error:
 | Error | Result |
 |---|---|
 | `BadRequest`, `MediaRejected`, `MediaLimit` | *failed*: the feature is left out |
+| `InvalidOutput` | *failed*: the answer does not fit the check's type, so the feature is left out |
 | `ContextExceeded` | *failed*; the context window may be wrong |
 | `RateLimited`, `Transient`, `CallTimeout` | *unclear*: run the check again later |
 | `OutputLimit` | *unclear*: the reply was cut off at the reply cap |

@@ -118,6 +118,7 @@ Each item of `data.results` has `name`, `status` (`passed`, `failed`,
 | Error | What it means |
 |---|---|
 | `BadRequest`, `MediaRejected`, `MediaLimit` | the endpoint refused the feature; it is left out of the entry |
+| `InvalidOutput` | the answer did not fit the check's type; the feature is left out of the entry |
 | `ContextExceeded` | the request was too long; the context window may be wrong |
 | `RateLimited`, `Transient`, `CallTimeout` | busy or slow: *unclear*; try again later, with the user's agreement |
 | `OutputLimit` | the reply hit the reply cap: *unclear* |

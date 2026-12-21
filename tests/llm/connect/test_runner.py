@@ -26,6 +26,7 @@ from nooa.llm import (
     ConfigError,
     ContextExceeded,
     Input,
+    InvalidOutput,
     LLMRequest,
     LLMResponse,
     LLMUsage,
@@ -221,6 +222,7 @@ def test_reasoning_settings_of_a_check_are_loaded_with_its_level():
     ("error", "status"),
     [
         (BadRequest("no such parameter"), "failed"),
+        (InvalidOutput("the answer does not fit"), "failed"),
         (MediaRejected("png not accepted"), "failed"),
         (MediaLimit("too large"), "failed"),
         (ContextExceeded("too long"), "failed"),

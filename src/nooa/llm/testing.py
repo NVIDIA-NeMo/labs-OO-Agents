@@ -25,7 +25,8 @@ Script items:
 - a callable: called with the ``LLMRequest`` and its result used as above.
 
 With an ``output_type`` in the request, a text reply is validated into it as
-``parsed`` (a reply that calls tools is not parsed), as the real adapters do.
+``parsed`` (a reply that calls tools is not parsed), as the real adapters do;
+one that does not fit raises ``InvalidOutput`` with the reply.
 
 ``tool_reply`` and ``reasoning_reply`` build the common ``Output`` items.
 """
@@ -42,7 +43,7 @@ from typing import Any, ClassVar
 from pydantic import ValidationError
 
 from nooa.llm.capabilities import Capabilities, MediaSupport
-from nooa.llm.errors import BadRequest, OutputLimit
+from nooa.llm.errors import BadRequest, InvalidOutput, OutputLimit
 from nooa.llm.limiter import Limiter
 from nooa.llm.llm import LLM, RetrySettings
 from nooa.llm.types import (
@@ -186,9 +187,11 @@ class FakeAdapter:
             try:
                 parsed = request.output_type.model_validate_json(text)
             except ValidationError as exc:
-                raise BadRequest(
+                raise InvalidOutput(
                     f"fake: the answer does not fit {request.output_type.__name__}: "
-                    f"{exc.error_count()} validation error(s)"
+                    f"{exc.error_count()} validation error(s)",
+                    partial=LLMResponse(output=output, usage=self.usage, model_name=self.model),
+                    validation_error=str(exc),
                 ) from exc
         return LLMResponse(
             output=output,

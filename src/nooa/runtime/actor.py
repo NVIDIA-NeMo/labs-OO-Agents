@@ -58,7 +58,7 @@ from nooa.events import (
     LLMCallStart,
     SystemPrompt,
 )
-from nooa.llm.errors import ContextExceeded, MediaRejected, OutputLimit, Refused
+from nooa.llm.errors import ContextExceeded, InvalidOutput, MediaRejected, OutputLimit, Refused
 from nooa.llm.types import Text
 from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.cell_deadline import run_with_deadline
@@ -886,7 +886,10 @@ class ActorRuntime:
                 retries). For ``OutputLimit`` the partial reply, if any, is
                 stored first as an incomplete turn (``finish_reason`` ``length``);
                 for ``Refused`` it is stored as a normal reply whose text is
-                ``REFUSED_MARKER``, with the partial reply's usage.
+                ``REFUSED_MARKER``, with the partial reply's usage; for
+                ``InvalidOutput`` (an answer that does not fit
+                ``output_model``) the whole reply is stored as a normal turn,
+                so the caller can ask the model to repair it.
         """
         if self._current_method is None:
             raise RuntimeError("generate() called with no current method context")
@@ -1057,6 +1060,17 @@ class ActorRuntime:
                     refused.finish_reason = "stop"
                     refused.model_name = llm.model or refused.model_name
                     em.add(refused)
+                elif isinstance(_exc, InvalidOutput) and _exc.partial is not None:
+                    # The reply came back whole but does not fit the output
+                    # type: keep it in history, with its usage, as the turn a
+                    # repair request answers.
+                    invalid = LLMResponse.from_response(
+                        _exc.partial,
+                        generation_id=current_generation_id or "",
+                        dynamic_context=built.dynamic_context,
+                    )
+                    invalid.model_name = llm.model or invalid.model_name
+                    em.add(invalid)
                 raise
             _emit_llm_end(success=True)
         result = ctx.response

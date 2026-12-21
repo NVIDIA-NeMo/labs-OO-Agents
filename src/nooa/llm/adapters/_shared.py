@@ -13,7 +13,8 @@ level applied (``effective_settings``); the request fields an entry sets
 (``read_api_key``); tool names (``check_tool_name``, OpenAI's function-name
 rule); tool parameter schemas without Pydantic's titles (``tool_schema``);
 the instruction that asks for a JSON answer (``json_instruction``); usage
-counts read from a reply (``usage_count``); extra
+counts read from a reply (``usage_count``); the failure for an answer
+that does not fit the output type (``invalid_output``); extra
 request fields that would replace one the adapter sets
 (``check_extra_fields``); answers in a Markdown fence (``strip_fence``);
 cache marks (``keep_last_breakpoints``, with the limit of the adapter's
@@ -47,13 +48,14 @@ from nooa.llm.errors import (
     BadRequest,
     CallTimeout,
     ConfigError,
+    InvalidOutput,
     MediaLimit,
     MediaRejected,
     ModelError,
     RateLimited,
     Transient,
 )
-from nooa.llm.types import Input, LLMRequest, Tool, ToolResult
+from nooa.llm.types import Input, LLMRequest, LLMResponse, Tool, ToolResult
 from nooa.media import Media
 from nooa.snapshot import cut, render_output
 
@@ -65,6 +67,7 @@ __all__ = [
     "effective_settings",
     "has_media",
     "http_transport_failure",
+    "invalid_output",
     "json_body",
     "json_instruction",
     "keep_last_breakpoints",
@@ -320,6 +323,22 @@ def strip_fence(text: str) -> str:
     """The JSON inside a Markdown code fence, for answers without a response format."""
     match = re.fullmatch(r"\s*```(?:json)?\s*\n(.*)\n\s*```\s*", text, re.DOTALL)
     return match.group(1) if match else text
+
+
+def invalid_output(
+    adapter: str, output_type: type[BaseModel], exc: ValidationError, response: LLMResponse
+) -> InvalidOutput:
+    """``InvalidOutput`` for a reply whose answer does not fit ``output_type``.
+
+    It carries ``response`` (the reply and its usage) and the validation
+    message; raise it ``from exc``.
+    """
+    return InvalidOutput(
+        f"{adapter}: the answer does not fit {output_type.__name__}: "
+        f"{exc.error_count()} validation error(s)",
+        partial=response,
+        validation_error=str(exc),
+    )
 
 
 def usage_count(value: object) -> int | None:

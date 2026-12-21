@@ -27,6 +27,7 @@ from nooa.llm import (
     ContextExceeded,
     Input,
     Instructions,
+    InvalidOutput,
     LLMRequest,
     LLMResponse,
     LLMUsage,
@@ -295,5 +296,9 @@ class FakeChatAdapter:
             try:
                 parsed = request.output_type.model_validate_json(message.get("content") or "")
             except ValidationError as exc:
-                raise BadRequest("the answer does not fit the output type") from exc
+                raise InvalidOutput(
+                    "fake-chat: the answer does not fit the output type",
+                    partial=response,
+                    validation_error=str(exc),
+                ) from exc
         return response.model_copy(update={"parsed": parsed})

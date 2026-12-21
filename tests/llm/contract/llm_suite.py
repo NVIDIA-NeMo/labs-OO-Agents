@@ -40,7 +40,8 @@ responses per case (in order):
 - ``tool_call``: a call of the ``lookup`` tool, then the answer after its result.
 - ``structured_output``: an answer that fits ``Answer``.
 - ``structured_output_mismatch``: an answer that does not fit ``Answer``
-  (edit a recorded answer, for example drop ``population``).
+  (edit a recorded answer, for example drop ``population``); the adapter
+  raises ``InvalidOutput`` with the whole response (its text and usage).
 - ``structured_output_tool_call``: a call of ``lookup`` (the request has
   tools and an output type; a turn that calls tools is not parsed).
 - ``reasoning``: an answer with provider reasoning data, then any answer
@@ -121,6 +122,7 @@ from nooa.llm import (
     ContextExceeded,
     Input,
     Instructions,
+    InvalidOutput,
     LLMAdapter,
     LLMRequest,
     LLMResponse,
@@ -173,17 +175,21 @@ ALL_ERRORS: tuple[type[ModelError], ...] = (
     MediaRejected,
     OutputLimit,
     Refused,
+    InvalidOutput,
     BadRequest,
     AuthError,
     ConfigError,
 )
 """Every ``ModelError`` subclass an adapter may raise."""
 
-HTTP_ERRORS: tuple[type[ModelError], ...] = tuple(cls for cls in ALL_ERRORS if cls is not Refused)
+HTTP_ERRORS: tuple[type[ModelError], ...] = tuple(
+    cls for cls in ALL_ERRORS if cls not in (Refused, InvalidOutput)
+)
 """The failures an adapter's API usually reports as an error response: the
 default ``error_classes``. A refusal usually comes in a normal reply (the
 ``refusal`` case); an adapter whose API also reports it as an error adds
-``Refused``."""
+``Refused``. ``InvalidOutput`` is never an error response: it is a reply
+whose answer does not fit (the ``structured_output_mismatch`` case)."""
 
 
 def error_case(cls: type[ModelError]) -> str:
@@ -658,8 +664,30 @@ class LLMAdapterContract:
         assert [c.name for c in calls] == ["lookup"]
         assert response.parsed is None
 
-    async def test_structured_output_mismatch_fails(self, mode: str) -> None:
-        await self._fail("structured_output_mismatch", mode)
+    async def test_structured_output_mismatch_raises_invalid_output_with_the_reply(
+        self, mode: str
+    ) -> None:
+        failure = await self._fail("structured_output_mismatch", mode)
+        assert type(failure) is InvalidOutput, "an answer that does not fit is not a bad request"
+        partial = failure.partial
+        assert isinstance(partial, LLMResponse), "the reply was not kept"
+        assert any(isinstance(p, Text) and p.text for p in partial.output.parts), (
+            "the answer's text was not kept"
+        )
+        assert partial.usage is not None, "the reply's usage was not kept"
+        assert partial.parsed is None
+        assert failure.validation_error, "the validation message was not kept"
+        assert len(self.wire_requests()) == 1, "the adapter asked again"
+
+    async def test_structured_output_mismatch_is_not_retried_by_the_llm(self, mode: str) -> None:
+        llm = LLM(self._adapter("structured_output_mismatch"), model="m")
+        request = case_requests("structured_output_mismatch")[0]
+        call = llm.acall(request) if mode == "async" else _sync(llm.call, request)
+        with pytest.raises(InvalidOutput) as caught:
+            await call
+        assert caught.value.partial is not None
+        assert caught.value.partial.output.replay_scope, "the LLM class did not tag the reply"
+        assert len(self.wire_requests()) == 1, "the LLM class retried"
 
     async def test_reasoning_passed_back_unchanged(self, mode: str) -> None:
         adapter, request, response = await self._run("reasoning", mode)

@@ -122,6 +122,10 @@ too. An old `llm_config.yaml` is not read.
   `capabilities:` or run Connect's checks again, with the user's agreement.
 - Replies cut short (`OutputLimit`): raise the adapter's reply ceiling,
   below `context_window`.
+- An answer that does not fit the requested type (`InvalidOutput`, with
+  the reply as `partial`): Predict asks the model to repair it; elsewhere,
+  repair or retry it yourself, or check the entry's structured-output
+  setting.
 - Busy or slow (`RateLimited`, `Transient`, `CallTimeout`): try again later.
 
 Hand off the alias, the file, what you changed and what is still untested.

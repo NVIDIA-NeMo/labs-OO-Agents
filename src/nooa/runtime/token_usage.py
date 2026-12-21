@@ -63,16 +63,16 @@ async def acall_counting(llm: Any, request: LLMRequest) -> LLMResponse:
 
     The one place the runtime sends a request to an ``LLM`` (the actor's call
     and the summary fork), so every call is counted once, a reply that ends
-    in ``OutputLimit`` or ``Refused`` with the usage of its partial response
+    in ``OutputLimit``, ``Refused`` or ``InvalidOutput`` with the usage of its partial response
     (the error is raised again). A reply without usage makes both totals
     unknown; an error without a partial response adds nothing.
     """
-    from nooa.llm import OutputLimit, Refused
+    from nooa.llm import InvalidOutput, OutputLimit, Refused
 
     try:
         response = await llm.acall(request)
-    except (OutputLimit, Refused) as exc:
-        # A cut-off or refused reply was still paid for: count its partial usage.
+    except (OutputLimit, Refused, InvalidOutput) as exc:
+        # A cut-off, refused or invalid reply was still paid for: count its usage.
         if exc.partial is not None:
             _count(exc.partial)
         raise

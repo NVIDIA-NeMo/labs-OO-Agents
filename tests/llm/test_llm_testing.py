@@ -13,6 +13,7 @@ from nooa.llm import (
     Capabilities,
     ContextExceeded,
     Input,
+    InvalidOutput,
     LLMAdapter,
     LLMRequest,
     LLMResponse,
@@ -186,8 +187,11 @@ async def test_output_type_is_parsed(call):
     llm = fake_llm('{"value": 4}', "not json")
     got = await call(llm, ask(output_type=Answer))
     assert got.parsed == Answer(value=4)
-    with pytest.raises(BadRequest, match="does not fit Answer"):
+    with pytest.raises(InvalidOutput, match="does not fit Answer") as caught:
         await call(llm, ask(output_type=Answer))
+    partial = caught.value.partial
+    assert partial is not None and partial.output.parts == (Text(text="not json"),)
+    assert partial.parsed is None and caught.value.validation_error
 
 
 async def test_tool_call_reply_is_not_parsed(call):

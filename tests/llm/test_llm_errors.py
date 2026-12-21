@@ -13,6 +13,7 @@ from nooa.llm import (
     CallTimeout,
     ConfigError,
     ContextExceeded,
+    InvalidOutput,
     MediaLimit,
     MediaRejected,
     ModelError,
@@ -32,6 +33,7 @@ CLASSES = (
     MediaRejected,
     OutputLimit,
     Refused,
+    InvalidOutput,
     BadRequest,
     AuthError,
     ConfigError,
@@ -138,7 +140,17 @@ def test_refused_carries_reason_and_partial_response():
     assert bare.reason is None and bare.partial is None
 
 
-@pytest.mark.parametrize("cls", [OutputLimit, Refused])
+def test_invalid_output_carries_the_reply_and_the_validation_message():
+    partial = _partial()
+    failure = InvalidOutput("does not fit", partial=partial, validation_error="city: missing")
+    assert (failure.partial, failure.validation_error) == (partial, "city: missing")
+    bare = InvalidOutput("does not fit")
+    assert bare.partial is None and bare.validation_error == ""
+    restored = pickle.loads(pickle.dumps(failure))
+    assert restored.validation_error == "city: missing"
+
+
+@pytest.mark.parametrize("cls", [OutputLimit, Refused, InvalidOutput])
 def test_pickle_keeps_the_partial_response_without_the_raw_one(cls):
     failure = cls("stopped", partial=_partial(raw=lambda: None), retry_after=3.0)
     restored = pickle.loads(pickle.dumps(failure))

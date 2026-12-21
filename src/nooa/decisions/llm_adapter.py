@@ -28,7 +28,7 @@ from nooa.decisions.requests import (
 )
 from nooa.llm.capabilities import Capabilities
 from nooa.llm.decision_model import DecisionModel
-from nooa.llm.errors import BadRequest
+from nooa.llm.errors import BadRequest, InvalidOutput
 from nooa.llm.llm import RetrySettings
 from nooa.llm.types import Input, LLMRequest, LLMResponse
 from nooa.llm.types import Instructions as ChatInstructions
@@ -125,9 +125,7 @@ class _LLMDecisionAdapter:
         for _ in range(self._max_attempts):
             try:
                 response = await self._llm.acall(chat)
-            except BadRequest as exc:
-                if not _invalid_answer(exc):
-                    raise
+            except InvalidOutput as exc:
                 error = exc
                 continue
             try:
@@ -142,9 +140,7 @@ class _LLMDecisionAdapter:
         for _ in range(self._max_attempts):
             try:
                 response = self._llm.call(chat)
-            except BadRequest as exc:
-                if not _invalid_answer(exc):
-                    raise
+            except InvalidOutput as exc:
                 error = exc
                 continue
             try:
@@ -167,16 +163,6 @@ def _chat_request(request: DecisionRequest) -> LLMRequest:
         turns=(ChatInstructions(text=_SYSTEM_PROMPT), Input(parts=(payload,))),
         output_type=_answer_model(request),
     )
-
-
-def _invalid_answer(exc: BadRequest) -> bool:
-    """Whether ``exc`` says the reply didn't fit the answer schema.
-
-    The adapters raise ``BadRequest`` from the ``ValidationError`` of the
-    answer; any other ``BadRequest`` is not about the reply and is not
-    asked again.
-    """
-    return isinstance(exc.__cause__, ValidationError)
 
 
 def _no_valid_answer(model: str, attempts: int, error: Exception | None) -> BadRequest:

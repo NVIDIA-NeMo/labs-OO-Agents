@@ -27,6 +27,7 @@ from nooa.llm import (
     ContextExceeded,
     Input,
     Instructions,
+    InvalidOutput,
     LLMRequest,
     MediaLimit,
     MediaRejected,
@@ -901,7 +902,7 @@ def test_structured_output_failures() -> None:
     request = LLMRequest(turns=[Input(parts=["Q"])], output_type=Answer)
     cases = [
         (message(text('{"city": "Par'), stop_reason="max_tokens"), OutputLimit),
-        (message(text('{"city": "Paris"}')), BadRequest),
+        (message(text('{"city": "Paris"}')), InvalidOutput),
         (message(text("I can't help with that."), stop_reason="refusal"), Refused),
         (
             message(text('{"city": "Par'), stop_reason="model_context_window_exceeded"),

@@ -26,6 +26,7 @@ from nooa.llm import (
     ContextExceeded,
     Input,
     Instructions,
+    InvalidOutput,
     LLMRequest,
     MediaLimit,
     MediaRejected,
@@ -518,7 +519,7 @@ def test_structured_output_failures() -> None:
     request = LLMRequest(turns=[Input(parts=["Q"])], output_type=Answer)
     cases = [
         (completion('{"city": "Par', finish_reason="length"), OutputLimit),
-        (completion('{"city": "Paris"}'), BadRequest),
+        (completion('{"city": "Paris"}'), InvalidOutput),
         (completion(None, refusal="I can't help with that."), Refused),
         (completion('{"city": "Pa', finish_reason="content_filter"), Refused),
     ]
@@ -1360,7 +1361,7 @@ def test_an_unwrapped_answer_to_a_wrapped_schema_does_not_fit() -> None:
     adapter, _ = make(completion('{"names": ["Paris"]}'), response_format="json_schema")
     with pytest.raises(ModelError) as caught:
         adapter.send(LLMRequest(turns=[Input(parts=["Q"])], output_type=_Names))
-    assert type(caught.value) is BadRequest
+    assert type(caught.value) is InvalidOutput
 
 
 def test_custom_tool_calls_are_passed_over() -> None:

@@ -38,7 +38,8 @@ the top-level ``instructions`` field can't keep instructions in place):
 What fails: content the API can't take is ``BadRequest`` before sending. A
 reply cut off at ``max_output_tokens`` raises ``OutputLimit``; a
 ``content_filter`` stop or a refusal raises ``Refused``, both with the partial
-response; another incomplete reply is ``BadRequest``. A reply that is not a
+response; another incomplete reply is ``BadRequest``. An answer that does not
+fit the ``output_type`` raises ``InvalidOutput`` with the response. A reply that is not a
 response (a body that is not JSON, or JSON that is not an object) is
 ``BadRequest``. A ``failed`` response and SDK and HTTP errors map to
 ``ModelError`` subclasses. Other exceptions are bugs and propagate.
@@ -83,6 +84,7 @@ from nooa.llm.adapters._shared import (
     check_tool_name,
     effective_settings,
     has_media,
+    invalid_output,
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
@@ -1005,14 +1007,17 @@ def _finish(
         return response
     if has_calls and (request.tool_use != "must_not" or not answer):
         return response
-    parsed = _parse_answer(request.output_type, answer, wrapped=wrapped)
+    parsed = _parse_answer(request.output_type, answer, response, wrapped=wrapped)
     return response.model_copy(update={"parsed": parsed})
 
 
-def _parse_answer(output_type: type[BaseModel], text: str, *, wrapped: bool) -> BaseModel:
-    """The answer validated into ``output_type``; ``BadRequest`` when it does not fit.
+def _parse_answer(
+    output_type: type[BaseModel], text: str, response: LLMResponse, *, wrapped: bool
+) -> BaseModel:
+    """The answer validated into ``output_type``; ``InvalidOutput`` when it does not fit.
 
     ``wrapped``: the answer was asked for inside an object (``_output_schema``).
+    ``response`` is the reply, carried by ``InvalidOutput``.
     """
     answer = strip_fence(text)
     if wrapped:
@@ -1020,10 +1025,7 @@ def _parse_answer(output_type: type[BaseModel], text: str, *, wrapped: bool) -> 
     try:
         return output_type.model_validate_json(answer)
     except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
+        raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
 def _native(item: Any) -> dict[str, Any]:

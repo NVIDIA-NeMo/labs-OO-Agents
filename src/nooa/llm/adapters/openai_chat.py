@@ -34,7 +34,9 @@ How turns map onto Chat Completions:
 What fails: content the API can't take is ``BadRequest`` before sending. A
 reply cut off at the ceiling (``length``) raises ``OutputLimit``; a
 ``content_filter`` stop or a refusal raises ``Refused``, both with the partial
-response. A reply without choices is ``BadRequest``, and so is a reply that
+response. An answer that does not fit the ``output_type`` raises
+``InvalidOutput`` with the response. A reply without choices is
+``BadRequest``, and so is a reply that
 is not a chat completion (a body that is not JSON, or JSON that is not an
 object). SDK and HTTP errors map to ``ModelError`` subclasses. Other
 exceptions are bugs and propagate.
@@ -70,6 +72,7 @@ from nooa.llm.adapters._shared import (
     check_tool_name,
     effective_settings,
     has_media,
+    invalid_output,
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
@@ -517,7 +520,7 @@ class OpenAIChatAdapter:
             # A turn that calls tools is not the answer yet. With "must_not"
             # the LLM class removes the calls, and reports a reply of calls only.
             return response
-        parsed = _parse(request.output_type, content, wrapped=wrapped)
+        parsed = _parse(request.output_type, content, response, wrapped=wrapped)
         return response.model_copy(update={"parsed": parsed})
 
     def _audio_parts(self, audio: Any) -> list[OutputPart]:
@@ -985,10 +988,13 @@ def _reasoning_text(extras: Mapping[str, Any], field: str | None) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _parse(output_type: type[BaseModel], content: str | None, *, wrapped: bool) -> BaseModel:
-    """The answer validated into ``output_type``; ``BadRequest`` when it does not fit.
+def _parse(
+    output_type: type[BaseModel], content: str | None, response: LLMResponse, *, wrapped: bool
+) -> BaseModel:
+    """The answer validated into ``output_type``; ``InvalidOutput`` when it does not fit.
 
     ``wrapped``: the answer was asked for inside an object (``_wrapped_schema``).
+    ``response`` is the reply, carried by ``InvalidOutput``.
     """
     text = strip_fence(content or "")
     if wrapped:
@@ -996,10 +1002,7 @@ def _parse(output_type: type[BaseModel], content: str | None, *, wrapped: bool) 
     try:
         return output_type.model_validate_json(text)
     except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
+        raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
 def _usage(usage: Any, cost_field: str | None) -> LLMUsage | None:

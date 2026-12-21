@@ -30,6 +30,8 @@ from nooa.context_blocks import ResultStatus, ToolCallEvent, ToolResult
 from nooa.decorators import strategy
 from nooa.errors import GenerationError
 from nooa.events import AfterTurn, BeforeTurn, Error, Task
+from nooa.llm.errors import InvalidOutput
+from nooa.llm_types import LLMResponse
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.snapshot import cut, render_output
 from nooa.strategies.base import (
@@ -275,7 +277,15 @@ class PredictStrategy(GenerationStrategy):
 
             try:
                 # Step 1: Call LLM (this doesn't parse, so it won't throw parse errors)
-                llm_response, _event_id = await self._call_llm_raw(runtime, response_model)
+                try:
+                    llm_response, _event_id = await self._call_llm_raw(runtime, response_model)
+                except InvalidOutput as invalid:
+                    if invalid.partial is None:
+                        raise
+                    # The answer does not fit the return type. The runtime kept
+                    # the reply in history; validate it below like any reply, so
+                    # the model is asked to repair it with the validation error.
+                    llm_response = LLMResponse.from_response(invalid.partial)
 
                 # Step 2: Extract raw content BEFORE any parsing (for error reporting)
                 raw_response_content = self._extract_raw_from_llm_response(llm_response)

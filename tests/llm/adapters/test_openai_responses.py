@@ -28,6 +28,7 @@ from nooa.llm import (
     ContextExceeded,
     Input,
     Instructions,
+    InvalidOutput,
     LLMRequest,
     MediaLimit,
     MediaRejected,
@@ -599,7 +600,7 @@ def test_structured_output_failures() -> None:
             ),
             OutputLimit,
         ),
-        (answer('{"city": "Paris"}'), BadRequest),
+        (answer('{"city": "Paris"}'), InvalidOutput),
         (response(refusal), Refused),
     ]
     for recording, cls in cases:

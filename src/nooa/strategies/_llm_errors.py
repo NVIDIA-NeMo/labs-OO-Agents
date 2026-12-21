@@ -11,7 +11,9 @@ credentials) fails the same way again. The failure propagates to the caller.
 
 ``OutputLimit`` is a ``ModelError`` too, so it ends a call unless a strategy
 handles it first: the loop strategies keep the cut-off text in history and ask
-the model to go on in smaller steps (see CodeAct).
+the model to go on in smaller steps (see CodeAct). ``InvalidOutput`` (an
+answer that does not fit the output type) is handled by Predict, which asks
+the model to repair the answer.
 
 A ``SummarizationError`` (a failed history summary, with the summarizer set to
 raise) ends the call too: the caller asked to see it, and recovery is theirs.

@@ -19,6 +19,7 @@ from nooa.llm import (
     ConfigError,
     ContextExceeded,
     Input,
+    InvalidOutput,
     LLMAdapter,
     LLMRequest,
     LLMResponse,
@@ -230,6 +231,20 @@ async def test_must_not_parses_the_text_left_for_the_output_type(run):
     assert returned.parsed == Answer(x=1)
 
 
+async def test_must_not_text_that_does_not_fit_is_invalid_output_with_the_reply(run):
+    class Answer(BaseModel):
+        x: int
+
+    adapter = Scripted(_reply(Text(text='{"y": 1}'), _call()), answer())
+    llm, clock = make(adapter)
+    with pytest.raises(InvalidOutput) as caught:
+        await run(llm, request(tools=[lookup()], tool_use="must_not", output_type=Answer))
+    partial = caught.value.partial
+    assert partial is not None and partial.output.parts == (Text(text='{"y": 1}'),)
+    assert partial.output.replay_scope and caught.value.validation_error
+    assert (adapter.calls, clock.waits) == (1, [])
+
+
 async def test_must_not_with_only_tool_calls_is_a_bad_request_not_retried(run):
     adapter = Scripted(_reply(_call("lookup")), answer())
     llm, clock = make(adapter)
@@ -415,6 +430,7 @@ async def test_retry_after_above_max_delay_is_raised(run):
         MediaRejected,
         OutputLimit,
         Refused,
+        InvalidOutput,
         BadRequest,
         AuthError,
         ConfigError,

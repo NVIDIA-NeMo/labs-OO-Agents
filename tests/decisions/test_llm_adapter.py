@@ -23,7 +23,7 @@ from nooa import (
 from nooa.decisions import DecisionAttachment, DecisionRequest
 from nooa.decisions.requests import BooleanQuestion
 from nooa.events import DecisionRecord
-from nooa.llm import BadRequest, Refused, Transient
+from nooa.llm import BadRequest, InvalidOutput, Refused, Transient
 from nooa.llm.testing import FakeLLM, fake_llm
 
 
@@ -186,6 +186,20 @@ async def test_chat_backed_model_rejects_results_that_need_probabilities() -> No
 @pytest.mark.asyncio
 async def test_chat_backed_model_retries_an_invalid_reply() -> None:
     llm = _llm('{"result": "SALES"}', '{"result": "BILLING"}')
+
+    class Router(Agent, decision_model=decisions_from_llm(llm)):
+        @strategy(DecideStrategy())
+        async def team(self, message: str) -> TeamChoice:
+            """Which team owns the message?"""
+            ...
+
+    assert await Router().team("Refund please") is Team.BILLING
+    assert len(llm.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_chat_backed_model_asks_again_after_invalid_output() -> None:
+    llm = _llm(InvalidOutput("the answer does not fit"), '{"result": "BILLING"}')
 
     class Router(Agent, decision_model=decisions_from_llm(llm)):
         @strategy(DecideStrategy())

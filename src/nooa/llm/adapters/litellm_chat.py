@@ -77,6 +77,7 @@ from nooa.llm.adapters._shared import (
     check_tool_name,
     effective_settings,
     has_media,
+    invalid_output,
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
@@ -532,7 +533,8 @@ class LiteLLMChatAdapter:
             # done; under must_not the LLM class drops the calls, and a reply
             # holding only calls fails there
             return response
-        return response.model_copy(update={"parsed": _parse(request.output_type, content)})
+        parsed = _parse(request.output_type, content, response)
+        return response.model_copy(update={"parsed": parsed})
 
     def _audio_parts(self, audio: Any) -> list[OutputPart]:
         """The ``Audio`` part and its transcript for the reply's ``message.audio``."""
@@ -850,15 +852,12 @@ def _image_parts(images: Any) -> list[Image]:
     return parts
 
 
-def _parse(output_type: type[BaseModel], content: str | None) -> BaseModel:
-    """The answer validated into ``output_type``; an answer that does not fit is ``BadRequest``."""
+def _parse(output_type: type[BaseModel], content: str | None, response: LLMResponse) -> BaseModel:
+    """The answer validated into ``output_type``; ``InvalidOutput`` (with ``response``) if it does not fit."""
     try:
         return output_type.model_validate_json(strip_fence(content or ""))
     except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
+        raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
 def _either(first: int | None, second: int | None) -> int | None:

@@ -100,7 +100,7 @@ async def test_automatic_summary_threshold_tracks_actual_call_cap(
     assert summarizer.config.max_tokens == initial_threshold
     agent.event_manager.add(Message(content="remember this"))
     # This call goes to a model with a larger reply ceiling.
-    call_llm = client("summary", ceiling=96_000)
+    call_llm = client('{"value": "summary"}', ceiling=96_000)
     ctx = LLMCallContext(
         agent=agent,
         runtime=agent.runtime,

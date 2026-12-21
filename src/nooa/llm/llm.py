@@ -22,7 +22,7 @@ from nooa.llm._history import apply_history_rule
 from nooa.llm._retry import raise_as_failure, send_with_retries, send_with_retries_sync
 from nooa.llm.adapter import LLMAdapter
 from nooa.llm.capabilities import Capabilities
-from nooa.llm.errors import BadRequest, ModelError
+from nooa.llm.errors import BadRequest, InvalidOutput, ModelError
 from nooa.llm.limiter import Limiter
 from nooa.llm.types import LLMRequest, LLMResponse, LLMUsage, Text, ToolCall
 from nooa.media import Audio, Image, Video
@@ -94,7 +94,7 @@ class LLM:
     entry's endpoint address; ``None``: the adapter's default address). With
     the adapter's class and ``model`` it makes the ``replay_scope`` the ``LLM``
     sets on every output it returns, also on the partial response of
-    ``OutputLimit`` and ``Refused``. The history rule keeps the provider
+    ``OutputLimit``, ``Refused`` and ``InvalidOutput``. The history rule keeps the provider
     data (``native``, reasoning, produced media) of earlier outputs only
     when their scope is this one, so two ``LLM`` objects read each other's
     provider data only when they use the same adapter class, endpoint and
@@ -272,7 +272,7 @@ class LLM:
         )
 
     def _tag_partial(self, exc: Exception, request: LLMRequest) -> None:
-        """Tag the partial response of a failure (``OutputLimit``, ``Refused``) like a response.
+        """Tag the partial response of a failure (``OutputLimit``, ``Refused``, ``InvalidOutput``) like a response.
 
         The partial loses its tool calls when ``request`` says the model must
         not call one, and keeps its failure type even with no part left.
@@ -337,7 +337,8 @@ def _held_to(request: LLMRequest, response: LLMResponse) -> LLMResponse:
     Some models call a tool even though the request said they must not, so
     their ``ToolCall`` parts are removed from the output. A reply left with
     no answer (no text and no media, only reasoning or nothing) is a
-    ``BadRequest``, not retried.
+    ``BadRequest``, not retried; an answer left that does not fit the
+    request's ``output_type`` is ``InvalidOutput``, as from an adapter.
     """
     if request.tool_use != "must_not":
         return response
@@ -359,5 +360,10 @@ def _held_to(request: LLMRequest, response: LLMResponse) -> LLMResponse:
         try:
             update["parsed"] = request.output_type.model_validate_json("".join(texts))
         except ValidationError as exc:
-            raise BadRequest("the answer does not fit the output type") from exc
+            raise InvalidOutput(
+                f"the answer does not fit {request.output_type.__name__}: "
+                f"{exc.error_count()} validation error(s)",
+                partial=response.model_copy(update=update),
+                validation_error=str(exc),
+            ) from exc
     return response.model_copy(update=update)
