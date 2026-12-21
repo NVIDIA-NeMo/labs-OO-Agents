@@ -56,10 +56,12 @@ from nooa.tools.shell_lifecycle import (
 )
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
 from nooa_atom.agent.factory import create_session_agent
+from nooa_atom.agent.work_shell import ShellOwner
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
 from nooa_atom.session.loader import ATOM_AGENT
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
+from nooa_atom.session.session import _CleanupErrors
 from nooa_atom.session.store import SessionStore, sessions_root
 from nooa_atom.session.tracing import trace_under_caller
 
@@ -77,6 +79,21 @@ _GRANT_KEYS = frozenset({"url", "headers", "transport", "required", "command", "
 _GRANT_TRANSPORTS = ("streamable-http", "sse")
 # Plain names only: connect() takes glob patterns, and the name becomes self.<name>.
 _GRANT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+
+
+def _verify_handoff(root: Any, outcome: Any, children: list[tuple[str, ShellOwner]]) -> None:
+    """Check even one-shot children already removed from this invocation's registry."""
+    for child_id, owner in children:
+        try:
+            owner.verify_handoff()
+        except RuntimeError as exc:
+            raise RuntimeError(f"child {child_id}: {exc}") from exc
+    if (
+        isinstance(outcome, Done)
+        and isinstance(outcome.result, TaskResult)
+        and outcome.result.leave_running
+    ):
+        root._agent._shells.verify_handoff(outcome.result)
 
 
 class MCPGrantError(RuntimeError):
@@ -753,6 +770,7 @@ class AtomHarness(Agent):
         services = BackgroundServiceScope()
 
         harness = self
+        children: list[tuple[str, ShellOwner]] = []
 
         class HookedRegistry(SessionRegistry):
             async def _inherit_tools(self, child, parent):
@@ -770,6 +788,8 @@ class AtomHarness(Agent):
             async def _build(self, options, handle, *, restore=False):
                 guard.expect(handle, options)
                 session = await super()._build(options, handle, restore=restore)
+                if session.parent_id is not None:
+                    children.append((session.id, session._agent._shells))
                 try:
                     guard.install(session)
                     guard.check_session(session, require_ready=False)
@@ -839,6 +859,11 @@ class AtomHarness(Agent):
             # the caller's scope and join the scope-only shells before sealing the receipt.
             try:
                 await join_close(registry.close_all(), "close_failed")
+                if error is None:
+                    try:
+                        _verify_handoff(root, outcome, children)
+                    except BaseException as exc:
+                        error = exc
             finally:
                 shell_service_scope.reset(token)
                 await join_close(services.aclose(), "shell_scope_close_failed")
@@ -903,6 +928,10 @@ class AtomHarness(Agent):
         services = shell_service_scope.get()
 
         harness = self
+        children: list[tuple[str, ShellOwner]] = []
+        # Session.close logs failing steps and continues. Keep their bounded evidence
+        # even for one-shot children removed from the registry before the root finishes.
+        cleanup_reports: list[tuple[str, _CleanupErrors]] = []
 
         class HookedRegistry(SessionRegistry):
             async def _inherit_tools(self, child, parent):
@@ -911,6 +940,9 @@ class AtomHarness(Agent):
 
             async def _build(self, options, handle, *, restore=False):
                 session = await super()._build(options, handle, restore=restore)
+                cleanup_reports.append((session.id, session._cleanup_errors))
+                if session.parent_id is not None:
+                    children.append((session.id, session._agent._shells))
 
                 # Atom starts each session loop in a fresh Context; carry the
                 # harness hooks (tool records, invocation ids) into it.
@@ -932,11 +964,15 @@ class AtomHarness(Agent):
             ),
             llm_factory=refuse_alias,
         )
+        primary: BaseException | None = None
         try:
             root = await registry.create(self.options, prepare=self._prepare_root)
             # The task's images go with its text, as one message (episode -> session.prompt).
             outcome = await self.episode(root, task)
             await self._settle_children(registry, root)
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
             # Own teardown to completion even if the caller cancels again.
             cleanup = asyncio.create_task(registry.close_all())
@@ -946,13 +982,30 @@ class AtomHarness(Agent):
                     try:
                         await asyncio.shield(cleanup)
                     except asyncio.CancelledError as exc:
-                        cancelled = cancelled or exc
+                        if not cleanup.cancelled():
+                            cancelled = cancelled or exc
                 cleanup.result()
+                for session_id, evidence in cleanup_reports:
+                    report = evidence.report()
+                    if report is None:
+                        raise RuntimeError(f"Session {session_id} cleanup evidence is invalid")
+                    if report["error_count"]:
+                        first = report["errors"][0]
+                        raise RuntimeError(
+                            f"Session {session_id} cleanup failed: "
+                            f"{first['operation']} ({first['exception_type']})"
+                        )
+            except BaseException as exc:
+                preceding = primary if primary is not None else cancelled
+                if preceding is None:
+                    raise
+                preceding.add_note(f"Session cleanup also failed: {exc!r}")
             finally:
                 if self._owned_root is not None:
                     shutil.rmtree(self._owned_root, ignore_errors=True)
-            if cancelled is not None:
+            if primary is None and cancelled is not None:
                 raise cancelled
+        _verify_handoff(root, outcome, children)
         if not isinstance(outcome, Done) or not isinstance(outcome.result, TaskResult):
             ended_with = (
                 f"{type(outcome).__name__} carrying {type(outcome.result).__name__}"

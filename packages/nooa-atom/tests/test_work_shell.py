@@ -1874,3 +1874,82 @@ def test_deadline_note_quotes_atom_limits_deadline_command_chars():
     finally:
         _current_configs_var.reset(token)
     assert "str(len=205, [:10]=" + repr(long[:10]) + ")" in note
+
+
+@pytest.mark.parametrize("ending", ["exit 3", "set -o errexit\n(exit 3)"], ids=["exit", "errexit"])
+async def test_command_that_ends_bash_returns_although_a_daemon_holds_its_pipes(tmp_path, ending):
+    import signal
+    import time
+
+    # The daemon left bash's group but inherited its pipes, the control pipe included:
+    # that pipe does not reach end of file when the command ends bash.
+    daemon = None
+    sh = Shell(tmp_path)
+    try:
+        started = time.monotonic()
+        r = await sh.run(
+            f"setsid sh -c 'echo $$ > daemon; exec sleep 60' &\necho started\n{ending}", timeout=20
+        )
+        elapsed = time.monotonic() - started
+        daemon = await wait_pid(tmp_path / "daemon")
+        assert (r.returncode, r.timed_out, r.stdout) == (3, False, "started\n")
+        assert "this command ended the Shell's bash (exit 3)" in r.stderr
+        assert elapsed < 8, elapsed
+        assert alive(daemon)
+        assert (await sh.run("echo next")).stdout == "next\n"  # a fresh bash
+    finally:
+        await sh.aclose()
+        if daemon is not None:
+            os.kill(daemon, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("command", ["exec sleep 100", "trap - USR1; while :; do :; done"])
+async def test_bash_ended_by_the_shells_interrupt_did_not_end_by_itself(tmp_path, command):
+    import signal
+
+    # The interrupt signals bash itself (USR1). Without the Shell's trap that ends bash
+    # (or the program that replaced it): close then stops the earlier job, as by default.
+    sh = Shell(tmp_path)
+    earlier = None
+    try:
+        await sh.run("sleep 300 >/dev/null 2>&1 & echo $! > earlier")
+        earlier = await wait_pid(tmp_path / "earlier")
+        r = await sh.run(command, timeout=1)
+        assert r.timed_out
+        assert "are still running" not in r.stderr
+        assert (await sh.run("echo next")).stdout == "next\n"
+        await sh.aclose()
+        await until_dead(earlier)
+    finally:
+        await sh.aclose()
+        if earlier is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(earlier, signal.SIGKILL)
+
+
+async def test_close_after_a_command_ended_bash_leaves_its_background_jobs(tmp_path):
+    import signal
+
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    pids: list[int] = []
+    try:
+        async with preserve_background_services():
+            sh = Shell(tmp_path)
+            try:
+                await sh.run("sleep 60 >/dev/null 2>&1 & echo $! > earlier")
+                pids.append(await wait_pid(tmp_path / "earlier"))
+                # A plain job that keeps this command's output pipes and fd 3, then errexit.
+                r = await sh.run("set -o errexit\nsleep 60 & echo $! > later\nfalse", timeout=20)
+                pids.append(await wait_pid(tmp_path / "later"))
+                assert (r.returncode, r.timed_out) == (1, False)
+                assert "this command ended the Shell's bash (exit 1)" in r.stderr
+                assert "[2 process(es) started in that bash are still running; " in r.stderr
+                assert (await sh.run("echo next")).stdout == "next\n"  # a fresh bash
+            finally:
+                await sh.aclose()  # no "unclassified survivors"
+        assert all(alive(pid) for pid in pids)
+    finally:
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)

@@ -240,6 +240,15 @@ class TaskResult(BaseModel):
             "Leave empty when the task only asks for actions."
         ),
     )
+    leave_running: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda names: not names,
+        description=(
+            "Names of your running jobs (self.jobs.launch) that must keep running after you "
+            "finish, such as a server the task asks you to leave up. Every other job must have "
+            "ended. Leave empty when nothing has to keep running."
+        ),
+    )
 
     def __getattr__(self, name: str) -> Any:
         try:

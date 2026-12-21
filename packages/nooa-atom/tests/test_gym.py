@@ -375,10 +375,10 @@ async def test_a_server_the_agent_leaves_in_the_background_outlives_the_episode(
             os.kill(pid, signal.SIGKILL)  # the benchmark harness's cleanup, after grading
 
 
-async def test_an_answer_refused_for_a_running_job_says_how_to_keep_a_server_up(
+async def test_an_answer_refused_for_a_running_job_says_how_to_leave_it_running(
     tmp_path, monkeypatch
 ):
-    """Closing the episode cancels jobs, so the refusal points to a Shell's background instead."""
+    """Closing the episode cancels jobs, so the refusal names the field that keeps one."""
     monkeypatch.chdir(tmp_path)
     llm = CellLLM(
         [
@@ -387,7 +387,423 @@ async def test_an_answer_refused_for_a_running_job_says_how_to_keep_a_server_up(
         ]
     )
     await _solve(_harness(llm, workdir=tmp_path), "Start a server, then finish.")
+    # The model sees the refusal as quoted text, so the names are escaped there.
+    assert "To finish and leave a job running" in str(llm.calls[1].messages)
+    assert "leave_running=[" in str(llm.calls[1].messages)
     assert "background processes stay up" in str(llm.calls[1].messages)
+
+
+def _finish(leave_running):
+    return (
+        "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', "
+        f"report='done', leave_running={leave_running!r}))"
+    )
+
+
+# Both an exec replacement and a shell-language service are foreground commands.
+# Prove each can do useful work *after* close, including writes larger than both FIFOs.
+_WRITE = (
+    "i=0; while [ $i -lt 300 ]; do i=$((i+1)); "
+    "if [ -f go ]; then head -c 1048576 /dev/zero && head -c 1048576 /dev/zero >&2 "
+    "&& touch done; break; fi; sleep 0.1; done"
+)
+_SERVERS = {
+    "builtin": f"echo $$ > server.pid; {_WRITE}",
+    "child": f"bash -c 'echo $$ > server.pid; {_WRITE}'",
+    "exec": f"echo $$ > server.pid; exec sh -c '{_WRITE}'",
+}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses process groups for service teardown")
+@pytest.mark.parametrize("server", list(_SERVERS))
+async def test_a_job_named_in_leave_running_outlives_the_episode(tmp_path, monkeypatch, server):
+    import asyncio
+    from collections import Counter
+
+    from nooa_atom.agent.work_shell import Shell, ShellOwner
+
+    from nooa.tools import _bash_process
+
+    # Hold bash startup until synchronous validation has recognized the launched
+    # coroutine. This interleaving cannot be repaired with a yield in the model cell.
+    proposed = asyncio.Event()
+    boot, propose = Shell._boot, ShellOwner.propose_handoff
+
+    async def delayed_boot(shell, session):
+        await proposed.wait()
+        return await boot(shell, session)
+
+    def release(owner, jobs):
+        propose(owner, jobs)
+        proposed.set()
+
+    monkeypatch.setattr(Shell, "_boot", delayed_boot)
+    monkeypatch.setattr(ShellOwner, "propose_handoff", release)
+    # Count the descriptors actually passed to detached processes, across both
+    # bash and Atom capture paths. Each command FIFO needs exactly one new reader.
+    fifo_handoffs = Counter()
+    popen = _bash_process.subprocess.Popen
+
+    def record_popen(args, *positional, **kwargs):
+        if isinstance(args, list) and _bash_process._DRAIN_SCRIPT in args:
+            for fd in kwargs["pass_fds"]:
+                path = os.readlink(f"/proc/self/fd/{fd}").removesuffix(" (deleted)")
+                if path.endswith(".fifo"):
+                    fifo_handoffs[path] += 1
+        return popen(args, *positional, **kwargs)
+
+    monkeypatch.setattr(_bash_process.subprocess, "Popen", record_popen)
+    monkeypatch.chdir(tmp_path)
+    start = f"self.jobs.launch(Shell().run({_SERVERS[server]!r}), name='server')\n"
+    llm = CellLLM([python_cell(start + _finish(["server"]), "call-1")])
+    try:
+        async with asyncio.timeout(30):
+            result = await _solve(_harness(llm, workdir=tmp_path), "Start a server, then finish.")
+            assert result.leave_running == ["server"] and len(llm.calls) == 1
+            assert sorted(fifo_handoffs.values()) == [1, 1], fifo_handoffs
+            (tmp_path / "go").touch()
+            async with asyncio.timeout(5):
+                while not (tmp_path / "done").exists():
+                    await asyncio.sleep(0.02)
+    finally:
+        pidfile = tmp_path / "server.pid"
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(os.getpgid(int(pidfile.read_text())), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("ending", ["handoff", "turn_error"])
+async def test_plain_solve_reports_session_cleanup_failure(tmp_path, monkeypatch, ending):
+    from nooa_atom.agent.work_shell import ShellOwner
+
+    close = ShellOwner.aclose
+
+    async def fail_close(owner):
+        await close(owner)
+        raise OSError("injected close failure")
+
+    monkeypatch.setattr(ShellOwner, "aclose", fail_close)
+    monkeypatch.chdir(tmp_path)
+    command = "echo $$ > server.pid; exec sleep 60"
+    start = f"self.jobs.launch(Shell().run({command!r}), name='server')\n"
+    replies = [python_cell(start + _finish(["server"]), "start")] if ending == "handoff" else []
+    harness = atom_harness(CellLLM(replies), workdir=tmp_path)
+    try:
+        if ending == "handoff":
+            with pytest.raises(RuntimeError, match="closing the agent.*OSError"):
+                await _solve(harness, "Start the service")
+        else:
+            with pytest.raises(TurnFailedError) as raised:
+                await _solve(harness, "task")
+            assert any(
+                "closing the agent" in note and "OSError" in note for note in raised.value.__notes__
+            )
+    finally:
+        pidfile = tmp_path / "server.pid"
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["plain", "guarded"])
+@pytest.mark.parametrize("fault", ["stderr", "foreground", "ended"])
+async def test_solve_names_the_incomplete_handoff(tmp_path, monkeypatch, guarded, fault):
+    import asyncio
+
+    from nooa_atom.agent import work_shell
+
+    from nooa.tools import _bash_process
+
+    monkeypatch.chdir(tmp_path)
+    command = "echo $$ > server.pid; exec sleep 60"
+    start = f"self.jobs.launch(Shell().run({command!r}), name='server')\n"
+    llm = CellLLM([python_cell(start + _finish(["server"]), "call-1")])
+    harness = (_harness if guarded else atom_harness)(llm, workdir=tmp_path)
+    # Fail the first real transfer, not subsequent ordinary cleanup/retries.
+    if fault == "stderr":
+        from nooa.tools import _bash_session
+
+        drain = _bash_session._drain_output_fds
+
+        def refuse_fifos(fds):
+            monkeypatch.setattr(_bash_session, "_drain_output_fds", drain)
+            assert len(fds) == 2  # stdout and stderr of this command are adopted together
+            return False
+
+        monkeypatch.setattr(_bash_session, "_drain_output_fds", refuse_fifos)
+    elif fault == "foreground":
+        drain = _bash_process._spawn_output_drainer
+
+        def refuse_bash(proc):
+            monkeypatch.setattr(_bash_process, "_spawn_output_drainer", drain)
+            return False
+
+        monkeypatch.setattr(_bash_process, "_spawn_output_drainer", refuse_bash)
+    else:
+        # The turn's job was accepted and then ended before session teardown.
+        accept = work_shell.ShellOwner.accept_handoff
+
+        async def accept_then_cancel(owner, result):
+            await accept(owner, result)
+            (job,) = owner._handoff
+            await job.cancel()
+
+        monkeypatch.setattr(work_shell.ShellOwner, "accept_handoff", accept_then_cancel)
+    try:
+        async with asyncio.timeout(45):
+            reason = {
+                "ended": "command ended before transfer",
+                "foreground": "could not transfer bash output pipes",
+                "stderr": "could not transfer command output pipes",
+            }[fault]
+            with pytest.raises(
+                RuntimeError,
+                match=rf"handoff failed for 'server' \(generation \d+: {reason}\)",
+            ):
+                await _solve(harness, "Start the service")
+        if guarded:
+            assert harness.benchmark_policy_receipt()["outcome"] == "error"
+    finally:
+        pidfile = tmp_path / "server.pid"
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses process groups for service teardown")
+@pytest.mark.parametrize("fault", ["stderr", "foreground"])
+async def test_rejected_handoff_stops_the_exec_foreground_but_keeps_earlier_service(
+    tmp_path, monkeypatch, fault
+):
+    import asyncio
+
+    from test_work_shell import until_dead
+
+    from nooa.tools import _bash_process, _bash_session
+    from tests.process_liveness import alive
+
+    # A transient reader acknowledgment failure rejects the transfer. The retry at
+    # ordinary close succeeds, so it must not release the exec replacement as a service.
+    if fault == "stderr":
+        drain = _bash_session._drain_output_fds
+
+        def refuse_once(fds):
+            monkeypatch.setattr(_bash_session, "_drain_output_fds", drain)
+            return False
+
+        monkeypatch.setattr(_bash_session, "_drain_output_fds", refuse_once)
+    else:
+        spawn = _bash_process._spawn_output_drainer
+
+        def refuse_once(proc):
+            monkeypatch.setattr(_bash_process, "_spawn_output_drainer", spawn)
+            return False
+
+        monkeypatch.setattr(_bash_process, "_spawn_output_drainer", refuse_once)
+    monkeypatch.chdir(tmp_path)
+    command = "echo $$ > server.pid; exec sleep 60"
+    start = (
+        "sh = Shell()\n"
+        "await sh.run('sleep 60 >/dev/null 2>&1 & echo $! > earlier.pid')\n"
+        f"self.jobs.launch(sh.run({command!r}), name='server')\n"
+    )
+    llm = CellLLM([python_cell(start + _finish(["server"]), "call-1")])
+    pids = []
+    try:
+        async with asyncio.timeout(45):
+            with pytest.raises(RuntimeError, match=r"handoff failed for 'server'"):
+                await _solve(atom_harness(llm, workdir=tmp_path), "Start the service")
+            pids = [int((tmp_path / name).read_text()) for name in ("server.pid", "earlier.pid")]
+            server, earlier = pids
+            await until_dead(server, timeout=5)
+            assert alive(earlier)
+    finally:
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("guarded", [False, True], ids=["plain", "guarded"])
+@pytest.mark.parametrize("healthy", [True, False], ids=["transferred", "rejected"])
+async def test_one_shot_child_transfers_resource_command_before_gym_success(
+    tmp_path, monkeypatch, guarded, healthy
+):
+    import asyncio
+
+    from nooa_atom.session.registry import SessionRegistry
+    from test_work_shell import until
+
+    from nooa.tools import _bash_session
+
+    # Ensure verification runs after the one-shot session has left the registry.
+    # The root names no jobs; it cannot verify a child's job against its own manager.
+    close = SessionRegistry.close
+
+    async def close_and_record(registry, session_id):
+        await close(registry, session_id)
+        if session_id not in registry.sessions:
+            (tmp_path / "child-closed").touch()
+
+    monkeypatch.setattr(SessionRegistry, "close", close_and_record)
+    monkeypatch.chdir(tmp_path)
+    command = _SERVERS["builtin"]
+    child = (
+        "sh = Shell()\n"
+        "resource = self.jobs.launch(sh, name='host')\n"
+        "await resource.send('true')\n"
+        f"self.jobs.launch(sh.run({command!r}), name='server')\n" + _finish(["server"])
+    )
+    parent = (
+        "from pathlib import Path\n"
+        "result = await Subagent('serve').run('Start the service')\n"
+        "assert result.leave_running == ['server']\n"
+        "while not Path('child-closed').exists(): await asyncio.sleep(0.02)\n" + FINISH
+    )
+    if not healthy:
+        drain = _bash_session._drain_output_fds
+
+        def refuse_once(fds):
+            monkeypatch.setattr(_bash_session, "_drain_output_fds", drain)
+            return False
+
+        monkeypatch.setattr(_bash_session, "_drain_output_fds", refuse_once)
+    llm = CellLLM([python_cell(parent, "parent"), python_cell(child, "child")])
+    harness = (_harness if guarded else atom_harness)(llm, workdir=tmp_path)
+    try:
+        async with asyncio.timeout(45):
+            if healthy:
+                assert (await _solve(harness, "Delegate the service")).report == "done"
+                (tmp_path / "go").touch()
+                await until((tmp_path / "done").exists, timeout=5)
+            else:
+                with pytest.raises(RuntimeError, match="child .*handoff failed for 'server'"):
+                    await _solve(harness, "Delegate the service")
+            if guarded:
+                expected = "completed" if healthy else "error"
+                assert harness.benchmark_policy_receipt()["outcome"] == expected
+    finally:
+        pidfile = tmp_path / "server.pid"
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(int(pidfile.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize("replace", [True, False], ids=["accepted-replacement", "expired"])
+async def test_kept_child_transfer_is_provisional_until_close(tmp_path, monkeypatch, replace):
+    import asyncio
+
+    from test_work_shell import until
+
+    monkeypatch.chdir(tmp_path)
+    parent = (
+        "kid = self.jobs.launch(Subagent('serve'), name='kid')\n"
+        "assert (await kid.send('first')).leave_running == ['server']\n"
+        "second = await kid.send('follow up')\n" + FINISH
+    )
+    first = (
+        "sh = Shell()\n"
+        "job = self.jobs.launch(sh.run('until [ -f end ]; do sleep 0.02; done'), name='server')\n"
+        + _finish(["server"])
+    )
+    # A follow-up is possible before the transfer. Natural completion is not
+    # revocation, but another accepted result can select a new generation.
+    second = "await Shell().run('touch end')\nawait job\n"
+    if replace:
+        second += f"self.jobs.launch(sh.run({_SERVERS['builtin']!r}), name='server')\n" + _finish(
+            ["server"]
+        )
+    else:
+        second += "return_result(NeedInput(question='Should I start another?'))"
+    llm = CellLLM([python_cell(text, str(i)) for i, text in enumerate((parent, first, second))])
+    harness = _harness(llm, workdir=tmp_path)
+    try:
+        async with asyncio.timeout(45):
+            if replace:
+                assert (await _solve(harness, "Coordinate the service")).report == "done"
+                (tmp_path / "go").touch()
+                await until((tmp_path / "done").exists, timeout=5)
+            else:
+                with pytest.raises(RuntimeError, match="child .*generation 1: command ended"):
+                    await _solve(harness, "Coordinate the service")
+                assert harness.benchmark_policy_receipt()["outcome"] == "error"
+    finally:
+        pidfile = tmp_path / "server.pid"
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(int(pidfile.read_text()), signal.SIGKILL)
+
+
+async def test_kept_child_cannot_leave_a_replacement_job_by_reusing_its_name(tmp_path, monkeypatch):
+    import asyncio
+
+    from test_work_shell import until_dead
+
+    monkeypatch.chdir(tmp_path)
+    # The second request returns a question, not a new TaskResult. Closing the kept
+    # child must not apply its first result's permission to the new generation.
+    parent = (
+        "kid = self.jobs.launch(Subagent('run services'), name='kid')\n"
+        "assert (await kid.send('first')).leave_running == ['server']\n"
+        "assert isinstance(await kid.send('replace'), Question)\n" + FINISH
+    )
+    first = (
+        "sh = Shell()\n"
+        "self.jobs.launch(sh.run('echo $$ > first.pid; exec sleep 30'), name='server')\n"
+        + _finish(["server"])
+    )
+    second = (
+        "await self.jobs.get('server').cancel()\n"
+        "self.jobs.launch(sh.run('echo $$ > second.pid; exec sleep 30'), name='server')\n"
+        "await Shell().run('until [ -s second.pid ]; do sleep 0.02; done', timeout=5)\n"
+        "return_result(NeedInput(question='keep this one too?'))"
+    )
+    llm = CellLLM([python_cell(text, str(i)) for i, text in enumerate((parent, first, second), 1)])
+    try:
+        async with asyncio.timeout(45):
+            result = await _solve(_harness(llm, workdir=tmp_path), "Coordinate the services.")
+            assert result.report == "done" and len(llm.calls) == 3
+            await until_dead(
+                *(int((tmp_path / f"{k}.pid").read_text()) for k in ("first", "second")), timeout=2
+            )
+    finally:
+        for pidfile in tmp_path.glob("*.pid"):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.parametrize(
+    ("launch", "leave", "refusal"),
+    [
+        # A name that is not a running job: a typo must not stop the server silently.
+        ("Shell().run('sleep 30')", ["sever"], "leave_running names no running job"),
+        # A job that is not a Shell command has nothing a host could keep.
+        ("asyncio.sleep(30)", ["server"], "Only a job that runs a Shell command"),
+        # A job that is not named is refused as before.
+        ("Shell().run('sleep 30')", [], "TaskResult while work still runs"),
+    ],
+)
+async def test_leave_running_is_refused_when_it_cannot_be_honoured(
+    tmp_path, monkeypatch, launch, leave, refusal
+):
+    monkeypatch.chdir(tmp_path)
+    start = f"self.jobs.launch({launch}, name='server')\nawait asyncio.sleep(0.5)\n"
+    llm = CellLLM(
+        [
+            python_cell(start + _finish(leave), "1"),
+            python_cell("await self.jobs.get('server').cancel()\n" + FINISH, "2"),
+        ]
+    )
+    await _solve(_harness(llm, workdir=tmp_path), "Start a server, then finish.")
+    assert refusal in str(llm.calls[1].messages)
+
+
+def test_leave_running_is_refused_where_nothing_keeps_a_job():
+    from nooa_atom.agent.agent import _check_leave_running
+
+    from nooa.strategy_validation import InvariantError
+
+    with pytest.raises(InvariantError, match="nothing keeps a job running"):
+        _check_leave_running(["server"], {}, False)
 
 
 async def test_guarded_harness_episode_hook_keeps_one_session_and_a_passing_verdict(
