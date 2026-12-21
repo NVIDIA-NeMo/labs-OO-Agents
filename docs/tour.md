@@ -45,9 +45,6 @@ async def main():
 asyncio.run(main())
 ```
 
-In tests, `nooa.llm.testing.fake_llm(...)` stands in for a model and plays
-scripted replies, so nothing is sent.
-
 Three familiar pieces of Python define the model call:
 
 - `...` means the LLM implements this method at runtime. A real method body
