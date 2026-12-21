@@ -71,6 +71,15 @@ def entries(extra_path=None):
     Files that don't exist are skipped; a file that is not a models mapping
     raises ``ValueError``. No model is loaded.
     """
+    return {alias: found for alias, found in _last_word(extra_path).items() if found[0] is not None}
+
+
+def _last_word(extra_path=None):
+    """``{alias: (entry, file)}``: the last file that defines or removes each alias.
+
+    ``entry`` is ``None`` when that file removes the alias (``alias: null``),
+    as the loader reads it.
+    """
     from ._connect_flow import read_models
 
     files = config_chain()
@@ -80,8 +89,12 @@ def entries(extra_path=None):
     resolved = {}
     for path in files:
         for alias, entry in read_models(path).items():
-            if isinstance(alias, str) and isinstance(entry, dict):
+            if not isinstance(alias, str):
+                continue
+            if isinstance(entry, dict):
                 resolved[alias] = (entry, path)
+            elif entry is None:
+                resolved[alias] = (None, path)
             else:
                 resolved.pop(alias, None)
     return resolved
@@ -123,19 +136,26 @@ def credential_names(registry, endpoint):
     return names
 
 
-def shadowing_source(alias, path):
-    """The file that would override ``alias`` saved to ``path``, or ``None``.
+def shadowing(alias, path):
+    """``(file, removes)`` for the file that would override ``alias`` saved to ``path``, or ``None``.
 
-    Files rank in the loader's order; a save target not written yet ranks
-    where the loader would read it. Any other ``path`` is overridden by a
-    definition elsewhere.
+    ``removes`` is true when that file removes the alias (``alias: null``)
+    rather than defining it. Files rank in the loader's order; a save target
+    not written yet ranks where the loader would read it. Any other ``path``
+    is overridden by a definition or removal elsewhere.
     """
-    found = entries().get(alias)
+    found = _last_word().get(alias)
     if not found or found[1].resolve() == Path(path).resolve():
         return None
     chain = [file.resolve() for file in config_chain()]
     target = _rank(path, chain)
     source = _rank(found[1], chain)
     if target is None or source is None or source > target:
-        return str(found[1])
+        return str(found[1]), found[0] is None
     return None
+
+
+def shadowing_source(alias, path):
+    """The file that would override ``alias`` saved to ``path`` (see ``shadowing``), or ``None``."""
+    found = shadowing(alias, path)
+    return found[0] if found else None

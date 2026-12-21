@@ -659,7 +659,7 @@ def _target(setup):
 def _save(setup):
     from nooa.llm.connect import alias_target
 
-    from ._connect_registry import shadowing_source
+    from ._connect_registry import shadowing
 
     entry = flow.build_entry(setup.plan, setup.results)
     if setup.saved_evidence:  # an edit: what no check decided again stays as saved
@@ -701,9 +701,15 @@ def _save(setup):
         if expected != setup.edit_entry:  # changed by someone else during the edit
             raise Stop(f"{alias} in {path} changed during the edit; run the edit again.")
         expected = setup.edit_entry
-    shadow = shadowing_source(alias, path)
-    if shadow:
-        view.warning(f"{shadow} also defines {alias} and is read later, so it wins over this save.")
+    shadow = shadowing(alias, path)
+    if shadow and shadow[1]:
+        view.warning(
+            f"{shadow[0]} removes {alias} and is read later, so this save will not take effect."
+        )
+    elif shadow:
+        view.warning(
+            f"{shadow[0]} also defines {alias} and is read later, so it wins over this save."
+        )
     if not setup.yes and not prompts.confirm(f"Write model entry to {path}?", default=True):
         raise click.Abort()
     save_key = False

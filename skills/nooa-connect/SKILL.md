@@ -107,8 +107,8 @@ saved too; nothing was checked then, and the save report says
 `--output FILE` or `-w DIR` says otherwise. It keeps the other aliases and
 comments. It refuses to replace an existing alias unless `--yes` is given;
 get the user's agreement for that first. When `data.shadowed_by` names a
-file, that file is read later and defines the alias too, so its entry wins:
-tell the user.
+file, that file is read later and defines the alias too, so its entry wins,
+or removes it (`alias: null`), so the save does not take effect: tell the user.
 
 ## Read the check results
 

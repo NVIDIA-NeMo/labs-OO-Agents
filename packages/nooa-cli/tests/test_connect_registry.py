@@ -73,6 +73,56 @@ def test_a_file_in_the_override_variable_shadows_the_saved_alias(tmp_path, monke
     assert _connect_registry.entries()["q"][1] == extra
 
 
+def test_a_later_removal_shadows_the_saved_alias(tmp_path, monkeypatch):
+    from nooa.llm.loader import read_llm_config
+
+    project = _connect_registry.project_config_path()
+    write(project, "models:\n  q: {adapter: openai-chat, model: q}\n")
+    extra = write(tmp_path / "extra.yaml", "models:\n  q: null\n")
+    monkeypatch.setenv(MODEL_CONFIG_ENV, str(extra))
+    assert "q" not in read_llm_config()  # the loader: the later file removes it
+    assert "q" not in _connect_registry.entries()
+    assert _connect_registry.shadowing("q", project) == (str(extra), True)
+    assert _connect_registry.shadowing_source("q", project) == str(extra)
+    # A file read after the removal defines it again: nothing shadows a save there.
+    assert _connect_registry.shadowing("q", extra) is None
+
+
+def test_connect_warns_that_a_save_under_a_removal_does_not_take_effect(tmp_path, monkeypatch):
+    import socket
+
+    from click.testing import CliRunner
+    from nooa_cli.commands.connect import command
+
+    monkeypatch.setenv("SERVER_KEY", "sk-removal-123456")
+    monkeypatch.setattr(socket.socket, "connect", lambda *a, **k: pytest.fail("socket opened"))
+    extra = write(tmp_path / "override.yaml", "models:\n  local: null\n")
+    monkeypatch.setenv(MODEL_CONFIG_ENV, str(extra))
+    result = CliRunner().invoke(
+        command,
+        [
+            "qwen3",
+            "--as",
+            "local",
+            "--endpoint",
+            "https://vllm.example/v1",
+            "--adapter",
+            "openai-chat",
+            "--api-key-env",
+            "SERVER_KEY",
+            "--probe",
+            "none",
+            "--no-metadata",
+            "--context-window",
+            "32768",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert "removes local and is read later" in output
+
+
 def test_entries_are_read_as_the_loader_reads_them(tmp_path):
     path = write(
         tmp_path / "m.yaml",
