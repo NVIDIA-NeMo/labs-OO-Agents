@@ -721,18 +721,14 @@ class SummarizationAgent(Agent):
     @no_trace
     async def _forced_summary(self, text: str, start: str, end: str) -> str | None:
         """Summarize ``text`` (events ``start``..``end``) as a separate task; None on failure."""
-        from nooa.context_blocks.scoped import _scoped_blocks_var
-        from nooa.runtime.actor import _decorator_context_var
+        from nooa.runtime.actor import without_inherited_prompt_context
 
         # A separate task, not a nested continuation of the parent's prompt.
         token = _in_summary_fork.set(True)
-        decorator_token = _decorator_context_var.set(None)
-        scoped_token = _scoped_blocks_var.set(None)
         try:
-            await self._run_summarization(text, start, end)
+            with without_inherited_prompt_context():
+                await self._run_summarization(text, start, end)
         finally:
-            _scoped_blocks_var.reset(scoped_token)
-            _decorator_context_var.reset(decorator_token)
             _in_summary_fork.reset(token)
         summary, self._pending_summary = self._pending_summary, None
         return summary if isinstance(summary, str) and summary.strip() else None
@@ -1381,20 +1377,18 @@ class TokenBudgetSummarizer(SummarizationAgent):
     @hidden
     @no_trace
     async def _run_state_summary(self, text: str, client: "LLM") -> None:
-        from nooa.context_blocks.scoped import _scoped_blocks_var
-        from nooa.runtime.actor import _decorator_context_var
+        from nooa.runtime.actor import without_inherited_prompt_context
 
         token = self._summary_llm_override.set(client)
         activity_token = _in_summary_fork.set(True)
-        # This is a separate task, not a nested continuation of the parent prompt.
-        decorator_token = _decorator_context_var.set(None)
-        scoped_token = _scoped_blocks_var.set(None)
         self._dispatch_error = None
         try:
-            # summarize() counts characters; about four per token.
-            summary = await self.summarize(
-                text, 4 * self._summary_budget_tokens(client), self.config.quote_max_chars
-            )
+            # This is a separate task, not a nested continuation of the parent prompt.
+            with without_inherited_prompt_context():
+                # summarize() counts characters; about four per token.
+                summary = await self.summarize(
+                    text, 4 * self._summary_budget_tokens(client), self.config.quote_max_chars
+                )
             if not isinstance(summary, str) or not summary.strip():
                 raise ValueError("Summary must be nonempty text")
             self._pending_summary = summary
@@ -1405,8 +1399,6 @@ class TokenBudgetSummarizer(SummarizationAgent):
             if self.config.on_failure == "raise":
                 raise self._summarization_error(reason) from exc
         finally:
-            _scoped_blocks_var.reset(scoped_token)
-            _decorator_context_var.reset(decorator_token)
             _in_summary_fork.reset(activity_token)
             self._summary_llm_override.reset(token)
             self._dispatch_error = None
