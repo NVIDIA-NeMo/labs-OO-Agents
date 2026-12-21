@@ -29,10 +29,10 @@ import os
 from dataclasses import dataclass
 from typing import Annotated
 
-from nooa import BooleanDecision, DecideStrategy, hidden
-from nooa.config import CodeActConfig, PredictConfig
+from nooa import BooleanDecision, DecideStrategy, hidden, is_model_visible
+from nooa.config import CodeActConfig, PredictConfig, TruncationConfig, effective
 from nooa.errors import GenerationError
-from nooa.events import Message, Task
+from nooa.events import Message
 from nooa.semantic import SemanticContext, SemanticType, Source, checked
 from nooa.strategy_validation import InvariantError
 from nooa.util.quickstart import *
@@ -113,15 +113,16 @@ class SearchResults(SemanticType):
             for i, restaurant in enumerate(value.restaurants)
             for j, tag in enumerate(restaurant.tags)
         }
-        # Tools belong to the generating agent: its history contains the request
-        # and earlier turns. Static screening deliberately passes no conversation.
+        # Tools must be methods of the generating agent. Snapshot its visible
+        # history up to this tool call, including CodeAct's rendered-input prefill.
         conversation = []
         if ctx.agent._contextual:
-            for event in ctx.agent.event_manager.values():
-                if isinstance(event, Task):
-                    conversation.append(event.prompt)
-                elif isinstance(event, Message):
-                    conversation.append(event.content)
+            formatter = ctx.agent.render_config.block_formatter
+            conversation = [
+                formatter.format_event(event, event_format=effective(TruncationConfig).event_format)
+                for event in ctx.agent.event_manager.values()
+                if is_model_visible(event)
+            ]
             ctx.agent._seen_history = conversation
         profile = {name: vars(field) for name, field in DELIVERY_PROFILE}
         ctx.agent._unclear = []
@@ -324,9 +325,10 @@ async def main():
             f"flagged={agent._findings}, removed={agent._removed}"
         )
 
-        agent._screen_mode = "llm"
+        # A fresh agent isolates this conversation from the earlier demonstrations.
+        agent = DeliveryAgent(decision_model=decision_model)
         agent._contextual = True
-        # Seed an earlier assistant turn; browse's Task records the actual request.
+        # Seed an earlier assistant turn; browse renders its inputs in the prefill.
         agent.event_manager.add(
             Message(content="Earlier turn: I will browse without placing an order.")
         )
