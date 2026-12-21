@@ -11,5 +11,5 @@ paths = [
 ]
 regexes = [
   # Fake API keys in the connect tests (sk-<word>-<digits>); the tests check that a key never leaks.
-  '''sk-(?:stage-secret|test|env)-[0-9]+''',
+  '''sk-(?:stage-secret|test|env|removal)-[0-9]+''',
 ]
