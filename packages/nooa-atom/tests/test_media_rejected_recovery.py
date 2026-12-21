@@ -4,9 +4,9 @@
 
 A provider that cannot read an image in the history (an expired URL, say)
 refuses every request that still carries it. The runtime then compacts the
-older history like after a context overflow and sends the request once more.
-A picture the user just sent stays among the recent events, so that turn
-fails; the next turn summarizes it away and the session goes on.
+older history like after a context overflow, removes the attachments of the
+recent events the compaction keeps (a note in each event says so) and sends
+the request once more: the turn that brought the picture recovers at once.
 """
 
 import asyncio
@@ -15,7 +15,6 @@ import pytest
 from atom_test_agents import PUBLIC_ATOM_SPEC, AtomModels, _CellAdapter, reply
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
-from nooa_atom.session.session import TurnFailedError
 from nooa_atom.session.store import SessionStore
 
 from nooa.llm import LLMRequest, MediaRejected, ToolResult
@@ -66,14 +65,8 @@ class _RejectingAdapter(_CellAdapter):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("preserve_recent", "first_turn_requests", "failed_turns"),
-    [(None, 1, 2), (2, 2, 1)],
-    ids=["atom-default-keep", "keep-2"],
-)
-async def test_a_refused_picture_fails_its_turn_and_a_later_turn_recovers(
-    tmp_path, preserve_recent, first_turn_requests, failed_turns
-):
+@pytest.mark.parametrize("preserve_recent", [None, 2], ids=["atom-default-keep", "keep-2"])
+async def test_a_refused_picture_recovers_in_its_own_turn(tmp_path, preserve_recent):
     adapter = _RejectingAdapter(
         reply("first good answer", "good-1"),
         reply("second good answer", "good-2"),
@@ -91,47 +84,27 @@ async def test_a_refused_picture_fails_its_turn_and_a_later_turn_recovers(
                 update={"preserve_recent": preserve_recent}
             )
 
-        # Turn 1: the picture the user just sent is among the newest events,
-        # which a compaction keeps. With Atom's 10 kept events a new session
-        # has nothing older, so nothing is compacted and there is no retry;
-        # with 2 kept the session's first records are compacted and the one
-        # retry, still with the picture, is refused too.
-        with pytest.raises(TurnFailedError, match="MediaRejected"):
-            await asyncio.wait_for(session.prompt("What is in this picture?", media=[BAD]), TIMEOUT)
-        assert len(adapter.main) == first_turn_requests == adapter.rejected
-        assert all(_has_bad_image(request) for request in adapter.main)
-        assert all(_media(request) == [] for request in adapter.summaries)
-
-        # Atom keeps its newest 10 events (all kinds, turn records included):
-        # on turn 2 the compaction runs but the picture is still among them,
-        # so its one retry is refused too. With 2 kept, turn 2 recovers.
-        for turn in range(2, 2 + failed_turns - 1):
-            before = len(adapter.main)
-            with pytest.raises(TurnFailedError, match="MediaRejected"):
-                await asyncio.wait_for(session.prompt(f"try again {turn}"), TIMEOUT)
-            assert len(adapter.main) == before + 2  # sent and retried once, no more
-            assert all(_has_bad_image(request) for request in adapter.main[before:])
-
-        # The recovering turn: refused once, the compaction summarizes the
-        # picture away, and the retry succeeds.
-        before, rejected = len(adapter.main), adapter.rejected
-        outcome = await asyncio.wait_for(session.prompt("never mind, say hello"), TIMEOUT)
+        # Turn 1: the picture is refused; the compaction drops it from the
+        # kept events and the one retry, without it, succeeds.
+        outcome = await asyncio.wait_for(
+            session.prompt("What is in this picture?", media=[BAD]), TIMEOUT
+        )
         assert outcome.explanation == "good-1"
-        assert adapter.rejected == rejected + 1
-        assert _has_bad_image(adapter.main[before])
-        assert _media(adapter.main[-1]) == []
-        assert adapter.summaries
+        assert len(adapter.main) == 2
+        assert adapter.rejected == 1
+        assert _has_bad_image(adapter.main[0])
+        assert _media(adapter.main[1]) == []
+        assert "the provider could not read an attachment" in str(adapter.main[1].turns)
         assert all(_media(request) == [] for request in adapter.summaries)
         assert not any(
             getattr(event, "images", None) for event in session._agent.event_manager.values()
         )
 
         # Later turns: one request each, none refused.
-        settled = len(adapter.main)
         for text, explanation in (("again", "good-2"), ("once more", "good-3")):
             outcome = await asyncio.wait_for(session.prompt(text), TIMEOUT)
             assert outcome.explanation == explanation
-        assert adapter.rejected == rejected + 1
-        assert len(adapter.main) == settled + 2
+        assert adapter.rejected == 1
+        assert len(adapter.main) == 4
     finally:
         await registry.close_all()

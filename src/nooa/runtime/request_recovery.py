@@ -19,7 +19,10 @@ on ``ContextExceeded`` (the request is too long) or ``MediaRejected`` (the
 provider refused an attachment, e.g. an expired image URL) the agent's
 summarizers compact the history, once per request, and the request is sent
 again. The summaries are made from a text rendering, so the compacted events'
-attachments leave the history. Without a summarizer the error propagates.
+attachments leave the history; after ``MediaRejected`` the most recent events,
+which the compaction keeps, lose their attachments too (a note in each event's
+text says so), so the retry carries none. Without a summarizer the error
+propagates.
 """
 
 from __future__ import annotations

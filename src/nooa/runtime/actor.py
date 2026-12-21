@@ -513,8 +513,9 @@ class ActorRuntime:
         on ``ContextExceeded`` (the request is too long) or ``MediaRejected``
         (the provider refused an attachment, e.g. an expired image URL, which
         every later request would send again) the agent's summarizers compact
-        the history (``_compact_for_overflow``); without one the failure
-        propagates. Both share one compaction per request.
+        the history (``_compact_for_overflow``; after ``MediaRejected`` the
+        kept recent events also lose their attachments); without one the
+        failure propagates. Both share one compaction per request.
         After a recovery the request is rebuilt and the call made again, so
         each retry is covered by the other recoveries. A
         ``SummarizationError`` (a failed history summary the caller asked to
@@ -524,7 +525,7 @@ class ActorRuntime:
         async def context_window(exc: BaseException) -> bool | None:
             if not isinstance(exc, (ContextExceeded, MediaRejected)):
                 return None
-            return await self._compact_for_overflow()
+            return await self._compact_for_overflow(drop_media=isinstance(exc, MediaRejected))
 
         handlers: list[Callable[[BaseException], Any]] = [
             recovery.recover for recovery in self._request_recoveries
@@ -553,7 +554,7 @@ class ActorRuntime:
                     raise
                 await rebuild()
 
-    async def _compact_for_overflow(self) -> bool:
+    async def _compact_for_overflow(self, *, drop_media: bool = False) -> bool:
         """Ask the agent's summarizers to compact the history now; True if one did.
 
         Called once per request when the model refused it as too long for its
@@ -562,13 +563,15 @@ class ActorRuntime:
         the older history is summarized at once from a text rendering (the
         summary request carries no attachments) and the summarized events,
         their attachments included, leave the history; the request is rebuilt
-        and sent again. An attachment among the most recent events stays, so
-        that retry fails again; a later request compacts it away. Without a
-        summarizer there is no recovery and the failure propagates.
+        and sent again. The most recent events are kept as they are; with
+        ``drop_media`` (the provider refused an attachment) their attachments
+        are removed too, each replaced by a note in its event's text, so the
+        retry carries none. An overflow keeps them. Without a summarizer
+        there is no recovery and the failure propagates.
         """
         for summarizer in getattr(self.agent, "_summarizers", ()) or ():
             try:
-                if await summarizer.compact_now():
+                if await summarizer.compact_now(drop_media=drop_media):
                     logger.warning(
                         "request refused (too long or an attachment): "
                         "%s compacted the history; retrying once",

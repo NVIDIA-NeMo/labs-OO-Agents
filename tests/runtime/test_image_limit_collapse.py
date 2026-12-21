@@ -162,7 +162,7 @@ async def test_the_context_window_retry_is_covered_by_image_recovery():
             self._request_recoveries = [ImageRecovery()]
             self.compacted = compacted
 
-        async def _compact_for_overflow(self):
+        async def _compact_for_overflow(self, *, drop_media=False):
             seen.append("compact")
             return self.compacted
 
