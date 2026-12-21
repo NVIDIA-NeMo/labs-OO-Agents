@@ -120,10 +120,14 @@ def adapter_order(
 def plan(adapter: str, endpoint: Endpoint, answers: Mapping[str, Any] | None = None) -> Plan:
     """The settings, known capabilities and checks of ``adapter`` for ``endpoint``.
 
-    ``answers`` are the user's answers to the plugin's questions. An
-    adapter without a plugin is a ``ConfigError``.
+    ``answers`` are the user's answers to the plugin's questions, by
+    setting name. An adapter without a plugin, or an answer that names no
+    setting of the adapter, is a ``ConfigError``.
     """
     plugin = _plugin(adapter)
+    unknown = sorted(set(answers or {}) - set(load_adapter_classes(adapter)[1].model_fields))
+    if unknown:
+        raise ConfigError(f"adapter {adapter} has no setting {', '.join(unknown)}")
     settings = plugin.settings(endpoint, dict(answers or {}))
     known = dict(plugin.known_capabilities(endpoint, settings))
     checks = tuple(plugin.checks(endpoint, settings, known))

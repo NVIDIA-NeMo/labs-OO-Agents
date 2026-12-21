@@ -321,18 +321,13 @@ def find(where, *, kind="llm", answers=None, budget_tokens=None, api_key=None):
 def make_plan(adapter, where, answers=None):
     """The ``Plan`` of ``adapter``: its settings, known capabilities and checks; no calls."""
     from nooa.llm import connect
+    from nooa.llm.errors import ConfigError
 
     adapter_kind(adapter)
-    unknown = sorted(set(answers or {}) - _setting_names(adapter))
-    if unknown:
-        raise FlowError(f"adapter {adapter} has no setting {', '.join(unknown)}")
-    return connect.plan(adapter, where, answers or {})
-
-
-def _setting_names(adapter):
-    from nooa.llm.registry import load_adapter_classes
-
-    return set(load_adapter_classes(adapter)[1].model_fields)
+    try:
+        return connect.plan(adapter, where, answers or {})
+    except ConfigError as exc:  # a wrong --set name or an adapter Connect can't set up
+        raise FlowError(exc.message) from None
 
 
 def selected_checks(plan, probe="all"):

@@ -330,3 +330,9 @@ def test_plan_builds_settings_checks_and_estimate():
             plan("connect-plain", VLLM)
     finally:
         unregister("connect-plain")
+
+
+def test_a_plan_refuses_an_answer_that_names_no_setting():
+    with pytest.raises(ConfigError, match="has no setting max_tokens, temprature"):
+        plan("openai-chat", VLLM, {"temprature": 0.2, "max_tokens": 5})
+    assert plan("openai-chat", VLLM, {"temperature": 0.2}).settings["temperature"] == 0.2

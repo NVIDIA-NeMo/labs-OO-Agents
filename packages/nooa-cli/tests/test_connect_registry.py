@@ -104,3 +104,11 @@ def test_a_file_the_loader_refuses_is_refused(tmp_path, text, message):
 def test_an_empty_file_has_no_models(tmp_path):
     assert _connect_flow.read_models(write(tmp_path / "m.yaml", "")) == {}
     assert _connect_flow.read_models(write(tmp_path / "n.yaml", "models:\n")) == {}
+
+
+def test_a_wrong_setting_name_is_a_flow_error():
+    where = _connect_flow.endpoint("m1", base_url="https://vllm.example/v1", api_key_env=None)
+    with pytest.raises(
+        _connect_flow.FlowError, match="adapter openai-chat has no setting temprature"
+    ):
+        _connect_flow.make_plan("openai-chat", where, {"temprature": 0.2})
