@@ -731,37 +731,67 @@ def _sandbox_tool(spec: Mapping[str, Any]) -> "Tool":
     )
 
 
-def _image_of(block: Mapping[str, Any]) -> Any:
-    """The ``nooa.media.Image`` of an ``image_url`` block: a base64 ``data:`` URL or a link."""
+#: Each media block type the playground replays, and the key of the node holding its URL.
+_MEDIA_URL_KEYS = {
+    "image_url": "url",
+    "input_audio": "data",
+    "video_url": "url",
+    "file": "file_data",
+}
+
+
+def _check_media_url(url: Any, kind: str, *, raw_base64: bool = False) -> None:
+    """Refuse a media URL the playground won't fetch: only base64 ``data:`` URLs and http(s) links.
+
+    ``raw_base64``: a bare base64 payload is also allowed (``input_audio`` data).
+    """
     import base64
     import binascii
 
-    from nooa.media import Image
-
-    image_url = block.get("image_url")
-    url = image_url.get("url") if isinstance(image_url, Mapping) else image_url
     if not isinstance(url, str) or not url:
-        raise HTTPException(status_code=400, detail="An image_url block needs a URL")
+        raise HTTPException(status_code=400, detail=f"A {kind} block needs a URL")
     if url[:5].lower() == "data:":
         header, comma, payload = url.partition(",")
         if not (comma and header.lower().endswith(";base64")):
-            raise HTTPException(status_code=400, detail="An image data URL must be base64")
-        try:
-            data = base64.b64decode(payload, validate=True)
-        except (binascii.Error, ValueError) as e:
-            raise HTTPException(status_code=400, detail="An image data URL has bad base64") from e
-        media_type = header[5:].split(";", 1)[0].strip()
-        return Image.from_bytes(data, media_type=media_type)
-    if url.split(":", 1)[0].lower() in {"http", "https"}:
-        return Image.from_url(url)
-    raise HTTPException(status_code=400, detail="An image URL must be a data: or http(s) URL")
+            raise HTTPException(status_code=400, detail=f"A {kind} data URL must be base64")
+    elif url.split(":", 1)[0].lower() in {"http", "https"}:
+        return
+    elif raw_base64:
+        payload = url
+    else:
+        raise HTTPException(status_code=400, detail=f"A {kind} URL must be a data: or http(s) URL")
+    try:
+        base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError) as e:
+        raise HTTPException(status_code=400, detail=f"A {kind} data URL has bad base64") from e
+
+
+def _media_of(block: Mapping[str, Any]) -> Any:
+    """The ``nooa.media`` object of a media block, as stored history turns it back.
+
+    The URL is checked first; the block's other keys (an image's ``detail``,
+    the ``format`` type hint) are kept as for a stored block.
+    """
+    from nooa.runtime.media_capture import content_block_to_media
+
+    kind = str(block.get("type"))
+    node = block.get(kind)
+    url = node.get(_MEDIA_URL_KEYS[kind]) if isinstance(node, Mapping) else node
+    _check_media_url(url, kind, raw_base64=kind == "input_audio")
+    media = content_block_to_media(dict(block))
+    if isinstance(media, str):
+        raise HTTPException(
+            status_code=400, detail=f"The playground can't replay this {kind} block"
+        )
+    return media
 
 
 def _content_of(content: Any) -> str | tuple[Any, ...]:
-    """A chat message's content as input: its text, or text and images in order.
+    """A chat message's content as input: its text, or text and media in order.
 
-    ``content`` is a string or a list of ``text`` and ``image_url`` blocks;
-    content with only text comes back as one string.
+    ``content`` is a string or a list of ``text`` and media blocks
+    (``image_url``, ``input_audio``, ``video_url``, ``file``); content with
+    only text comes back as one string.
     """
     if content is None:
         return ""
@@ -772,12 +802,12 @@ def _content_of(content: Any) -> str | tuple[Any, ...]:
         kind = block.get("type") if isinstance(block, Mapping) else type(block).__name__
         if kind == "text":
             parts.append(str(block.get("text", "")))
-        elif kind == "image_url":
-            parts.append(_image_of(block))
+        elif kind in _MEDIA_URL_KEYS:
+            parts.append(_media_of(block))
         else:
             raise HTTPException(
                 status_code=400,
-                detail=f"The playground replays text and image_url blocks, not {kind!r}",
+                detail=f"The playground replays text and media blocks, not {kind!r}",
             )
     if all(isinstance(part, str) for part in parts):
         return "".join(parts)
@@ -785,12 +815,12 @@ def _content_of(content: Any) -> str | tuple[Any, ...]:
 
 
 def _text_of(content: Any, role: str) -> str:
-    """The text of a system or assistant message, which can't carry images."""
+    """The text of a system or assistant message, which can't carry media."""
     text = _content_of(content)
     if not isinstance(text, str):
         raise HTTPException(
             status_code=400,
-            detail=f"The playground replays images in user and tool messages only, not in a {role} message",
+            detail=f"The playground replays media in user and tool messages only, not in a {role} message",
         )
     return text
 
@@ -845,6 +875,8 @@ def _add_input(turns: list[Any], part: Any) -> None:
 def _playground_entry(request: InferenceRequest) -> dict[str, Any]:
     """The ``litellm-chat`` model entry the playground calls ``request.model`` with.
 
+    The playground therefore needs LiteLLM installed: ``pip install 'nooa[litellm]'``.
+
     A model configured for the viewer (or added as a custom model) brings
     its endpoint, sent as an OpenAI-compatible one, and its key variable.
     Custom models are partly untrusted: only a key variable the viewer's own
@@ -854,9 +886,15 @@ def _playground_entry(request: InferenceRequest) -> dict[str, Any]:
         "adapter": "litellm-chat",
         "model": request.model,
         "temperature": request.temperature,
-        # The endpoint decides whether it takes an image: a refusal comes
+        # The endpoint decides whether it takes the media: a refusal comes
         # back as the provider's error, shown in the playground.
-        "capabilities": {"tools": True, "media_input": {"image/*": {"url": True}}},
+        "capabilities": {
+            "tools": True,
+            "media_input": {
+                kind: {"inline": True, "url": True}
+                for kind in ("image/*", "audio/*", "video/*", "application/pdf")
+            },
+        },
     }
     model_config = get_model_config(request.model)
     if not model_config:
@@ -879,26 +917,19 @@ def _playground_entry(request: InferenceRequest) -> dict[str, Any]:
 
 
 def response_to_message(response: "LLMResponse") -> dict[str, Any]:
-    """The assistant chat message the playground shows for ``response``."""
-    from nooa.llm import Reasoning, Text, ToolCall
+    """The assistant chat message the playground shows for ``response``.
 
-    parts = response.output.parts
-    texts = [part.text for part in parts if isinstance(part, Text)]
-    reasoning = [part.text for part in parts if isinstance(part, Reasoning) and part.text]
-    calls = [
-        {
-            "id": part.id,
-            "type": "function",
-            "function": {"name": part.name, "arguments": part.arguments},
-        }
-        for part in parts
-        if isinstance(part, ToolCall)
-    ]
+    The shared projection of a model turn; a key it leaves out (no text, no
+    calls, no reasoning) comes back as None, as the playground page expects.
+    """
+    from nooa.runtime.request_view import output_message
+
+    message = output_message(response.output)
     return {
         "role": "assistant",
-        "content": "".join(texts) or None,
-        "tool_calls": calls or None,
-        "reasoning_content": "".join(reasoning) or None,
+        "content": message.get("content") or None,
+        "tool_calls": message.get("tool_calls"),
+        "reasoning_content": message.get("reasoning_content"),
     }
 
 

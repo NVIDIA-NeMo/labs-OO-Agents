@@ -70,7 +70,13 @@ async def test_playground_declares_historical_python_tool(monkeypatch, loaded, t
         "adapter": "litellm-chat",
         "model": "openai/model",
         "temperature": 0.7,
-        "capabilities": {"tools": True, "media_input": {"image/*": {"url": True}}},
+        "capabilities": {
+            "tools": True,
+            "media_input": {
+                kind: {"inline": True, "url": True}
+                for kind in ("image/*", "audio/*", "video/*", "application/pdf")
+            },
+        },
     }
     assert loaded["max_output_tokens"] == 4096
 
@@ -216,7 +222,9 @@ def test_a_tool_result_keeps_its_image():
 @pytest.mark.parametrize(
     ("content", "message"),
     [
-        ([{"type": "input_audio", "input_audio": {}}], "'input_audio'"),
+        ([{"type": "input_audio", "input_audio": {}}], "needs a URL"),
+        ([{"type": "refusal", "refusal": "no"}], "'refusal'"),
+        ([{"type": "video_url", "video_url": {"url": "file:///v.mp4"}}], "data: or http(s)"),
         ([{"type": "image_url", "image_url": {"url": "file:///etc/passwd"}}], "data: or http(s)"),
         ([{"type": "image_url", "image_url": {"url": "data:image/png;base64,@@"}}], "base64"),
     ],
@@ -240,3 +248,39 @@ def test_an_image_in_an_assistant_message_is_a_clear_400():
         )
     assert caught.value.status_code == 400
     assert "assistant" in caught.value.detail
+
+
+@pytest.mark.asyncio
+async def test_an_image_keeps_its_detail_and_type_hint(monkeypatch, loaded):
+    monkeypatch.setattr(trace_routes, "get_model_config", lambda model: None)
+    block = {"url": "https://example.com/cat", "detail": "high", "format": "image/webp"}
+    await _replay([{"type": "image_url", "image_url": block}])
+    (turn,) = loaded["llm"].requests[0].turns
+    (image,) = turn.parts
+    assert isinstance(image, Image)
+    assert image.media_type == "image/webp"
+    assert image.vendor_metadata == {"detail": "high"}
+
+
+@pytest.mark.asyncio
+async def test_audio_video_and_pdf_blocks_reach_the_model(monkeypatch, loaded):
+    from nooa.media import Audio, File, Video
+
+    monkeypatch.setattr(trace_routes, "get_model_config", lambda model: None)
+    pdf = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4").decode()
+    result = await _replay(
+        [
+            {
+                "type": "input_audio",
+                "input_audio": {"data": base64.b64encode(b"RIFF").decode(), "format": "wav"},
+            },
+            {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
+            {"type": "file", "file": {"file_data": pdf}},
+        ]
+    )
+    assert result["status"] == "success"
+    (turn,) = loaded["llm"].requests[0].turns
+    audio, video, file = turn.parts
+    assert isinstance(audio, Audio) and audio.media_type == "audio/wav"
+    assert isinstance(video, Video) and video.media_type == "video/mp4"
+    assert isinstance(file, File) and file.media_type == "application/pdf"
