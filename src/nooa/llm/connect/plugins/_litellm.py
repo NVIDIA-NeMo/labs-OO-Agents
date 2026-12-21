@@ -9,9 +9,10 @@ guess as the default:
 
 - a provider preset LiteLLM routes itself (``openai``, ``anthropic``,
   ``google``, ``openrouter``, ``nvidia``) gets its prefix in front of the
-  model id, and no ``api_base`` (LiteLLM knows the provider's address;
-  the preset's address may be another API of the provider, such as
-  Gemini's OpenAI-compatible one);
+  model id, and no ``api_base`` while the address is the preset's own
+  (LiteLLM knows the provider's address; the preset's address may be
+  another API of the provider, such as Gemini's OpenAI-compatible one);
+  an address the user gave instead becomes ``api_base``;
 - any other address (a gateway, a local server, the NVIDIA Inference Hub)
   is OpenAI-compatible: ``openai/`` and the model id, with the address as
   ``api_base``;
@@ -34,6 +35,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from nooa.llm.connect._metadata import PROVIDERS
 from nooa.llm.connect._types import Check, Endpoint, Finding, Question
 from nooa.llm.connect.plugins import _common
 from nooa.llm.errors import ConfigError, ModelError
@@ -59,8 +61,16 @@ PREFIXES: Mapping[str, str] = {
 
 
 def _routed(endpoint: Endpoint) -> bool:
-    """Whether LiteLLM routes this endpoint by a preset's prefix (and no ``api_base``)."""
+    """Whether LiteLLM routes this endpoint by a preset's prefix."""
     return endpoint.provider in PREFIXES
+
+
+def _own_address(endpoint: Endpoint) -> bool:
+    """Whether the address is none or the preset's own, which LiteLLM knows without ``api_base``."""
+    preset = PROVIDERS.get(endpoint.provider or "")
+    return not endpoint.base_url or (
+        preset is not None and endpoint.base_url.rstrip("/") == preset.base_url.rstrip("/")
+    )
 
 
 _UNMARKED_PROVIDERS = frozenset({"gemini", "vertex_ai", "vertex_ai_beta"})
@@ -125,7 +135,7 @@ def settings(endpoint: Endpoint, answers: Mapping[str, Any]) -> dict[str, Any]:
     """
     given = {key: value for key, value in answers.items() if value not in (None, {})}
     result: dict[str, Any] = {"model": given.pop("model", None) or model_string(endpoint)}
-    if endpoint.base_url and not _routed(endpoint):
+    if endpoint.base_url and not (_routed(endpoint) and _own_address(endpoint)):
         result["api_base"] = endpoint.base_url
     result["api_key_env"] = endpoint.api_key_env
     result.update(given)

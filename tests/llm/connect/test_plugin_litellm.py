@@ -96,6 +96,12 @@ def test_the_table_names_the_plugins():
             None,
         ),
         (Endpoint(model="bedrock/anthropic.claude-v2"), "bedrock/anthropic.claude-v2", None),
+        # An address the user gave over a preset's own is where the checks go.
+        (
+            Endpoint(model="qwen3", base_url="http://localhost:8000/v1", provider="openai"),
+            "openai/qwen3",
+            "http://localhost:8000/v1",
+        ),
     ],
 )
 def test_the_model_string_guess(endpoint, model, api_base):
