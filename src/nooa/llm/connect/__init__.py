@@ -16,7 +16,8 @@ adapter (``load_decision_model`` for decision adapters) and yields a
 ``CheckResult`` per check; ``save_checks`` keeps the record.
 ``secret_values`` names what Connect hides from every text it shows or
 keeps: the values of the variables the ``*_env`` settings name and the
-credential headers of the ``*headers`` settings.
+credential headers of the ``*headers`` settings; ``scrub`` takes them out
+of JSON data.
 ``write_entry`` saves a checked entry into an LLM config file, with the
 plugin's optional preferences as comments.
 
@@ -49,6 +50,7 @@ from nooa.llm.connect._metadata import (
     match_models,
     model_facts,
     normalize_endpoint,
+    scrub,
     server_details,
 )
 from nooa.llm.connect._records import CheckResult, check_record, save_checks
@@ -108,6 +110,7 @@ __all__ = [
     "render_entry",
     "run_checks",
     "save_checks",
+    "scrub",
     "secret_values",
     "server_details",
     "write_entry",

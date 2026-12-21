@@ -659,3 +659,9 @@ def test_every_fixture_has_its_type(kind, media_type):
 def test_a_type_without_fixture_is_an_error():
     with pytest.raises(ValueError):
         connect.media_fixture("image", "image/tiff")
+
+
+@pytest.mark.parametrize("order", [("sk-12", "sk-12345678"), ("sk-12345678", "sk-12")])
+def test_scrub_takes_out_the_longer_of_two_overlapping_secrets_whole(order):
+    data = {"key sk-12345678": ["sk-12345678 and sk-12"]}
+    assert connect.scrub(data, *order) == {"key [redacted]": ["[redacted] and [redacted]"]}

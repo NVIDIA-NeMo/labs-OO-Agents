@@ -206,8 +206,12 @@ def _string_list(value: Any) -> bool:
 
 
 def scrub(value: Any, *secrets: str | None) -> Any:
-    """``value`` with every secret replaced by ``[redacted]`` (dict keys too)."""
-    found = tuple(s for s in secrets if isinstance(s, str) and s)
+    """``value`` with every secret replaced by ``[redacted]`` (dict keys too).
+
+    Longer secrets go first, so a secret that starts another can't leave
+    the longer one's tail behind.
+    """
+    found = sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True)
     if not found:
         return value
 

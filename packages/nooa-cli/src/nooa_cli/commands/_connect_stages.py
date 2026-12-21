@@ -375,28 +375,6 @@ HANDLERS = {
 }
 
 
-def _scrub(value, secrets):
-    """JSON data ``value`` with each secret taken out of its strings (keys too).
-
-    Done before the report is serialized, so the printed report stays valid
-    JSON whatever characters a key holds.
-    """
-    secrets = [secret for secret in secrets if secret and len(secret) >= 4]
-
-    def clean(item):
-        if isinstance(item, str):
-            for secret in secrets:
-                item = item.replace(secret, "[redacted]")
-            return item
-        if isinstance(item, dict):
-            return {clean(key): clean(inner) for key, inner in item.items()}
-        if isinstance(item, list):
-            return [clean(inner) for inner in item]
-        return item
-
-    return clean(value)
-
-
 def run_stage(stage, opts):
     """Run ``stage`` with the command's options ``opts``; print its JSON report; return the exit code."""
     import json
@@ -426,7 +404,7 @@ def run_stage(stage, opts):
     ) as exc:
         message = getattr(exc, "message", None) or str(exc)
         report["error"] = {"type": type(exc).__name__, "message": message}
-    from nooa.llm.connect import secret_values
+    from nooa.llm.connect import scrub, secret_values
 
     secrets = [opts.api_key]
     # Either key (model requests or model listing) may appear in listing data or messages.
@@ -437,6 +415,8 @@ def run_stage(stage, opts):
     # Any other secret the settings point at (an ``--set access_token_env=...``,
     # a credential header): from the answers, and from the settings in the report.
     secrets += secret_values([getattr(opts, "answers", None) or {}, plain])
-    text = json.dumps(_scrub(plain, secrets), indent=2)
+    # Scrubbed before serializing, so the printed report stays valid JSON
+    # whatever characters a key holds; a value under 4 characters is no secret.
+    text = json.dumps(scrub(plain, *(s for s in secrets if s and len(s) >= 4)), indent=2)
     click.echo(text)
     return 0 if report["ok"] else 1
