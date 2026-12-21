@@ -58,7 +58,7 @@ from nooa.events import (
     LLMCallStart,
     SystemPrompt,
 )
-from nooa.llm.errors import ContextExceeded, OutputLimit, Refused
+from nooa.llm.errors import ContextExceeded, MediaRejected, OutputLimit, Refused
 from nooa.llm.types import Text
 from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.cell_deadline import run_with_deadline
@@ -509,9 +509,12 @@ class ActorRuntime:
         """``await call()``, recovering once each with the registered recoveries, then the window.
 
         The registered recoveries (:mod:`nooa.runtime.request_recovery`, e.g.
-        media's image limit) are asked in order, then the context window: on
-        ``ContextExceeded`` the agent's summarizers compact the history
-        (``_compact_for_overflow``); without one the failure propagates.
+        media's image limit) are asked in order, then the history compaction:
+        on ``ContextExceeded`` (the request is too long) or ``MediaRejected``
+        (the provider refused an attachment, e.g. an expired image URL, which
+        every later request would send again) the agent's summarizers compact
+        the history (``_compact_for_overflow``); without one the failure
+        propagates. Both share one compaction per request.
         After a recovery the request is rebuilt and the call made again, so
         each retry is covered by the other recoveries. A
         ``SummarizationError`` (a failed history summary the caller asked to
@@ -519,7 +522,7 @@ class ActorRuntime:
         """
 
         async def context_window(exc: BaseException) -> bool | None:
-            if not isinstance(exc, ContextExceeded):
+            if not isinstance(exc, (ContextExceeded, MediaRejected)):
                 return None
             return await self._compact_for_overflow()
 
@@ -554,16 +557,21 @@ class ActorRuntime:
         """Ask the agent's summarizers to compact the history now; True if one did.
 
         Called once per request when the model refused it as too long for its
-        context window. The agent's summarizers (``SummarizationAgent.install``)
-        compact on demand (``compact_now``): the older history is summarized at
-        once, and the request is rebuilt and sent again. Without a summarizer
-        there is no recovery and the failure propagates.
+        context window, or refused an attachment in it. The agent's summarizers
+        (``SummarizationAgent.install``) compact on demand (``compact_now``):
+        the older history is summarized at once from a text rendering (the
+        summary request carries no attachments) and the summarized events,
+        their attachments included, leave the history; the request is rebuilt
+        and sent again. An attachment among the most recent events stays, so
+        that retry fails again; a later request compacts it away. Without a
+        summarizer there is no recovery and the failure propagates.
         """
         for summarizer in getattr(self.agent, "_summarizers", ()) or ():
             try:
                 if await summarizer.compact_now():
                     logger.warning(
-                        "context window exceeded: %s compacted the history; retrying once",
+                        "request refused (too long or an attachment): "
+                        "%s compacted the history; retrying once",
                         type(summarizer).__name__,
                     )
                     return True
@@ -859,8 +867,9 @@ class ActorRuntime:
 
         # Build the request from context + events (timers inside _build_request).
         # No proactive clamping: recovery is error-driven. If the model refuses
-        # the request as too long, the summarizer compacts the history, the
-        # request is rebuilt and sent once more.
+        # the request as too long or refuses an attachment in it, the
+        # summarizer compacts the history, the request is rebuilt and sent
+        # once more.
         # Each build replaces the whole request: turns, event ids, trailing
         # context and stats always come from the same render.
         async def build() -> _BuiltRequest:

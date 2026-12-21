@@ -605,7 +605,9 @@ class SummarizationAgent(Agent):
         """Summarize the older history now and apply it at once; True if the history changed.
 
         The runtime calls this when the model refused a request as too long
-        for its context window (forced compaction); it then rebuilds the
+        for its context window, or refused an attachment in it (forced
+        compaction; the summaries are made from text, so the collapsed events'
+        attachments leave the history); it then rebuilds the
         request and sends it once more. Every event older than the most
         recent ones (``preserve_recent`` of the config, else 2) collapses
         into summaries. A summary still running is awaited and applied first.
