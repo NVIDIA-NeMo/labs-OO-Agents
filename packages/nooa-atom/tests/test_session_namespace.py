@@ -13,6 +13,7 @@ from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 
 from nooa.interactive import Done, NeedInput
+from nooa.llm_types import LLMUsage
 
 
 async def make_root(tmp_path, responses, *, reflection=False):
@@ -269,7 +270,8 @@ async def test_accepted_done_reflects_archives_and_drops_only_proposed_variable(
         tmp_path,
         [
             cell(
-                "scratch=42\nstable=7\ndef helper():\n return stable\nself.context['user_decision']='KEEP VERBATIM'\nprint('TOOL_EVIDENCE_' + str(1700 * 43))\nreturn_result(Done(explanation='accepted result'))"
+                "scratch=42\nstable=7\ndef helper():\n return stable\nself.context['user_decision']='KEEP VERBATIM'\nprint('TOOL_EVIDENCE_' + str(1700 * 43))\nreturn_result(Done(explanation='accepted result'))",
+                usage=LLMUsage(),  # a reply without usage would make the totals unknown
             ),
             reflection(
                 summary="Completed request; result accepted. Evidence is in the original cells.",

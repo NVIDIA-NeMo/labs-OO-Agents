@@ -1704,15 +1704,14 @@ class Session:
 
     def _count_usage(self, response: LLMResponse) -> None:
         usage = response.usage
-        if usage is None:
-            return
         totals, turn = self.info.usage, self._turn_usage
-        # A count the call did not report (None) makes the total unknown.
+        # A count the call did not report (None) makes the total unknown; a
+        # reply without any usage makes every total unknown, as the runtime counts it.
         for name in USAGE_FIELDS:
             value = getattr(usage, name, None)
             setattr(totals, name, add_usage(name, getattr(totals, name), value))
             setattr(turn, name, add_usage(name, getattr(turn, name), value))
-        totals.last_input_tokens = usage.input_tokens
+        totals.last_input_tokens = usage.input_tokens if usage is not None else None
         self.handle.update_usage(totals)
         self._emit(UsageChangedUpdate(session_id=self.id, usage=totals.model_copy()))
 

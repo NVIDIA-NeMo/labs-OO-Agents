@@ -79,7 +79,8 @@ async def test_a_childs_cached_tokens_roll_up_and_survive_a_reload(
         cell(
             "a = await self.session.delegate('A', 'a', kept=True, name='a')\n"
             "await a.wait()\n"
-            "return_result(Done(explanation='ok'))"
+            "return_result(Done(explanation='ok'))",
+            usage=LLMUsage(),  # a reply without usage would make the own totals unknown
         )
     ]
     models.scripts["a"] = [work_done("a done", usage=CALL)]
@@ -248,3 +249,30 @@ async def test_a_refused_reply_counts_its_usage_and_is_sent_back_as_a_marker(
     ]
     assert REFUSED_MARKER in replies
     await registry.close_all()
+
+
+async def test_a_call_without_usage_makes_every_total_unknown(
+    registry, root_options, models, sessions_dir
+):
+    # As the runtime's own counter: a reply with no usage at all is unknown, not zero.
+    models.scripts[None] = [done("one", usage=CALL), done("two", usage=None)]
+    root = await registry.create(root_options)
+    await asyncio.wait_for(root.prompt("one"), TIMEOUT)
+    await asyncio.wait_for(root.prompt("two"), TIMEOUT)
+    usage = root.info.usage
+    assert (usage.input_tokens, usage.output_tokens, usage.cost_usd) == (None, None, None)
+    assert usage.last_input_tokens is None
+    await registry.close_all()
+
+    stored = SessionStore(sessions_dir).get(root.id).usage
+    assert (stored.input_tokens, stored.output_tokens, stored.cost_usd) == (None, None, None)
+    fresh, loaded = await _reloaded(sessions_dir, root.id)
+    try:
+        reloaded = loaded.info.usage
+        assert (reloaded.input_tokens, reloaded.output_tokens, reloaded.cost_usd) == (
+            None,
+            None,
+            None,
+        )
+    finally:
+        await fresh.close_all()
