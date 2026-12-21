@@ -25,11 +25,12 @@ The run closes the shared HTTP clients its loads added when it ends
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import os
 import secrets
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, TypedDict
 
 from nooa.llm.connect._records import CheckResult, scrub_media
@@ -391,6 +392,50 @@ async def _run_one(
     return result(finding.status, detail=finding.detail, finding=finding, **reported)
 
 
+@contextlib.asynccontextmanager
+async def _private_connections() -> AsyncIterator[Callable[[Awaitable[Any]], Awaitable[Any]]]:
+    """A ``scoped_connections`` block that a private task owns, and a way to await calls in it.
+
+    ``run_checks`` is a generator, which can't hold the block across a
+    ``yield``: the block's context variable would stay set in the consumer,
+    whose own loads would then borrow the run's clients and lose them when
+    the run ends. The task awaits each call given to the returned function
+    inside the block, one at a time, and closes the block on exit.
+    """
+    requests: asyncio.Queue[tuple[Awaitable[Any], asyncio.Future[Any]] | None] = asyncio.Queue()
+
+    async def own() -> None:
+        async with scoped_connections():
+            while (request := await requests.get()) is not None:
+                call, done = request
+                try:
+                    done.set_result(await call)
+                except Exception as exc:
+                    done.set_exception(exc)
+
+    worker = asyncio.create_task(own())
+
+    async def scoped(call: Awaitable[Any]) -> Any:
+        done = asyncio.get_running_loop().create_future()
+        requests.put_nowait((call, done))
+        try:
+            await asyncio.wait({done, worker}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            worker.cancel()
+            raise
+        if not done.done():  # the task ended: its failure is the call's
+            await worker
+            raise RuntimeError("the connection scope ended before the call")
+        return done.result()
+
+    try:
+        yield scoped
+    finally:
+        if not worker.done():
+            requests.put_nowait(None)
+        await worker
+
+
 async def run_checks(
     plugin: ConnectPlugin,
     alias: str,
@@ -460,7 +505,7 @@ async def run_checks(
     if key_variable is not None and api_key is not None:
         os.environ[key_variable] = api_key
     try:
-        async with scoped_connections():
+        async with _private_connections() as scoped:
             for check in checks:
                 if stopped is not None:
                     yield CheckResult(check.name, "skipped", detail=stopped)
@@ -494,7 +539,9 @@ async def run_checks(
                 entry = _candidate(
                     plugin.adapter, {**settings, **found}, check, fields, key_variable
                 )
-                outcome = scrub.result(await _run_one(plugin, alias, spec.kind, entry, check))
+                outcome = scrub.result(
+                    await scoped(_run_one(plugin, alias, spec.kind, entry, check))
+                )
                 spent += outcome.tokens
                 if outcome.status == "passed":
                     passed.add(check.name)

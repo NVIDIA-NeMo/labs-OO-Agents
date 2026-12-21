@@ -956,3 +956,21 @@ def test_a_follow_up_without_usage_is_charged_its_estimate_once():
     ScriptAdapter.script.extend([reply(usage=None), BadRequest("no")])
     [result] = run(ScriptPlugin(), SETTINGS, [check])
     assert (result.error, result.tokens) == ("BadRequest", 6_000)
+
+
+def test_the_run_s_connection_scope_stays_out_of_the_consumer():
+    from nooa.llm import loader
+
+    seen = []
+
+    async def consume():
+        async with contextlib.aclosing(
+            run_checks(ScriptPlugin(), "c", SETTINGS, [text_check("a"), text_check("b")])
+        ) as results:
+            async for _ in results:
+                seen.append(loader._scope_connections.get())
+
+    ScriptAdapter.script.extend([reply(), reply()])
+    asyncio.run(consume())
+    assert seen == [None, None]
+    assert len(ScriptAdapter.sent) == 2
