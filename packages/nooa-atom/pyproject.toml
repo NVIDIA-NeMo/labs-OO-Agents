@@ -7,8 +7,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     # All provider SDKs, so every adapter works out of the box.
-    # TODO: add the anthropic extra here once it exists (nooa[anthropic,litellm,openai]).
-    "nooa[mcp,litellm,openai]",
+    "nooa[mcp,anthropic,litellm,openai]",
     # The `nooa` command; the server is its `atom` subcommand.
     "nooa-cli",
     "agent-client-protocol>=0.12.1,<0.13",

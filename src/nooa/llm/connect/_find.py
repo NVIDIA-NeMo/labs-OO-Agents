@@ -27,7 +27,12 @@ from nooa.llm.connect._records import CheckResult
 from nooa.llm.connect._runner import estimate_tokens, run_checks
 from nooa.llm.connect._types import Check, ConnectPlugin, Endpoint, Finding
 from nooa.llm.errors import ConfigError, ModelError
-from nooa.llm.registry import AdapterKind, connect_adapters, load_connect_plugin
+from nooa.llm.registry import (
+    AdapterKind,
+    connect_adapters,
+    load_adapter_classes,
+    load_connect_plugin,
+)
 
 __all__ = [
     "AdapterSearch",
@@ -167,6 +172,9 @@ async def _detect(
 ) -> Detection:
     try:
         plugin = _plugin(adapter)
+        # The checks load the adapter; an adapter whose SDK is not installed fails here, with
+        # the command that installs it, rather than in the middle of the checks.
+        load_adapter_classes(adapter)
     except ConfigError as exc:  # for example the adapter's SDK is not installed
         return Detection(adapter, CheckResult("text", "invalid", detail=exc.message), {}, fallback)
     settings = plugin.settings(endpoint, dict(answers))

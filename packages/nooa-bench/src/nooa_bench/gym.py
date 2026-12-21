@@ -10,14 +10,17 @@ here imports Gym: the boundary with Gym is the worker process
 (``nooa_bench.gym_worker``) and its JSON payload and result.
 
 The agent is reached by configuration, not by inheritance: Gym names a class
-(``module:Class``) and a turn method, and the runner constructs the class with
-``llm=`` and awaits the method with the task text. The only things the runner
-injects beyond that are the model client and the environment's tools. Tools
-arrive as Gym function schemas and are translated into the NOOA interface by
-:func:`bind_gym_tools`: a Skill of async callables on the agent (``self.task_tools``)
-for CodeAct agents, and ``TaskTool`` objects on ``agent.extra_tools`` for agents
-that drive a function-calling loop. A harness may replace that translation with
-its own binder.
+(``module:Class``), which is a harness in the sense of :mod:`nooa_bench.harness` or a
+plain agent class that the default harness runs. :func:`run_gym_episode` builds it
+through a factory that receives the episode's model client and the environment's
+tools, awaits its turn and closes it. The tools arrive as Gym function schemas
+(:func:`resource_tools`) and reach the harness as ``TaskTool`` objects in its
+``TaskSetup``; a harness puts them on its agent its own way (a Skill of async
+callables as ``self.task_tools`` for a CodeAct agent, function tools on
+``agent.extra_tools`` for an agent that drives a tool-calling loop).
+
+This module holds two of the classes a run can name: ``BenchAgentHarness`` (a harness
+for ``BenchAgent``) and ``ShellAgent`` (a plain agent with one shell tool).
 """
 
 from __future__ import annotations
@@ -29,7 +32,10 @@ import inspect
 import json
 import keyword
 import logging
+import os
 import re
+import shlex
+import signal
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -42,7 +48,7 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel
 
-from nooa import Agent, strategy
+from nooa import Agent, Context, strategy
 from nooa.agents.summarization import summary_fork_active
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent, ToolResult
 from nooa.errors import (
@@ -61,17 +67,31 @@ from nooa.llm import (
     LLMResponse,
     OutputLimit,
     RetrySettings,
-    Tool,
     ToolCall,
     load_llm,
 )
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
 from nooa.setup_log import setup_event
-from nooa.skill import Skill
+from nooa.skill import TextSkill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
+from nooa.task_skills import (
+    TaskSkillError,
+    allocate_task_skills,
+    load_task_skills,
+    task_skill_records,
+)
 from nooa_bench.gym_adapter import ADAPTER_NAME as GYM_ADAPTER
 from nooa_bench.gym_adapter import register_http_clients
+from nooa_bench.harness import (
+    HARNESS_PROTOCOL,
+    TaskSetup,
+    TaskTool,
+    ToolBinder,
+    bind_mcp_servers,
+)
+from nooa_bench.harness import bind_tools as bind_gym_tools
+from nooa_bench.harness import tools_skill as gym_tools_skill
 
 __all__ = [
     "GymEpisode",
@@ -84,41 +104,16 @@ __all__ = [
     "ToolBinder",
     "ToolLoopStrategy",
     "bind_gym_tools",
-    "accepts_attachments",
     "bind_mcp_servers",
+    "bind_task_skills",
     "connect_mcp_servers",
     "is_stdio_mcp_grant",
     "load_task_media",
+    "load_task_skills",
     "gym_tools_skill",
     "resource_tools",
     "run_gym_episode",
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class TaskTool:
-    """A tool the environment gives the agent: what the model is told, and the function to run.
-
-    ``parameters_model`` describes the arguments; without one they are read from the
-    function's signature. :meth:`llm_tool` is the description a model request carries.
-    """
-
-    name: str
-    description: str
-    callable: Callable[..., Any]
-    parameters_model: type[BaseModel] | None = None
-
-    def llm_tool(self) -> Tool:
-        """The tool as a model request names it (no function: the strategy runs the tool)."""
-        return Tool.from_callable(
-            self.callable,
-            name=self.name,
-            description=self.description,
-            parameters_model=self.parameters_model,
-        )
-
-
-ToolBinder = Callable[[Any, list[TaskTool]], None]
 
 
 class PolicyCallBudgetExceeded(RuntimeError):
@@ -662,87 +657,33 @@ def _checkpointed(tool: TaskTool, checkpoint: Callable[[], None]) -> TaskTool:
     return replace(tool, callable=call)
 
 
-def _skill_method(tool: TaskTool) -> Callable[..., Awaitable[Any]]:
-    """An async method with the tool's name, signature and documentation, calling the tool."""
-
-    async def call(self: Any, **arguments: Any) -> Any:
-        result = tool.callable(**arguments)
-        return await result if inspect.isawaitable(result) else result
-
-    parameters = [inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-    lines = [tool.description.strip() or tool.name]
-    fields = getattr(tool.parameters_model, "model_fields", None) or {}
-    if fields:
-        lines += ["", "Args:"]
-    for key, info in fields.items():
-        parameters.append(
-            inspect.Parameter(
-                key,
-                inspect.Parameter.KEYWORD_ONLY,
-                default=inspect.Parameter.empty if info.is_required() else info.default,
-                annotation=info.annotation if info.annotation is not None else Any,
-            )
-        )
-        lines.append(f"    {key}: {info.description or ''}".rstrip())
-    call.__name__ = call.__qualname__ = tool.name
-    call.__doc__ = "\n".join(lines)
-    call.__signature__ = inspect.Signature(parameters, return_annotation=Any)  # type: ignore[attr-defined]
-    return call
-
-
-def gym_tools_skill(
-    tools: list[TaskTool], *, name: str = "TaskTools", attr: str = "task_tools"
-) -> Skill:
-    """The environment's tools as one NOOA Skill: one async method per tool, documented.
-
-    A CodeAct agent discovers it through ``doc(self)`` and calls the methods from its cells,
-    the same way it uses any other skill on the agent.
-    """
-    methods = {tool.name: _skill_method(tool) for tool in tools}
-    skill_cls = type(name, (Skill,), {"__doc__": _task_tools_doc(list(methods), attr), **methods})
-    return skill_cls()
-
-
-def _task_tools_doc(names: list[str], attr: str) -> str:
-    # The first line is what a skill search matches and shows. It gives the call path first: an agent
-    # that read only "call them from your code" wrote `task_tools.<name>(...)` half the time.
-    return f"Tools provided for this task, called as `await self.{attr}.<name>(...)`: {', '.join(names)}."
-
-
-def bind_gym_tools(agent: Any, tools: list[TaskTool], *, attr: str = "task_tools") -> None:
-    """Default translation of Gym tools into the NOOA interface.
-
-    Attaches :func:`gym_tools_skill` as ``agent.<attr>`` so code-writing agents can call the
-    tools, and extends ``agent.extra_tools`` when the agent keeps a list of function tools for
-    a tool-calling loop. A harness that wants a different presentation (a different attribute,
-    a prompt block, another API) passes its own binder to :func:`run_gym_episode`.
-    """
-    if not tools:
-        return
-    # A harness that builds its task agent later (Atom's session agent) takes the skill itself.
-    take = getattr(agent, "bind_gym_skill", None)
-    if callable(take):
-        take(gym_tools_skill(tools, attr=attr), attr=attr)
-        return
-    if hasattr(agent, attr) and not isinstance(getattr(agent, attr), Skill):
-        raise ValueError(
-            f"cannot bind the task's tools as agent.{attr}: the agent already defines it"
-        )
-    skill = gym_tools_skill(tools, attr=attr)
-    setattr(agent, attr, skill)
-    skill.attach(agent)
-    extra = getattr(agent, "extra_tools", None)
-    if isinstance(extra, list):
-        # MCP grants may already be bound as function tools: a name can belong to one tool only.
-        taken = {tool.name for tool in extra}
-        clash = sorted(tool.name for tool in tools if tool.name in taken)
-        if clash:
-            raise ValueError(f"cannot bind the task's tools {clash}: a tool of that name exists")
-        extra.extend(tools)
-    setup_event("tool", attr, "bound", detail="attached to agent")
-
-
 logger = logging.getLogger(__name__)
+
+
+def bind_task_skills(agent: Any, skills: Mapping[str, TextSkill]) -> None:
+    """Bind and advertise skills with the supplied names, without replacing agent attributes."""
+    for attr, skill in skills.items():
+        try:
+            if hasattr(agent, attr):
+                raise ValueError("the agent already defines it")
+            setattr(agent, attr, skill)
+            skill.attach(agent)
+            if getattr(agent, attr) is not skill:
+                raise ValueError("attribute does not hold the skill")
+        except Exception as error:
+            raise TaskSkillError(
+                f"cannot bind task skill {skill._source_folder} as self.{attr}: {error}"
+            ) from error
+    agent.context_manager["task_skills"] = _task_skills_block(skills)
+
+
+def _task_skills_block(skills: Mapping[str, TextSkill]) -> Context:
+    lines = [f"- self.{attr}: {skill.description}" for attr, skill in skills.items()]
+    return Context(
+        "Skills this task brings. Before you use one, read its instructions with "
+        "print(doc(self.<name>)); its files are in self.<name>.files.\n" + "\n".join(lines),
+        prefix=True,
+    )
 
 
 class BenchAgentHarness:
@@ -760,56 +701,154 @@ class BenchAgentHarness:
     A task's images (``attachments``) are passed to the agent as its ``supplied_context``
     argument; its first cell shows them with the task.
 
-    ``sessions_dir`` is a folder for the agent's session records: the event history of the
-    agent, and of each agent it delegates to, as one database file each. A caller that wants
-    them after the run (Gym, with ``artifact_sessions``) names a folder it copies out. It is
-    the argument ``AtomHarness`` takes for the same purpose.
+    The task's skills folder (``setup.skills_dir``, see :func:`load_task_skills`) is loaded and
+    each skill is put on the agent and named in its context. The task's tools are bound as
+    ``self.task_tools`` and each granted MCP server as ``self.<server>``, on the agent that
+    runs the model's code. A tool or a server keeps its name; a skill of the same name moves
+    aside (``skill_<name>``), so both stay usable.
+
+    The folder for session records (``setup.sessions_dir``) is given to the agent: the event
+    history of the agent, and of each agent it delegates to, is kept there as one database
+    file each. A host that wants them after the run names a folder it copies out.
     """
 
-    def __init__(
-        self,
-        llm: Any,
-        *,
-        workdir: str | None = None,
-        sessions_dir: str | Path | None = None,
-        **bench_agent_kwargs: Any,
-    ) -> None:
+    harness_protocol = HARNESS_PROTOCOL
+
+    def __init__(self, llm: Any, setup: TaskSetup, **bench_agent_kwargs: Any) -> None:
         from nooa_bench.bench_agent import BenchAgent
 
+        # Read before the agent exists: a task whose skills cannot be loaded starts nothing.
+        task_skills = load_task_skills(setup.skills_dir) if setup.skills_dir is not None else {}
+        self.setup = setup
+        self._closed = False
+        # Set when releasing the shells failed after a turn that had itself failed or been
+        # stopped; the host records it with the episode (``runtime["cleanup_unconfirmed"]``).
+        self.cleanup_failure: str | None = None
+        self._loaded_task_skills = task_skills
+        self._task_skills: dict[str, Any] = {}
+        self._prepared = False
         self.agent = BenchAgent(
-            llm=llm, working_dir=workdir, sessions_dir=sessions_dir, **bench_agent_kwargs
+            llm=llm,
+            working_dir=setup.workdir,
+            sessions_dir=setup.sessions_dir,
+            **bench_agent_kwargs,
         )
+        setup_event("workspace", "working_dir", "given", detail=setup.workdir)
+        if setup.sessions_dir is not None:
+            setup_event("task", "sessions_dir", "given", detail=setup.sessions_dir)
 
-    def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
-        """Put the environment's tools on the BenchAgent, where its code can call them."""
-        if hasattr(self.agent, attr):
+    def _prepare(self) -> None:
+        """Bind what the task brings, once, when the turn starts.
+
+        Not in the constructor: a binding can be refused, and only a harness that exists can
+        be closed by the host.
+        """
+        if self._prepared:
+            return
+        self._prepared = True
+        setup = self.setup
+        tools = setup.tools_skill()
+        if tools is not None and hasattr(self.agent, "task_tools"):
             raise ValueError(
-                f"cannot bind the task's tools as self.{attr}: BenchAgent already defines it"
+                "cannot bind the task's tools as self.task_tools: BenchAgent already defines it"
             )
-        setattr(self.agent, attr, skill)
-        skill.attach(self.agent)
-        setup_event("tool", attr, "bound", detail="attached to BenchAgent")
-
-    def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
-        """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
-        bind_mcp_servers(self.agent, servers)
-
-    def discard(self) -> None:
-        """Release the session database if Gym cannot start this harness's turn."""
-        self.agent.discard()
+        # Every name a grant will take is known now, so each skill gets its final name at once.
+        granted = {name.replace("-", "_") for name in setup.mcp_servers}
+        if tools is not None:
+            granted.add("task_tools")
+        self._task_skills = allocate_task_skills(
+            self._loaded_task_skills.values(), {*dir(self.agent), *granted}
+        )
+        if self._task_skills:
+            bind_task_skills(self.agent, self._task_skills)
+            setup.report_skill_bindings(task_skill_records(self._task_skills))
+        if tools is not None:
+            self.agent.task_tools = tools
+            tools.attach(self.agent)
+            setup.report_used(
+                "tool",
+                "task_tools",
+                detail=f"{len(setup.tools)} tool(s): " + ", ".join(t.name for t in setup.tools),
+            )
+        for name, unused in (
+            ("metadata", setup.metadata),
+            # BenchAgent's shell has its own timeouts, which the model sets for each command.
+            ("command_timeout_seconds", setup.command_timeout_seconds),
+        ):
+            if unused:
+                setup_event(
+                    "task",
+                    name,
+                    "skipped",
+                    detail="BenchAgent does not use it",
+                    level=logging.WARNING,
+                )
 
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         from nooa.tools.shell_lifecycle import preserve_background_services
 
+        self._prepare()
+        # Connected here, inside the running task: a stop that lands during a slow discovery
+        # still leaves a result. The host closes the servers it connected.
+        servers = await self.setup.connect_mcp_servers()
+        if servers:
+            bind_mcp_servers(self.agent, servers)
+            for name in servers:
+                self.setup.report_used("mcp_server", name, detail=f"self.{name}")
         async with preserve_background_services() as shells:
+            # The release is inside the scope above, so that services the agent left running
+            # on purpose stay up. close() then finds nothing left to do.
             try:
                 shells.adopt(self.agent.shell.session)
+                # A skill's shell is the agent's too: a service started from it stays up for
+                # the verifier like one started from the agent's own shell.
+                for skill in self._task_skills.values():
+                    shells.adopt(skill.shell.session)
                 if attachments:
-                    return await self.agent._solve_task(task, supplied_context=list(attachments))
-                # No images: the same call, and the same first request, as before.
-                return await self.agent._solve_task(task)
-            finally:
-                await self.agent.aclose()
+                    result = await self.agent._solve_task(task, supplied_context=list(attachments))
+                else:
+                    # No images: the same call, and the same first request, as before.
+                    result = await self.agent._solve_task(task)
+            except BaseException:
+                self._closed = True
+                try:
+                    await self._release()
+                except Exception as release_error:
+                    # The turn's own failure (or its cancellation) is what the host must see;
+                    # the failed release is logged beside it and kept for the episode.
+                    logger.warning("closing BenchAgent after a failed turn failed", exc_info=True)
+                    self.cleanup_failure = f"{type(release_error).__name__}: {release_error}"
+                raise
+            self._closed = True
+            await self._release()
+            return result
+
+    async def _release(self) -> None:
+        """Close the agent's shell and the shell of each of the task's skills."""
+        try:
+            await self.agent.aclose()
+        finally:
+            # Each of the task's skills has a shell of its own in its folder. Every one
+            # is closed, also when closing another failed; the first failure is raised.
+            failures: list[BaseException] = []
+            # Before the turn starts the skills are loaded and not yet bound.
+            skills = self._task_skills or self._loaded_task_skills
+            for skill in skills.values():
+                try:
+                    closing = skill.detach()
+                    if inspect.isawaitable(closing):
+                        await closing
+                except Exception as error:
+                    failures.append(error)
+            if failures:
+                raise failures[0]
+
+    async def close(self) -> None:
+        """Close what ``solve`` did not: the shells of a harness whose turn never ran."""
+        if self._closed:
+            return
+        self._closed = True
+        await self._release()
 
 
 # A safety bound on one file a task brings in, not a limit on text a model reads. The same bound
@@ -846,14 +885,6 @@ def load_task_media(entries: Iterable[Mapping[str, Any]] | None) -> list[Any]:
     return media
 
 
-def accepts_attachments(method: Callable[..., Any]) -> bool:
-    """Whether an agent's entry point takes the task's media (an ``attachments`` parameter)."""
-    try:
-        return "attachments" in inspect.signature(method).parameters
-    except (TypeError, ValueError):
-        return False
-
-
 _SAMPLING_FIELDS = frozenset({"temperature", "top_p", "max_output_tokens", "reasoning"})
 
 
@@ -867,8 +898,6 @@ def _sampling_fields(sampling: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 _MCP_SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
-# What the OpenAI and Anthropic APIs accept for a function name.
-_FUNCTION_NAME_LIMIT = 64
 
 
 def is_stdio_mcp_grant(grant: Any) -> bool:
@@ -920,8 +949,9 @@ async def connect_mcp_servers(
     servers that would share an attribute are refused. A required server that does not
     connect raises; an optional one is left out with a warning.
 
-    For agents that have no way of their own to take MCP servers. An agent whose constructor
-    names ``mcp_servers`` (Atom's harness) is handed the grants instead; see the worker.
+    This is how the Gym worker connects grants for a harness that asks it to
+    (``TaskSetup.connect_mcp_servers``). A harness whose agent connects servers its own way
+    (Atom's) takes the grants from its set-up instead and never calls this.
 
     Each tool keeps one session open from its first call. The caller closes the tools when the
     episode ends (``nooa.mcp.close_tool`` or ``release_tool``); when this function raises, it
@@ -975,6 +1005,11 @@ async def connect_mcp_servers(
                     use_oauth_cache=False,
                 )
             connected[attr] = server
+        except asyncio.CancelledError:
+            # A stop while a server connects: the caller never receives the earlier ones.
+            for earlier in connected.values():
+                release_tool(earlier)
+            raise
         except Exception as error:
             # The message may quote the URL or a header: name the server and the error type only.
             reason = type(error).__name__
@@ -990,47 +1025,6 @@ async def connect_mcp_servers(
                 reason,
             )
     return connected
-
-
-def bind_mcp_servers(agent: Any, servers: Mapping[str, Any]) -> None:
-    """Put connected MCP servers on ``agent`` as ``agent.<server>``, one method per tool.
-
-    An agent that keeps a list of function tools for a tool-calling loop (``extra_tools``) also
-    gets every tool as ``mcp__<server>__<tool>``, the name Claude Code, Codex and other
-    harnesses give an MCP tool, so two servers may offer tools of the same name. A name the
-    agent already uses is refused, not shadowed, and so is one longer than the 64 characters
-    model APIs accept for a function name.
-
-    An agent class that defines ``bind_mcp_servers(servers)`` itself is asked to do it, so a
-    harness that wraps the real agent (``BenchAgentHarness``) binds them on that agent.
-    """
-    own = getattr(type(agent), "bind_mcp_servers", None)
-    if callable(own):
-        # A harness around another agent puts the servers where the model's code runs.
-        own(agent, servers)
-        return
-    extra = getattr(agent, "extra_tools", None)
-    taken = {tool.name for tool in extra} if isinstance(extra, list) else set()
-    for attr, server in servers.items():
-        if hasattr(agent, attr):
-            raise ValueError(
-                f"cannot bind MCP server {attr!r} as agent.{attr}: the agent already defines it"
-            )
-        setattr(agent, attr, server)
-        if not isinstance(extra, list):
-            continue
-        for method in sorted(getattr(type(server), "_tool_method_names", ())):
-            call = getattr(server, method)
-            name = f"mcp__{attr}__{method}"
-            if name in taken:
-                raise ValueError(f"cannot bind MCP tool {name!r}: a tool of that name exists")
-            if len(name) > _FUNCTION_NAME_LIMIT:
-                raise ValueError(
-                    f"cannot bind MCP tool {name!r}: longer than {_FUNCTION_NAME_LIMIT} characters"
-                )
-            taken.add(name)
-            description = (call.__doc__ or method).strip()
-            extra.append(TaskTool(name=name, description=description, callable=call))
 
 
 class ToolLoopStrategy(GenerationStrategy):
@@ -1311,19 +1305,175 @@ class _ToolHooks:
     def on_messages_built(self, **_: Any) -> None: ...
 
 
+def _kill_process_group(process: asyncio.subprocess.Process) -> None:
+    """SIGKILL the command's whole process group: the shell and everything it started."""
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(process.pid, signal.SIGKILL)  # its own session: pgid == pid
+        elif process.returncode is None:  # pragma: no cover - the sandbox worker runs on POSIX
+            process.kill()
+    except ProcessLookupError:
+        pass  # already gone (the group too)
+
+
+async def _uncancellable(future: asyncio.Future[Any]) -> Any:
+    """Await ``future`` to its end even if this task is cancelled meanwhile; return its result."""
+    while True:
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            if future.done():
+                if future.cancelled() or future.exception() is not None:
+                    raise  # the future itself was cancelled or failed
+                return future.result()  # it finished before this cancellation arrived
+
+
+async def _stop(process: asyncio.subprocess.Process, output: asyncio.ReadTransport) -> None:
+    """Kill the command's process group, drop its output and reap the shell, even while cancelled.
+
+    Closing the read end of the output pipe first means nothing waits on that pipe:
+    neither on unread output (the reader pauses once its buffer is full, so the pipe
+    would never reach end-of-file) nor on a process outside the group that still holds
+    the write end. The shell's own exit is all that is awaited.
+    """
+    _kill_process_group(process)
+    output.close()
+    waiting = asyncio.ensure_future(process.wait())
+    try:
+        await asyncio.shield(waiting)
+    except asyncio.CancelledError:
+        # Cancelled again while reaping: finish the wait, then keep cancelling.
+        await _uncancellable(waiting)
+        raise
+
+
+async def _start(
+    command: str, *, cwd: str, stdout: int, output: asyncio.ReadTransport
+) -> asyncio.subprocess.Process:
+    """Start the command in its own session; a cancellation while starting still stops it.
+
+    ``create_subprocess_shell`` forks before it returns (it then connects the pipes);
+    cancelled in between it would kill only the shell, not what the shell started.
+    So the start finishes under a shield and the whole group is stopped before the
+    cancellation goes on.
+    """
+    starting = asyncio.ensure_future(
+        asyncio.create_subprocess_shell(
+            command,
+            cwd=cwd,
+            stdout=stdout,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        )
+    )
+    try:
+        return await asyncio.shield(starting)
+    except asyncio.CancelledError:
+        # Also when the start has just succeeded: a started command is stopped before the
+        # cancellation goes on.
+        try:
+            process = await _uncancellable(starting)
+        except (Exception, asyncio.CancelledError):
+            raise asyncio.CancelledError from None  # it never started: nothing to stop
+        await _stop(process, output)
+        raise
+
+
+async def _read_all(reader: asyncio.StreamReader, process: asyncio.subprocess.Process) -> str:
+    """The command's output within the configured shell output limit, read to its end.
+
+    The pipe is drained in pieces into a bounded stream: a command that prints without end
+    costs no more memory than the limit, and never blocks on a full pipe.
+    """
+    from nooa._bounded_text import split
+    from nooa.config import TruncationConfig, effective
+    from nooa.snapshot import TextStream, render_output
+
+    head, tail = split(effective(TruncationConfig).capture.max_shell_output)
+    stream = TextStream(unit="bytes", head=head, tail=tail)
+    while chunk := await reader.read(65536):
+        stream.write(chunk)
+    await process.wait()
+    return render_output(stream.close())
+
+
+async def _local_shell(command: str, *, cwd: str, timeout: float) -> str:
+    """Run the command on this machine, where the task lives.
+
+    The command runs in its own session (process group). When it times out or the
+    call is cancelled (the worker's deadline), the whole group is killed and reaped,
+    so nothing it started keeps changing the sandbox after the call returns.
+
+    Its output goes to a pipe this function owns rather than an asyncio subprocess
+    pipe, so reaping the shell never waits for that pipe to drain or to close.
+    """
+    from nooa._platform import require_posix
+
+    require_posix("the task workspace shell")
+    loop = asyncio.get_running_loop()
+    read_fd, write_fd = os.pipe()
+    reader = asyncio.StreamReader()
+    try:
+        output, _ = await loop.connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(read_fd, "rb", buffering=0)
+        )
+    except BaseException:
+        os.close(read_fd)
+        os.close(write_fd)
+        raise
+    try:
+        try:
+            process = await _start(command, cwd=cwd, stdout=write_fd, output=output)
+        finally:
+            os.close(write_fd)  # the command holds its own copy
+        try:
+            stdout = await asyncio.wait_for(_read_all(reader, process), timeout)
+        except TimeoutError:
+            await _stop(process, output)
+            raise RuntimeError(
+                f"command timed out after {timeout:g}s: {shlex.quote(command)}"
+            ) from None
+        except BaseException:
+            await _stop(process, output)
+            raise
+    finally:
+        output.close()
+    text = stdout.rstrip()
+    if process.returncode != 0:
+        raise RuntimeError(f"{text}\n[exit {process.returncode}]")
+    return f"{text}\n[exit 0]"
+
+
 class ShellAgent(Agent):
-    """The smallest useful Gym harness: one shell tool, a tool-call loop, a text answer."""
+    """The smallest useful Gym agent: one shell tool, a tool-call loop, a text answer.
+
+    A plain agent: it knows nothing of hosts, and a host runs it through the default harness
+    (:class:`nooa_bench.harness.DefaultHarness`). It opens its own shell: each command runs
+    on this machine in ``workdir``, in a process group of its own that is killed when the
+    command times out or the call is cancelled.
+    """
 
     def __init__(
         self,
         llm: Any,
-        run_command: Callable[[str], Awaitable[str]],
         *,
+        workdir: str | Path | None = None,
+        command_timeout_seconds: float = 180.0,
         summarize_above: int | None = None,
         **_: Any,
     ) -> None:
+        if "run_command" in _:
+            # The earlier constructor took a caller's shell. Taking the keyword and ignoring
+            # it would run the commands on this machine instead of where the caller meant.
+            raise TypeError(
+                "ShellAgent no longer takes run_command: it opens its own shell in `workdir`. "
+                "Run it where the task's workspace is, or wrap a remote shell in an agent of "
+                "your own"
+            )
         super().__init__(llm=llm)
-        self._run_command = run_command
+        self._workdir = str(workdir or Path.cwd())
+        # A bound on one command's run time, not a limit on text a model reads.
+        self._command_timeout = float(command_timeout_seconds)
         if summarize_above is not None:
             # Compact old history once a request's input exceeds this many tokens.
             from nooa.agents.summarization import TokenBudgetSummarizer
@@ -1332,12 +1482,13 @@ class ShellAgent(Agent):
             TokenBudgetSummarizer.install(
                 self, config=TokenBudgetConfig(max_tokens=summarize_above)
             )
-        # Function tools the environment binds for the tool-call loop (see bind_gym_tools).
+        # Function tools the task brings for the tool-call loop: its own tools by name and
+        # the tools of each granted MCP server as ``mcp__<server>__<tool>``.
         self.extra_tools: list[TaskTool] = []
 
     async def shell(self, command: str) -> str:
         """Run a shell command in the task workspace and return its combined output."""
-        return await self._run_command(command)
+        return await _local_shell(command, cwd=self._workdir, timeout=self._command_timeout)
 
     @strategy(ToolLoopStrategy(("shell",)))
     async def solve(self, task: str, attachments: list[Any] | None = None) -> str:
@@ -1360,16 +1511,23 @@ _STOP_REASONS: tuple[tuple[type[BaseException], str], ...] = (
 )
 
 
-def _classify(exc: BaseException) -> tuple[str, str]:
-    """Walk the cause chain: NOOA wraps limit errors, and Atom wraps turn failures."""
+def _exception_chain(exc: BaseException) -> Iterable[BaseException]:
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _classify(exc: BaseException) -> tuple[str, str]:
+    """Walk the cause chain: NOOA wraps limit errors, and Atom wraps turn failures."""
+    for current in _exception_chain(exc):
+        if isinstance(current, TaskSkillError):
+            return "error", str(current)
         for error_type, reason in _STOP_REASONS:
             if isinstance(current, error_type):
                 return reason, str(current)
-        current = current.__cause__ or current.__context__
     return "error", f"{type(exc).__name__}: {exc}"
 
 
@@ -1612,8 +1770,42 @@ def _missing_policy_receipt(path: str | Path | None) -> dict[str, Any]:
     return receipt
 
 
+async def _close(harness: Any) -> None:
+    """Ask the harness to release what it started: ``close()``, the protocol's last call."""
+    closing = getattr(harness, "close", None)
+    if not callable(closing):
+        return
+    result = closing()
+    if not inspect.isawaitable(result):
+        return
+    # The host closes a harness once. A cancellation that arrives while it closes must not
+    # cut the release short, because nobody would finish it: the close runs to its end, and
+    # the cancellation goes on afterwards.
+    release = asyncio.ensure_future(result)
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            await asyncio.shield(release)
+            break
+        except asyncio.CancelledError as exc:
+            if release.done() and release.cancelled():
+                raise  # the close itself was cancelled
+            # The caller was cancelled. Recorded first, also when the release has just
+            # finished: the cancellation must go on in either case.
+            cancelled = exc
+            if release.done():
+                break
+        except Exception:
+            break  # the close failed: reported below
+    if cancelled is not None:
+        if release.exception() is not None:
+            logger.warning("Closing the harness failed", exc_info=release.exception())
+        raise cancelled
+    release.result()
+
+
 async def run_gym_episode(
-    agent_factory: Callable[[LLM], Any],
+    harness_factory: Callable[[LLM, list[TaskTool]], Any],
     invoke: Callable[[Any], Awaitable[Any]],
     *,
     model_url: str,
@@ -1629,19 +1821,24 @@ async def run_gym_episode(
     media_inputs: tuple[str, ...] = (),
     sampling: Mapping[str, Any] | None = None,
     tools: list[TaskTool] | None = None,
-    bind_tools: ToolBinder = bind_gym_tools,
     interrupt: Callable[[], str | None] | None = None,
     snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
     checkpoint: Callable[[GymEpisode], None] | None = None,
     discard_checkpoint: Callable[[], None] | None = None,
     policy_required: bool = False,
     policy_path: str | Path | None = None,
+    skill_bindings: list[dict[str, str]] | None = None,
 ) -> GymEpisode:
     """Run one NOOA agent activation against a Gym model server and return the evidence.
 
-    ``tools`` are the environment's tools (see :func:`resource_tools`); ``bind_tools`` puts them
-    on the freshly constructed agent, by default as a Skill plus function tools
-    (:func:`bind_gym_tools`).
+    ``harness_factory(client, tools)`` builds the harness (see :mod:`nooa_bench.harness`) with
+    the episode's model client and the environment's tools, and ``invoke(harness)`` runs its
+    turn. The factory may be async, to stage task inputs after the deadline renderer is ready.
+    ``tools`` are the environment's tools (see :func:`resource_tools`). The factory receives
+    them wrapped, so that every call to one is followed by a checkpoint; the harness puts them
+    on its agent.
+    The harness is closed (``await harness.close()``) exactly once when the episode ends,
+    however it ends, also when its turn never started.
     ``resource_cookies`` is the Resources server's cookie jar; tools built with
     :func:`resource_tools` update it in place and the episode reports it back.
     ``media_inputs`` lists what the policy accepts (``image``, ``audio``, ``video``, ``pdf``);
@@ -1666,6 +1863,9 @@ async def run_gym_episode(
     the stop reason ``checkpoint``. A caller that writes it down (the worker) leaves the work
     so far behind even if the process is killed without warning. Such an episode is not a
     finished one: whoever reads it decides what the end of the process means.
+    ``skill_bindings`` is the host's list of the task skills the harness bound
+    (``TaskSetup.skill_bindings``). It is read each time the episode is rendered, also for a
+    checkpoint or a stop, and written as ``runtime["task_skill_bindings"]`` when it holds any.
     """
     model_calls: list[ModelCallRecord] = []
     tool_calls: list[ToolCallRecord] = []
@@ -1690,6 +1890,11 @@ async def run_gym_episode(
     hooks: _ToolHooks | None = None
     required = policy_required
     gap_receipt: dict[str, Any] | None = None
+    task_skill_error: str | None = None
+    # Why the harness could not be closed after a turn that had already failed or been
+    # stopped. The episode keeps the turn's own outcome; this says that what the harness
+    # started may still be running, so a host can tell such a stop from a clean one.
+    cleanup_unconfirmed: str | None = None
 
     def render(
         stop: str, *, error: str | None = None, return_value: Any = None, verdict: bool = True
@@ -1731,6 +1936,13 @@ async def run_gym_episode(
             terminal_response_id=terminal_response_id,
             compactions=compactions,
         )
+        if skill_bindings:
+            episode.runtime["task_skill_bindings"] = json.dumps(skill_bindings)
+        if task_skill_error is not None:
+            episode.runtime["task_skill_error"] = task_skill_error
+        unconfirmed = cleanup_unconfirmed or getattr(agent, "cleanup_failure", None)
+        if unconfirmed:
+            episode.runtime["cleanup_unconfirmed"] = unconfirmed
         nonlocal gap_receipt
         policy = required or client._required_episode_policy is not None
         if policy and not verdict:
@@ -1796,7 +2008,9 @@ async def run_gym_episode(
                 receipt["phase"] != "final" or receipt["verdict"] != "pass"
             ):
                 episode.stop_reason, episode.return_value = "error", None
-                episode.error = "benchmark policy/coverage verdict failed or incomplete"
+                episode.error = (
+                    task_skill_error or "benchmark policy/coverage verdict failed or incomplete"
+                )
         return episode
 
     def render_snapshot(stop: str) -> GymEpisode:
@@ -1823,7 +2037,9 @@ async def run_gym_episode(
         # verifier would not reach the session the tools acted on.
         tools = [_checkpointed(tool, client._after_call) for tool in tools or ()]
     try:
-        agent = agent_factory(client)
+        agent = harness_factory(client, list(tools or ()))
+        if inspect.isawaitable(agent):
+            agent = await agent
         try:
             required = policy_required or getattr(agent, "benchmark_policy_required", False) is True
             if required:
@@ -1865,30 +2081,29 @@ async def run_gym_episode(
                                 )
 
                     guard.violate = violate_then_checkpoint
-            if tools:
-                setup_event(
-                    "tool",
-                    "gym_tools",
-                    "requested",
-                    detail=f"{len(tools)} tool(s): " + ", ".join(tool.name for tool in tools),
-                )
-                bind_tools(agent, list(tools))
             hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
             # The root agent's first turn can already collapse: watch it before it is called.
             hooks._watch(agent)
+            try:
+                with hooks_scope(hooks):
+                    return_value = await invoke(agent)
+            finally:
+                hooks.close()
         except BaseException:
-            # The agent is built but its turn will not start: it is asked to take down what
-            # it set up at construction (an optional ``discard()``), as the worker does for
-            # its own pre-turn steps.
-            discard = getattr(agent, "discard", None)
-            if callable(discard):
-                discard()
+            # The harness is closed once, whether its turn ran, failed or never started. What
+            # ended the episode is what is reported: a close that fails as well is only logged.
+            try:
+                await _close(agent)
+            except Exception as close_error:
+                logger.warning("Closing the harness failed", exc_info=True)
+                cleanup_unconfirmed = f"{type(close_error).__name__}: {close_error}"
             raise
-        try:
-            with hooks_scope(hooks):
-                return_value = await invoke(agent)
-        finally:
-            hooks.close()
+        else:
+            try:
+                await _close(agent)
+            except BaseException:
+                return_value = None  # a harness that cannot be closed did not finish the task
+                raise
     except PolicyCallBudgetExceeded as exc:
         stop_reason, error = "policy_budget_exceeded", str(exc)
     except OutputTokenLimitExceeded as exc:
@@ -1897,6 +2112,10 @@ async def run_gym_episode(
         stop_reason, error = _classify(exc)
     except Exception as exc:
         stop_reason, error = _classify(exc)
+        task_skill_error = next(
+            (str(cause) for cause in _exception_chain(exc) if isinstance(cause, TaskSkillError)),
+            None,
+        )
     except asyncio.CancelledError:
         reason = interrupt() if interrupt is not None else None
         if reason is None:

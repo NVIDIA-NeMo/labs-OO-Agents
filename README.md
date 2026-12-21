@@ -80,7 +80,7 @@ cd my-agent-project
 uv add nooa
 ```
 
-The core package has no model provider SDK: add the extra of each adapter you use, `uv add "nooa[openai]"` or `uv add "nooa[litellm]"` (`nooa-cli` and `nooa-atom` install them all).
+The core package has no model provider SDK: add the extra of each adapter you use, `uv add "nooa[openai]"`, `uv add "nooa[anthropic]"` or `uv add "nooa[litellm]"` (`nooa-cli` and `nooa-atom` install them all).
 
 > **Windows:** use [WSL 2](https://learn.microsoft.com/windows/wsl/install). Native Windows is not supported: `import nooa` and the `nooa` command stop with an error that points to WSL 2. Setting `NOOA_SKIP_PLATFORM_CHECK=1` skips that check. The pure-Python core (agents, PredictStrategy, in-process CodeAct, in-memory storage) and `nooa connect` are tested on native Windows. Other features may work but are unsupported; those that need POSIX (shell tools, file-backed SQLite storage, `monitor()`) stop with a `PosixOnlyFeatureError`.
 

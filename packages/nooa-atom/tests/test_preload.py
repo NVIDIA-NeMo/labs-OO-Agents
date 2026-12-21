@@ -7,11 +7,10 @@ import logging
 import xml.dom.minidom
 
 import pytest
-from atom_test_agents import CellLLM, cell
+from atom_test_agents import CellLLM, atom_harness, cell
 from nooa_atom.agent.agent import AtomAgent, AtomCodeAct
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.agent.preload import normalize_preload, resolve_preload
-from nooa_atom.gym import AtomHarness
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.workspace.options import AtomOptions
 from nooa_atom.workspace.settings import resolve_behavior_settings
@@ -137,7 +136,7 @@ def test_workspace_settings_and_session_options_carry_preload(workspace):
     options = SessionOptions(workspace=workspace, agent_spec=ATOM, preload={"js": "json"})
     # A child session inherits it.
     assert options.inherit(name="child").preload == {"js": "json"}
-    harness = AtomHarness(fake_llm(), workdir=workspace, preload=["import json"])
+    harness = atom_harness(fake_llm(), workdir=workspace, preload=["import json"])
     assert harness.options.preload == ["import json"]
 
 

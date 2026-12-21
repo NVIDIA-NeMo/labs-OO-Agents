@@ -289,6 +289,29 @@ def test_an_adapter_whose_plugin_does_not_load_is_skipped():
     assert found.adapters == ("openai-chat",)
 
 
+def test_an_adapter_whose_sdk_is_not_installed_is_skipped_with_the_install_hint(monkeypatch):
+    """A missing optional SDK fails only that adapter, with the command that installs it."""
+    import builtins
+    import sys
+
+    real_import = builtins.__import__
+
+    def without_anthropic(name, *args, **kwargs):
+        if name == "anthropic" or name.startswith("anthropic."):
+            raise ModuleNotFoundError("No module named 'anthropic'", name="anthropic")
+        return real_import(name, *args, **kwargs)
+
+    for module in [m for m in sys.modules if m.endswith("adapters.anthropic_messages")]:
+        monkeypatch.delitem(sys.modules, module)
+    monkeypatch.setattr(builtins, "__import__", without_anthropic)
+    with endpoint(openai_chat=chat_ok):
+        found = find(VLLM, candidates=("anthropic-messages", "openai-chat"))
+    missing = found.detections[0]
+    assert (missing.adapter, missing.result.status) == ("anthropic-messages", "invalid")
+    assert 'uv add "nooa[anthropic]"' in missing.result.detail
+    assert found.adapters == ("openai-chat",)
+
+
 def test_plan_builds_settings_checks_and_estimate():
     planned = plan("openai-chat", VLLM, {"max_output_tokens": 2048})
     assert planned.settings["max_output_tokens"] == 2048

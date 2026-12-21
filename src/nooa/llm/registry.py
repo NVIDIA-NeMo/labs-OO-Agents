@@ -253,7 +253,7 @@ def adapter_spec(name: str) -> AdapterSpec:
 
 
 # SDK packages that are optional extras of nooa, by import name -> the extra that installs them.
-_SDK_EXTRAS = {"litellm": "litellm", "openai": "openai"}
+_SDK_EXTRAS = {"anthropic": "anthropic", "litellm": "litellm", "openai": "openai"}
 
 
 def _resolve(adapter_name: str, target: Any) -> Any:

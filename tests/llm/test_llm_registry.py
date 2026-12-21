@@ -317,7 +317,11 @@ def test_connect_adapters_are_listed_in_table_order(registered):
 
 
 # Optional provider SDKs of nooa, each with an adapter that needs it.
-OPTIONAL_SDKS = [("openai", "openai-chat"), ("litellm", "litellm-chat")]
+OPTIONAL_SDKS = [
+    ("openai", "openai-chat"),
+    ("anthropic", "anthropic-messages"),
+    ("litellm", "litellm-chat"),
+]
 
 
 @pytest.mark.parametrize(("sdk", "adapter"), OPTIONAL_SDKS)

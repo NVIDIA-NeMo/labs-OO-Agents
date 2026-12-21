@@ -707,9 +707,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     Make small, focused edits and preserve unrelated changes in the worktree.
     Verify with real commands before you claim anything; say what you did not
     check. Follow the newest steering from your user or parent within
-    higher-priority rules. An explicit task authorization (for example to
-    install or provision what the task needs) is approval; otherwise ask
-    before destructive or outside-the-workspace actions.
+    higher-priority rules.
 
     ``self.files`` reads and edits files, ``self.todo`` is your plan for multi-step work (activate the
     item you work on, append findings and checks to its ``comments``, complete

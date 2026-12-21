@@ -34,8 +34,6 @@ dependencies = [
     # native Windows (no fcntl there). Only filelock's Windows lock is used, so
     # CVE-2026-112940 (ReadWriteLock) and CVE-2026-112909 (UnixFileLock) do not apply.
     "filelock>=3.29.4; sys_platform == 'win32'",
-    # the anthropic-messages adapter of nooa.llm calls the Anthropic SDK directly
-    "anthropic>=2.8.0",
     # Security floors for transitive runtime deps (via httpx/openai and
     # requests), so installs that don't use our uv.lock skip the versions
     # nSpect flags: anyio<4.15.1 (CVE-2026-63374) and urllib3<2.8.0
@@ -106,6 +104,9 @@ members = [
 # The openai-chat, openai-responses and openai-decisions adapters call the OpenAI SDK directly.
 # 2.45.0 is the version NeMo Gym pins.
 openai = ["openai>=2.45.0"]
+# The anthropic-messages adapter calls the Anthropic SDK directly. A host that brings its own
+# model server (NeMo Gym) never loads that adapter and pins an older SDK.
+anthropic = ["anthropic>=2.8.0"]
 # LiteLLM backs the litellm-chat and litellm-responses adapters, which also use the OpenAI SDK's
 # types and errors directly.
 # >=1.97.0: routes GPT-5.4 tool calls through Responses and replays reasoning_items;
@@ -378,8 +379,9 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "*.ipynb" = ["E402"]  # Notebooks often have config before imports
-# These test modules skip as a whole when their optional provider SDK (nooa[openai] or
-# nooa[litellm]) is not installed, so pytest.importorskip has to run before their imports.
+# These test modules skip as a whole when their optional provider SDK (nooa[openai],
+# nooa[anthropic] or nooa[litellm]) is not installed, so pytest.importorskip has to run
+# before their imports.
 "tests/llm/adapters/test_openai_chat.py" = ["E402"]
 "tests/llm/adapters/test_openai_chat_contract.py" = ["E402"]
 "tests/llm/adapters/test_openai_responses.py" = ["E402"]
@@ -390,6 +392,8 @@ ignore = [
 "tests/llm/adapters/test_litellm_responses_contract.py" = ["E402"]
 "tests/llm/connect/test_plugin_litellm.py" = ["E402"]
 "packages/nooa-bench/tests/test_gym_adapter.py" = ["E402"]
+"tests/llm/adapters/test_anthropic_messages.py" = ["E402"]
+"tests/llm/adapters/test_anthropic_messages_contract.py" = ["E402"]
 # Tests intentionally use legacy typing syntax (Optional[X], Union[X,Y], Generic[T])
 # to verify that _get_complex_type() handles those annotation forms correctly.
 "tests/test_pure_functions_gl105.py" = ["UP007", "UP045", "UP046"]

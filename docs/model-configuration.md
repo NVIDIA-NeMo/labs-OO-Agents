@@ -59,6 +59,13 @@ the API base URL, not a full request URL: leave off `/chat/completions`,
 `openai-responses`, `anthropic-messages`); use a LiteLLM adapter only for an
 endpoint none of them can talk to.
 
+Each adapter calls its provider's SDK, an optional extra of `nooa`:
+`nooa[openai]` for the `openai-*` adapters, `nooa[anthropic]` for
+`anthropic-messages` and `nooa[litellm]` for the `litellm-*` adapters
+(`nooa-atom` and `nooa-cli` install all three). Without the extra, loading
+such a model fails with the install command in the error, for example
+`uv add "nooa[anthropic]"`.
+
 Each adapter's settings are a Pydantic schema; print them with:
 
 ```python
