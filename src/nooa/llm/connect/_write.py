@@ -61,6 +61,7 @@ from typing import Any
 
 import yaml
 
+from nooa._immutable_json import json_containers
 from nooa.llm.connect._types import Preference
 from nooa.llm.errors import ConfigError
 from nooa.llm.loader import (
@@ -124,15 +125,6 @@ def registry_write_lock(path: str | os.PathLike[str]) -> Iterator[Path]:
 # ---- rendering ----
 
 
-def _plain(value: Any) -> Any:
-    """``value`` as plain YAML data: mappings become dicts, tuples lists."""
-    if isinstance(value, Mapping):
-        return {key: _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    return value
-
-
 class _EntryDumper(yaml.SafeDumper):
     """Block YAML, with lists of plain values on one line (``[json_schema, json_object]``)."""
 
@@ -152,14 +144,14 @@ def _ordered(entry: Mapping[str, Any]) -> dict[str, Any]:
     for key in ("reasoning_settings", "capabilities"):
         if key in entry:
             ordered[key] = entry[key]
-    return _plain(ordered)
+    return json_containers(ordered)
 
 
 def _flow(value: Any) -> str:
     """``value`` as one line of YAML."""
     try:
         text = yaml.safe_dump(
-            _plain(value), default_flow_style=True, allow_unicode=True, width=1_000_000
+            json_containers(value), default_flow_style=True, allow_unicode=True, width=1_000_000
         ).strip()
     except yaml.YAMLError as exc:
         raise ConfigError(f"preference value {value!r} is not plain YAML data") from exc
