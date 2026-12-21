@@ -238,7 +238,7 @@ class OpenAIResponsesSettings(StandardSettings, ResponsesRequestFields):
     ``organization``, ``project``, ``timeout``, ``default_headers``,
     ``cache_key_header``) are not request fields, so a reasoning level can't
     change them. Without ``api_key_env`` the SDK gets a fixed placeholder
-    key; ``timeout`` unset is the SDK's default. ``cost_field`` is the dotted
+    key; ``timeout`` defaults to 600 seconds. ``cost_field`` is the dotted
     path of the cost in the reply's usage; unset, the cost is unknown.
     """
 
@@ -252,9 +252,7 @@ class OpenAIResponsesSettings(StandardSettings, ResponsesRequestFields):
     )
     organization: str | None = None
     project: str | None = None
-    timeout: float | None = Field(
-        default=None, gt=0, description="Seconds per request; None: the SDK's default"
-    )
+    timeout: float = Field(default=600.0, gt=0, description="Seconds per request")
     default_headers: dict[str, str] = Field(default_factory=dict)
     cache_key_header: str | None = Field(
         default=None,
@@ -559,8 +557,7 @@ def _sdk_clients(
         "max_retries": 0,
         "default_headers": settings.default_headers or None,
     }
-    # an unset timeout is left out: the SDK takes timeout=None as no timeout at all
-    merge_fields(options, {"timeout": settings.timeout})
+    options["timeout"] = settings.timeout
     return (
         openai.AsyncOpenAI(**options, http_client=http_client),
         openai.OpenAI(**options, http_client=sync_http_client),

@@ -211,9 +211,7 @@ class OpenAIChatSettings(StandardSettings, ChatRequestFields):
     )
     organization: str | None = None
     project: str | None = None
-    timeout: float | None = Field(
-        default=None, gt=0, description="Seconds per request; None: the SDK's default"
-    )
+    timeout: float = Field(default=600.0, gt=0, description="Seconds per request")
     default_headers: dict[str, str] = Field(default_factory=dict)
     cache_key_header: str | None = Field(
         default=None,
@@ -348,8 +346,7 @@ class OpenAIChatAdapter:
             "max_retries": 0,  # the LLM class is the only retry owner
             "default_headers": settings.default_headers or None,
         }
-        # unset: no timeout argument, so the SDK keeps its default (None would mean none)
-        merge_fields(options, {"timeout": settings.timeout})
+        options["timeout"] = settings.timeout
         self.settings = settings
         self.capabilities = capabilities
         self.max_output_tokens = settings.max_output_tokens

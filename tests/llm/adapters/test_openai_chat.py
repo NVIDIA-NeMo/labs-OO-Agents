@@ -1576,3 +1576,12 @@ async def test_an_unreadable_200_reply_is_a_bad_request(body: bytes, mode: str) 
             await adapter.asend(ask("Q"))
     assert type(caught.value) is BadRequest
     assert "invalid reply" in caught.value.message
+
+
+def test_the_timeout_defaults_to_600_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    settings = OpenAIChatSettings(model="m")
+    assert settings.timeout == 600.0
+    assert OpenAIChatAdapter(settings, Capabilities())._client.timeout == 600.0
+    custom = OpenAIChatSettings(model="m", timeout=30)
+    assert OpenAIChatAdapter(custom, Capabilities())._client.timeout == 30
