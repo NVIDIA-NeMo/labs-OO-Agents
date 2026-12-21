@@ -12,8 +12,8 @@ with::
 
 Each entry pins OpenRouter's upstream provider through the adapter's
 ``extra_body`` setting (``provider: {only: [...], allow_fallbacks: false}``),
-so a result says how that model behaves at that provider. See
-docs/live-tests.md.
+so a result says how that model behaves at that provider. To try other
+models, edit ``MODELS``.
 """
 
 from __future__ import annotations
