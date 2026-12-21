@@ -75,32 +75,6 @@ of `nooa_bench.harness`):
 | Report | Report each part with `nooa.setup_log.setup_event` and bound skills with `setup.report_skill_bindings`. A task's tools, required MCP servers or skills that the report does not account for end the rollout as an `error` |
 | Check | `nooa_bench.harness.check_harness(MyHarness)` must return an empty list |
 
-Prefer `HarnessBase` (`nooa_bench.harness`) to writing the three calls by hand: implement
-`build_agent(llm, setup, **settings)` and `run_turn(agent, task, attachments)`, and the
-base class binds, reports and closes in the right order. Override one step
-(`bind_tools`, `bind_mcp_servers`, `bind_skills`, `check_attachments`, `close_agent`) only
-where the agent does it its own way. Skills are refused unless the harness sets
-`bind_skills` (for a code-writing agent: `bind_skills = HarnessBase.bind_skills_as_attributes`).
-
-Then have the user check the class with a real model, if they have a model endpoint:
-
-```sh
-uv run python -m nooa_bench.harness_check my_package.gym:MyHarness \
-  --model-url <URL> --model <NAME> --images
-```
-
-The command asks for the key at a prompt that does not echo, so the user must run it
-themselves in a terminal; do not ask them for the key and do not put it in the
-environment, a file or an argument. The command refuses to start when its environment
-holds credential-like variables, because the agent's commands inherit that environment.
-
-Every case must be `PASS`, or `REFUSED` for a part the harness refuses on purpose (skills,
-images). A `FAIL` line says which half failed; when a tool was never called, read the
-set-up report printed with it and the first model request in the kept result
-(`--keep DIR`, `model_calls` in `result.json`): the report shows whether the harness
-reported the tool as bound, the request shows whether the model was offered it. This check uses no
-knowledge of the agent, so it is the one to trust; scripted tests of your agent are extra.
-
 Shipped classes to copy from, all in this repository:
 `nooa_bench.gym:ShellAgent` (a plain agent class, the smallest),
 `nooa_bench.gym:BenchAgentHarness` (a harness that wraps an existing agent and
