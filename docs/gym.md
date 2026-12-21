@@ -170,9 +170,9 @@ payload, for example `"headers": {"Authorization": "Bearer ..."}`, and keep
 that payload file out of version control and out of anything you share. The
 worker sends these headers as they are and does not check the URL, so a
 server on another machine that receives a key must have an `https://` URL:
-over plain `http://` anyone on the network path can read the key. Create
-that file so that only you can read it, before the key goes in:
-`(umask 077 && touch payload.json)`.
+over plain `http://` anyone on the network path can read the key. Make
+that file readable by you only, before the key goes in:
+`touch payload.json && chmod 600 payload.json`.
 
 ```json
 {
