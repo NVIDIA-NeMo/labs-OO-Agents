@@ -1586,3 +1586,41 @@ def test_the_timeout_defaults_to_600_seconds(monkeypatch: pytest.MonkeyPatch) ->
     assert OpenAIChatAdapter(settings, Capabilities())._client.timeout == 600.0
     custom = OpenAIChatSettings(model="m", timeout=30)
     assert OpenAIChatAdapter(custom, Capabilities())._client.timeout == 30
+
+
+# ---- generated images (OpenRouter's message.images) ----
+
+GENERATED = base64.b64encode(PNG).decode()
+
+
+def _image_reply() -> dict[str, Any]:
+    # the shape OpenRouter's image models answer with
+    image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{GENERATED}"}}
+    return completion("Here is a red square.", images=[image])
+
+
+def test_images_in_the_message_become_image_parts_and_are_not_resent() -> None:
+    adapter, replay = make(
+        _image_reply(),
+        completion("You're welcome."),
+        capabilities=Capabilities(media_output=("image/png",)),
+        modalities=("image", "text"),
+    )
+    first = ask("Draw a red square.")
+    response = adapter.send(first)
+    images = [part for part in response.output.parts if isinstance(part, Image)]
+    assert [image.data_url for image in images] == [f"data:image/png;base64,{GENERATED}"]
+    assert images[0].media_type == "image/png"
+    # nothing of the image is kept as data to send back
+    assert not [part for part in response.output.parts if isinstance(part, Reasoning)]
+    assert GENERATED not in json.dumps([getattr(p, "native", None) for p in response.output.parts])
+    assert replay.bodies[0]["modalities"] == ["image", "text"]
+    adapter.send(LLMRequest(turns=[*first.turns, response.output, Input(parts=["Thanks."])]))
+    assert GENERATED not in json.dumps(replay.bodies[1])
+
+
+def test_image_output_needs_image_in_modalities() -> None:
+    with pytest.raises(ConfigError, match="image output without image in modalities"):
+        make(capabilities=Capabilities(media_output=("image/*",)))
+    with pytest.raises(ConfigError, match="video"):
+        make(capabilities=Capabilities(media_output=("video/*",)), modalities=("text",))

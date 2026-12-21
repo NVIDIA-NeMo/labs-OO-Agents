@@ -56,8 +56,9 @@ A reply may hold media the model made (`Image`, `Audio` or `Video` output
 parts). The entry lists those types in `capabilities.media_output`, with the
 same MIME keys as `media_input` (such as `media_output: ["image/*"]`), and the
 adapter's own settings turn the output on: `image_generation` for
-`openai-responses`, `modalities` with `audio` for `openai-chat` and
-`litellm-chat`. A caller that needs it loads with `require=Need.IMAGE_OUTPUT`
+`openai-responses`, `modalities` with `audio` or `image` for `openai-chat`
+and `litellm-chat` (`image` for image models behind a chat API, such as
+OpenRouter's). A caller that needs it loads with `require=Need.IMAGE_OUTPUT`
 (or `AUDIO_OUTPUT`, `VIDEO_OUTPUT`). Connect does not check media output;
 add it to the entry by hand.
 

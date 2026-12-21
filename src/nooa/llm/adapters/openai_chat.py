@@ -18,7 +18,9 @@ How turns map onto Chat Completions:
   define (such as ``reasoning_content``, or Gemini's ``extra_content`` on a
   tool call) are kept as ``native`` data and sent back unchanged. Audio the
   model produced goes back as the API's ``audio: {id}`` reference until it
-  expires, then as its transcript.
+  expires, then as its transcript. Images the model produced (``images`` in
+  the reply, as OpenRouter's image models send them, with ``modalities``
+  [image, text]) become ``Image`` parts and are not sent back.
 - Tool-call ids longer than the API's 40 characters are sent as ``call_`` and
   32 hex digits of their SHA-256, in the call and its result alike.
 - ``CacheBoundary`` sends nothing, unless ``prompt_cache_options`` asks for
@@ -182,7 +184,9 @@ class ChatRequestFields(BaseModel):
     stop: tuple[str, ...] | None = None
     seed: int | None = None
     verbosity: Literal["low", "medium", "high"] | None = None
-    modalities: tuple[Literal["text", "audio"], ...] | None = None
+    modalities: tuple[Literal["text", "audio", "image"], ...] | None = Field(
+        default=None, description="Output kinds to ask for, e.g. [text, audio] or [image, text]"
+    )
     audio: AudioOutput | None = Field(default=None, description="Voice and format of audio output")
     service_tier: str | None = None
     prompt_cache_options: PromptCacheOptions | None = Field(
@@ -310,8 +314,8 @@ class OpenAIChatAdapter:
 
     Building it reads the API key and checks the capabilities: what this
     adapter can't serve (media other than images, audio, video and PDFs, audio
-    other than WAV and MP3, audio or PDF links, media output other than the
-    audio the settings turn on) is a ``ConfigError``. ``http_client`` and
+    other than WAV and MP3, audio or PDF links, media output other than images
+    and the audio the settings turn on) is a ``ConfigError``. ``http_client`` and
     ``sync_http_client`` are borrowed, for shared connection pools and tests.
     """
 
@@ -484,11 +488,13 @@ class OpenAIChatAdapter:
         refusal = message.refusal
         parts: list[OutputPart] = []
         extras = _extras(message)
+        images = extras.pop("images", None)  # generated images: parts, not data to send back
         reasoning = _reasoning_text(extras, self.settings.reasoning_field)
         if reasoning or extras:
             parts.append(Reasoning(text=reasoning, native=extras or None))
         if content:
             parts.append(Text(text=content))
+        parts.extend(_image_parts(images))
         parts.extend(self._audio_parts(message.audio))
         reason = choice.finish_reason
         # a custom (non-function) tool call is left out; NOOA tools are functions
@@ -592,9 +598,15 @@ def _check_capabilities(capabilities: Capabilities, settings: OpenAIChatSettings
                 problems.append(f"{key} as links (the API takes PDFs inline only)")
         else:
             problems.append(f"{key} (the API takes images, audio, video and PDFs only)")
-    other_output = [key for key in capabilities.media_output if not key.startswith("audio/")]
+    other_output = [
+        key for key in capabilities.media_output if key.split("/")[0] not in ("image", "audio")
+    ]
     if other_output:
-        problems.append(f"media output {', '.join(other_output)} (the API produces only audio)")
+        problems.append(
+            f"media output {', '.join(other_output)} (the API produces only images and audio)"
+        )
+    if capabilities.produces("image") and "image" not in (settings.modalities or ()):
+        problems.append("image output without image in modalities")
     if settings.audio is not None:
         produced = _AUDIO_OUTPUT_TYPES[settings.audio.format]
         wrong = [
@@ -990,6 +1002,23 @@ def _extras(item: Any) -> dict[str, Any]:
     """
     extra = getattr(item, "model_extra", None) or {}
     return {key: value for key, value in extra.items() if value is not None}
+
+
+def _image_parts(images: Any) -> list[Image]:
+    """The ``Image`` parts for the reply's ``message.images`` (data URLs or links).
+
+    OpenRouter's image models answer with ``images``: a list of
+    ``{"type": "image_url", "image_url": {"url": ...}}``.
+    """
+    parts = []
+    for item in images or []:
+        url = item["image_url"]["url"]
+        if url[:5].lower() == "data:":
+            media_type = url[5:].split(";", 1)[0].split(",", 1)[0]
+            parts.append(Image(data_url=url, media_type=media_type or "image/png"))
+        else:
+            parts.append(Image.from_url(url))
+    return parts
 
 
 def _reasoning_text(extras: Mapping[str, Any], field: str | None) -> str:
