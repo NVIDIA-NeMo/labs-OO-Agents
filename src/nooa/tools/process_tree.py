@@ -36,6 +36,24 @@ def process_identity(pid: int) -> ProcessIdentity | None:
         return None
 
 
+def command_name(pid: int) -> str:
+    """The name of the command ``pid`` runs, for a log line; ``?`` where it cannot be read."""
+    if _USE_PROCFS:
+        try:
+            return (
+                Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+                or "?"
+            )
+        except OSError:
+            return "?"
+    import psutil
+
+    try:
+        return psutil.Process(pid).name() or "?"
+    except psutil.Error:
+        return "?"
+
+
 def _process_rows() -> Iterator[tuple[int, int, ProcessIdentity]]:
     if _USE_PROCFS:
         # Task images may have /proc but no ps or psutil.

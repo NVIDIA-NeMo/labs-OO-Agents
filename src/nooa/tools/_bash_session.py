@@ -214,6 +214,16 @@ class BashSession:
             return None
         return (proc.pid, identity) if process_tree.process_identity(proc.pid) == identity else None
 
+    def left_running(self) -> dict[int, str]:
+        """By pid, the commands a bash that has ended left running in its process group.
+
+        Empty while bash runs. Bash ended because its command made it exit (``exit N``,
+        errexit) or because it was killed; ``close()`` and the restart before the next
+        command leave these processes running and log them.
+        """
+        proc = self._process
+        return self._process_owner.left_running(proc) if proc is not None else {}
+
     def _bash_gone(self, proc: asyncio.subprocess.Process) -> bool:
         """Whether bash has exited, also before this loop's child watcher has seen it."""
         return proc.returncode is not None or self._process_owner._ended(proc)
@@ -1064,7 +1074,6 @@ class BashSession:
                     pid: process_tree.process_identity(pid)
                     for pid in (int(line) for line in record[2:] if line.strip().isdigit())
                 }
-                self._process_owner.remember_jobs(self._background_pids)
 
     def _sentinel_done(self, sentinel: str) -> None:
         """``sentinel`` is no longer outstanding: it was read, or bash is gone."""
@@ -1174,6 +1183,10 @@ class BashSession:
         was_ready = self._ready
         self._ready = False
         self._close_pending = True
+        if proc is not None and self._process_owner.ended_by_itself(proc):
+            # Its command made bash exit, or bash was killed: no foreground is left to
+            # stop. The owner's close leaves what bash started running and reports it.
+            self._outstanding_sentinel = None
         if (
             self.keep_background_on_close
             and self._started_on_loop is asyncio.get_running_loop()
@@ -1202,7 +1215,7 @@ class BashSession:
                     or (
                         self.keep_background_on_close
                         and proc is not None
-                        and (proc.returncode is not None or not self._process_owner.replaced(proc))
+                        and not self._process_owner.replaced(proc)
                     )
                 )
             )

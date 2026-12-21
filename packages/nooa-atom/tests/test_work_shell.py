@@ -1901,3 +1901,31 @@ async def test_command_that_ends_bash_returns_although_a_daemon_holds_its_pipes(
         await sh.aclose()
         if daemon is not None:
             os.kill(daemon, signal.SIGKILL)
+
+
+async def test_close_after_a_command_ended_bash_leaves_its_background_jobs(tmp_path):
+    import signal
+
+    from nooa.tools.shell_lifecycle import preserve_background_services
+
+    pids: list[int] = []
+    try:
+        async with preserve_background_services():
+            sh = Shell(tmp_path)
+            try:
+                await sh.run("sleep 60 >/dev/null 2>&1 & echo $! > earlier")
+                pids.append(await wait_pid(tmp_path / "earlier"))
+                # A plain job that keeps this command's output pipes and fd 3, then errexit.
+                r = await sh.run("set -o errexit\nsleep 60 & echo $! > later\nfalse", timeout=20)
+                pids.append(await wait_pid(tmp_path / "later"))
+                assert (r.returncode, r.timed_out) == (1, False)
+                assert "this command ended the Shell's bash (exit 1)" in r.stderr
+                assert "[2 process(es) started in that bash are still running; " in r.stderr
+                assert (await sh.run("echo next")).stdout == "next\n"  # a fresh bash
+            finally:
+                await sh.aclose()  # no "unclassified survivors"
+        assert all(alive(pid) for pid in pids)
+    finally:
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)

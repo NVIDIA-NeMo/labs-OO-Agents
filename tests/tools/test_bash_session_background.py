@@ -690,7 +690,7 @@ async def test_preserved_close_never_reads_from_another_loop(monkeypatch):
         session._control_reader = asyncio.StreamReader(loop=prior)
         session._outstanding_sentinel = "pending"
         owner = session._process_owner
-        owner.process = Mock(returncode=None)
+        owner.process = Mock(returncode=None, pid=os.getpid())  # a process that runs
         monkeypatch.setattr(owner, "replaced", lambda proc: True)
         close = AsyncMock()
         monkeypatch.setattr(owner, "close", close)
@@ -701,42 +701,34 @@ async def test_preserved_close_never_reads_from_another_loop(monkeypatch):
         prior.close()
 
 
-async def test_reset_after_leader_exit_uses_observed_job_as_group_witness(tmp_path, reap):
+async def test_reset_after_bash_exit_leaves_its_background_job_running(tmp_path, reap):
+    # Bash exits by itself only after its foreground returned: what is left is background work.
     async with BashSession(cwd=tmp_path) as session:
         child = await _start_job(session, "sleep 60 >/dev/null 2>&1 3>&-")
         reap.append(child)
         old = session._process.pid
         await session.run("exit")
         await session.reset()
-        assert not _alive(child)
+        assert _alive(child)
         assert int((await session.run("echo $$"))[0]) != old
+    assert _alive(child)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="needs Linux process group pidfds")
-async def test_next_command_cleans_job_started_as_leader_exits(tmp_path):
-    import ctypes
-
-    # Some Python builds omit pidfd wrappers even on a capable kernel.
-    libc = ctypes.CDLL(None)
-    if not hasattr(libc, "pidfd_open") or not hasattr(libc, "pidfd_send_signal"):
-        pytest.skip("libc lacks pidfd support")
-    async with BashSession(cwd=tmp_path) as session:
-        host_fd = libc.pidfd_open(session._process.pid, 0)
-        if host_fd < 0:
-            pytest.skip("pidfd_open unavailable")
-        try:
-            if libc.pidfd_send_signal(host_fd, 0, None, 4) != 0:  # PIDFD_SIGNAL_PROCESS_GROUP
-                pytest.skip("kernel lacks process group pidfd support")
-            await session.run("sleep 30 >/dev/null 2>&1 3>&- & echo $! > pid; exit")
-            child = await wait_pid(tmp_path / "pid")
-            assert _alive(child)
+@pytest.mark.parametrize("keep", [False, True], ids=["default", "preserved"])
+async def test_next_command_leaves_a_job_started_as_bash_exits(tmp_path, reap, keep, caplog):
+    # The job starts in the command that ends bash, so no job record names it; it has
+    # closed the control pipe. No kernel support for process-group pidfds is needed.
+    async with BashSession(cwd=tmp_path, keep_background_on_close=keep) as session:
+        await session.run("sleep 30 >/dev/null 2>&1 3>&- & echo $! > pid; exit")
+        child = await wait_pid(tmp_path / "pid")
+        reap.append(child)
+        assert session.left_running() == {child: "sleep"}
+        with caplog.at_level("WARNING", logger="nooa.tools._bash_process"):
             stdout, _, code = await session.run("echo recovered")
-            assert (stdout, code) == ("recovered", 0)
-            assert not _alive(child)
-        finally:
-            # Only the original group can receive this signal, even after Bash exits.
-            libc.pidfd_send_signal(host_fd, signal.SIGKILL, None, 4)
-            os.close(host_fd)
+        assert (stdout, code) == ("recovered", 0)
+        assert f"left running, not stopped: {child} (sleep)" in caplog.text
+        assert _alive(child) and session.left_running() == {}
+    assert _alive(child)
 
 
 async def test_forced_close_retries_discovery_before_preserving_an_exec_host(
@@ -794,9 +786,9 @@ async def test_group_number_without_matching_witness_never_authorizes_cleanup(mo
     monkeypatch.setattr(process_tree, "group_members", lambda pid: {102: 112})
     send = Mock()
     monkeypatch.setattr(process_tree, "signal_processes", send)
-    with pytest.raises(RuntimeError, match="unverified survivors"):
-        await owner.close()
-    assert owner.process is not None
+    # Bash had ended before close: what is in a group of that number is left alone.
+    await owner.close()
+    assert owner.process is None
     send.assert_not_called()
 
 
@@ -943,7 +935,6 @@ async def test_finalizer_keeps_cancelled_close_ownership(monkeypatch, stage):
     monkeypatch.setattr(owner, "group_snapshot", lambda proc: ({101: 1, 102: 2}, True))
     monkeypatch.setattr(_bash_process, "_spawn_output_drainer", Mock(return_value=True))
     # Do not allocate any OS process handles for mock PIDs.
-    monkeypatch.setattr(_bash_process, "_GroupPidfd", Mock(side_effect=OSError))
     monkeypatch.setattr(_bash_process, "open", Mock(side_effect=OSError), raising=False)
     owner.attach(session, host)
     session._started_on_loop = asyncio.get_running_loop()
@@ -1194,7 +1185,6 @@ async def test_default_finalizer_keeps_recovery_targets(monkeypatch, cancel_clos
     table = {101: 1, 102: 2, 103: 3, 104: 4}
     monkeypatch.setattr(process_tree, "process_identity", table.get)
     monkeypatch.setattr(process_tree, "exited", lambda pid: False)
-    monkeypatch.setattr(_bash_process, "_GroupPidfd", Mock(side_effect=OSError))
     monkeypatch.setattr(_bash_process, "open", Mock(side_effect=OSError), raising=False)
     owner.attach(session, host)
     seen = asyncio.Event()
@@ -1327,3 +1317,50 @@ async def test_exec_replacement_is_not_taken_for_an_exited_bash(tmp_path, reap):
         assert time.monotonic() - started >= 1.4
         assert (stdout, code, timed_out) == ("late", -1, False)
         assert await session.run("echo next") == ("next", "", 0)
+
+
+@pytest.mark.parametrize("keep", [False, True], ids=["default", "preserved"])
+@pytest.mark.parametrize("job", ["sleep 60", "nohup sleep 60 >/dev/null 2>&1"])
+async def test_close_after_bash_exit_leaves_and_reports_its_background_jobs(
+    tmp_path, reap, keep, job, caplog
+):
+    session = BashSession(cwd=tmp_path, keep_background_on_close=keep)
+    async with session:
+        earlier = await _start_job(session, "sleep 60 >/dev/null 2>&1")  # a recorded job
+        reap.append(earlier)
+        _, _, code, timed_out = await session.run_with_timeout_flag(
+            f"{job} & echo $! > later; exit 3", timeout=20
+        )
+        later = await wait_pid(tmp_path / "later")
+        reap.append(later)
+        assert (code, timed_out) == (-1, False)
+        caplog.set_level("WARNING", logger="nooa.tools._bash_process")
+    # Close did not raise "unclassified survivors" / "unverified survivors".
+    assert _alive(earlier) and _alive(later)
+    assert f"{earlier} (sleep)" in caplog.text and f"{later} (sleep)" in caplog.text
+    assert "left running, not stopped" in caplog.text
+
+
+@pytest.mark.parametrize("keep", [False, True], ids=["default", "preserved"])
+async def test_close_after_bash_was_killed_leaves_and_reports_what_it_ran(
+    tmp_path, reap, keep, caplog
+):
+    session = BashSession(cwd=tmp_path, keep_background_on_close=keep)
+    async with session:
+        earlier = await _start_job(session, "sleep 60 >/dev/null 2>&1")
+        reap.append(earlier)
+        call = asyncio.create_task(
+            session.run_with_timeout_flag("echo $BASHPID > host; sleep 60", timeout=20)
+        )
+        started = time.monotonic()
+        os.kill(await wait_pid(tmp_path / "host"), signal.SIGKILL)  # from outside
+        assert (await call)[2:] == (-1, False)
+        assert time.monotonic() - started < 5
+        (foreground,) = set(session.left_running()) - {earlier}
+        reap.append(foreground)
+        # The next command starts a fresh bash; nothing of the dead one is signalled.
+        with caplog.at_level("WARNING", logger="nooa.tools._bash_process"):
+            assert await session.run("echo next") == ("next", "", 0)
+        assert f"{foreground} (sleep)" in caplog.text
+    # The session cannot tell this foreground from a job once bash is gone: it stays.
+    assert _alive(earlier) and _alive(foreground)

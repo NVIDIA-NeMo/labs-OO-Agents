@@ -1054,6 +1054,11 @@ class Shell:
                 notes = self._check_bash(pidfile, code, timed_out, ended)
             else:  # restarted at the deadline: this result says so
                 notes = restart_notes
+            if ended and (left := session.left_running()):
+                notes.append(
+                    f"[{len(left)} process(es) started in that bash are still running; "
+                    "they were not stopped]"
+                )
             if cwd_note:
                 notes.insert(0, cwd_note)
             if timed_out:

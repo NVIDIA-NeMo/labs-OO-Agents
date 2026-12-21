@@ -106,15 +106,28 @@ PID is preceded by an identity check; an unreadable or changed identity is
 skipped. A start-time check and signal are not atomic. Processes that escape
 discovery still need external harness cleanup.
 
-Checked close enumerates the original process group again after Bash exits or
-TERM grace expires. Bash itself or a previously observed member still in its
-private session must identify the group before close can target newly seen
-members. A completed command's same-group jobs can provide this evidence even
-when Bash exited before reset. On Linux 6.9+ with libc pidfd support, default cleanup
-can also kill the original group through a handle opened while Bash was alive. This
-covers a job started in the same command that exits Bash, before its PID was recorded.
-Without a witness or a usable group handle, checked cleanup reports the unverified
-survivors. A numeric group ID alone is never enough. A partial group scan does
+A command is finished when Bash writes its record to the control pipe (fd 3).
+Every process the command starts inherits that pipe, so a daemon keeps it open
+after Bash is gone. The session therefore also checks, every 0.1 s, whether Bash
+itself has exited: a command that ends Bash (`exit N`, errexit) returns at once
+with status -1 (Atom reports Bash's own status and a note), not after its timeout.
+A command that replaced Bash with `exec` keeps Bash's process and is not an exit.
+
+If Bash had already ended when the session closes or restarts it (its command made
+it exit, or it was killed from outside), close signals nothing in its group, under
+either policy. Bash exits by itself only after its foreground command returned,
+so what it left is background work. Close logs a warning that names each process
+left running (PID and command name) and succeeds; `BashSession.left_running()`
+returns the same list, and Atom's result for the command says how many remain.
+Processes that a timeout had already identified as the command's are still
+stopped. One case leaves foreground work running: Bash killed from outside while
+its foreground command runs. The harness must tear such a process down.
+
+When close itself ends a running Bash, it enumerates the original process group
+again after Bash exits or TERM grace expires. Bash itself or a previously
+observed member still in its private session must identify the group before
+close can target newly seen members. Without such a witness, checked cleanup
+reports the unverified survivors. A numeric group ID alone is never enough. A partial group scan does
 not prevent default close from signalling a verified group or rechecking known
 members individually. If it still cannot confirm termination, close reports
 incomplete cleanup. Retained timeout targets remain with the process owner,
