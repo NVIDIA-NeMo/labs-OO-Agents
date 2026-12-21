@@ -627,6 +627,7 @@ def test_strict_capability_gives_both_fresh_arms_the_same_model_config(mr, tmp_p
 
     monkeypatch.setattr(mr, "worktree_at", fake_worktree)
     monkeypatch.setattr(mr, "run_capability_arm", fake_arm)
+    monkeypatch.setattr(mr, "prepare_strict_arm", lambda *_args: None)
     diff, _base, _head = mr.capability_diff(
         "v0.0.9",
         "a" * 40,
@@ -1121,3 +1122,42 @@ def test_built_core_wheel_must_pass_quickstarts_before_combined_smoke(
         mr.build_and_smoke("v1.2.3", "a" * 40, manifest)
         assert any("install" in cmd for cmd in calls)
     assert calls.count(["quickstarts"]) == 1
+
+
+def test_strict_capability_checks_both_arms_before_the_first_paid_run(mr, tmp_path, monkeypatch):
+    config = tmp_path / "model_config.yaml"
+    config.write_text("models: {}\n")
+    events = []
+
+    @contextmanager
+    def fake_worktree(ref):
+        tree = tmp_path / ref.replace("/", "_")
+        tree.mkdir(exist_ok=True)
+        yield tree
+
+    def fake_run(cmd, **kwargs):
+        if "-c" in cmd:  # the model config check
+            events.append(("check", kwargs["cwd"].name))
+            if kwargs["cwd"].name == "v0.0.9":
+                raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def paid_arm(*_args, **_kwargs):
+        events.append(("paid run",))
+        raise AssertionError("no arm may run before both are checked")
+
+    monkeypatch.setattr(mr, "worktree_at", fake_worktree)
+    monkeypatch.setattr(mr, "run", fake_run)
+    monkeypatch.setattr(mr, "run_capability_arm", paid_arm)
+    with pytest.raises(subprocess.CalledProcessError):
+        mr.capability_diff(
+            "v0.0.9",
+            "a" * 40,
+            ["model-a"],
+            1,
+            1,
+            strict_ci=True,
+            model_config=config,
+            artifact_dir=tmp_path / "artifacts",
+        )
+    assert events == [("check", "a" * 40), ("check", "v0.0.9")]

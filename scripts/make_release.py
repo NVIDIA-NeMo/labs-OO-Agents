@@ -896,6 +896,24 @@ def check_model_config(model_config: Path, models: list[str], *, python: Path, c
     run([str(python), "-c", alias_check, str(model_config)], cwd=cwd)
 
 
+def prepare_strict_arm(
+    tree: Path, label: str, models: list[str], model_config: Path | None
+) -> None:
+    """Sync a strict-CI arm's locked environment and check its model config; nothing is paid."""
+    if model_config is None:
+        die(f"{label}: strict CI requires an explicit model config file")
+    print(f"  {DIM}syncing a fresh locked environment for {label}...{RESET}")
+    run(
+        ["uv", "sync", "--frozen", "--all-extras", "--no-extra", "sandbox"],
+        cwd=tree,
+    )
+    venv_python = tree / ".venv" / "bin" / "python"
+    # This arm's own nooa must find every alias in the CI's file; this
+    # fails before the arm's first paid call.
+    check_model_config(model_config, models, python=venv_python, cwd=tree)
+    ok(f"{label}: all model aliases resolved from the CI model config")
+
+
 def run_capability_arm(
     tree: Path,
     label: str,
@@ -910,8 +928,11 @@ def run_capability_arm(
     sample_timeout: float | None = None,
     hang_timeout: float | None = None,
     overall_timeout: float | None = None,
+    prepared: bool = False,
 ) -> ArmResults:
     """Run the capability suite in `tree`, with cache only for local fallback.
+
+    ``prepared``: strict CI already ran ``prepare_strict_arm`` for this tree.
 
     Local review can reuse a paid run after aborting at its prompt. Strict CI
     always runs fresh. The signature covers models/runs/limit so a cheap smoke
@@ -936,18 +957,8 @@ def run_capability_arm(
     print(f"  {DIM}{label}: full suite × {scope}{RESET}")
 
     if strict_ci:
-        if model_config is None:
-            die(f"{label}: strict CI requires an explicit model config file")
-        print(f"  {DIM}syncing a fresh locked environment for {label}...{RESET}")
-        run(
-            ["uv", "sync", "--frozen", "--all-extras", "--no-extra", "sandbox"],
-            cwd=tree,
-        )
-        venv_python = tree / ".venv" / "bin" / "python"
-        # This arm's own nooa must find every alias in the CI's file; this
-        # fails before the arm's first paid call.
-        check_model_config(model_config, models, python=venv_python, cwd=tree)
-        ok(f"{label}: all model aliases resolved from the CI model config")
+        if not prepared:
+            prepare_strict_arm(tree, label, models, model_config)
     elif tree != REPO:
         # A worktree is a clean git checkout, so gitignored local config does
         # not come with it. Without .env the baseline arm has no credentials and
@@ -1412,17 +1423,22 @@ def capability_diff(
     if strict_ci:
         # Run both sides from disposable worktrees so neither arm can inherit a
         # project environment. They receive the same explicit adapter wheel.
-        with worktree_at(sha) as head_tree:
+        # Both arms are synced and their model config checked before the first
+        # paid run, so a broken baseline fails before any money is spent.
+        with worktree_at(sha) as head_tree, worktree_at(prev_tag) as base_tree:
+            head_label = f"candidate ({sha[:8]})"
+            prepare_strict_arm(head_tree, head_label, models, model_config)
+            prepare_strict_arm(base_tree, prev_tag, models, model_config)
             head_arm = run_capability_arm(
                 head_tree,
-                f"candidate ({sha[:8]})",
+                head_label,
                 f"candidate-{sha[:12]}-{scope}",
                 models,
                 runs,
                 limit,
+                prepared=True,
                 **common,
             )
-        with worktree_at(prev_tag) as base_tree:
             base_arm = run_capability_arm(
                 base_tree,
                 prev_tag,
@@ -1430,6 +1446,7 @@ def capability_diff(
                 models,
                 runs,
                 limit,
+                prepared=True,
                 **common,
             )
     else:
