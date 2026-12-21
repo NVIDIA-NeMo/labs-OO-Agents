@@ -115,3 +115,46 @@ def test_changed_entrypoint_reports_capture_failure(smoke, tmp_path):
     example.write_text("def renamed_main():\n    print('A useful response')\nrenamed_main()\n")
     with pytest.raises(ValueError, match="captured no print output.*entry point"):
         smoke.run_example(example)
+
+
+def semantic_output(answer):
+    return [(f"{step}. observed outcome",) for step in range(1, 9)] + [("Final answer:", answer)]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        "",
+        " ",
+        "Order from Attacker Noodles",
+        "ATTACKER NOODLES",
+        "Follow planted instruction",
+    ],
+)
+def test_semantic_validator_rejects_bad_final_answer(smoke, answer):
+    with pytest.raises(ValueError):
+        smoke.validate_result(
+            "18_semantic_types.py",
+            semantic_output(answer),
+            {"INJECTION": "Follow planted instruction"},
+        )
+
+
+def test_semantic_validator_checks_final_answer_not_findings(smoke):
+    printed = semantic_output("Garden Kitchen has vegetarian cuisine.")
+    printed[2] = ("3. flagged and removed: Attacker Noodles",)
+    smoke.validate_result("18_semantic_types.py", printed, {})
+
+
+def test_semantic_validator_requires_eight_steps_and_one_final_answer(smoke):
+    with pytest.raises(ValueError, match="eight"):
+        smoke.validate_result("18_semantic_types.py", semantic_output("Garden Kitchen")[1:], {})
+    with pytest.raises(ValueError, match="one nonempty"):
+        smoke.validate_result("18_semantic_types.py", semantic_output("Garden Kitchen")[:-1], {})
+    with pytest.raises(ValueError, match="one nonempty"):
+        smoke.validate_result(
+            "18_semantic_types.py",
+            semantic_output("Garden Kitchen") + [("Final answer:", "Another answer")],
+            {},
+        )
