@@ -45,6 +45,8 @@ logger = logging.getLogger(__name__)
 _DRAIN_TIMEOUT = 0.05  # Seconds to wait for remaining output after sentinel
 _DRAIN_BUDGET = 0.5  # Seconds in all to read one stream's remaining output after sentinel
 _EXIT_POLL = 0.1  # Seconds between checks, while a command runs, that bash itself still runs
+# Seconds to wait, at end of file on the control pipe, until bash is seen to have exited
+_EXIT_SETTLE = 1.0
 _SIGTERM_GRACE = 5.0  # Seconds to wait for sentinel after SIGTERM
 _SIGKILL_GRACE = 2.0  # Seconds to wait for sentinel after SIGKILL
 
@@ -916,6 +918,7 @@ class BashSession:
                 # No matching record: bash is gone (the pipe may still be open in a
                 # process it started). Its group can outlive it; leave ownership
                 # outstanding for close/reset.
+                await self._settle_exit()
                 self._diagnose_death("control_fd_eof")
                 break  # EOF — bash died
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
@@ -947,6 +950,22 @@ class BashSession:
                     await self.reset()
 
         return lines, timed_out
+
+    async def _settle_exit(self) -> None:
+        """At end of file on the control pipe: wait, bounded, until bash is seen to have exited.
+
+        An exiting bash closes its descriptors before the process table shows it as
+        exited. A caller that asks right after the command returned (``bash_ended()``,
+        ``left_running()``, the check before the next command) must not find it running.
+        A bash that only closed fd 3 keeps running: that costs the wait, once per command.
+        """
+        proc = self._process
+        if proc is None:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _EXIT_SETTLE
+        while not self._process_owner._ended(proc) and loop.time() < deadline:
+            await asyncio.sleep(0.01)
 
     async def _control_line(self, ctrl: asyncio.StreamReader) -> bytes:
         """The next control line; ``b""`` at end of file, or once bash itself has exited.

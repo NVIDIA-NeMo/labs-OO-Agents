@@ -739,6 +739,36 @@ async def test_next_command_leaves_a_job_started_as_bash_exits(tmp_path, reap, k
     assert _alive(child)
 
 
+@pytest.mark.parametrize("keep", [False, True], ids=["default", "preserved"])
+async def test_bash_is_seen_as_ended_as_soon_as_the_command_that_ended_it_returns(
+    tmp_path, reap, keep, monkeypatch
+):
+    # An exiting bash closes the control pipe before the process table shows it as
+    # exited. Here that takes three more looks; the caller must not see the gap.
+    async with BashSession(cwd=tmp_path, keep_background_on_close=keep) as session:
+        owner = session._process_owner
+        ended, lag = owner._ended, 3
+
+        def ended_late(proc):
+            nonlocal lag
+            if ended(proc) and lag:
+                lag -= 1
+                return False
+            return ended(proc)
+
+        monkeypatch.setattr(owner, "_ended", ended_late)
+        # The job closed the control pipe, so the pipe reaches end of file when bash exits.
+        _, _, code, timed_out = await session.run_with_timeout_flag(
+            "sleep 30 >/dev/null 2>&1 3>&- & echo $! > pid; exit", timeout=20
+        )
+        ended_now, left = session.bash_ended(), set(session.left_running())
+        child = await wait_pid(tmp_path / "pid")
+        reap.append(child)
+        assert (code, timed_out) == (-1, False)
+        assert ended_now and left == {child}
+    assert _alive(child)
+
+
 async def test_forced_close_retries_discovery_before_preserving_an_exec_host(
     tmp_path, reap, monkeypatch
 ):

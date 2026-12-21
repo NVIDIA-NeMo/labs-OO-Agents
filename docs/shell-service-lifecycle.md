@@ -114,6 +114,10 @@ after Bash is gone. The session therefore also checks, every 0.1 s, whether Bash
 itself has exited: a command that ends Bash (`exit N`, errexit) returns at once
 with status -1 (Atom reports Bash's own status and a note), not after its timeout.
 A command that replaced Bash with `exec` keeps Bash's process and is not an exit.
+When the control pipe reaches end of file, the session waits up to 1 s until Bash is
+seen to have exited before the command returns: an exiting Bash closes its pipes
+before the process table shows it as exited, and `bash_ended()` and
+`left_running()` are read right after the command.
 
 If Bash had already ended when the session closes or restarts it (its command made
 it exit, or it was killed from outside), close signals nothing in its group, under
