@@ -394,3 +394,34 @@ def test_run_documents_cwd_for_the_model():
     assert "cwd: str | Path | None = None" in rendered
     assert "cwd: Directory for this command only" in rendered
     assert "run(command, stdin=, timeout=, cwd=)" in doc(ShellTools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["exit 3", "set -o errexit\nfalse"], ids=["exit", "errexit"])
+async def test_command_that_ends_bash_returns_although_a_daemon_holds_its_pipes(tmp_path, ending):
+    import os
+    import signal
+    import time
+
+    from tests.process_liveness import alive, wait_pid
+
+    # The daemon left bash's group but inherited its pipes, the control pipe included.
+    daemon = None
+    sh = ShellTools(cwd=str(tmp_path), default_timeout=20)
+    try:
+        started = time.monotonic()
+        r = await sh.run(
+            f"setsid sh -c 'echo $$ > daemon; exec sleep 60' &\necho started\n{ending}"
+        )
+        elapsed = time.monotonic() - started
+        daemon = await wait_pid(tmp_path / "daemon")
+        # -1: bash ended without a status for the command; not a timeout.
+        assert (r.returncode, r.timed_out, r.stdout) == (-1, False, "started")
+        assert elapsed < 8, elapsed
+        assert alive(daemon)
+        again = await sh.run("echo next")  # a fresh bash
+        assert (again.returncode, again.stdout) == (0, "next")
+    finally:
+        await sh.close()
+        if daemon is not None:
+            os.kill(daemon, signal.SIGKILL)

@@ -1264,3 +1264,66 @@ async def test_default_close_keeps_finalizer_until_retained_exit_is_confirmed(mo
     assert send.call_args_list == [call(102, signal.SIGKILL)] * 2
     finalizer.detach.assert_called_once_with()
     assert owner.process is None and not owner.retained
+
+
+# A daemon that left bash's group and session, but inherited its pipes (fd 3 included).
+_DAEMON = "setsid sh -c 'echo $$ > daemon; exec sleep 60' &"
+
+
+@pytest.mark.parametrize("keep", [False, True], ids=["default", "preserved"])
+@pytest.mark.parametrize("ending", ["exit 3", "set -o errexit\nfalse"], ids=["exit", "errexit"])
+async def test_command_that_ends_bash_returns_although_a_daemon_holds_the_control_pipe(
+    tmp_path, reap, keep, ending
+):
+    # The control pipe does not reach end of file when bash exits: the daemon has it open.
+    session = BashSession(cwd=tmp_path, keep_background_on_close=keep)
+    try:
+        started = time.monotonic()
+        _, _, code, timed_out = await session.run_with_timeout_flag(
+            f"{_DAEMON}\n{ending}", timeout=20
+        )
+        elapsed = time.monotonic() - started
+        daemon = await wait_pid(tmp_path / "daemon")
+        reap.append(daemon)
+        assert (code, timed_out) == (-1, False)  # bash ended; not a timeout
+        assert elapsed < 5, elapsed
+        assert _alive(daemon)
+        # The next command starts a fresh bash.
+        assert await session.run("echo next") == ("next", "", 0)
+    finally:
+        await session.close()
+    assert _alive(daemon)
+
+
+async def test_timed_out_command_that_takes_bash_with_it_does_not_wait_out_the_grace(
+    tmp_path, reap, monkeypatch
+):
+    from nooa.tools import _bash_session
+
+    # Under errexit the stopped command ends bash; the daemon keeps the control pipe open.
+    monkeypatch.setattr(_bash_session, "_SIGTERM_GRACE", 20.0)
+    async with BashSession(cwd=tmp_path) as session:
+        started = time.monotonic()
+        _, _, code, timed_out = await session.run_with_timeout_flag(
+            f"set -o errexit\n{_DAEMON}\nsleep 60", timeout=1
+        )
+        elapsed = time.monotonic() - started
+        reap.append(await wait_pid(tmp_path / "daemon"))
+        assert (code, timed_out) == (124, True)
+        assert elapsed < 10, elapsed
+        assert await session.run("echo next") == ("next", "", 0)
+
+
+async def test_exec_replacement_is_not_taken_for_an_exited_bash(tmp_path, reap):
+    async with BashSession(cwd=tmp_path) as session:
+        host = session._process.pid
+        reap.append(host)
+        started = time.monotonic()
+        # The replacement keeps bash's process: the call waits for it, not for 0.1 s.
+        stdout, _, code, timed_out = await session.run_with_timeout_flag(
+            "exec sh -c 'echo $$ > ready; sleep 1.5; echo late'", timeout=20
+        )
+        assert await wait_pid(tmp_path / "ready") == host
+        assert time.monotonic() - started >= 1.4
+        assert (stdout, code, timed_out) == ("late", -1, False)
+        assert await session.run("echo next") == ("next", "", 0)

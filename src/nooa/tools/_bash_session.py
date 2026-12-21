@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 _DRAIN_TIMEOUT = 0.05  # Seconds to wait for remaining output after sentinel
 _DRAIN_BUDGET = 0.5  # Seconds in all to read one stream's remaining output after sentinel
+_EXIT_POLL = 0.1  # Seconds between checks, while a command runs, that bash itself still runs
 _SIGTERM_GRACE = 5.0  # Seconds to wait for sentinel after SIGTERM
 _SIGKILL_GRACE = 2.0  # Seconds to wait for sentinel after SIGKILL
 
@@ -212,6 +213,10 @@ class BashSession:
         if proc is None or proc.returncode is not None or identity is None:
             return None
         return (proc.pid, identity) if process_tree.process_identity(proc.pid) == identity else None
+
+    def _bash_gone(self, proc: asyncio.subprocess.Process) -> bool:
+        """Whether bash has exited, also before this loop's child watcher has seen it."""
+        return proc.returncode is not None or self._process_owner._ended(proc)
 
     def _begin_command(self, sentinel: str) -> None:
         # Capture ownership before Bash sees the command. jobs -p alone misses
@@ -430,9 +435,9 @@ class BashSession:
         process.stdin.write(f"echo {sentinel} >&3\n".encode())
         await process.stdin.drain()
         _, timed_out = await self._read_control_until(sentinel, timeout=5.0)
-        if reader.at_eof():
-            # The control channel closed before bash answered: the launcher of a staged
-            # shell refused the directory, or bash died. That is a failed start.
+        if reader.at_eof() or (not timed_out and self._process_owner._ended(process)):
+            # The control channel closed, or bash exited, before bash answered: the launcher
+            # of a staged shell refused the directory, or bash died. That is a failed start.
             raise RuntimeError("bash ended before it answered on its control channel")
         if not timed_out:
             # Bash has answered: record it as the shell this session owns (not its launcher).
@@ -658,7 +663,7 @@ class BashSession:
 
         proc = self._process
         ctrl = self._control_reader
-        if proc is None or proc.stdin is None or ctrl is None or proc.returncode is not None:
+        if proc is None or proc.stdin is None or ctrl is None or self._bash_gone(proc):
             self._diagnose_death("run_stream_pre_check")
             await self.reset()
             proc = self._process
@@ -781,7 +786,7 @@ class BashSession:
         """
         proc = self._process
         ctrl = self._control_reader
-        if proc is None or proc.stdin is None or ctrl is None or proc.returncode is not None:
+        if proc is None or proc.stdin is None or ctrl is None or self._bash_gone(proc):
             self._diagnose_death("send_and_wait_pre_check")
             logger.warning("Bash process dead or missing — resetting session")
             await self.reset()
@@ -871,13 +876,14 @@ class BashSession:
         while True:
             try:
                 async with asyncio.timeout(timeout):
-                    raw = await ctrl.readline()
+                    raw = await self._control_line(ctrl)
             except TimeoutError:
                 timed_out = True
                 break
             if not raw:
-                # No matching record. Bash may already be gone, but its group
-                # can outlive it; leave ownership outstanding for close/reset.
+                # No matching record: bash is gone (the pipe may still be open in a
+                # process it started). Its group can outlive it; leave ownership
+                # outstanding for close/reset.
                 self._diagnose_death("control_fd_eof")
                 break  # EOF — bash died
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
@@ -910,6 +916,34 @@ class BashSession:
 
         return lines, timed_out
 
+    async def _control_line(self, ctrl: asyncio.StreamReader) -> bytes:
+        """The next control line; ``b""`` at end of file, or once bash itself has exited.
+
+        Every process a command starts inherits fd 3. One that outlives bash (a daemon,
+        ``server &``) keeps the pipe open, so it does not reach end of file when the
+        command ends bash (``exit N``, errexit) or bash is killed: without this check
+        the call would wait for its whole timeout.
+
+        The check polls the process owner rather than awaiting ``Process.wait()``:
+        on Python 3.12 that also waits for bash's output pipes, which the same daemon
+        holds, and it cannot be awaited from another event loop. A command that
+        replaced bash (``exec server``) keeps bash's process and is not an exit.
+        """
+        proc = self._process
+        read = asyncio.ensure_future(ctrl.readline())
+        try:
+            while not read.done():
+                await asyncio.wait({read}, timeout=_EXIT_POLL)
+                if not read.done() and proc is not None and self._process_owner._ended(proc):
+                    # What bash wrote before it exited is already in the pipe.
+                    await asyncio.wait({read}, timeout=_DRAIN_TIMEOUT)
+                    break
+            return read.result() if read.done() else b""
+        finally:
+            if not read.done():
+                read.cancel()
+                await asyncio.gather(read, return_exceptions=True)
+
     async def _interrupt_and_recover(
         self,
         proc: asyncio.subprocess.Process,
@@ -927,7 +961,8 @@ class BashSession:
         async def try_drain(grace: float) -> bool:
             while True:
                 try:
-                    raw = await asyncio.wait_for(ctrl.readline(), timeout=grace)
+                    # Also ends when the signalled command takes bash with it (errexit).
+                    raw = await asyncio.wait_for(self._control_line(ctrl), timeout=grace)
                 except TimeoutError:
                     return False
                 if not raw:
@@ -979,7 +1014,7 @@ class BashSession:
         if (
             sentinel is None
             or proc is None
-            or proc.returncode is not None
+            or self._bash_gone(proc)
             or self._control_reader is None
             or proc.stdout is None
             or proc.stderr is None

@@ -1874,3 +1874,30 @@ def test_deadline_note_quotes_atom_limits_deadline_command_chars():
     finally:
         _current_configs_var.reset(token)
     assert "str(len=205, [:10]=" + repr(long[:10]) + ")" in note
+
+
+@pytest.mark.parametrize("ending", ["exit 3", "set -o errexit\n(exit 3)"], ids=["exit", "errexit"])
+async def test_command_that_ends_bash_returns_although_a_daemon_holds_its_pipes(tmp_path, ending):
+    import signal
+    import time
+
+    # The daemon left bash's group but inherited its pipes, the control pipe included:
+    # that pipe does not reach end of file when the command ends bash.
+    daemon = None
+    sh = Shell(tmp_path)
+    try:
+        started = time.monotonic()
+        r = await sh.run(
+            f"setsid sh -c 'echo $$ > daemon; exec sleep 60' &\necho started\n{ending}", timeout=20
+        )
+        elapsed = time.monotonic() - started
+        daemon = await wait_pid(tmp_path / "daemon")
+        assert (r.returncode, r.timed_out, r.stdout) == (3, False, "started\n")
+        assert "this command ended the Shell's bash (exit 3)" in r.stderr
+        assert elapsed < 8, elapsed
+        assert alive(daemon)
+        assert (await sh.run("echo next")).stdout == "next\n"  # a fresh bash
+    finally:
+        await sh.aclose()
+        if daemon is not None:
+            os.kill(daemon, signal.SIGKILL)
