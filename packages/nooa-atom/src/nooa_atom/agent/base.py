@@ -61,7 +61,6 @@ with hidden:
     from nooa.context_view import Block
     from nooa.default_context_view import CodeActV2View
     from nooa.runtime.channels import Channel, ChannelReader
-    from nooa.semantic import check_return_type
     from nooa_atom.agent.conditions import (
         require_result,
         require_running_wait,
@@ -727,7 +726,7 @@ class AtomAgentBase(InteractiveAgent):
         CodeActV2(
             config=CodeActConfig(
                 cell_timeout=1800.0,
-                postconditions=[check_return_type, require_running_wait],
+                postconditions=[require_running_wait],
                 prefill=_NotificationPrefill(),
             )
         ),
@@ -762,7 +761,7 @@ class AtomAgentBase(InteractiveAgent):
             config=CodeActConfig(
                 prefill=_NotificationPrefill(),
                 cell_timeout=1800.0,
-                postconditions=[check_return_type, require_result, require_running_wait_unattended],
+                postconditions=[require_result, require_running_wait_unattended],
             )
         ),
         context_view=_ATOM_VIEW,
@@ -805,7 +804,7 @@ class AtomAgentBase(InteractiveAgent):
             config=CodeActConfig(
                 prefill=_NotificationPrefill(),
                 cell_timeout=1800.0,
-                postconditions=[check_return_type, require_result, require_running_wait_unattended],
+                postconditions=[require_result, require_running_wait_unattended],
             )
         ),
         context_view=_ATOM_VIEW,
@@ -882,7 +881,7 @@ class AtomAgentBase(InteractiveAgent):
         CodeActV2(
             config=CodeActConfig(
                 cell_timeout=1800.0,
-                postconditions=[check_return_type, require_task_result],
+                postconditions=[require_task_result],
                 prefill=_NotificationPrefill(),
             )
         ),

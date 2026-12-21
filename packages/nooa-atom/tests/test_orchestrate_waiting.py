@@ -77,14 +77,9 @@ def test_every_turn_method_checks_what_it_waits_on():
         config = getattr(AtomAgentBase, method)._plan_strategy.config
         return [fn.__name__ for fn in config.postconditions]
 
-    assert postconditions("handle") == ["check_return_type", "require_running_wait"]
-    assert postconditions("handle_batch") == [
-        "check_return_type",
-        "require_result",
-        "require_running_wait_unattended",
-    ]
+    assert postconditions("handle") == ["require_running_wait"]
+    assert postconditions("handle_batch") == ["require_result", "require_running_wait_unattended"]
     assert postconditions("handle_orchestrate") == [
-        "check_return_type",
         "require_result",
         "require_running_wait_unattended",
     ]
