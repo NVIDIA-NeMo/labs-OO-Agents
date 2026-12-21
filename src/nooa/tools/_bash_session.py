@@ -960,21 +960,27 @@ class BashSession:
         on Python 3.12 that also waits for bash's output pipes, which the same daemon
         holds, and it cannot be awaited from another event loop. A command that
         replaced bash (``exec server``) keeps bash's process and is not an exit.
+
+        Cancelling this call never loses a line: one that is not returned stays in ``ctrl``.
         """
         proc = self._process
-        read = asyncio.ensure_future(ctrl.readline())
-        try:
-            while not read.done():
-                await asyncio.wait({read}, timeout=_EXIT_POLL)
-                if not read.done() and proc is not None and self._process_owner._ended(proc):
-                    # What bash wrote before it exited is already in the pipe.
-                    await asyncio.wait({read}, timeout=_DRAIN_TIMEOUT)
-                    break
-            return read.result() if read.done() else b""
-        finally:
-            if not read.done():
-                read.cancel()
-                await asyncio.gather(read, return_exceptions=True)
+        while True:
+            # Read in this task, never in one of its own: a cancel or a caller's timeout
+            # then ends readline() where it waits for data, before it takes the line from
+            # the reader's buffer. A line read by a separate task that finished as this
+            # one was cancelled would be lost, and with it a finished command's record.
+            try:
+                async with asyncio.timeout(_EXIT_POLL):
+                    return await ctrl.readline()
+            except TimeoutError:
+                pass
+            if proc is not None and self._process_owner._ended(proc):
+                # What bash wrote before it exited is already in the pipe.
+                try:
+                    async with asyncio.timeout(_DRAIN_TIMEOUT):
+                        return await ctrl.readline()
+                except TimeoutError:
+                    return b""
 
     async def _interrupt_and_recover(
         self,
