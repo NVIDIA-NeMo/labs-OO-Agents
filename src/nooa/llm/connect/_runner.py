@@ -229,14 +229,26 @@ class _Reported(TypedDict):
 
 
 def _usage_tokens(usage: Mapping[str, Any] | None) -> int | None:
+    """The tokens a reply reported: its total, else input plus output; ``None`` if unknown.
+
+    A count with only one side known is unknown, so the check's estimate applies.
+    """
     if not usage:
         return None
-    total = usage.get("total_tokens")
-    if isinstance(total, int) and not isinstance(total, bool):
+
+    def count(value: Any) -> int | None:
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    total = count(usage.get("total_tokens"))
+    if total is not None:
         return total
-    parts = [usage.get("input_tokens"), usage.get("output_tokens")]
-    counted = [part for part in parts if isinstance(part, int) and not isinstance(part, bool)]
-    return sum(counted) if counted else None
+    input_tokens, output_tokens = (
+        count(usage.get("input_tokens")),
+        count(usage.get("output_tokens")),
+    )
+    if input_tokens is None or output_tokens is None:
+        return None
+    return input_tokens + output_tokens
 
 
 async def _run_one(

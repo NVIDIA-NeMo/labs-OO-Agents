@@ -936,3 +936,10 @@ def test_a_reply_cut_at_the_cap_has_no_follow_up(real_chat):
     [result] = run(ChatPlugin(), CHAT_SETTINGS, [text_check(follow_up=again)])
     assert result.status == "unclear"
     assert len(seen) == 1
+
+
+def test_a_partial_usage_is_charged_its_estimate():
+    ScriptAdapter.script.extend([reply(usage=LLMUsage(input_tokens=100)), reply()])
+    checks = [text_check("a", token_estimate=900), text_check("b", token_estimate=200)]
+    results = run(ScriptPlugin(), SETTINGS, checks, budget_tokens=1_000)
+    assert [(r.status, r.tokens) for r in results] == [("passed", 900), ("skipped", 0)]
