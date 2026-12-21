@@ -275,9 +275,13 @@ class TestMethodLLM:
                 """Return what you see."""
                 ...
 
-        agent = Viewer(llm=fake_llm(_answer("x"), capabilities=TEXT_ONLY))
-        with pytest.raises(ConfigError, match=r"model 'fake-model' for 'look'.*images"):
-            await agent.look()
+        # Refused when the model is taken, not first when the method runs.
+        with pytest.raises(ConfigError, match="images"):
+            Viewer(llm=fake_llm(_answer("x"), capabilities=TEXT_ONLY))
+        agent = Viewer(llm=fake_llm())
+        assert agent.llm_requirements == Need.IMAGES
+        with pytest.raises(ConfigError, match="images"):
+            agent.set_llm(fake_llm(capabilities=TEXT_ONLY))
 
     def test_decorator_rejects_a_bad_require(self) -> None:
         with pytest.raises(TypeError, match=r"@strategy\(require=\.\.\.\) on 'run'"):

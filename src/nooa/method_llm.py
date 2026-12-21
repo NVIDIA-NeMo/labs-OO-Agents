@@ -126,7 +126,8 @@ def agent_strategy_requirements(agent_cls: type) -> Requirements | Need | None:
 
     Only methods that run on the agent's own LLM count: a method with its own
     ``@strategy(llm=...)`` or one that uses a decision model is skipped. A
-    generated method without a strategy uses the current default strategy.
+    counted method's own ``@strategy(require=...)`` counts too. A generated
+    method without a strategy uses the current default strategy.
     """
     from nooa.strategies import get_default_strategy
 
@@ -146,6 +147,7 @@ def agent_strategy_requirements(agent_cls: type) -> Requirements | Need | None:
             strat = getattr(member, "_plan_strategy", None) or get_default_strategy()
             if getattr(strat, "uses_decision_model", False):
                 continue
+            found.append(getattr(member, "_plan_require", None))
             found.append(strategy_requirements(strat))
     return merge_requirements(*found)
 
