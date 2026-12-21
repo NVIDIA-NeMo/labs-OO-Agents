@@ -58,7 +58,8 @@ from nooa.events import (
     LLMCallStart,
     SystemPrompt,
 )
-from nooa.llm.errors import ContextExceeded, OutputLimit
+from nooa.llm.errors import ContextExceeded, OutputLimit, Refused
+from nooa.llm.types import Text
 from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
@@ -82,6 +83,9 @@ from nooa.runtime.request_recovery import RequestRecovery, request_recoveries_fo
 logger = logging.getLogger(__name__)
 
 _MISSING = object()
+
+# The text stored, and sent back on later requests, for a refused reply.
+REFUSED_MARKER = "[The provider refused to answer.]"
 
 
 @contextmanager
@@ -834,7 +838,9 @@ class ActorRuntime:
         Raises:
             ModelError: The model call failed (after the ``LLM`` class's own
                 retries). For ``OutputLimit`` the partial reply, if any, is
-                stored first as an incomplete turn (``finish_reason`` ``length``).
+                stored first as an incomplete turn (``finish_reason`` ``length``);
+                for ``Refused`` it is stored as a normal reply whose text is
+                ``REFUSED_MARKER``, with the partial reply's usage.
         """
         if self._current_method is None:
             raise RuntimeError("generate() called with no current method context")
@@ -991,6 +997,17 @@ class ActorRuntime:
                     cut_off.finish_reason = "length"
                     cut_off.model_name = llm.model or cut_off.model_name
                     em.add(cut_off)
+                elif isinstance(_exc, Refused) and _exc.partial is not None:
+                    # A refused reply was still paid for: store it as a normal
+                    # reply with a short marker as its text and its usage.
+                    refused = LLMResponse.from_response(
+                        _exc.partial,
+                        generation_id=current_generation_id or "",
+                        dynamic_context=built.dynamic_context,
+                    ).replace_parts((Text(text=REFUSED_MARKER),))
+                    refused.finish_reason = "stop"
+                    refused.model_name = llm.model or refused.model_name
+                    em.add(refused)
                 raise
             _emit_llm_end(success=True)
         result = ctx.response

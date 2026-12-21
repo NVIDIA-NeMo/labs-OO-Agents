@@ -8,6 +8,7 @@ import pytest
 from atom_test_agents import ScriptedModels, cell, done, work_done
 from nooa_atom.session.items import Usage
 from nooa_atom.session.registry import SessionRegistry
+from nooa_atom.session.session import TurnFailedError
 from nooa_atom.session.store import SessionStore
 from nooa_atom.workspace.controls import UsageControl
 
@@ -213,3 +214,37 @@ def _row(text: str, label: str) -> str:
         if line.strip().startswith(label + " "):
             return line.strip()[len(label) :].strip().replace(",", "")
     raise AssertionError(f"no {label!r} row in:\n{text}")
+
+
+async def test_a_refused_reply_counts_its_usage_and_is_sent_back_as_a_marker(
+    registry, root_options, models
+):
+    from nooa.llm import LLMResponse, Output, Refused, Text
+    from nooa.llm import LLMUsage as Reported
+    from nooa.runtime.actor import REFUSED_MARKER
+
+    partial = LLMResponse(
+        output=Output(parts=(Text(text="no"),)),
+        usage=Reported(input_tokens=200, output_tokens=12),
+        model_name="fake",
+    )
+    models.scripts[None] = [Refused("content_filter", partial=partial), done("two")]
+    root = await registry.create(root_options)
+    ended = []
+    root.subscribe(lambda e: ended.append(e.usage) if e.kind == "turn_ended" else None)
+    with pytest.raises(TurnFailedError):
+        await asyncio.wait_for(root.prompt("one"), TIMEOUT)
+    assert (root.info.usage.input_tokens, root.info.usage.output_tokens) == (200, 12)
+    assert (ended[0].input_tokens, ended[0].output_tokens) == (200, 12)
+
+    await asyncio.wait_for(root.prompt("two"), TIMEOUT)
+    later = models.llms[None].requests[1]
+    replies = [
+        part.text
+        for turn in later.turns
+        if isinstance(turn, Output)
+        for part in turn.parts
+        if isinstance(part, Text)
+    ]
+    assert REFUSED_MARKER in replies
+    await registry.close_all()

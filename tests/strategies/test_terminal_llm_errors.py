@@ -17,6 +17,7 @@ from nooa.llm import (
     ConfigError,
     ContextExceeded,
     LLMResponse,
+    LLMUsage,
     MediaRejected,
     ModelError,
     Output,
@@ -29,6 +30,7 @@ from nooa.llm import (
 )
 from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse as StoredTurn
+from nooa.runtime.actor import REFUSED_MARKER
 from nooa.strategies._llm_errors import TERMINAL_LLM_ERRORS
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
@@ -125,5 +127,32 @@ async def test_pure_python_ends_the_call_on_a_cut_off_reply():
             await agent.run()
         assert caught.value is failure
         assert len(llm.requests) == 1
+    finally:
+        await agent.aclose()
+
+
+async def test_a_refused_reply_is_stored_as_a_marker_with_its_usage():
+    partial = LLMResponse(
+        output=Output(parts=(Text(text="I can't help with that"),)),
+        usage=LLMUsage(input_tokens=200, output_tokens=12),
+        model_name="fake",
+    )
+    failure = Refused("content_filter", partial=partial)
+    llm = fake_llm(failure, "unused")
+
+    class A(Agent):
+        @strategy(_strategy(CodeActV2))
+        async def run(self) -> int:
+            """Return 7."""
+            ...
+
+    agent = A(llm=llm)
+    try:
+        with pytest.raises(Refused):
+            await agent.run()
+        [stored] = [e for e in agent.event_manager.values() if isinstance(e, StoredTurn)]
+        assert stored.finish_reason == "stop"
+        assert stored.content == REFUSED_MARKER
+        assert (stored.usage.input_tokens, stored.usage.output_tokens) == (200, 12)
     finally:
         await agent.aclose()
