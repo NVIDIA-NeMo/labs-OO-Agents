@@ -53,8 +53,9 @@ class Setup:
     # The entry the edit started from (``alias_target`` of its file): saving
     # back to it is refused if the file changed it since.
     edit_entry: object = None
-    # Saved capabilities Connect never checks (media_output), kept on an edit.
-    kept_capabilities: dict = field(default_factory=dict)
+    # The edited entry's saved capabilities and reasoning_settings: what no
+    # check decides again is kept as saved.
+    saved_evidence: dict = field(default_factory=dict)
 
     @property
     def yes(self):
@@ -222,8 +223,10 @@ def _load_saved(setup):
     for key in ("context_window", "max_output_tokens"):  # set by hand or from metadata: kept
         if getattr(opts, key) is None and isinstance(saved_capabilities.get(key), int):
             setattr(opts, key, saved_capabilities[key])
-    if "media_output" in saved_capabilities:  # no check tests it: kept as saved
-        setup.kept_capabilities = {"media_output": saved_capabilities["media_output"]}
+    setup.saved_evidence = {
+        "capabilities": saved_capabilities if isinstance(saved_capabilities, dict) else {},
+        "reasoning_settings": entry.get("reasoning_settings") or {},
+    }
     view.fields([("Editing", name), ("From", str(source)), ("Adapter", entry["adapter"])])
     if opts.base_url:
         setup.base_url = opts.base_url
@@ -659,8 +662,8 @@ def _save(setup):
     from ._connect_registry import shadowing_source
 
     entry = flow.build_entry(setup.plan, setup.results)
-    for key, value in setup.kept_capabilities.items():
-        entry.setdefault("capabilities", {}).setdefault(key, value)
+    if setup.saved_evidence:  # an edit: what no check decided again stays as saved
+        entry = flow.keep_saved(entry, setup.saved_evidence, setup.plan, setup.results)
     prefs = flow.preferences(entry, flow.passed_checks(setup.results))
     alias = setup.alias
     if alias is None:

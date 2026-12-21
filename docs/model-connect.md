@@ -59,7 +59,9 @@ The guided setup has five steps:
 
 Options given on the command line fill in the answers. To change a saved
 model, run `uv run nooa connect --edit-model my-model`: its adapter and
-settings are kept and the checks run again.
+settings are kept and the checks run again. A saved capability, reasoning
+level or reasoning setting changes only when its check runs again and passes
+or fails; with `--probe none` (or a check that is skipped) it stays as saved.
 
 ## One command
 

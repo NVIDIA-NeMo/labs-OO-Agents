@@ -182,6 +182,68 @@ def test_edit_keeps_the_media_output_connect_does_not_check(registry):
     assert speaker["capabilities"]["media_output"] == ["audio/wav"]
 
 
+EVIDENCE = """\
+  thinker:
+    adapter: openai-chat
+    model: qwen3
+    base_url: https://vllm.example/v1
+    api_key_env: SERVER_KEY
+    reasoning_settings:
+      "on":
+        extra_body: {chat_template_kwargs: {enable_thinking: true}}
+      "off":
+        extra_body: {chat_template_kwargs: {enable_thinking: false}}
+    capabilities:
+      context_window: 32768
+      tools: true
+      reasoning_levels: ["on", "off"]
+      media_input:
+        image/*: {}
+"""
+
+
+def test_an_edit_without_checks_keeps_the_saved_capabilities_and_levels(registry):
+    registry.write_text(SAVED + EVIDENCE)
+    result, bodies = edit(["--edit-model", "thinker", "--probe", "none", "--yes"], [])
+    assert result.exit_code == 0, result.output
+    assert all(sent == [] for sent in bodies.values())
+    before = yaml.safe_load(EVIDENCE)["thinker"]
+    after = yaml.safe_load(registry.read_text())["models"]["thinker"]
+    assert after["capabilities"] == before["capabilities"]
+    assert after["reasoning_settings"] == before["reasoning_settings"]
+
+
+def test_a_check_that_runs_again_decides_its_value_and_leaves_the_rest():
+    from types import SimpleNamespace
+
+    from nooa_cli.commands import _connect_flow as flow
+
+    from nooa.llm.capabilities import Capabilities
+
+    saved = yaml.safe_load(EVIDENCE)["thinker"]
+    plan = SimpleNamespace(
+        checks=[
+            SimpleNamespace(name="tools", trial=Capabilities(tools=True)),
+            SimpleNamespace(name="reasoning:on", trial=Capabilities(reasoning_levels=("on",))),
+            SimpleNamespace(
+                name="media:image/png", trial=Capabilities(media_input={"image/png": {}})
+            ),
+        ]
+    )
+    results = [
+        SimpleNamespace(name="tools", status="failed"),
+        SimpleNamespace(name="reasoning:on", status="failed"),
+        SimpleNamespace(name="media:image/png", status="skipped"),
+    ]
+    built = {"adapter": "openai-chat", "capabilities": {"context_window": 32768}}
+    entry = flow.keep_saved(built, saved, plan, results)
+    assert "tools" not in entry["capabilities"]  # checked again and failed: left out
+    assert entry["capabilities"]["reasoning_levels"] == ["off"]
+    assert entry["reasoning_settings"] == {"off": saved["reasoning_settings"]["off"]}
+    assert entry["capabilities"]["media_input"] == {"image/*": {}}  # skipped: kept
+    assert built == {"adapter": "openai-chat", "capabilities": {"context_window": 32768}}
+
+
 def test_a_change_while_the_replace_question_is_open_is_a_conflict(registry, monkeypatch):
     import types
 

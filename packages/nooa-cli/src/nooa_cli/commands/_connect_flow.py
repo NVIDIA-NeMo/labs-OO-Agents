@@ -12,6 +12,7 @@ module load, so ``nooa connect --help`` stays fast.
 """
 
 import asyncio
+import copy
 import dataclasses
 import re
 from pathlib import Path
@@ -369,6 +370,71 @@ def build_entry(plan, results):
     from nooa.llm.connect import merge_findings
 
     return merge_findings(plan.adapter, plan.settings, plan.known, results)
+
+
+def _decided(plan, results):
+    """What the checks that gave an answer (passed or failed) decided again.
+
+    A check decides the capabilities its trial claims: ``tools``, each
+    ``media_input`` MIME type and each reasoning level. A check that was
+    skipped or gave no clear answer decides nothing.
+    """
+    answered = {r.name for r in results or () if r.status in ("passed", "failed")}
+    decided = {"tools": False, "media_input": set(), "reasoning_levels": set()}
+    for check in getattr(plan, "checks", None) or ():
+        if check.name not in answered:
+            continue
+        trial = check.trial
+        if getattr(trial, "tools", False):
+            decided["tools"] = True
+        decided["media_input"].update((getattr(trial, "media_input", None) or {}).keys())
+        decided["reasoning_levels"].update(getattr(trial, "reasoning_levels", None) or ())
+    return decided
+
+
+def keep_saved(entry, saved, plan, results):
+    """``entry`` with the saved evidence that no check decided again added back.
+
+    ``saved`` holds the edited entry's ``capabilities`` and
+    ``reasoning_settings``. A saved value changes only when a check for it
+    passed or failed in this run: a check that was not run (``--probe none``,
+    a narrower ``--probe`` list, a skipped check) keeps what was saved. A
+    saved MIME pattern (``image/*``) counts as checked when a checked type
+    matches it.
+    """
+    import fnmatch
+
+    decided = _decided(plan, results)
+    entry = copy.deepcopy(entry)
+    capabilities = entry.setdefault("capabilities", {})
+    old = saved.get("capabilities") or {}
+    for key, value in old.items():
+        if key in ("media_input", "reasoning_levels"):
+            continue
+        if key == "tools" and decided["tools"]:
+            continue
+        capabilities.setdefault(key, copy.deepcopy(value))
+    media = old.get("media_input")
+    if isinstance(media, dict):
+        checked = decided["media_input"]
+        for mime, support in media.items():
+            if any(mime == c or fnmatch.fnmatch(c, mime) for c in checked):
+                continue
+            capabilities.setdefault("media_input", {}).setdefault(mime, copy.deepcopy(support))
+    levels = old.get("reasoning_levels")
+    old_settings = saved.get("reasoning_settings") or {}
+    if isinstance(levels, (list, tuple)):
+        for level in levels:
+            if level in decided["reasoning_levels"]:
+                continue
+            current = capabilities.setdefault("reasoning_levels", [])
+            if level not in current:
+                current.append(level)
+            if isinstance(old_settings, dict) and level in old_settings:
+                entry.setdefault("reasoning_settings", {}).setdefault(
+                    level, copy.deepcopy(old_settings[level])
+                )
+    return entry
 
 
 def preferences(entry, passed=()):
