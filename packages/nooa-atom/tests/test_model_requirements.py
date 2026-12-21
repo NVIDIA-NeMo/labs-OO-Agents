@@ -14,6 +14,7 @@ from atom_test_agents import LeveledModelFactory, plain_agent_factory
 from nooa_atom.session.items import ModelChangedUpdate, ReasoningChangedUpdate
 from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
+from nooa_atom.workspace.models import ModelConfigurationError
 
 import nooa.llm as llm_types
 from nooa.events import Task
@@ -161,6 +162,34 @@ async def test_a_saved_model_the_agent_cannot_use_fails_to_open_when_the_class_m
         with pytest.raises(ConfigError, match=r"'vision'.*'class-alias-not-configured'") as caught:
             await fresh.load(root.id)
         assert "ClassAliasVisionAgent" in str(caught.value)
+        assert root.id not in fresh.sessions
+    finally:
+        await fresh.close_all()
+
+
+async def test_an_unreadable_model_config_while_building_the_agent_fails_the_load(
+    root_options, sessions_dir
+):
+    # The saved model loads, but building the agent finds the model configuration unreadable:
+    # the file must be repaired, so the load fails instead of opening without a model.
+    registry = registry_with(sessions_dir, CapsFactory())
+    try:
+        root = await registry.create(vision_options(root_options))
+    finally:
+        await registry.close_all()
+    builds = []
+
+    def unreadable(options, storage):
+        builds.append(options.llm)
+        raise ModelConfigurationError("models.yaml can't be read; repair the file and try again")
+
+    fresh = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=unreadable, llm_factory=CapsFactory()
+    )
+    try:
+        with pytest.raises(ModelConfigurationError, match="repair the file"):
+            await fresh.load(root.id)
+        assert len(builds) == 1 and builds[0] is not None, "no rebuild without the model"
         assert root.id not in fresh.sessions
     finally:
         await fresh.close_all()

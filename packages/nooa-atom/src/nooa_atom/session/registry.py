@@ -339,78 +339,60 @@ class SessionRegistry:
     async def _build(
         self, options: SessionOptions, handle: SessionHandle, *, restore: bool = False
     ) -> Session:
-        # Build the agent outside the caller's context: a child is created
-        # from inside its parent's cell, and the agent must not inherit the
-        # parent's call stack or LLM inheritance.
         loaded_llm = None
         model_error = None
         reasoning_notice = None
         level = None
         alias = options.model
-        build_options = options
         if options.llm is None and self.llm_factory is not None:
-            resolve = getattr(self.llm_factory, "resolve", None)
-            if callable(resolve):
-                try:
-                    alias = resolve(options.model, options.workspace) or options.model
-                except ModelConfigurationError:
-                    raise  # the file must be repaired: not a model that no longer loads
-                except ConfigError as exc:
-                    # The default model cannot be named (a broken model config):
-                    # a saved session still opens, without a model, as when
-                    # its saved alias no longer loads.
-                    if not restore:
-                        raise
-                    logger.warning(
-                        "Session %s: its default model could not be resolved; "
-                        "it opens without a model",
-                        handle.id,
-                        exc_info=True,
-                    )
-                    model_error = f"{type(exc).__name__}: {exc}"
-            if restore:
-                if model_error is None:
-                    loaded_llm, level, model_error, reasoning_notice = self._load_saved_model(
-                        alias, options, handle
-                    )
-            else:
-                loaded_llm = self.llm_factory(alias, options.workspace)
-            if loaded_llm is not None:
-                # The resolved alias too: a same-model child inherits it with the model.
-                build_options = options.model_copy(update={"llm": loaded_llm, "model": alias})
-        # A session whose saved model does not load is built as the agent
-        # class resolves its model: its own class model if it declares one
-        # (a ConfigError when that does not load either), otherwise none
-        # (and the session waits for a choice). No configured or host
-        # default is loaded in place of the saved one.
-        agent_options = build_options
-        try:
-            agent = contextvars.Context().run(self._agent_factory, agent_options, handle.storage)
-        except ConfigError as exc:
-            if not restore or loaded_llm is None:
-                if model_error is not None and not isinstance(exc, ModelConfigurationError):
-                    raise _no_model_error(handle, alias, model_error, exc) from exc
-                raise
-            # The saved model loads but lacks what the agent requires: open
-            # without a model, as when the saved alias no longer loads.
-            logger.warning(
-                "Session %s: its model %r does not meet the agent's requirements; "
-                "it opens without a model",
-                handle.id,
-                alias,
-                exc_info=True,
-            )
-            loaded_llm, level, reasoning_notice = None, None, None
-            model_error = f"{type(exc).__name__}: {exc}"
-            build_options = agent_options = options
-            try:
-                agent = contextvars.Context().run(
-                    self._agent_factory, agent_options, handle.storage
+            if restore:  # raises only ModelConfigurationError
+                loaded_llm, alias, level, model_error, reasoning_notice = self._load_saved_model(
+                    options, handle
                 )
-            except ConfigError as class_exc:
-                if isinstance(class_exc, ModelConfigurationError):
+            else:  # a new session: the host default; any failure propagates
+                alias = self._resolve(options)
+                loaded_llm = self.llm_factory(alias, options.workspace)
+        # The resolved alias too: a same-model child inherits it with the model.
+        build_options = (
+            options
+            if loaded_llm is None
+            else options.model_copy(update={"llm": loaded_llm, "model": alias})
+        )
+        agent = None
+        if loaded_llm is not None or not restore:
+            try:
+                agent = self._new_agent(build_options, handle)
+            except ModelConfigurationError:
+                raise  # the file must be repaired: not a model the agent rejects
+            except ConfigError as exc:
+                if not restore:
                     raise
-                raise _no_model_error(handle, alias, model_error, class_exc) from class_exc
+                # The saved model loads but lacks what the agent requires: open
+                # without a model, as when the saved alias no longer loads.
+                logger.warning(
+                    "Session %s: its model %r does not meet the agent's requirements; "
+                    "it opens without a model",
+                    handle.id,
+                    alias,
+                    exc_info=True,
+                )
+                loaded_llm, level, reasoning_notice = None, None, None
+                model_error = f"{type(exc).__name__}: {exc}"
+                build_options = options
+        if agent is None:
+            # A saved session whose model does not load is built as the agent
+            # class resolves its model: its own class model if it declares one
+            # (a ConfigError when that does not load either), otherwise none
+            # (and the session waits for a choice). No configured or host
+            # default is loaded in place of the saved one.
+            try:
+                agent = self._new_agent(options, handle)
+            except ModelConfigurationError:
+                raise
+            except ConfigError as exc:
+                if model_error is None:
+                    raise
+                raise _no_model_error(handle, alias, model_error, exc) from exc
         if model_error is not None and _agent_llm(agent) is not None:
             # The agent class's own model loaded: the session runs on it.
             logger.info(
@@ -425,7 +407,7 @@ class SessionRegistry:
             )
             model_error = None
         if restore:
-            agent = await self._restore(agent, agent_options, handle)
+            agent = await self._restore(agent, build_options, handle)
         # The Session keeps the options with the model, so a same-model
         # child (options.inherit) shares it instead of loading another.
         session = Session(
@@ -447,48 +429,66 @@ class SessionRegistry:
         install_port(agent, session, self)
         return session
 
+    def _new_agent(self, options: SessionOptions, handle: SessionHandle) -> Any:
+        # Build the agent outside the caller's context: a child is created
+        # from inside its parent's cell, and the agent must not inherit the
+        # parent's call stack or LLM inheritance.
+        return contextvars.Context().run(self._agent_factory, options, handle.storage)
+
+    def _resolve(self, options: SessionOptions) -> str | None:
+        """The alias the LLM factory loads for ``options.model`` (the host default when unset)."""
+        resolve = getattr(self.llm_factory, "resolve", None)
+        if not callable(resolve):  # a plain callable factory loads the alias as given
+            return options.model
+        return resolve(options.model, options.workspace) or options.model
+
     def _load_saved_model(
-        self, alias: str | None, options: SessionOptions, handle: SessionHandle
-    ) -> tuple[Any, str | None, str | None, str | None]:
+        self, options: SessionOptions, handle: SessionHandle
+    ) -> tuple[Any, str | None, str | None, str | None, str | None]:
         """Load a saved session's model with its saved reasoning level.
 
-        Returns ``(llm, level, error, notice)``. A level the model no longer
-        accepts falls back to its default (``level`` is then ``None``) and
-        ``notice`` tells the user so (``Session.model_notice``). A model that
-        does not load at all (its alias was removed or changed in the model
-        config) is not an error here: ``error`` says why, and the session
-        opens without a model (turns wait until the user picks one) unless
-        its agent class declares its own model: then it runs on that one, or
-        fails to open with a ``ConfigError`` when that does not load. No configured or
-        host default is loaded in its place: a default the user did not
-        choose could cost money they did not expect. A model configuration
-        that can't be read (``ModelConfigurationError``) fails the load.
+        Returns ``(llm, alias, level, error, notice)``. A level the model no
+        longer accepts falls back to its default (``level`` is then ``None``)
+        and ``notice`` tells the user so (``Session.model_notice``). A model
+        that does not load at all (its alias was removed or changed in the
+        model config, or the default cannot be named) is not an error here:
+        ``error`` says why, and the session opens without a model (turns wait
+        until the user picks one) unless its agent class declares its own
+        model: then it runs on that one, or fails to open with a
+        ``ConfigError`` when that does not load. No configured or host
+        default is loaded in its place: a default the user did not choose
+        could cost money they did not expect. (A session that never recorded
+        a model opens on the current default, as ``resolve`` names it.) A
+        model configuration that can't be read (``ModelConfigurationError``)
+        fails the load.
         """
         factory = self.llm_factory
-        assert factory is not None
-        level = handle.info.reasoning
+        alias = options.model
         notice = None
-        if level:
-            try:
-                return factory(alias, options.workspace, reasoning_level=level), level, None, None
-            except ModelConfigurationError:
-                raise
-            except Exception as exc:
-                notice = (
-                    f"This session's reasoning level {level!r} could not be loaded with "
-                    f"{alias!r} ({type(exc).__name__}: {exc}); it uses the model's default. "
-                    "Choose a reasoning level to change it."
-                )
-                logger.info(
-                    "Session %s: the saved reasoning level %r does not load with %r; "
-                    "using the model's default",
-                    handle.id,
-                    level,
-                    alias,
-                    exc_info=True,
-                )
         try:
-            return factory(alias, options.workspace), None, None, notice
+            alias = self._resolve(options)
+            level = handle.info.reasoning
+            if level:
+                try:
+                    llm = factory(alias, options.workspace, reasoning_level=level)
+                    return llm, alias, level, None, None
+                except ModelConfigurationError:
+                    raise
+                except Exception as exc:
+                    notice = (
+                        f"This session's reasoning level {level!r} could not be loaded with "
+                        f"{alias!r} ({type(exc).__name__}: {exc}); it uses the model's default. "
+                        "Choose a reasoning level to change it."
+                    )
+                    logger.info(
+                        "Session %s: the saved reasoning level %r does not load with %r; "
+                        "using the model's default",
+                        handle.id,
+                        level,
+                        alias,
+                        exc_info=True,
+                    )
+            return factory(alias, options.workspace), alias, None, None, notice
         except ModelConfigurationError:
             raise
         except Exception as exc:
@@ -499,7 +499,7 @@ class SessionRegistry:
                 alias,
                 exc_info=True,
             )
-            return None, None, f"{type(exc).__name__}: {exc}", None
+            return None, alias, None, f"{type(exc).__name__}: {exc}", None
 
     async def _restore(self, agent: Any, options: SessionOptions, handle: SessionHandle) -> Any:
         """Restore the latest snapshot into ``agent``; on failure, a fresh agent.
@@ -561,7 +561,7 @@ class SessionRegistry:
                 continue
             await agent.queue_manager.shutdown()
             await agent.aclose()
-            agent = contextvars.Context().run(self._agent_factory, options, handle.storage)
+            agent = self._new_agent(options, handle)
             try:
                 handle.storage.restore_snapshot(snapshot_id, agent)
             except Exception:
@@ -576,7 +576,7 @@ class SessionRegistry:
             return agent, True, f"{failed}; restored the older snapshot {snapshot_id} instead"
         await agent.queue_manager.shutdown()
         await agent.aclose()
-        agent = contextvars.Context().run(self._agent_factory, options, handle.storage)
+        agent = self._new_agent(options, handle)
         return agent, False, failed
 
     def _discard(
