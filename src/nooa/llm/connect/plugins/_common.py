@@ -31,6 +31,7 @@ from nooa.llm.types import (
     Tool,
     ToolCall,
 )
+from nooa.snapshot import cut, render_output
 
 __all__ = [
     "MEDIA_TYPES",
@@ -126,7 +127,8 @@ def _replied(response: LLMResponse) -> Finding:
     text = reply_text(response).strip()
     if not text:
         return Finding("unclear", detail="the endpoint answered with no text")
-    return Finding("passed", detail=f"replied: {text[:60]}")
+    preview = render_output(cut(text, head=60, tail=0))
+    return Finding("passed", detail=f"replied: {preview}")
 
 
 def detect_check() -> Check:

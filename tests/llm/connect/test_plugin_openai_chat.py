@@ -16,6 +16,7 @@ from nooa.llm.adapters.openai_chat import OpenAIChatSettings
 from nooa.llm.capabilities import Capabilities
 from nooa.llm.connect import ALIAS_MISSING, Endpoint, ModelFacts, merge_findings, write_entry
 from nooa.llm.connect.plugins._common import UPSTREAM_COST as UPSTREAM
+from nooa.llm.connect.plugins._common import detect_check
 from nooa.llm.connect.plugins.openai_chat import OpenAIChatConnect
 from nooa.llm.loader import read_llm_config
 from nooa.llm.registry import load_connect_plugin
@@ -468,3 +469,17 @@ def test_a_failed_reasoning_check_writes_no_reasoning_field():
     results, entry, _ = checked(OPENAI, handle)
     assert statuses(results)["reasoning:low"] == "unclear"
     assert "reasoning_field" not in entry
+
+
+def test_the_detect_preview_marks_a_long_reply_as_cut():
+    from nooa.llm import LLMResponse, Output, Text
+
+    reply = LLMResponse(model_name="m", output=Output(parts=(Text(text="word " * 40),)))
+    finding = detect_check().judge(reply)
+    assert finding.status == "passed"
+    assert finding.detail.startswith("replied: word word")
+    assert "omitted" in finding.detail
+    short = detect_check().judge(
+        LLMResponse(model_name="m", output=Output(parts=(Text(text="hi"),)))
+    )
+    assert short.detail == "replied: hi"
