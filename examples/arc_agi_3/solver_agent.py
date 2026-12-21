@@ -57,6 +57,7 @@ with hidden:
         DEFAULT_BLOCKED_MODULES,
         RestrictionsConfig,
     )
+    from nooa.semantic import check_return_type
     from nooa.skill_registry import SkillRegistry
     from nooa.storage.markers import nosnapshot
     from nooa.strategies import CodeActStrategy
@@ -151,7 +152,7 @@ def _arc_cell_config() -> CodeActConfig:
     return CodeActConfig(
         restrictions=_ARC_RESTRICTIONS,
         cell_timeout=60.0,  # Cooperative only; no per-cell hard deadline.
-        postconditions=(_wait_requires_submission,),
+        postconditions=(check_return_type, _wait_requires_submission),
     )
 
 
