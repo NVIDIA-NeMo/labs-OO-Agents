@@ -164,7 +164,8 @@ def default_model(workspace: Path) -> str | None:
 
     ``atom.default_model`` from the settings (``.nooa/settings.yaml``, saved
     by ``set_default_model``), else the first alias the workspace's model
-    configuration names; ``None`` when there is neither. ``NOOA_MODEL``,
+    configuration names that ``load_llm`` takes (a decision-model entry is
+    skipped); ``None`` when there is neither. ``NOOA_MODEL``,
     when set, wins over both: the hosts apply it
     (``WorkspaceLLMFactory(default=...)``).
     """
@@ -173,7 +174,29 @@ def default_model(workspace: Path) -> str | None:
     saved = AtomOptions.load(workspace).default_model
     if saved:
         return saved
-    return next(iter(workspace_models(workspace)), None)
+    return next(
+        (alias for alias, entry in workspace_models(workspace).items() if _is_llm_entry(entry)),
+        None,
+    )
+
+
+def _is_llm_entry(entry: Any) -> bool:
+    """False for an entry whose adapter is not an LLM adapter (a decision model).
+
+    An entry without a known adapter stays a candidate: loading it reports the error.
+    """
+    from collections.abc import Mapping
+
+    from nooa.llm import ModelError
+    from nooa.llm.registry import adapter_spec
+
+    name = entry.get("adapter") if isinstance(entry, Mapping) else None
+    if not isinstance(name, str):
+        return True
+    try:
+        return adapter_spec(name).kind == "llm"
+    except ModelError:
+        return True
 
 
 def load_workspace_llm(

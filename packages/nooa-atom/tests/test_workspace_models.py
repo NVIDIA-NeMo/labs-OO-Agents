@@ -316,3 +316,19 @@ async def test_the_reflection_log_does_not_quote_a_broken_config(workspace, capl
         assert "SECRET" not in caplog.text
     finally:
         await agent.aclose()
+
+
+def test_the_implicit_default_skips_a_decision_model_entry(workspace):
+    from nooa_atom.workspace.models import default_model
+
+    path = workspace_file(workspace)
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "models:\n"
+        "  ranker:\n    adapter: openai-decisions\n    model: some/ranker\n"
+        "  chat:\n    adapter: openai-chat\n    model: openai/chat\n"
+        "    capabilities:\n      tools: true\n",
+        encoding="utf-8",
+    )
+    # load_llm refuses a decision entry: the first LLM entry is the default.
+    assert default_model(workspace) == "chat"
