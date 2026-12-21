@@ -124,7 +124,11 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
         MethodPostcondition,
         MethodPrecondition,
     )
-    from nooa.token_counter import char_approximate_token_counter
+    from nooa.token_counter import (
+        TokenMeasurement,
+        char_approximate_token_counter,
+        count_context_tokens,
+    )
 
 _LAZY = {
     "enable_logging": "nooa._logging",
@@ -216,6 +220,8 @@ _LAZY = {
     "MethodPostcondition": "nooa.strategy_validation",
     "MethodPrecondition": "nooa.strategy_validation",
     "char_approximate_token_counter": "nooa.token_counter",
+    "count_context_tokens": "nooa.token_counter",
+    "TokenMeasurement": "nooa.token_counter",
 }
 
 
@@ -354,4 +360,6 @@ __all__ = [
     "StorageManager",
     # Token counting
     "char_approximate_token_counter",
+    "count_context_tokens",
+    "TokenMeasurement",
 ]

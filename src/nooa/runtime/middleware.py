@@ -143,6 +143,11 @@ class LLMCallContext(BaseModel):
                    compaction trusts it to decide what a summary covers.
         response: ``None`` on the way *in*; set to the ``LLMResponse`` by the
                   innermost handler on the way *out*.
+        token_anchor_valid: Assertion for opt-in token counting that the latest
+                  measured input is unchanged. Set False after compaction,
+                  eviction, edits, or changes to instructions, tools, schemas
+                  or provider route. Existing mutation paths do not maintain
+                  this flag automatically. Does not affect dispatch or policy.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -155,6 +160,7 @@ class LLMCallContext(BaseModel):
     context_view: Any = Field(default=None, frozen=True)
     event_ids: frozenset[str] = frozenset()
     response: LLMResponse | None = None
+    token_anchor_valid: bool = True
 
 
 class DecisionCallContext(BaseModel):
