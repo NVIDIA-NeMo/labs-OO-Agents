@@ -1433,8 +1433,13 @@ class UnifiedLLM(ABC):
         reasoning_level: str | None = None,
         media_inputs: list[MediaInput] | tuple[MediaInput, ...] | None = None,
         context_window: int | None = None,
+        token_calibration: bool = True,
         **config,
     ):
+        if not isinstance(token_calibration, bool):
+            raise TypeError(
+                f"token_calibration must be True or False, got {type(token_calibration).__name__}"
+            )
         self.structured_output_mode = validate_structured_output_mode(structured_output_mode)
         if self.structured_output_mode == "anthropic" and not isinstance(self, CompletionClient):
             raise ValueError(
@@ -1458,6 +1463,9 @@ class UnifiedLLM(ABC):
         self.model = model
         self.config = config
         self._context_window = context_window
+        # False: no local tokenizer count after each response, and count_tokens
+        # returns the uncalibrated count.
+        self.token_calibration = token_calibration
         self._registry_config = None
         self.cache_breakpoint = None
         # Per-client HTTP transport (httpx clients + litellm wrappers). Set by
@@ -2087,6 +2095,13 @@ class UnifiedLLM(ABC):
                 "cache_breakpoint is a client setting; pass it to the client constructor, "
                 "not call/acall or extra_body"
             )
+        if "token_calibration" in call_config or (
+            isinstance(extra_body, Mapping) and "token_calibration" in extra_body
+        ):
+            raise ValueError(
+                "token_calibration is a client setting; pass it to the client constructor "
+                "or the model's llm_config.yaml entry, not call/acall or extra_body"
+            )
         if isinstance(extra_body, Mapping) and (reserved := {name, "model"} & set(extra_body)):
             fields = ", ".join(repr(field) for field in sorted(reserved))
             raise ValueError(
@@ -2141,15 +2156,19 @@ class UnifiedLLM(ABC):
 
         Uses litellm's token_counter with a calibration correction derived
         from API-reported usage.  Before the first LLM call completes the
-        raw litellm estimate is returned unchanged (ratio = 1.0).
+        raw litellm estimate is returned unchanged (ratio = 1.0). With
+        ``token_calibration=False`` the raw estimate is always returned.
 
         Args:
             text: The text to count tokens for.
 
         Returns:
-            Calibrated number of tokens in the text.
+            Estimated number of tokens in the text, calibrated unless
+            ``token_calibration=False``.
         """
         raw = litellm.token_counter(model=self.model, text=text)
+        if not self.token_calibration:
+            return raw
         return _token_calibration.calibrate(self.model, raw)
 
     def get_model_info(self) -> "Any":
@@ -3156,6 +3175,7 @@ class CompletionClient(UnifiedLLM):
         structured_output_mode: StructuredOutputMode = None,
         media_inputs: list[MediaInput] | tuple[MediaInput, ...] | None = None,
         context_window: int | None = None,
+        token_calibration: bool = True,
         **config,
     ):
         """
@@ -3192,6 +3212,14 @@ class CompletionClient(UnifiedLLM):
                 Absent/empty is text-only. PDF means application/pdf only.
             context_window: Optional model context-window metadata used for local
                 context budgeting. It is never sent to the inference API.
+            token_calibration: Default ``True``: after each response that reports
+                usage, count the request again with the local tokenizer and keep the
+                ratio to the reported prompt tokens, which ``count_tokens`` applies.
+                ``False`` skips that count (CPU time in the calling thread for large
+                requests) and ``count_tokens`` returns the uncalibrated count, as
+                before the first response. ``SummarizationAgent`` sizes its input
+                with ``count_tokens`` of this client, so with ``False`` that cap
+                uses the uncalibrated count.
             **config: Additional configuration passed to litellm (api_key, api_base, etc.)
         """
         if cache_breakpoint not in {None, "auto", "anthropic"}:
@@ -3203,6 +3231,7 @@ class CompletionClient(UnifiedLLM):
             structured_output_mode=structured_output_mode,
             media_inputs=media_inputs,
             context_window=context_window,
+            token_calibration=token_calibration,
             **config,
         )
         self.retry_config = retry_config or RetryConfig()
@@ -3385,9 +3414,10 @@ class CompletionClient(UnifiedLLM):
         reasoning, usage = _extract_reasoning_and_usage(raw_response)
         if usage:
             _record_llm_metric("token_usage", usage)
-            _update_token_calibration(
-                effective_model, prepared_messages, usage, tools=api_params.get("tools")
-            )
+            if self.token_calibration:
+                _update_token_calibration(
+                    effective_model, prepared_messages, usage, tools=api_params.get("tools")
+                )
         return self._response_from_chat(
             raw_response, state_scope, tools, output_model, native_output=native_output
         )
@@ -3525,9 +3555,10 @@ class CompletionClient(UnifiedLLM):
         reasoning, usage = _extract_reasoning_and_usage(raw_response)
         if usage:
             _record_llm_metric("token_usage", usage)
-            _update_token_calibration(
-                effective_model, prepared_messages, usage, tools=api_params.get("tools")
-            )
+            if self.token_calibration:
+                _update_token_calibration(
+                    effective_model, prepared_messages, usage, tools=api_params.get("tools")
+                )
         return self._response_from_chat(
             raw_response, state_scope, tools, output_model, native_output=native_output
         )
@@ -3643,6 +3674,7 @@ class ResponsesClient(UnifiedLLM):
         *,
         media_inputs: list[MediaInput] | tuple[MediaInput, ...] | None = None,
         context_window: int | None = None,
+        token_calibration: bool = True,
         **config,
     ):
         """
@@ -3676,11 +3708,25 @@ class ResponsesClient(UnifiedLLM):
                 Absent/empty is text-only. PDF means application/pdf only.
             context_window: Optional model context-window metadata used for local
                 context budgeting. It is never sent to the inference API.
+            token_calibration: Default ``True``: after each response that reports
+                usage, count the request again with the local tokenizer and keep the
+                ratio to the reported prompt tokens, which ``count_tokens`` applies.
+                ``False`` skips that count (CPU time in the calling thread for large
+                requests) and ``count_tokens`` returns the uncalibrated count, as
+                before the first response. ``SummarizationAgent`` sizes its input
+                with ``count_tokens`` of this client, so with ``False`` that cap
+                uses the uncalibrated count.
             **config: Additional configuration passed to litellm (api_key, api_base, etc.)
         """
         if cache_breakpoint not in {None, "auto", "openai"}:
             raise ValueError("ResponsesClient cache_breakpoint must be 'auto', 'openai', or None")
-        super().__init__(model, media_inputs=media_inputs, context_window=context_window, **config)
+        super().__init__(
+            model,
+            media_inputs=media_inputs,
+            context_window=context_window,
+            token_calibration=token_calibration,
+            **config,
+        )
         self.retry_config = retry_config or RetryConfig()
         self.cache_breakpoint = cache_breakpoint
         self._http_config = http_config or HttpConfig()
@@ -3806,7 +3852,7 @@ class ResponsesClient(UnifiedLLM):
             )
 
         usage = _extract_usage(raw_response)
-        if usage:
+        if usage and self.token_calibration:
             _update_token_calibration(
                 effective_model,
                 input_messages,
@@ -3909,7 +3955,7 @@ class ResponsesClient(UnifiedLLM):
             )
 
         usage = _extract_usage(raw_response)
-        if usage:
+        if usage and self.token_calibration:
             _update_token_calibration(
                 effective_model,
                 input_messages,
