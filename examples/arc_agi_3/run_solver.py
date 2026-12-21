@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import signal
@@ -138,6 +139,13 @@ def parse_args() -> argparse.Namespace:
         default="count",
         help="animation-event summary in the agent's state (off|count)",
     )
+    # LLM and turn settings, forwarded to launcher.py (see its --help); unset = its default.
+    p.add_argument("--request-timeout", type=non_negative_float, default=None)
+    p.add_argument("--image-input", action="store_true")
+    p.add_argument("--context-window", type=positive_int, default=None)
+    p.add_argument("--temperature", type=non_negative_float, default=None)
+    p.add_argument("--top-p", type=non_negative_float, default=None)
+    p.add_argument("--max-iterations", type=positive_int, default=None)
     p.add_argument("--tag", default="", help="extra tag appended to the run dir name")
     p.add_argument(
         "--skill",
@@ -205,6 +213,34 @@ def _load_dotenv() -> None:
             continue
         k, v = line.split("=", 1)
         os.environ.setdefault(k.strip(), v.strip().strip("\"'"))
+
+
+def positive_int(text: str) -> int:
+    """argparse type for a count of 1 or more (fails before any process starts)."""
+    value = int(text)  # "1.5" or "x": argparse reports an invalid value
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be 1 or more, not {value}")
+    return value
+
+
+def non_negative_float(text: str) -> float:
+    """argparse type for a finite number of 0 or more."""
+    value = float(text)
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number of 0 or more, not {value}")
+    return value
+
+
+def llm_launcher_args(args: argparse.Namespace) -> list[str]:
+    """The LLM and turn flags to forward to launcher.py (only those that are set)."""
+    out: list[str] = []
+    for flag in ("request_timeout", "context_window", "temperature", "top_p", "max_iterations"):
+        value = getattr(args, flag)
+        if value is not None:
+            out += ["--" + flag.replace("_", "-"), str(value)]
+    if args.image_input:
+        out.append("--image-input")
+    return out
 
 
 def main() -> int:
@@ -293,6 +329,7 @@ def main() -> int:
         launcher_cmd += ["--effort-ladder", args.effort_ladder]
     if args.seed_knowledge:
         launcher_cmd += ["--seed-knowledge", args.seed_knowledge]
+    launcher_cmd += llm_launcher_args(args)
 
     # L3: wrap the launcher in the OS sandbox when requested. Fails closed — if
     # namespaces are unavailable, run_solver aborts rather than run unsandboxed.

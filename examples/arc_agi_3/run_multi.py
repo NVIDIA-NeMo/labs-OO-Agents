@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import subprocess
@@ -36,6 +37,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(EXAMPLE_DIR))  # sibling modules (run_solver, arc_llm, cell_config)
 RESULTS_ROOT = REPO_ROOT / "results" / "arc_agi_3" / "nemo_solver"
 # Progressive-learning checkout (optional): provides the interactive multi-game
 # TUI (tui_multi_game_viewer.py reuses its reference panels). When absent, the
@@ -86,6 +88,18 @@ DEFAULTS = {
     "event_prompt": "count",  # animation-event summary in the agent's state
     "visual": "off",
     "png_scale": 8,  # grid-as-image: off | only | additive
+    # LLM client and turn settings (passed to arc_llm.build_llm / the solver).
+    # LiteLLM HTTP timeout (s) for each LLM request: each wait for the connection or
+    # for data; on expiry the request is retried. 0 = LiteLLM's default. NOOA's
+    # HttpConfig.request_timeout (600 s) separately limits each whole attempt.
+    "request_timeout": 180,
+    # Let the model receive images. Needed for `visual` only|additive to reach
+    # the model; off, NOOA replaces each image with a text notice.
+    "image_input": False,
+    "context_window": None,  # tokens; None = the model registry value
+    "temperature": None,  # None = not sent
+    "top_p": None,  # None = not sent
+    "max_iterations": None,  # cap on CodeAct iterations in one agent turn; None = no cap
     "reflect_every": 8,
     "allowed_game_overs": -1,
     "games": [],
@@ -128,6 +142,11 @@ def load_config(path: str | None, args: argparse.Namespace) -> dict:
         "png_scale",
         "reflect_every",
         "allowed_game_overs",
+        "request_timeout",
+        "context_window",
+        "temperature",
+        "top_p",
+        "max_iterations",
         "name",
         "operation_mode",
         "watch",
@@ -143,12 +162,34 @@ def load_config(path: str | None, args: argparse.Namespace) -> dict:
         cfg["seeded"] = True
     if args.no_tui:
         cfg["no_tui"] = True
+    if args.image_input:
+        cfg["image_input"] = True
+    if not isinstance(cfg["image_input"], bool):
+        raise ValueError(f"image_input must be true or false, not {cfg['image_input']!r}")
+    for key, kind, low in (
+        ("max_iterations", int, 1),
+        ("context_window", int, 1),
+        ("request_timeout", (int, float), 0),
+        ("temperature", (int, float), 0),
+        ("top_p", (int, float), 0),
+    ):
+        value = cfg[key]
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, kind)
+            or not math.isfinite(value)
+            or value < low
+        ):
+            what = "a whole number" if kind is int else "a finite number"
+            raise ValueError(f"{key} must be {what} of {low} or more, not {value!r}")
     if not cfg["games"]:
         raise SystemExit("no games specified (config `games:` or --games)")
     return cfg
 
 
 def parse_args() -> argparse.Namespace:
+    from run_solver import non_negative_float, positive_int
+
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", default=None)
     p.add_argument("--games", nargs="+", default=None)
@@ -189,6 +230,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--png-scale", dest="png_scale", type=int, default=None)
     p.add_argument("--reflect-every", dest="reflect_every", type=int, default=None)
     p.add_argument("--allowed-game-overs", dest="allowed_game_overs", type=int, default=None)
+    # LLM and turn settings (see DEFAULTS and the README).
+    p.add_argument(
+        "--request-timeout", dest="request_timeout", type=non_negative_float, default=None
+    )
+    p.add_argument("--image-input", dest="image_input", action="store_true")
+    p.add_argument("--context-window", dest="context_window", type=positive_int, default=None)
+    p.add_argument("--temperature", type=non_negative_float, default=None)
+    p.add_argument("--top-p", dest="top_p", type=non_negative_float, default=None)
+    p.add_argument("--max-iterations", dest="max_iterations", type=positive_int, default=None)
     p.add_argument("--name", default=None)
     p.add_argument("--operation-mode", dest="operation_mode", default=None)
     p.add_argument(
@@ -204,6 +254,17 @@ def parse_args() -> argparse.Namespace:
         help="agent role shown in the TUI game tabs (default: team_leader)",
     )
     return p.parse_args()
+
+
+def llm_solver_args(cfg: dict) -> list[str]:
+    """run_solver.py flags for the LLM and turn settings of ``cfg`` (only those set)."""
+    out: list[str] = []
+    for key in ("request_timeout", "context_window", "temperature", "top_p", "max_iterations"):
+        if cfg[key] is not None:
+            out += ["--" + key.replace("_", "-"), str(cfg[key])]
+    if cfg["image_input"]:
+        out.append("--image-input")
+    return out
 
 
 class MultiRunner:
@@ -261,6 +322,12 @@ class MultiRunner:
                             "turn_timeout",
                             "nudge_after",
                             "effort_ladder",
+                            "request_timeout",
+                            "image_input",
+                            "context_window",
+                            "temperature",
+                            "top_p",
+                            "max_iterations",
                         )
                     },
                 },
@@ -397,6 +464,7 @@ class MultiRunner:
                 cmd += ["--model", str(self.cfg["model"])]
             if self.cfg["reasoning_effort"]:
                 cmd += ["--reasoning-effort", self.cfg["reasoning_effort"]]
+            cmd += llm_solver_args(self.cfg)
             # Own process group so _shutdown_games() can killpg the run_solver +
             # its harness child together on TUI quit.
             proc = subprocess.Popen(
@@ -660,6 +728,11 @@ class MultiRunner:
     def run(self) -> None:
         print(f"[multi] container: {self.container}")
         print(f"[multi] {len(self.items)} runs, parallel={self.cfg['parallel']}")
+        from arc_llm import visual_input_warning
+
+        warning = visual_input_warning(self.cfg["visual"], bool(self.cfg["image_input"]))
+        if warning:
+            print(f"[multi] {warning}")
         self._install_shutdown_hooks()  # teardown guaranteed from here on
         self._start_broker()
         # Optional wall-clock cap for the whole fleet.

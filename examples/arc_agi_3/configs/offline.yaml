@@ -1,5 +1,6 @@
 # ARC-AGI-3 OFFLINE multi-run config — memory variant WITH visual grid input
-# (the settled grid is also shown to the model as a color PNG each turn; visual: additive).
+# (the settled grid is also rendered as a color PNG each turn; visual: additive;
+# the model receives it with image_input: true).
 # Good for local comparison and testing on a handful of games.
 # Launch with:  python examples/arc_agi_3/run_multi.py --config examples/arc_agi_3/configs/offline.yaml
 name: offline
@@ -23,6 +24,9 @@ seeded: false
 # (png_scale*64)x(png_scale*64); 8-16 is a good range.
 visual: additive
 png_scale: 8
+# The model receives the PNG only with image_input: true (a model that accepts
+# images); false replaces it with a text notice. LLM settings: see README.
+image_input: false
 
 # Concurrency + per-run caps.
 parallel: 4

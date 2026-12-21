@@ -22,8 +22,14 @@ from pathlib import Path
 EXAMPLE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(EXAMPLE_DIR))
 
-from arc_llm import build_embedding_config, build_llm  # noqa: E402
-from solver_agent import MdArcSolverAgent, MemArcSolverAgent  # noqa: E402
+from arc_llm import (  # noqa: E402
+    DEFAULT_REQUEST_TIMEOUT,
+    build_embedding_config,
+    build_llm,
+    visual_input_warning,
+)
+from run_solver import non_negative_float, positive_int  # noqa: E402
+from solver_agent import MdArcSolverAgent, MemArcSolverAgent, handle_strategy  # noqa: E402
 
 DEFAULT_SKILL = "grid-game-solver"
 
@@ -146,7 +152,42 @@ def parse_args() -> argparse.Namespace:
         help="submit_actions per-turn batch cap; <=0 = unlimited "
         "(run_solver forwards the same value to the harness)",
     )
+    add_llm_arguments(p)
     return p.parse_args()
+
+
+def add_llm_arguments(p: argparse.ArgumentParser) -> None:
+    """LLM and turn settings (run_solver.py forwards the same flags unchanged)."""
+    p.add_argument(
+        "--request-timeout",
+        type=non_negative_float,
+        default=DEFAULT_REQUEST_TIMEOUT,
+        help="LiteLLM HTTP timeout in seconds for each LLM request (each wait for the "
+        "connection or for data); on expiry the request is retried. 0 = LiteLLM's default. "
+        "NOOA's HttpConfig.request_timeout (600 s) separately limits each whole attempt",
+    )
+    p.add_argument(
+        "--image-input",
+        action="store_true",
+        help="let the model receive images (needed for --visual only|additive to reach it)",
+    )
+    p.add_argument(
+        "--context-window",
+        type=positive_int,
+        default=None,
+        help="model context window in tokens (default: the model registry value)",
+    )
+    p.add_argument(
+        "--temperature", type=non_negative_float, default=None, help="sampling temperature"
+    )
+    p.add_argument("--top-p", type=non_negative_float, default=None, help="nucleus sampling top_p")
+    p.add_argument(
+        "--max-iterations",
+        type=positive_int,
+        default=None,
+        help="cap on CodeAct iterations (LLM replies) in one agent turn; "
+        "retries of a failed request are not counted (default: no cap)",
+    )
 
 
 def seed_knowledge(src: Path, workspace: Path, variant: str) -> None:
@@ -170,7 +211,7 @@ def seed_knowledge(src: Path, workspace: Path, variant: str) -> None:
             shutil.copy2(f, workspace / "helpers" / f.name)
 
 
-async def _headless_dispatch(agent) -> None:
+async def _headless_dispatch(agent, strategy=None) -> None:
     """Drive the agent via its queue dispatcher — no interactive session required.
 
     Races all registered queues (game_states, user_messages, system_messages)
@@ -181,6 +222,9 @@ async def _headless_dispatch(agent) -> None:
     still-running game (run_solver kills the harness when the launcher dies). Errors are logged and retried with backoff — the
     harness's nudge/force-advance ladder and the fleet wall-clock cap already
     bound a wedged agent, and a transient LLM outage must not kill the game.
+
+    ``strategy``, when given, replaces the strategy ``handle`` was decorated
+    with for each call (see ``solver_agent.handle_strategy``).
     """
     from nooa.interactive import Done
 
@@ -195,7 +239,10 @@ async def _headless_dispatch(agent) -> None:
         for name, item in wins:
             notification.setdefault(name, []).append(item)
         try:
-            result = await agent.handle(notification)
+            if strategy is None:
+                result = await agent.handle(notification)
+            else:
+                result = await agent.handle(notification, _strategy=strategy)
             consecutive_errors = 0
         except asyncio.CancelledError:
             break
@@ -255,7 +302,17 @@ async def run() -> None:
             verbose=False,
         )
 
-    llm = build_llm(reasoning_effort=args.reasoning_effort)
+    warning = visual_input_warning(args.visual, args.image_input)
+    if warning:
+        print(f"[launcher] {warning}", file=sys.stderr)
+    llm = build_llm(
+        reasoning_effort=args.reasoning_effort,
+        request_timeout=args.request_timeout if args.request_timeout > 0 else None,
+        image_input=args.image_input,
+        context_window=args.context_window,
+        temperature=args.temperature,
+        top_p=args.top_p,
+    )
     effort_ladder = parse_effort_ladder(args.effort_ladder, args.reasoning_effort)
     agent_cls = MemArcSolverAgent if args.variant == "memory" else MdArcSolverAgent
     # The agent process never receives the real game id — only the opaque alias
@@ -330,7 +387,7 @@ async def run() -> None:
     kickoff_task = asyncio.create_task(_kickoff())
 
     try:
-        await _headless_dispatch(agent)
+        await _headless_dispatch(agent, handle_strategy(args.max_iterations))
     finally:
         kickoff_task.cancel()
         # Consolidate the neutral store and copy it into the workspace so the
