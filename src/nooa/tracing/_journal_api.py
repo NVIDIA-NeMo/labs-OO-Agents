@@ -102,18 +102,15 @@ def journal_llm_call(
 
 def _installed_sinks() -> list[Any]:
     """The journal callbacks the exporters registered, each with a live sink."""
-    try:
-        import litellm
-    except ImportError:
-        return []
     from nooa.tracing._litellm_journal import (
         _INSTALL_LOCK,
         FileMessageJournalCallback,
         MessageJournalCallback,
+        _journal_callbacks,
     )
 
     with _INSTALL_LOCK:
-        callbacks = list(litellm.callbacks)
+        callbacks = list(_journal_callbacks())
     sinks = []
     for cb in callbacks:
         if isinstance(cb, FileMessageJournalCallback):

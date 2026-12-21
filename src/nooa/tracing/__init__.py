@@ -602,7 +602,14 @@ def _instrument_litellm(tracer_provider: TracerProvider) -> None:
     can't recover what was never produced).  Listed in
     ``pyproject.toml::project.dependencies`` so install failures surface
     here rather than as missing message attrs at runtime.
+
+    LiteLLM itself is the optional extra ``nooa[litellm]``: without it there
+    are no LiteLLM calls to instrument, and this does nothing.
     """
+    try:
+        import litellm  # noqa: F401
+    except ImportError:
+        return
     from openinference.instrumentation.litellm import LiteLLMInstrumentor
 
     from nooa.tracing._litellm_patch import apply_litellm_patch
