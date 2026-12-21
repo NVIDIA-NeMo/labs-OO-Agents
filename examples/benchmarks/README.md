@@ -20,7 +20,7 @@ PYTHONPATH=examples/benchmarks harbor run --config examples/benchmarks/harbor_mi
 ```
 
 Model: `model_name` is a model alias from the NOOA model config. The trial
-container has none, so the `llm_entry` kwarg gives the alias's entry
+container has none, so the `model_config` kwarg gives the alias's entry
 (`adapter`, `model`, `base_url`, `api_key_env`, `capabilities`, ... as in
 `model_config.yaml`); the adapter writes it into the container and sets
 `NOOA_MODEL_CONFIG` to it. See `harbor_minimal.yaml`.

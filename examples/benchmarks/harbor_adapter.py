@@ -15,11 +15,11 @@ Usage — reference this file via ``import_path`` in your Harbor config
 
 Model: Harbor's ``model_name`` is a model alias from the NOOA model config
 (``nemo-harbor --model``). The trial container has no model config of its
-own, so give the alias's entry as the ``llm_entry`` kwarg (``adapter``,
+own, so give the alias's entry as the ``model_config`` kwarg (``adapter``,
 ``model``, ``base_url``, ``api_key_env``, ``capabilities``, ...; the keys of
 a ``model_config.yaml`` entry): the adapter writes it into the container as
 a one-model config file and points ``NOOA_MODEL_CONFIG`` at it. Without
-``llm_entry`` the alias must already be configured in the container.
+``model_config`` the alias must already be configured in the container.
 
 Credentials: set ``NVIDIA_INFERENCE_API_KEY`` (inference.nvidia.com gateway)
 or ``NVIDIA_API_KEY`` (public NIM endpoint) on the host — it is forwarded
@@ -45,7 +45,7 @@ from harbor.models.agent.context import AgentContext
 
 REPO_DIR = "/installed-agent/nooa"
 VENV = "/opt/nooa-venv"
-# The one-model config file written from the ``llm_entry`` kwarg (by the agent
+# The one-model config file written from the ``model_config`` kwarg (by the agent
 # user, so in a directory it can write).
 MODEL_CONFIG = "/tmp/nooa_model_config.yaml"
 
@@ -60,9 +60,9 @@ FORWARDED_ENV_VARS = (
 def model_config_text(alias: str | None, entry: dict) -> str:
     """A one-model config file (``models: {alias: entry}``) as text; JSON is valid YAML."""
     if not alias:
-        raise ValueError("llm_entry needs Harbor's model_name: the alias the entry configures")
+        raise ValueError("model_config needs Harbor's model_name: the alias the entry configures")
     if not isinstance(entry, dict) or "adapter" not in entry:
-        raise ValueError("llm_entry must be a model config entry with an adapter: key")
+        raise ValueError("model_config must be a model config entry with an adapter: key")
     return json.dumps({"models": {alias: entry}})
 
 
@@ -73,7 +73,7 @@ class NooaBenchAgent(BaseInstalledAgent):
         git_url:    clone URL of the NOOA repo (or env ``NOOA_GIT_URL``)
         git_ref:    optional branch/tag/full commit SHA (or env ``NOOA_GIT_REF``)
         agent_type: registry key passed to ``nemo-harbor`` (default ``bench``)
-        llm_entry:  optional model config entry for the ``model_name`` alias,
+        model_config:  optional model config entry for the ``model_name`` alias,
                     written into the container (see the module docstring)
         api_base:   optional endpoint override for the alias's entry
     """
@@ -84,7 +84,7 @@ class NooaBenchAgent(BaseInstalledAgent):
         git_url: str | None = None,
         git_ref: str | None = None,
         agent_type: str = "bench",
-        llm_entry: dict | None = None,
+        model_config: dict | None = None,
         api_base: str | None = None,
         enable_atif: bool = False,
         *args,
@@ -99,7 +99,7 @@ class NooaBenchAgent(BaseInstalledAgent):
             )
         self._git_ref = git_ref or os.environ.get("NOOA_GIT_REF")
         self._agent_type = agent_type
-        self._llm_entry = llm_entry
+        self._model_config = model_config
         self._api_base = api_base
         self._enable_atif = enable_atif
 
@@ -150,9 +150,9 @@ class NooaBenchAgent(BaseInstalledAgent):
         enable_atif = "--enable-atif " if self._enable_atif else ""
         # JSON is YAML: the entry becomes the container's model config.
         write_config = (
-            f"printf '%s' {shlex.quote(model_config_text(self.model_name, self._llm_entry))} "
+            f"printf '%s' {shlex.quote(model_config_text(self.model_name, self._model_config))} "
             f"> {MODEL_CONFIG} || exit 2; "
-            if self._llm_entry
+            if self._model_config
             else ""
         )
         # Exit code 1 means the agent reported task failure: map it to exit 0 so
@@ -177,7 +177,7 @@ class NooaBenchAgent(BaseInstalledAgent):
             env.setdefault("OPENAI_API_KEY", nvidia_key)
         # The atom agent type stores its session; only /logs/agent outlives the container.
         env["NOOA_SESSIONS_DIR"] = "/logs/agent/sessions"
-        if self._llm_entry:
+        if self._model_config:
             env["NOOA_MODEL_CONFIG"] = MODEL_CONFIG
         await self.exec_as_agent(environment, command=command, env=env, cwd=REPO_DIR)
 
