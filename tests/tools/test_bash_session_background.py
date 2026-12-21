@@ -933,6 +933,9 @@ async def test_finalizer_keeps_cancelled_close_ownership(monkeypatch, stage):
         ),
     )
     monkeypatch.setattr(owner, "group_snapshot", lambda proc: ({101: 1, 102: 2}, True))
+    # The synthetic host is running. Without this the check reads the real process table,
+    # where pid 101 exists on some machines and not on others.
+    monkeypatch.setattr(process_tree, "exited", lambda pid: False)
     monkeypatch.setattr(_bash_process, "_spawn_output_drainer", Mock(return_value=True))
     # Do not allocate any OS process handles for mock PIDs.
     monkeypatch.setattr(_bash_process, "open", Mock(side_effect=OSError), raising=False)

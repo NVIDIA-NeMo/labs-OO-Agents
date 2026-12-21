@@ -1042,6 +1042,16 @@ class ShellTools(Skill):
         stdout, stderr, code, timed_out = await session.run_with_timeout_flag(
             run_cmd, timeout=timeout
         )
+        if session.bash_ended():
+            # Read before the next command, which starts a fresh bash.
+            left = len(session.left_running())
+            note = (
+                "[the command ended the shell (exit, errexit or a kill); the next command "
+                "starts a new one: environment and shell variables are lost"
+                + (f"; {left} process(es) it started are still running" if left else "")
+                + "]"
+            )
+            stderr = f"{stderr}\n{note}" if stderr else note
         # Track cwd changes for read/replace/write_file path resolution
         pwd_out, _, _, _ = await session.run_with_timeout_flag("pwd", timeout=5.0)
         if pwd_out.strip():

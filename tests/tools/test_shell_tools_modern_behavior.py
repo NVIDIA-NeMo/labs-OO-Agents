@@ -417,6 +417,8 @@ async def test_command_that_ends_bash_returns_although_a_daemon_holds_its_pipes(
         daemon = await wait_pid(tmp_path / "daemon")
         # -1: bash ended without a status for the command; not a timeout.
         assert (r.returncode, r.timed_out, r.stdout) == (-1, False, "started")
+        # The model is told why there is no status, and that the shell starts anew.
+        assert "the command ended the shell" in r.stderr and "new one" in r.stderr
         assert elapsed < 8, elapsed
         assert alive(daemon)
         again = await sh.run("echo next")  # a fresh bash

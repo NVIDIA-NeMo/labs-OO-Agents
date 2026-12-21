@@ -224,6 +224,12 @@ class BashSession:
         proc = self._process
         return self._process_owner.left_running(proc) if proc is not None else {}
 
+    def bash_ended(self) -> bool:
+        """Whether this session's bash ended by itself: its command made it exit, or it was
+        killed. The next command starts a fresh bash."""
+        proc = self._process
+        return proc is not None and self._process_owner.ended_by_itself(proc)
+
     def _bash_gone(self, proc: asyncio.subprocess.Process) -> bool:
         """Whether bash has exited, also before this loop's child watcher has seen it."""
         return proc.returncode is not None or self._process_owner._ended(proc)
