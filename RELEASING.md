@@ -61,7 +61,16 @@ Before any other step, the gate checks that every gate alias has an entry in
 that file, so a missing alias fails before any paid call; each arm checks it
 again with its own `nooa`. The candidate and baseline environments both run with
 `NOOA_MODEL_CONFIG` set to the file, the last and highest-priority model config
-file, so the gate's aliases come from it. Strict CI never copies `.env`, discovers ambient
+file, so the gate's aliases come from it.
+
+A previous release from before `nooa.llm` (it has `nooa.unifiedllm` and reads
+`llm_config.yaml`) cannot read that file. For such a baseline the job also
+passes `--baseline-model-config <file>`: the same gate aliases in the old
+`llm_config.yaml` format (`model_name:`, `api_base:`, `api_key_env:`). The
+baseline arm checks it with its own old registry before any paid run and runs
+with `NEMO_OO_LLM_CONFIG` set to it instead of `NOOA_MODEL_CONFIG`; without it,
+the gate stops before the first paid run. For a newer baseline the option is
+not needed and not used. Strict CI never copies `.env`, discovers ambient
 packages, or reuses capability results from another candidate. Each sample,
 stalled run, and complete arm has a timeout; completed JSONL evidence remains
 available when a later sample fails.

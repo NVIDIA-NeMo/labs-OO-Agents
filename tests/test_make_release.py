@@ -627,7 +627,7 @@ def test_strict_capability_gives_both_fresh_arms_the_same_model_config(mr, tmp_p
 
     monkeypatch.setattr(mr, "worktree_at", fake_worktree)
     monkeypatch.setattr(mr, "run_capability_arm", fake_arm)
-    monkeypatch.setattr(mr, "prepare_strict_arm", lambda *_args: None)
+    monkeypatch.setattr(mr, "prepare_strict_arm", lambda *_args, **_kwargs: None)
     diff, _base, _head = mr.capability_diff(
         "v0.0.9",
         "a" * 40,
@@ -1161,3 +1161,156 @@ def test_strict_capability_checks_both_arms_before_the_first_paid_run(mr, tmp_pa
             artifact_dir=tmp_path / "artifacts",
         )
     assert events == [("check", "a" * 40), ("check", "v0.0.9")]
+
+
+def _legacy_tree(path: Path) -> Path:
+    """A checkout from before nooa.llm: the old registry, no nooa.llm.loader."""
+    (path / "src" / "nooa" / "unifiedllm").mkdir(parents=True)
+    (path / "src" / "nooa" / "unifiedllm" / "registry.py").write_text("")
+    return path
+
+
+def test_a_baseline_before_nooa_llm_gets_its_own_config_format(mr, tmp_path, monkeypatch):
+    config = tmp_path / "model_config.yaml"
+    config.write_text("models: {}\n")
+    legacy = tmp_path / "llm_config.yaml"
+    legacy.write_text("models: {}\n")
+    prepared, armed = [], []
+
+    @contextmanager
+    def fake_worktree(ref):
+        tree = tmp_path / ref.replace("/", "_")
+        tree.mkdir(exist_ok=True)
+        if ref == "v0.0.13":
+            _legacy_tree(tree)
+        yield tree
+
+    def fake_prepare(tree, label, models, model_config, **kwargs):
+        prepared.append((tree.name, model_config, kwargs.get("legacy", False)))
+
+    def fake_arm(tree, label, cache_key, models, runs, limit, **kwargs):
+        armed.append((tree.name, kwargs["model_config"], kwargs.get("legacy", False)))
+        arm = mr.ArmResults(label)
+        arm.by_case["case"] = [True]
+        arm.case_tier["case"] = "stable"
+        arm.by_test[(models[0], "test")] = [True]
+        return arm
+
+    monkeypatch.setattr(mr, "worktree_at", fake_worktree)
+    monkeypatch.setattr(mr, "prepare_strict_arm", fake_prepare)
+    monkeypatch.setattr(mr, "run_capability_arm", fake_arm)
+    mr.capability_diff(
+        "v0.0.13",
+        "a" * 40,
+        ["model-a"],
+        1,
+        1,
+        strict_ci=True,
+        model_config=config,
+        legacy_model_config=legacy,
+        artifact_dir=tmp_path / "artifacts",
+    )
+    expected = [("a" * 40, config, False), ("v0.0.13", legacy, True)]
+    assert prepared == expected
+    assert armed == expected
+
+
+def test_a_baseline_before_nooa_llm_without_its_config_stops_before_any_run(
+    mr, tmp_path, monkeypatch
+):
+    config = tmp_path / "model_config.yaml"
+    config.write_text("models: {}\n")
+
+    @contextmanager
+    def fake_worktree(ref):
+        tree = tmp_path / ref.replace("/", "_")
+        tree.mkdir(exist_ok=True)
+        if ref == "v0.0.13":
+            _legacy_tree(tree)
+        yield tree
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("nothing may be synced or run")
+
+    monkeypatch.setattr(mr, "worktree_at", fake_worktree)
+    monkeypatch.setattr(mr, "run", forbidden)
+    monkeypatch.setattr(mr, "run_capability_arm", forbidden)
+    with pytest.raises(mr.ReleaseError, match="--baseline-model-config"):
+        mr.capability_diff(
+            "v0.0.13",
+            "a" * 40,
+            ["model-a"],
+            1,
+            1,
+            strict_ci=True,
+            model_config=config,
+            artifact_dir=tmp_path / "artifacts",
+        )
+
+
+def test_a_legacy_arm_is_checked_by_its_own_registry_and_runs_with_its_variable(
+    mr, tmp_path, monkeypatch
+):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    legacy = tmp_path / "llm_config.yaml"
+    legacy.write_text("models: {}\n")
+    output_root = tmp_path / "evidence"
+    commands, eval_env = [], {}
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        if "eval_pipeline" in cmd:
+            eval_env.update(kwargs["env"])
+            result_dir = output_root / "baseline" / "run"
+            result_dir.mkdir(parents=True)
+            write_eval(
+                result_dir / "result.noo-eval.jsonl",
+                [("model-a", "test-a", "case-a", "stable", True, None)],
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mr, "run", fake_run)
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", "/elsewhere/model_config.yaml")
+    mr.run_capability_arm(
+        tree,
+        "baseline",
+        "baseline",
+        ["model-a"],
+        1,
+        1,
+        strict_ci=True,
+        model_config=legacy,
+        output_root=output_root,
+        legacy=True,
+    )
+    check = next(cmd for cmd in commands if "-c" in cmd)
+    assert "nooa.unifiedllm.registry import load_model_entries" in check[2]
+    assert "read_llm_config" not in check[2]
+    assert check[-1] == str(legacy)
+    assert eval_env["NEMO_OO_LLM_CONFIG"] == str(legacy)
+    assert "NOOA_MODEL_CONFIG" not in eval_env
+
+
+def test_the_legacy_alias_check_rejects_a_new_format_entry(mr, tmp_path, monkeypatch):
+    """The old registry's check runs for real against a stand-in old registry."""
+    tree = _legacy_tree(tmp_path / "old")
+    (tree / "src" / "nooa" / "__init__.py").write_text("")
+    (tree / "src" / "nooa" / "unifiedllm" / "__init__.py").write_text("")
+    (tree / "src" / "nooa" / "unifiedllm" / "registry.py").write_text(
+        "import yaml\n"
+        "def load_model_entries(*paths):\n"
+        "    out = {}\n"
+        "    for p in paths:\n"
+        "        out.update((yaml.safe_load(p.read_text()) or {}).get('models') or {})\n"
+        "    return out\n"
+    )
+    config = tmp_path / "llm_config.yaml"
+    monkeypatch.setenv("PYTHONPATH", str(tree / "src"))
+    config.write_text("models:\n  model-a: {model_name: openai/m, api_base: https://x/v1}\n")
+    mr.check_model_config(config, ["model-a"], python=Path(sys.executable), cwd=tree, legacy=True)
+    config.write_text("models:\n  model-a: {adapter: openai-chat, model: m}\n")
+    with pytest.raises(mr.ReleaseError, match="not in the llm_config.yaml format"):
+        mr.check_model_config(
+            config, ["model-a"], python=Path(sys.executable), cwd=tree, legacy=True
+        )
