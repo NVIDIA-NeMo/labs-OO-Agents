@@ -33,6 +33,10 @@ class BackgroundServiceScope:
         self._sessions: dict[int, BashSession] = {}
         self._closed = False
 
+    def enter_context(self) -> None:
+        """Carry this invocation's ownership into a fresh agent construction or turn context."""
+        shell_service_scope.set(self)
+
     def adopt(self, session: BashSession) -> None:
         """Include a shell constructed before entering the invocation scope."""
         if self._closed:

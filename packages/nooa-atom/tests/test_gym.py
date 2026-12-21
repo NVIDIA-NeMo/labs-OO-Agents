@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from atom_test_agents import python_cell
+from atom_test_agents import atom_harness, python_cell
 from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyViolation
 from nooa_atom.gym import TURN_METHODS, AtomHarness
 from nooa_atom.session.session import TurnFailedError
@@ -32,7 +32,7 @@ FINISH = (
 
 
 def _harness(llm, **kwargs):
-    return AtomHarness(
+    return atom_harness(
         llm,
         benchmark_policy=POLICY,
         experimental_done_reflection=False,
@@ -339,7 +339,7 @@ def test_a_guarded_harness_trusts_its_workspace_by_default_and_records_it(tmp_pa
         json.loads(untrusted.benchmark_guard.path.read_text())["inputs"]["trust_workspace"] is False
     )
     path = tmp_path / f"{uuid4().hex}.atom-policy.json"
-    AtomHarness(
+    atom_harness(
         CellLLM([]),
         benchmark_policy=POLICY,
         experimental_done_reflection=False,
@@ -487,7 +487,7 @@ async def test_plain_solve_reports_session_cleanup_failure(tmp_path, monkeypatch
     command = "echo $$ > server.pid; exec sleep 60"
     start = f"self.jobs.launch(Shell().run({command!r}), name='server')\n"
     replies = [python_cell(start + _finish(["server"]), "start")] if ending == "handoff" else []
-    harness = AtomHarness(CellLLM(replies), workdir=tmp_path)
+    harness = atom_harness(CellLLM(replies), workdir=tmp_path)
     try:
         if ending == "handoff":
             with pytest.raises(RuntimeError, match="closing the agent.*OSError"):
@@ -518,7 +518,7 @@ async def test_solve_names_the_incomplete_handoff(tmp_path, monkeypatch, guarded
     command = "echo $$ > server.pid; exec sleep 60"
     start = f"self.jobs.launch(Shell().run({command!r}), name='server')\n"
     llm = CellLLM([python_cell(start + _finish(["server"]), "call-1")])
-    harness = (_harness if guarded else AtomHarness)(llm, workdir=tmp_path)
+    harness = (_harness if guarded else atom_harness)(llm, workdir=tmp_path)
     # Fail the first real transfer, not subsequent ordinary cleanup/retries.
     if fault == "stderr":
         from nooa.tools import _bash_session
@@ -612,7 +612,7 @@ async def test_rejected_handoff_stops_the_exec_foreground_but_keeps_earlier_serv
     try:
         async with asyncio.timeout(45):
             with pytest.raises(RuntimeError, match=r"handoff failed for 'server'"):
-                await _solve(AtomHarness(llm, workdir=tmp_path), "Start the service")
+                await _solve(atom_harness(llm, workdir=tmp_path), "Start the service")
             pids = [int((tmp_path / name).read_text()) for name in ("server.pid", "earlier.pid")]
             server, earlier = pids
             await until_dead(server, timeout=5)
@@ -668,7 +668,7 @@ async def test_one_shot_child_transfers_resource_command_before_gym_success(
 
         monkeypatch.setattr(_bash_session, "_drain_output_fds", refuse_once)
     llm = CellLLM([python_cell(parent, "parent"), python_cell(child, "child")])
-    harness = (_harness if guarded else AtomHarness)(llm, workdir=tmp_path)
+    harness = (_harness if guarded else atom_harness)(llm, workdir=tmp_path)
     try:
         async with asyncio.timeout(45):
             if healthy:
@@ -828,8 +828,9 @@ async def test_guarded_harness_episode_hook_keeps_one_session_and_a_passing_verd
             seen.append((await root.prompt(task)).result.report)
             return await root.prompt("the next input")
 
-    harness = TwoMessages(
+    harness = atom_harness(
         llm,
+        harness=TwoMessages,
         benchmark_policy=POLICY,
         experimental_done_reflection=False,
         benchmark_allow_session_titles=False,

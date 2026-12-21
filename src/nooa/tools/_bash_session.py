@@ -28,12 +28,14 @@ import logging
 import os
 import secrets
 import signal
+import sys
 import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import BinaryIO
 
 from nooa._bounded_text import cut_text
+from nooa._pinned_directory import PinnedDirectory
 from nooa._platform import require_posix
 from nooa.tools import process_tree
 from nooa.tools._bash_process import _BashProcess, _drain_output_fds, _InterruptedClose
@@ -129,9 +131,11 @@ class BashSession:
         init_command: str | None = None,
         *,
         keep_background_on_close: bool = False,
+        _directory: PinnedDirectory | None = None,
     ) -> None:
         """Configure the working directory and optional command to run on each start."""
-        self._cwd = Path(cwd).resolve()
+        self._directory = _directory
+        self._cwd = _directory.source if _directory else Path(cwd).resolve()
         # Ends bash, however the session goes away; survives restarts.
         self._process_owner = _BashProcess(keep_background=keep_background_on_close)
         # The last jobs -p record, plus pre-command descendants when preserving services.
@@ -183,7 +187,8 @@ class BashSession:
 
     @cwd.setter
     def cwd(self, value: str | Path) -> None:
-        self._cwd = Path(value).resolve()
+        path = Path(value)
+        self._cwd = self._directory.resolve(path) if self._directory else path.resolve()
 
     @property
     def keep_background_on_close(self) -> bool:
@@ -354,6 +359,30 @@ class BashSession:
     async def _start_bash(self) -> None:
         self._start_count += 1
         env = os.environ.copy()
+        argv = ["/bin/bash", "--norc", "--noprofile"]
+        cwd = str(self._cwd)
+        directory_fds = ()
+        if self._directory is not None and self._cwd.is_relative_to(self._directory.source):
+            env["PWD"] = cwd
+            # Enter through the inherited descriptor, never by looking up the staged
+            # name. Do this after exec, not in a preexec_fn in a threaded worker.
+            fd = self._directory.fd
+            directory_fds = (fd,)
+            argv = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                "import os, sys; fd = int(sys.argv[1]); os.fchdir(fd); os.close(fd); "
+                "os.chdir(sys.argv[2]); "
+                "sys.exit('staged cwd no longer matches PWD') "
+                "if not os.path.samefile('.', os.environ['PWD']) "
+                "else os.execv(sys.argv[3], sys.argv[3:])",
+                str(fd),
+                str(self._cwd.relative_to(self._directory.source)),
+                *argv,
+            ]
+            cwd = None
         env["PS1"] = ""
         env["TERM"] = "dumb"
 
@@ -361,16 +390,14 @@ class BashSession:
         ctrl_r, ctrl_w = os.pipe()
         try:
             process = await asyncio.create_subprocess_exec(
-                "/bin/bash",
-                "--norc",
-                "--noprofile",
+                *argv,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=str(self._cwd),
+                cwd=cwd,
                 env=env,
                 start_new_session=True,
-                pass_fds=(ctrl_w,),
+                pass_fds=(ctrl_w, *directory_fds),
             )
         except Exception:
             os.close(ctrl_r)
@@ -402,7 +429,14 @@ class BashSession:
         sentinel = f"__CTRL_{secrets.token_hex(8)}__"
         process.stdin.write(f"echo {sentinel} >&3\n".encode())
         await process.stdin.drain()
-        await self._read_control_until(sentinel, timeout=5.0)
+        _, timed_out = await self._read_control_until(sentinel, timeout=5.0)
+        if reader.at_eof():
+            # The control channel closed before bash answered: the launcher of a staged
+            # shell refused the directory, or bash died. That is a failed start.
+            raise RuntimeError("bash ended before it answered on its control channel")
+        if not timed_out:
+            # Bash has answered: record it as the shell this session owns (not its launcher).
+            self._process_owner.confirm_started(process)
 
         # Run the one-time init command (env setup) before any user command.
         # If bash is lost while starting (startup drain or init), reset() raises

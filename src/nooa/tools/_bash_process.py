@@ -110,6 +110,9 @@ class _BashProcess:
         self._members: dict[int, process_tree.ProcessIdentity] = {}
         self._finalizer: weakref.finalize[..., object] | None = None
         self._program: str | None = None  # fallback if the original address space is not readable
+        # False until bash itself has answered (confirm_started). What ran before that may be
+        # a launcher that execs bash, so it is no evidence that a command replaced bash.
+        self._confirmed = False
         self._group_fd: _GroupPidfd | None = None
         self._maps: BinaryIO | None = None
 
@@ -120,6 +123,7 @@ class _BashProcess:
             self._finalizer.detach()
         self.process = process
         self.interrupted = None
+        self._confirmed = False
         self._members.clear()
         self.identity = process_tree.process_identity(process.pid)
         self._program = _program(process.pid)
@@ -136,6 +140,25 @@ class _BashProcess:
         with contextlib.suppress(OSError, TypeError, ValueError):
             self._maps = open(f"/proc/{int(process.pid)}/maps", "rb", buffering=0)
         self._finalizer = weakref.finalize(session, self._on_drop, process)
+
+    def confirm_started(self, process: asyncio.subprocess.Process) -> None:
+        """Record what bash is, once bash itself has answered on its control channel.
+
+        A staged shell is started through a launcher that enters the directory and then
+        execs bash. What ``attach`` recorded is the launcher: against that record ordinary
+        bash looks like a command that replaced bash (``exec server``), and a close that
+        keeps services would leave it running, together with a foreground command that was
+        cut off. The record is therefore taken again here, before any user command runs.
+        """
+        if self.process is not process:
+            return
+        self._program = _program(process.pid)
+        if self._maps is not None:
+            self._maps.close()
+            self._maps = None
+        with contextlib.suppress(OSError, TypeError, ValueError):
+            self._maps = open(f"/proc/{int(process.pid)}/maps", "rb", buffering=0)
+        self._confirmed = True
 
     def _close_handles(self) -> None:
         if self._group_fd is not None:
@@ -203,6 +226,9 @@ class _BashProcess:
 
     def replaced(self, process: asyncio.subprocess.Process) -> bool:
         """Whether ``process`` is no longer the bash that was started (it ran ``exec``)."""
+        if not self._confirmed:
+            # Bash never answered: a start-up that failed is cleaned up, not handed on.
+            return False
         if self._maps is not None:
             with contextlib.suppress(OSError):
                 return not os.pread(self._maps.fileno(), 1, 0)

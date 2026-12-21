@@ -212,11 +212,27 @@ def _alive(pid: int) -> bool:
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc to see what a pid runs")
 @pytest.mark.asyncio
+@pytest.mark.parametrize("staged", [False, True])
 @pytest.mark.parametrize("replaces_bash", [True, False])
-async def test_scope_close_after_cancel_preserves_only_an_exec_replacement(tmp_path, replaces_bash):
+async def test_scope_close_after_cancel_preserves_only_an_exec_replacement(
+    tmp_path, replaces_bash, staged
+):
     """`exec server` replaces bash with the server under bash's own process id. Ending the shell
-    while keeping its processes used to kill that id, and with it the process to be kept."""
-    session = BashSession(cwd=tmp_path)
+    while keeping its processes used to kill that id, and with it the process to be kept.
+
+    A staged shell (a task skill's) starts bash through a launcher that execs it. That start
+    must not make ordinary bash look like such a replacement: a command that was cut off in a
+    staged shell ends with the shell, like in any other."""
+    if staged:
+        from nooa._pinned_directory import PinnedDirectory
+
+        fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            session = BashSession(_directory=PinnedDirectory(tmp_path, fd))
+        finally:
+            os.close(fd)
+    else:
+        session = BashSession(cwd=tmp_path)
     cleanup = set()
     try:
         async with preserve_background_services() as scope:
