@@ -661,9 +661,9 @@ class ArcSolverBase(InteractiveAgent):
         A single already-running call can't be downshifted mid-flight — only the
         NEXT call picks a lower effort — so this bounds slow *multi-call* turns,
         not a single hung request (for that, see the harness kill / retry bounds).
-        An ``llm_call`` middleware sends a downshifted call to the LLM loaded
-        at that effort (``llm_for_effort``) and returns its reply; calls at
-        the primary effort go to the agent's own LLM.
+        An ``llm_call`` middleware hands a downshifted call on to the runtime
+        with the LLM loaded at that effort (``llm_for_effort``) as its client;
+        calls at the primary effort go to the agent's own LLM.
         """
         ladder = self._effort_ladder
         if len(ladder) < 2 or self._llm_for_effort is None:
@@ -681,8 +681,9 @@ class ArcSolverBase(InteractiveAgent):
             llm = self._ladder_llms.get(effort)
             if llm is None:
                 llm = self._ladder_llms[effort] = self._llm_for_effort(effort)
-            ctx.response = await llm.acall(ctx.request)
-            return ctx
+            # Send through the runtime (``nxt``) with the lower-effort LLM, so the
+            # call is counted, traced and recorded like any other.
+            return await nxt(ctx.model_copy(update={"client": llm}))
 
         self.event_manager.intercept("llm_call", _laddered_call)
 

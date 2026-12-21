@@ -119,10 +119,22 @@ async def test_legitimate_wait_from_submit_actions_still_passes(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_effort_ladder_sends_late_calls_to_the_lower_effort_llm(tmp_path):
+async def test_effort_ladder_sends_late_calls_to_the_lower_effort_llm(tmp_path, monkeypatch):
     import time
 
+    import nooa.runtime.token_usage as token_usage
     from nooa.llm.testing import fake_llm
+
+    # The lower rung goes through the runtime's own send (token counting,
+    # system-prompt record, tracing), not around it.
+    counted = []
+    real_acall_counting = token_usage.acall_counting
+
+    async def spy(llm, request):
+        counted.append(llm)
+        return await real_acall_counting(llm, request)
+
+    monkeypatch.setattr(token_usage, "acall_counting", spy)
 
     primary = fake_llm()  # strict: a call reaching it fails the test
     lower = fake_llm(_cell(_SUBMIT_CELL))
@@ -151,6 +163,7 @@ async def test_effort_ladder_sends_late_calls_to_the_lower_effort_llm(tmp_path):
     assert len(lower.requests) == 1
     assert primary.requests == []
     assert agent._ladder_downshifts == 1
+    assert counted == [lower]
 
 
 # --------------------------------------------------------------------------- #
