@@ -58,16 +58,16 @@ class TestPredictConfig:
 
     def test_defaults(self):
         c = PredictConfig()
-        assert c.max_retries == 10
+        assert c.max_retries == 3
+        assert c.max_result_retries is None
         assert "max_tokens" not in type(c).model_fields
-        assert c.max_error_chars == 1000
 
     def test_merge_with(self):
         base = PredictConfig()
         override = PredictConfig(max_retries=5)
         merged = base.merge_with(override)
         assert merged.max_retries == 5
-        assert merged.max_error_chars == 1000
+        assert merged.max_result_retries is None
 
 
 class TestReflexionConfig:

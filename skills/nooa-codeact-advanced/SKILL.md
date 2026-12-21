@@ -197,7 +197,8 @@ Single LLM turn, no tools, no code. The prompt is the docstring plus each parame
 
 | Knob | Default | Semantics |
 |---|---|---|
-| `max_retries` | `10` | Validation retries. Each failure adds an `Error` event with the formatted validation error plus the raw output truncated to `max_error_chars` (1000). Exhaustion raises `GenerationError` (not ValidationError). |
+| `max_retries` | `3` | Errors that end the call, as in CodeAct: N invalid answers allow N-1 retries. The invalid answer stays in the history and an `Error` event tells the model the validation error and the retry number. Exhaustion raises `ResultValidationLimitExceeded` (a `GenerationError`, not ValidationError). |
+| `max_result_retries` | `None` | Retries after an invalid answer, overriding `max_retries` (0: the first invalid answer ends the call). Same meaning as CodeAct's. |
 | `max_param_chars` | `200_000` | **Hard pre-flight guard, not a truncator**: any parameter whose `repr` exceeds it raises `ValueError` — Predict is single-shot, so a silently-truncated input would mean silently-wrong output. Chunk the input or raise/disable (`None`) the limit. |
 | `output_serialization` | `"event"` | How the result is recorded in history: `"event"` keeps the LLMResponse (replayed as a plain assistant message); `"tool_call"` also appends a synthetic `return_result` ToolCallEvent — prefer it when a downstream tool-using model reads this history. |
 

@@ -235,8 +235,14 @@ class PredictConfig(BaseModel):
     def _normalize_conditions(cls, value: Any, info: Any) -> Sequence[Any]:
         return normalize_conditions(info.field_name, value)
 
-    max_retries: int = 10
-    max_error_chars: int = 1000
+    # An answer that does not fit the return type is retried as in CodeAct:
+    # ``max_result_retries`` retries after the first invalid answer (0 ends
+    # the call on the first one); None: as ``max_retries`` counts errors, its
+    # N invalid answers end the call (N-1 retries). The invalid answer stays
+    # in the conversation and the model is told the error and the retry
+    # number; once the retries are used up, ``ResultValidationLimitExceeded``.
+    max_retries: int = 3
+    max_result_retries: int | None = None
     # ``None`` = unconstrained (parameter-size guard disabled).
     max_param_chars: int | None = 200_000
     # How the Predict output is serialized back into the conversation history:

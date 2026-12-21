@@ -793,12 +793,11 @@ class TestPredictLlmResponseNonePath:
 
 
 class TestPredictShouldNeverReachHere:
-    """Cover line 282: GenerationError raised after retry loop exhausts."""
+    """``max_retries=0`` still sends once, as in CodeAct (no retries)."""
 
     @pytest.mark.asyncio
     async def test_exhausted_retry_loop(self):
-        """When max_retries is set to 0, the for-loop body never executes
-        and the code falls through to line 282."""
+        """With max_retries=0 one invalid answer ends the call."""
 
         class TestAgent(Agent, llm=_TEST_LLM):
             @strategy(PredictStrategy(config=PredictConfig(max_retries=0)))
@@ -806,10 +805,11 @@ class TestPredictShouldNeverReachHere:
                 """Compute something."""
                 ...
 
-        scripted_llm = fake_llm()
+        scripted_llm = fake_llm(json.dumps({"value": "not a number"}))
         agent = TestAgent(llm=scripted_llm)
-        with pytest.raises(GenerationError, match="failed after 0 attempts"):
+        with pytest.raises(GenerationError, match=r"failed after 1 attempts \(0 retries allowed\)"):
             await agent.compute()
+        assert len(scripted_llm.fake.requests) == 1
 
 
 # ===========================================================================

@@ -766,7 +766,7 @@ class TestPredictStrategyBasic:
 
     def test_default_config(self):
         s = PredictStrategy()
-        assert s.config.max_retries == 10
+        assert s.config.max_retries == 3
 
     def test_custom_config(self):
         s = PredictStrategy(config=PredictConfig(max_retries=3))

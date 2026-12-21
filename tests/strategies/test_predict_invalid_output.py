@@ -42,7 +42,7 @@ async def test_predict_repairs_an_answer_that_does_not_fit():
     assert await agent.classify("hello") == _Label(label="ok")
     assert len(fake.requests) == 2
     repair = str(fake.requests[1].turns)
-    assert "Validation error" in repair and "label" in repair
+    assert "(retry 1 of 2)" in repair and "label" in repair
     stored = [e.content for e in agent.event_manager.values() if isinstance(e, LLMResponse)]
     assert stored[0] == '{"wrong": "x"}', "the reply that did not fit was not kept"
 

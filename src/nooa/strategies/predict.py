@@ -28,7 +28,7 @@ from nooa.agentdoc.visibility import is_hidden_field
 from nooa.config import TruncationConfig, effective
 from nooa.context_blocks import ResultStatus, ToolCallEvent, ToolResult
 from nooa.decorators import strategy
-from nooa.errors import GenerationError
+from nooa.errors import GenerationError, ResultValidationLimitExceeded
 from nooa.events import AfterTurn, BeforeTurn, Error, Task
 from nooa.llm.errors import InvalidOutput
 from nooa.llm_types import LLMResponse
@@ -60,7 +60,10 @@ class PredictStrategy(GenerationStrategy):
     output doesn't match the schema.
 
     Configuration (fields of PredictConfig, passed via config=):
-        max_retries: Maximum validation retry attempts
+        max_retries: Errors that end the call (default 3): N invalid answers
+            allow N-1 retries, as in CodeAct
+        max_result_retries: Retries after an invalid answer; overrides
+            ``max_retries`` (0 ends the call on the first invalid answer)
 
     Example:
         from nooa.config import PredictConfig
@@ -270,8 +273,12 @@ class PredictStrategy(GenerationStrategy):
         # Collect all failed attempts for span attributes (added at the end)
         failed_attempts: list[dict[str, Any]] = []
 
-        # Validation retry loop
-        for attempt in range(1, self.config.max_retries + 1):
+        # Validation retry loop, with CodeAct's budget: retries after the first
+        # invalid answer (max_result_retries; None: max_retries - 1).
+        budget = self.config.max_result_retries
+        if budget is None:
+            budget = max(self.config.max_retries - 1, 0)
+        for attempt in range(1, budget + 2):
             raw_response_content = None  # Track raw response for error reporting
             llm_response = None  # Track raw LLM response
 
@@ -356,38 +363,28 @@ class PredictStrategy(GenerationStrategy):
                     }
                 )
 
-                if attempt >= self.config.max_retries:
+                error_msg = await self._format_validation_error(e, return_type, runtime)
+                if attempt > budget:
                     # Add ALL failed attempts to span before raising
                     self._add_all_failed_attempts_to_span(failed_attempts)
-
-                    error_details = await self._format_validation_error(e, return_type, runtime)
-                    raise GenerationError(
-                        f"Structured output validation failed after {self.config.max_retries} attempts.\n"
-                        f"Last error:\n{error_details}"
+                    raise ResultValidationLimitExceeded(
+                        f"Structured output validation failed after {attempt} attempts "
+                        f"({budget} retries allowed).\n"
+                        f"Last error:\n{error_msg}"
                     ) from e
 
-                # Add error feedback for next attempt
-                error_msg = await self._format_validation_error(e, return_type, runtime)
-
-                # Include raw output in error event for visibility
-                error_content = (
-                    f"Validation error (attempt {attempt}/{self.config.max_retries}):\n{error_msg}"
-                )
-                # Truncate if very long
-                max_err = self.config.max_error_chars
-                truncated_content = raw_response_content[:max_err]
-                if len(raw_response_content) > max_err:
-                    truncated_content += (
-                        f"\n... (truncated, {len(raw_response_content)} chars total)"
+                # The invalid answer stays in the conversation (the runtime
+                # kept the reply); the model is told what is wrong and which
+                # retry this is, as CodeAct tells it after a return_result.
+                runtime.event_manager.add(
+                    Error(
+                        content=f"{error_msg}\nThe turn goes on: fix the answer and reply "
+                        f"again (retry {attempt} of {budget})."
                     )
-                error_content += f"\n\nRaw LLM output:\n{truncated_content}"
-
-                runtime.event_manager.add(Error(content=error_content))
+                )
 
         # Should never reach here
-        raise GenerationError(
-            f"Structured output generation failed after {self.config.max_retries} attempts"
-        )
+        raise GenerationError(f"Structured output generation failed after {budget + 1} attempts")
 
     @strategy(TemplateStrategy())
     async def _build_task_message(

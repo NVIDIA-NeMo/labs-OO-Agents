@@ -38,7 +38,9 @@ slots in the same limiter.
   CodeAct and PurePython re-raise it, from model requests and from prefill,
   instead of sending another request. Predict handles one itself: an answer
   that does not fit the return type (`InvalidOutput`) is sent back with the
-  validation error, up to `PredictConfig.max_retries` attempts.
+  validation error and its retry number, as CodeAct retries an invalid
+  `return_result` (`PredictConfig.max_result_retries`; unset:
+  `max_retries - 1` retries).
 
 `ConcurrencyLimiter` is in-process: use one instance within one event loop.
 It does not coordinate separate processes or hosts.
