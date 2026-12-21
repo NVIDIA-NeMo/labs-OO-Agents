@@ -356,6 +356,13 @@ class GymResponsesAdapter:
 
     def _response(self, request: LLMRequest, response: Any) -> LLMResponse:
         """The response for ``response``: parsed, or the failure it stands for."""
+        from openai.types.responses import Response
+
+        if not isinstance(response, Response):  # the SDK returns a non-object body as is
+            raise BadRequest(
+                f"{ADAPTER_NAME}: invalid reply: expected a Response object, "
+                f"got {type(response).__name__}"
+            )
         status = response.status
         if status == "failed":
             raise _response_failure(response.error)
@@ -902,11 +909,13 @@ def _response_failure(error: Any) -> ModelError:
 
 @contextmanager
 def _sdk_errors(request: LLMRequest) -> Iterator[None]:
-    """Raise the ``ModelError`` for an SDK or HTTP error."""
+    """Raise the ``ModelError`` for an SDK or HTTP error, or a reply body the SDK could not decode."""
     try:
         yield
     except (openai.OpenAIError, httpx.HTTPError) as exc:
         raise _failure(exc, request) from exc
+    except ValueError as exc:  # a reply body the SDK could not decode
+        raise BadRequest(f"{ADAPTER_NAME}: invalid reply: {type(exc).__name__}: {exc}") from exc
 
 
 def _failure(exc: openai.OpenAIError | httpx.HTTPError, request: LLMRequest) -> ModelError:

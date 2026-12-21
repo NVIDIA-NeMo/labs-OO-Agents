@@ -297,14 +297,19 @@ def test_media_the_api_does_not_take_is_refused():
         )
 
 
-def _replying(status: int, body: dict) -> tuple[GymResponsesAdapter, Any]:
+def _replying(
+    status: int, body: dict | None = None, *, content: bytes | None = None
+) -> tuple[GymResponsesAdapter, Any]:
     """An adapter whose server answers every request with ``status`` and ``body``, and its clients.
 
-    The clients are registered weakly: the caller keeps them.
+    ``content`` sends those raw bytes instead of a JSON ``body``. The clients
+    are registered weakly: the caller keeps them.
     """
     import httpx
 
     def reply(request: httpx.Request) -> httpx.Response:
+        if content is not None:
+            return httpx.Response(status, content=content)
         return httpx.Response(status, json=body)
 
     class Clients:
@@ -363,3 +368,23 @@ def test_request_errors_name_the_gym_adapter():
     ):
         with pytest.raises(BadRequest, match="^gym-responses"):
             adapter.send(request)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"<html>Bad gateway</html>", b'{"id": "\xff\xfe"}', b"null", b"[]"],
+    ids=["not_json", "not_utf8", "null", "list"],
+)
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_an_unreadable_200_reply_is_a_bad_request(content: bytes, mode: str) -> None:
+    from nooa.llm import BadRequest, ModelError
+
+    adapter, _clients = _replying(200, content=content)
+    request = LLMRequest(turns=(Input(parts=("Q",)),))
+    with pytest.raises(ModelError) as caught:
+        if mode == "sync":
+            adapter.send(request)
+        else:
+            await adapter.asend(request)
+    assert type(caught.value) is BadRequest
+    assert "invalid reply" in caught.value.message
