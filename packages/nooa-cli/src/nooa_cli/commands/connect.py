@@ -313,10 +313,10 @@ def command(
     else:
         target = Path(output).expanduser() if output else project_config_path()
     if save_checks:
-        from ._connect_registry import config_chain
+        from ._connect_registry import config_chain, save_targets
 
         record = Path(save_checks).expanduser().resolve()
-        guarded = [path.resolve() for path in (target, *config_chain())]
+        guarded = [path.resolve() for path in (target, *save_targets(), *config_chain())]
         if any(
             record == path or (record.exists() and path.exists() and record.samefile(path))
             for path in guarded

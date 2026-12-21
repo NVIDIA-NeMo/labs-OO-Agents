@@ -24,15 +24,43 @@ def write(path, text):
 
 
 def test_the_files_are_the_loaders(tmp_path, monkeypatch):
-    user, project = _connect_registry.config_chain()
+    user, project = _connect_registry.save_targets()
     assert user == tmp_path / "user" / MODEL_CONFIG_FILE
     assert project == tmp_path / "project" / MODEL_CONFIG_FILE
     assert _connect_registry.project_config_path(tmp_path / "w") == (
         tmp_path / "w" / ".nooa" / MODEL_CONFIG_FILE
     )
+    assert _connect_registry.config_chain() == []  # only files that exist
+    write(user, "models: {}\n")
+    write(project, "models: {}\n")
     extra = write(tmp_path / "extra.yaml", "models: {}\n")
     monkeypatch.setenv(MODEL_CONFIG_ENV, str(extra))
-    assert _connect_registry.config_chain() == [user, project, extra]
+    assert _connect_registry.config_chain() == [p.resolve() for p in (user, project, extra)]
+
+
+def test_a_user_file_named_again_in_the_variable_wins_as_for_the_loader(monkeypatch):
+    from nooa.llm.loader import model_config_files
+
+    user, project = _connect_registry.save_targets()
+    write(user, "models:\n  a: {adapter: openai-chat, model: from-user}\n")
+    write(project, "models:\n  a: {adapter: openai-chat, model: from-project}\n")
+    monkeypatch.setenv(MODEL_CONFIG_ENV, str(user))
+    assert model_config_files() == [project.resolve(), user.resolve()]
+    assert _connect_registry.config_chain() == model_config_files()
+    entry, source = _connect_registry.entries()["a"]
+    assert (entry["model"], source.resolve()) == ("from-user", user.resolve())
+    assert _connect_registry.shadowing_source("a", project) == str(source)
+    assert _connect_registry.shadowing_source("a", user) is None
+
+
+def test_a_new_project_file_is_shadowed_only_by_later_files(tmp_path, monkeypatch):
+    user, project = _connect_registry.save_targets()
+    write(user, "models:\n  q: {adapter: openai-chat, model: q}\n")
+    assert _connect_registry.shadowing_source("q", project) is None  # project beats user
+    user.unlink()
+    extra = write(tmp_path / "extra.yaml", "models:\n  q: {adapter: openai-chat, model: q}\n")
+    monkeypatch.setenv(MODEL_CONFIG_ENV, str(extra))
+    assert _connect_registry.shadowing_source("q", user) == str(extra.resolve())
 
 
 def test_a_file_in_the_override_variable_shadows_the_saved_alias(tmp_path, monkeypatch):

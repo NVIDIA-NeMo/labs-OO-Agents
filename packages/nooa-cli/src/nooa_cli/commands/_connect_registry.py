@@ -35,17 +35,33 @@ def project_config_path(working_dir=None):
 
 
 def config_chain():
-    """The model config files in the order the loader reads them; later wins.
+    """The model config files that exist, in the loader's order; later wins.
 
-    The user and the project file come first even when they don't exist
-    yet (they are where Connect saves), then the loader's other files (those
-    in ``NOOA_MODEL_CONFIG``).
+    This is ``model_config_files()`` itself, so a file named again in
+    ``NOOA_MODEL_CONFIG`` keeps the place the loader gives it.
     """
     from nooa.llm.loader import model_config_files
 
-    places = [user_config_path(), project_config_path()]
-    known = {place.resolve() for place in places}
-    return places + [path for path in model_config_files() if path.resolve() not in known]
+    return model_config_files()
+
+
+def save_targets():
+    """Where Connect saves: the user and the project file (either may not exist yet)."""
+    return [user_config_path(), project_config_path()]
+
+
+def _rank(path, chain):
+    """``path``'s priority among ``chain`` (higher wins), also for a save target not written yet."""
+    resolved = Path(path).resolve()
+    if resolved in chain:
+        return chain.index(resolved)
+    user = user_config_path().resolve()
+    if resolved == user:
+        return -2  # a new user file is read first, below every other file
+    if resolved == project_config_path().resolve():
+        # A new project file is read right after the user file at its own place.
+        return 0.5 if chain[:1] == [user] else -1
+    return None
 
 
 def entries(extra_path=None):
@@ -110,15 +126,16 @@ def credential_names(registry, endpoint):
 def shadowing_source(alias, path):
     """The file that would override ``alias`` saved to ``path``, or ``None``.
 
-    Only the user and project files are read by default, the project file
-    last; any other ``path`` is overridden by a definition in either.
+    Files rank in the loader's order; a save target not written yet ranks
+    where the loader would read it. Any other ``path`` is overridden by a
+    definition elsewhere.
     """
     found = entries().get(alias)
     if not found or found[1].resolve() == Path(path).resolve():
         return None
-    order = {file.resolve(): index for index, file in enumerate(config_chain())}
-    target = order.get(Path(path).resolve())
-    source = order.get(found[1].resolve())
+    chain = [file.resolve() for file in config_chain()]
+    target = _rank(path, chain)
+    source = _rank(found[1], chain)
     if target is None or source is None or source > target:
         return str(found[1])
     return None
