@@ -67,6 +67,7 @@ with hidden:
     from nooa.tools.shell_lifecycle import shell_service_scope
     from nooa.tools.shell_tools import FileWrite, Match
     from nooa_atom.agent import work_shell
+    from nooa_atom.agent.acceptance import AcceptanceChecks
     from nooa_atom.agent.base import _ATOM_VIEW, AtomAgentBase, session_title_request  # noqa: F401
     from nooa_atom.agent.conditions import PERSON_NAMES
     from nooa_atom.agent.done_reflection import (
@@ -297,6 +298,12 @@ class AtomCodeAct(CodeActV2):
         if isinstance(result, TaskResult):
             if contract is not None and contract.settle_work:
                 await owner.accept_handoff(result)
+            checks = getattr(runtime.agent, "acceptance", None)
+            if isinstance(checks, AcceptanceChecks) and (unresolved := checks.unresolved()):
+                report = result.report or result.solution_description
+                result = result.model_copy(
+                    update={"report": f"{report}\n\nUnresolved acceptance checks\n{unresolved}"},
+                )
             result = finished(result)
         if (
             call.method_name == "handle"
@@ -638,6 +645,9 @@ def require_role(agent: Any, result: Any, call: Any) -> None:
     _check_waiting(agent, result, fix=contract.waiting_fix)
     if contract.settle_work:
         require_settled_work(agent, result, call)
+    checks = getattr(agent, "acceptance", None)
+    if isinstance(result, TaskResult) and isinstance(checks, AcceptanceChecks):
+        checks.review()
 
 
 @hidden

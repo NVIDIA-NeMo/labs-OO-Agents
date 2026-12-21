@@ -82,6 +82,12 @@ class AtomLimits(BaseModel):
             )
         ),
     ] = 200
+    acceptance_status_chars: Annotated[
+        int,
+        Field(
+            description="Maximum characters shown from task acceptance checks and their evidence."
+        ),
+    ] = 4_000
 
     @model_validator(mode="after")
     def _check(self) -> "AtomLimits":
@@ -93,6 +99,7 @@ class AtomLimits(BaseModel):
                 "instructions_total_chars",
                 "deadline_command_chars",
                 "status_line_chars",
+                "acceptance_status_chars",
             )
             if getattr(self, name) <= 0
         ]

@@ -439,6 +439,15 @@ atom:
     blocks: {}             # name: false switches a block off
 ```
 
+### Task acceptance checks
+
+Set `task_acceptance_checks=True` on `AtomHarness` to keep material task
+requirements visible during an unattended run. The root agent records each
+requirement with its source and runs a task-side assertion against the work it
+will deliver. For edits, it can check preserved behavior against the original
+implementation or inputs. Atom offers one review of unresolved checks before
+completion and includes any remaining gaps in the result.
+
 ### Native Gym benchmark policy (separate prerequisite)
 
 `nooa_atom.gym:AtomHarness` runs through `nooa_bench.gym_worker`. This native adapter

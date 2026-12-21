@@ -55,6 +55,7 @@ from nooa.tools.shell_lifecycle import (
     shell_service_scope,
 )
 from nooa.workspace_trust import adopt_host_trust, can_trust, host_trusted, host_trusted_folders
+from nooa_atom.agent.acceptance import AcceptanceChecks
 from nooa_atom.agent.factory import create_session_agent
 from nooa_atom.agent.work_shell import ShellOwner
 from nooa_atom.benchmark_policy import BenchmarkPolicyGuard, BenchmarkPolicyViolation
@@ -418,10 +419,14 @@ class AtomHarness(Agent):
         additional_skills_dirs: Sequence[str | Path] | None = None,
         trust_workspace: bool | None = None,
         task_tools_presentation: str = "prefix",
+        task_acceptance_checks: bool = False,
         **extra: Any,
     ) -> None:
         if turn_method not in TURN_METHODS:
             raise ValueError(f"turn_method must be one of {TURN_METHODS}, got {turn_method!r}")
+        if type(task_acceptance_checks) is not bool:
+            raise ValueError("task_acceptance_checks must be True or False")
+        self._task_acceptance_checks = task_acceptance_checks
         misplaced = sorted(name for name in extra if name in _SETUP_ARGUMENTS)
         if misplaced:
             raise ValueError(
@@ -491,6 +496,8 @@ class AtomHarness(Agent):
                     inputs["additional_skills_dirs"] = [str(p) for p in parsed_skills_dirs]
                 if task_skills_dir is not None:
                     inputs["skills_dir"] = str(task_skills_dir)
+                if task_acceptance_checks:
+                    inputs["task_acceptance_checks"] = True
                 self.benchmark_guard.record_inputs(**inputs)
             except BaseException:
                 self.benchmark_guard.violate("construction_configuration_invalid")
@@ -621,6 +628,19 @@ class AtomHarness(Agent):
     async def _prepare_root(self, session: Any) -> None:
         """The root's ``prepare`` step: trace under the harness, attach tools, connect MCP grants."""
         await _trace_root_under_harness(session)
+        if self._task_acceptance_checks:
+            agent = session._agent
+            agent.skills.registry.activate({"acceptance": AcceptanceChecks()})
+            agent.context["task_acceptance"] = Context(
+                "For a task with material acceptance constraints, record the few that are easiest to "
+                "lose during edits or retries using self.acceptance.add(requirement, source=...). Quote "
+                "or cite their source. For changes to existing work, include behavior the brief requires "
+                "you to preserve. Before reporting success, use await self.acceptance.check(id, command) "
+                "with an assertion derived from the brief, original behavior or input data. Run it "
+                "against the work you will deliver. Use self.acceptance.blocked(id, reason) when a check "
+                "cannot be completed and report the gap.",
+                prefix=True,
+            )
         if self._gym_skill is not None:
             skill, attr = self._gym_skill
             agent = session._agent

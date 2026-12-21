@@ -82,6 +82,57 @@ async def test_plain_harness_runs_one_episode(tmp_path):
         await harness.solve("twice")
 
 
+async def test_acceptance_check_recovers_a_regression_after_an_edit(tmp_path):
+    original = tmp_path / "original.txt"
+    original.write_text("preserved\n")
+    finish = "return_result(TaskResult(solution_description='done', evidence='checked', how_to_verify='read'))"
+    llm = CellLLM(
+        [
+            cell(
+                "check_id = self.acceptance.add('Keep the original text', source='Preserve original.txt')\n"
+                f"open({str(original)!r}, 'w').write('changed\\n')\n"
+                "r = await self.acceptance.check(check_id, \"grep -q '^preserved$' original.txt | cat\")\n"
+                "assert r.returncode == 1, r\n" + finish
+            ),
+            cell(
+                f"open({str(original)!r}, 'w').write('preserved\\n')\n"
+                "r = await self.acceptance.check(check_id, \"grep -q '^preserved$' original.txt | cat\")\n"
+                "assert r.returncode == 0\n" + finish
+            ),
+        ]
+    )
+    harness = atom_harness(llm, workdir=tmp_path, task_acceptance_checks=True)
+
+    result = await harness.solve("Preserve original.txt")
+
+    assert original.read_text() == "preserved\n"
+    assert result.solution_description == "done"
+    assert "Unresolved acceptance checks" not in result.report
+    assert "Review unresolved task acceptance checks" in repr(llm.calls[1].messages)
+    assert "[failed] Keep the original text" in repr(llm.calls[1].messages)
+
+
+async def test_acceptance_check_reports_unresolved_work_after_one_review(tmp_path):
+    llm = CellLLM(
+        [
+            cell(
+                "self.acceptance.add('Check the expected totals', source='Verify the totals')\n"
+                "return_result(TaskResult(solution_description='partial', evidence='', how_to_verify=''))"
+            ),
+            cell(
+                "return_result(TaskResult(solution_description='Totals are unverified', "
+                "evidence='', how_to_verify=''))"
+            ),
+        ]
+    )
+    harness = atom_harness(llm, workdir=tmp_path, task_acceptance_checks=True)
+
+    result = await harness.solve("Verify the totals")
+
+    assert len(llm.calls) == 2
+    assert "[pending] Check the expected totals" in result.report
+
+
 async def test_plain_harness_traces_the_root_session_under_the_harness_call(tmp_path):
     """The root's turn, generation and LLM-call spans join the harness's trace and session."""
     pytest.importorskip("opentelemetry.sdk.trace")
