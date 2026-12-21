@@ -50,6 +50,7 @@ with hidden:
     from nooa.runtime.channels import Channel, ChannelReader, QueueManager
     from nooa.runtime.producers_skill import ProducersSkill
     from nooa.runtime.turn_loop import TurnLoop
+    from nooa.semantic import check_return_type
     from nooa.strategies import CodeActStrategy
     from nooa.strategy_validation import InvariantError
 
@@ -725,7 +726,11 @@ class InteractiveAgent(Agent):
         ...
 
     @hidden
-    @strategy(CodeActStrategy(config=CodeActConfig(postconditions=[require_task_result])))
+    @strategy(
+        CodeActStrategy(
+            config=CodeActConfig(postconditions=[check_return_type, require_task_result])
+        )
+    )
     async def handle_work(
         self,
         notification: dict[str, list],

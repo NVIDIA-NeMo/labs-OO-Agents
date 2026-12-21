@@ -99,6 +99,7 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
     from nooa.runtime.context import ContextApi
     from nooa.runtime.context_manager import ContextManager
     from nooa.runtime.events import EventsApi
+    from nooa.semantic import SemanticContext, SemanticType, Source, check_return_type, checked
     from nooa.skill import Skill, SkillFile, TextSkill, get_slash_commands, slash_command
     from nooa.skill_registry import skill_from_module
     from nooa.storage import StorageManager
@@ -125,6 +126,11 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
     from nooa.token_counter import char_approximate_token_counter
 
 _LAZY = {
+    "SemanticType": "nooa.semantic",
+    "SemanticContext": "nooa.semantic",
+    "Source": "nooa.semantic",
+    "check_return_type": "nooa.semantic",
+    "checked": "nooa.semantic",
     "enable_logging": "nooa._logging",
     "visible": "nooa._visible",
     "Agent": "nooa.agent",
@@ -286,6 +292,12 @@ __all__ = [
     "DecideStrategy",
     "get_default_strategy",
     "set_default_strategy",
+    # Semantic types
+    "SemanticType",
+    "SemanticContext",
+    "Source",
+    "check_return_type",
+    "checked",
     # Method validators
     "InvariantError",
     "MethodPrecondition",

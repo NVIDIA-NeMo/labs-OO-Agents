@@ -53,6 +53,13 @@ def _reject_sampling_keys(config: str, value: Any) -> Any:
     return value
 
 
+def _default_postconditions() -> tuple[MethodPostcondition, ...]:
+    """Load semantic checking lazily to keep config imports independent of runtime."""
+    from nooa.semantic import check_return_type
+
+    return (check_return_type,)
+
+
 class LoopGuardConfig(BaseModel):
     """Deterministic detection of a CodeAct loop that repeats one tool call.
 
@@ -165,7 +172,7 @@ class CodeActConfig(BaseModel):
     # model-correctable retry. Attach per-method via the strategy config, e.g.
     # ``@strategy(CodeActStrategy(config=CodeActConfig(postconditions=[fn])))``.
     preconditions: Sequence[MethodPrecondition] = ()
-    postconditions: Sequence[MethodPostcondition] = ()
+    postconditions: Sequence[MethodPostcondition] = Field(default_factory=_default_postconditions)
 
     @field_validator("preconditions", "postconditions", mode="before")
     @classmethod
@@ -224,11 +231,10 @@ class PredictConfig(BaseModel):
     def _reject_sampling(cls, value: Any) -> Any:
         return _reject_sampling_keys("PredictConfig", value)
 
-    # Method-local deterministic validators (see nooa.strategy_validation);
-    # currently consumed by the CodeAct strategy (Predict wiring lands with the
-    # full validator MR, !444).
+    # Postconditions run after response validation, inside the Predict retry loop.
+    # Preconditions are reserved here and are not consumed by Predict.
     preconditions: Sequence[MethodPrecondition] = ()
-    postconditions: Sequence[MethodPostcondition] = ()
+    postconditions: Sequence[MethodPostcondition] = Field(default_factory=_default_postconditions)
 
     @field_validator("preconditions", "postconditions", mode="before")
     @classmethod

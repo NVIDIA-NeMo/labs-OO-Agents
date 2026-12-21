@@ -1,0 +1,173 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Semantic return contracts for generated methods and opt-in async tools.
+
+Structure validation belongs to the generation strategy. These checks validate
+meaning afterwards. Plain tools are checked only when decorated with ``checked``.
+"""
+
+from __future__ import annotations
+
+import inspect
+import types
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
+from functools import cache, wraps
+from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
+
+from pydantic import BaseModel
+
+
+class Source:
+    """Mark evidence inputs with ``Annotated[T, Source]``."""
+
+
+@dataclass(frozen=True)
+class SemanticContext:
+    """The checked method's owner, name, bound inputs and resolved annotations.
+
+    Conversation history and other state remain available through ``agent``.
+    ``inputs`` includes defaults and groups variadic arguments as Python does.
+    """
+
+    agent: Any
+    method_name: str
+    inputs: dict[str, Any]
+    annotations: dict[str, Any]
+
+    def inputs_marked_with(self, marker: Any) -> dict[str, Any]:
+        """Return the named inputs whose Annotated metadata contains ``marker``."""
+        return {
+            name: value
+            for name, value in self.inputs.items()
+            if marker in getattr(self.annotations.get(name), "__metadata__", ())
+        }
+
+
+class SemanticType(BaseModel):
+    """A structured value with a developer-defined semantic guarantee.
+
+    Override ``validate_semantic`` with a sync or async classmethod. Return None
+    to accept, a value to repair, or raise ``InvariantError`` to reject. There
+    is no implicit model assessor: the author must implement the check.
+    """
+
+    @classmethod
+    def validate_semantic(cls, value: Any, ctx: SemanticContext) -> Any:
+        """Validate meaning after structure validation; subclasses implement this."""
+        raise NotImplementedError(f"{cls.__name__} must implement validate_semantic")
+
+
+def _contains_semantic(annotation: Any) -> bool:
+    if isinstance(annotation, type) and issubclass(annotation, SemanticType):
+        return True
+    return any(_contains_semantic(arg) for arg in get_args(annotation))
+
+
+def _return_semantic_type(annotation: Any) -> type[SemanticType] | None:
+    if get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    if get_origin(annotation) in (Union, types.UnionType):
+        args = get_args(annotation)
+        if len(args) == 2 and type(None) in args:
+            annotation = next(arg for arg in args if arg is not type(None))
+    if isinstance(annotation, type) and issubclass(annotation, SemanticType):
+        return annotation
+    if _contains_semantic(annotation):
+        raise TypeError(
+            "SemanticType return annotations must be T or Optional[T], not containers "
+            "or other unions. Use a SemanticType with container fields instead."
+        )
+    return None
+
+
+@cache
+def _annotations(method: Any) -> dict[str, Any]:
+    return get_type_hints(inspect.unwrap(method), include_extras=True)
+
+
+# Key by method, not annotation: Annotated metadata may contain unhashable
+# dictionaries (including on ordinary non-semantic return annotations).
+class _Unchecked:
+    pass
+
+
+_UNCHECKED = _Unchecked()
+_semantic_types: dict[Any, type[SemanticType] | None] = {}
+
+
+async def check_return_type(agent: Any, result: Any, call: Any) -> Any:
+    """Check a T or Optional[T] semantic return type; propagate its replacement.
+
+    A missing semantic type or None result accepts immediately. Nested semantic
+    annotations are configuration errors and raise TypeError on the first call.
+    """
+    if result is None:
+        return None
+    method = getattr(call, "method", None)
+    if method is None:
+        method = getattr(type(agent), call.method_name, None)
+    method = getattr(method, "__func__", method)
+    semantic_type = _semantic_types.get(method, _UNCHECKED) if method is not None else _UNCHECKED
+    if isinstance(semantic_type, _Unchecked):
+        semantic_type = _return_semantic_type(call.return_type)
+        if method is not None:
+            _semantic_types[method] = semantic_type
+    if semantic_type is None:
+        return None
+    inputs = call.bound_parameters()
+    annotations = _annotations(method) if method is not None else {}
+    ctx = SemanticContext(
+        agent=agent,
+        method_name=call.method_name,
+        inputs=inputs,
+        annotations={name: annotations[name] for name in inputs if name in annotations},
+    )
+    replacement = semantic_type.validate_semantic(result, ctx)
+    return await replacement if inspect.isawaitable(replacement) else replacement
+
+
+@dataclass
+class _CheckedCall:
+    method: Any
+    method_name: str
+    return_type: Any
+    inputs: dict[str, Any]
+
+    def bound_parameters(self) -> dict[str, Any]:
+        return self.inputs
+
+
+def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
+    """Check an async agent tool after its body; return the possibly repaired value.
+
+    Rejections raise InvariantError to the caller. Sync methods and standalone
+    functions are unsupported. This decorator does not turn tools into generation
+    methods, and does not add Pydantic structure validation to ordinary Python.
+    """
+    if not inspect.iscoroutinefunction(func):
+        raise TypeError("@checked requires an async agent method")
+    signature = inspect.signature(func)
+    if not signature.parameters or next(iter(signature.parameters)) != "self":
+        raise TypeError("@checked requires an agent method with self, not a standalone function")
+
+    @wraps(func)
+    async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # Keep importing semantic types independent of the agent runtime.
+        from nooa.agent import Agent
+
+        if not isinstance(self, Agent):
+            raise TypeError("@checked requires an agent method")
+        result = await func(self, *args, **kwargs)
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        call = _CheckedCall(
+            method=func,
+            method_name=func.__name__,
+            return_type=_annotations(func).get("return"),
+            inputs={name: value for name, value in bound.arguments.items() if name != "self"},
+        )
+        replacement = await check_return_type(self, result, call)
+        return result if replacement is None else replacement
+
+    return wrapper  # type: ignore[return-value]

@@ -61,6 +61,7 @@ with hidden:
     from nooa.runtime.channels import ChannelReader
     from nooa.runtime.harness_metrics import HarnessMetrics, get_harness_metrics
     from nooa.runtime.pprint import pprint as runtime_pprint
+    from nooa.semantic import check_return_type
     from nooa.storage.markers import nosnapshot
     from nooa.strategies.codeact import current_cell_tag
     from nooa.strategy_validation import InvariantError
@@ -1295,7 +1296,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
                 prefill=_NotificationPrefill(),
                 cell_timeout=1800.0,
                 max_result_retries=_MAX_RESULT_RETRIES,
-                postconditions=[require_role],
+                postconditions=[check_return_type, require_role],
             )
         ),
         context_view=_ATOM_VIEW,
