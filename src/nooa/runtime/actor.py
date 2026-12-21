@@ -652,6 +652,21 @@ class ActorRuntime:
         return self._last_prompt_tokens_actual
 
     @property
+    def estimated_prompt_tokens(self) -> int | None:
+        """Prompt tokens of the most recent request: the provider count, else an estimate.
+
+        Without a reported count the request's rendered characters times the
+        calibrated chars→tokens ratio (the one eviction sizing uses) stand in.
+        ``None`` before the first request is built.
+        """
+        stats = self._last_context_stats
+        if stats is None:
+            return None
+        if stats.prompt_tokens is not None:
+            return stats.prompt_tokens
+        return round((stats.context_blocks_chars + stats.events_chars) * self._tokens_per_char)
+
+    @property
     def _current_method(self) -> Any:
         """Current method being generated (from context variable for concurrent task support)."""
         return _current_method_var.get()

@@ -724,3 +724,26 @@ def test_only_the_state_path_uses_the_checkpoint_prompt():
     assert "context checkpoint" not in base and "{target_chars}" in base
     assert "context checkpoint" in checkpoint
     assert "{" not in checkpoint  # parameters are named, not templated
+
+
+@pytest.mark.parametrize("usage", [None, LLMUsage(output_tokens=1)])
+async def test_an_unreported_input_count_uses_the_runtime_estimate(usage):
+    from nooa.context_blocks.models import ContextWindowStats
+
+    agent, summarizer, ctx = cached_setup([reply("the summary")])
+    ctx = ctx.model_copy(update={"agent": agent, "runtime": agent.runtime})
+    # The request just sent: 800 rendered chars, about 200 tokens at 4 chars per token.
+    agent.runtime._last_context_stats = ContextWindowStats(
+        context_blocks_count=1, events_count=3, context_blocks_chars=400, events_chars=400
+    )
+    assert agent.runtime.estimated_prompt_tokens == 200
+
+    async def unreported(call):
+        call.response = reply("parent", usage=usage)
+        return call
+
+    try:
+        await agent.event_manager.run_middleware("llm_call", ctx, unreported)
+        assert summarizer._pending_summary == "the summary"
+    finally:
+        await agent.aclose()

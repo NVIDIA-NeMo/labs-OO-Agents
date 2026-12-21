@@ -1193,11 +1193,10 @@ class TokenBudgetSummarizer(SummarizationAgent):
             self.config = self.config.model_copy(update={"max_tokens": budget})
         usage = ctx.response.usage if ctx.response is not None else None
         used = usage.input_tokens if usage is not None else None
-        if usage is not None and used is None:
-            # The provider did not report the input: the rendered request's
-            # estimate stands in, never 0 tokens.
-            stats = getattr(ctx.agent, "context_stats", None)
-            used = getattr(stats, "prompt_tokens", None)
+        if used is None and ctx.runtime is not None:
+            # No reported input count (or no usage at all): the runtime's
+            # estimate of the request just sent stands in.
+            used = ctx.runtime.estimated_prompt_tokens
         if (
             self._unsub_llm is None
             or self._pending_task is not None
