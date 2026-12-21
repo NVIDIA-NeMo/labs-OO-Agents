@@ -186,6 +186,20 @@ def test_bash_session_start_raises_before_spawning(monkeypatch: pytest.MonkeyPat
         asyncio.run(BashSession().start())
 
 
+def test_drain_output_pipes_raises_before_reading_descriptors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from nooa.tools import drain_output_pipes
+
+    transport = Mock(spec=asyncio.BaseTransport)
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(PosixOnlyFeatureError, match="output pipe"):
+        drain_output_pipes([transport])
+    transport.get_extra_info.assert_not_called()
+
+
 def test_file_sqlite_raises_but_memory_works(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

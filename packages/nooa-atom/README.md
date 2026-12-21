@@ -485,8 +485,20 @@ attempts and closure are checked. Missing/incomplete evidence cannot become a cl
 completed episode. Operational session IDs and job names are not display titles.
 
 The native Gym plumbing and typed iteration/retry stop classification are a separate
-harness prerequisite, not the persistence treatment itself. Supervisor SIGTERM
-checkpoint/cancellation behavior is retained. Tests against fake/local model servers
+harness prerequisite, not the persistence treatment itself. At SIGTERM the worker tries
+to publish a lean checkpoint, then requests cancellation even if the save failed. It skips
+the deadline snapshot after a policy violation invalidates the output, if another thread
+holds the policy guard when rendering begins, or if the output publication lock is busy.
+This is not an I/O timeout: rendering, updating the receipt, or writing or renaming a file
+can still stall past the supervisor's grace period.
+
+The host must corroborate a budget stop with its supervisor record and check the episode's
+policy evidence against the receipt for this run before accepting the output. An interrupted
+checkpoint is not a policy pass. A kill before invalidation reaches disk can leave both
+files from before the violation. If acceptance requires proof that no rule was broken,
+the host must have evidence covering the stop or reject the run; two matching stale files
+are not that proof.
+Tests against fake/local model servers
 are not a benchmark result, sealed dependency parity or raw-capture reconciliation.
 The separate HCB adapter is **not certified** by this native guard.
 

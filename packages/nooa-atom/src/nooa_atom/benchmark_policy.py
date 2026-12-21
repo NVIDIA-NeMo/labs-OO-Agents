@@ -12,6 +12,8 @@ import contextvars
 import copy
 import json
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -527,6 +529,16 @@ class BenchmarkPolicyGuard(InstrumentationHooks):
         if len(content) > self.MAX_BYTES:
             raise BenchmarkPolicyViolation("policy receipt exceeds bound")
         return json.loads(content)
+
+    @contextmanager
+    def deadline_snapshot(self) -> Iterator[None]:
+        """Reserve the guard for the complete receipt check, or skip a busy deadline save."""
+        if not self._lock.acquire(blocking=False):
+            raise BlockingIOError("policy guard is busy at the deadline")
+        try:
+            yield  # write, final_receipt and violation checks re-enter this lock
+        finally:
+            self._lock.release()
 
     def write(self) -> dict[str, Any]:
         with self._lock:

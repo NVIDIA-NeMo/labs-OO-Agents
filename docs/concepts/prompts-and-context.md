@@ -114,6 +114,8 @@ method's `@strategy(...)`.
 | `response_reserve_tokens` | 4,096 | planning reserve when no reply cap is known |
 | `overflow_files` | `True` | whether cut output may go to a file |
 | `placeholder_chars` | 50,000 | one docstring `{expr}` placeholder (method docstrings, Task prompts, the system prompt) |
+| `setup_report_events` | 500 | collected set-up events; the first overflow adds one cut marker and ends collection |
+| `setup_field_chars` | 300 | source characters kept per set-up event text field, plus the shared omission notice; full field not kept |
 | `trace_code_preview_chars` | 10,000 | each string of a `code_execution` trace span's input preview (the executed code) |
 | `capture.max_stdout` / `max_stderr` / `max_error` | 50,000 / 2,000 / 10,000 | one `execute_python` cell's streams and error |
 | `capture.tail` | `None` (half) | tail share of the three cell streams above |

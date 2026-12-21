@@ -35,6 +35,13 @@ nooa-atom". A package registers its own agent the same way:
 my-agent = "my_package.bench:MyBenchAgent"
 ```
 
+`BenchAgent(sessions_dir=...)` records each agent's history in a separate
+SQLite file. Use a trusted path: other users must not be able to replace the
+directory, its ancestors, or its entries. Missing directories are created
+owner-only; permissions on existing directories are left to the caller.
+Databases, lock files, and live rollback journals are created owner-only.
+Keep copied recordings private too: they contain task inputs and event history.
+
 ## Running the Atom agent headless
 
 `nooa-bench run` runs one task with the Atom agent (`--agent atom`, the

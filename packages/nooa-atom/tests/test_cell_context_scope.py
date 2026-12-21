@@ -88,10 +88,10 @@ async def test_a_cancelled_owner_close_still_closes_its_folder():
     assert session is not None
     original_close = session.close
 
-    async def slow_close() -> None:  # hold the Shell's close at a real await
+    async def slow_close(*, interrupt: bool = False) -> bool | None:
         entered.set()
         await release.wait()
-        await original_close()
+        return await original_close(interrupt=interrupt)
 
     session.close = slow_close  # type: ignore[method-assign]
     closer = asyncio.create_task(owner.aclose())

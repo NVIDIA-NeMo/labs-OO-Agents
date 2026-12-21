@@ -66,6 +66,7 @@ from nooa.llm import (
     load_llm,
 )
 from nooa.runtime.hooks import call_after_hook, call_before_hook, hooks_scope
+from nooa.setup_log import setup_event
 from nooa.skill import Skill
 from nooa.strategies.base import GenerationStrategy, RuntimeServices
 from nooa.strategies.current_call import CurrentCall
@@ -738,6 +739,7 @@ def bind_gym_tools(agent: Any, tools: list[TaskTool], *, attr: str = "task_tools
         if clash:
             raise ValueError(f"cannot bind the task's tools {clash}: a tool of that name exists")
         extra.extend(tools)
+    setup_event("tool", attr, "bound", detail="attached to agent")
 
 
 logger = logging.getLogger(__name__)
@@ -757,12 +759,26 @@ class BenchAgentHarness:
 
     A task's images (``attachments``) are passed to the agent as its ``supplied_context``
     argument; its first cell shows them with the task.
+
+    ``sessions_dir`` is a folder for the agent's session records: the event history of the
+    agent, and of each agent it delegates to, as one database file each. A caller that wants
+    them after the run (Gym, with ``artifact_sessions``) names a folder it copies out. It is
+    the argument ``AtomHarness`` takes for the same purpose.
     """
 
-    def __init__(self, llm: Any, *, workdir: str | None = None, **bench_agent_kwargs: Any) -> None:
+    def __init__(
+        self,
+        llm: Any,
+        *,
+        workdir: str | None = None,
+        sessions_dir: str | Path | None = None,
+        **bench_agent_kwargs: Any,
+    ) -> None:
         from nooa_bench.bench_agent import BenchAgent
 
-        self.agent = BenchAgent(llm=llm, working_dir=workdir, **bench_agent_kwargs)
+        self.agent = BenchAgent(
+            llm=llm, working_dir=workdir, sessions_dir=sessions_dir, **bench_agent_kwargs
+        )
 
     def bind_gym_skill(self, skill: Any, *, attr: str = "task_tools") -> None:
         """Put the environment's tools on the BenchAgent, where its code can call them."""
@@ -772,17 +788,22 @@ class BenchAgentHarness:
             )
         setattr(self.agent, attr, skill)
         skill.attach(self.agent)
+        setup_event("tool", attr, "bound", detail="attached to BenchAgent")
 
     def bind_mcp_servers(self, servers: Mapping[str, Any]) -> None:
         """Put the MCP servers Gym granted on the BenchAgent, where its code can call them."""
         bind_mcp_servers(self.agent, servers)
 
+    def discard(self) -> None:
+        """Release the session database if Gym cannot start this harness's turn."""
+        self.agent.discard()
+
     async def solve(self, task: str, attachments: list[Any] | None = None) -> Any:
         from nooa.tools.shell_lifecycle import preserve_background_services
 
         async with preserve_background_services() as shells:
-            shells.adopt(self.agent.shell.session)
             try:
+                shells.adopt(self.agent.shell.session)
                 if attachments:
                     return await self.agent._solve_task(task, supplied_context=list(attachments))
                 # No images: the same call, and the same first request, as before.
@@ -1612,6 +1633,7 @@ async def run_gym_episode(
     interrupt: Callable[[], str | None] | None = None,
     snapshot: Callable[[Callable[[str], GymEpisode]], None] | None = None,
     checkpoint: Callable[[GymEpisode], None] | None = None,
+    discard_checkpoint: Callable[[], None] | None = None,
     policy_required: bool = False,
     policy_path: str | Path | None = None,
 ) -> GymEpisode:
@@ -1638,7 +1660,8 @@ async def run_gym_episode(
     ``snapshot`` is called once the run starts with a function that renders the episode so
     far under a given stop reason. A caller that must checkpoint on a deadline (the worker,
     inside the supervisor's TERM grace) renders and writes it synchronously, before the
-    cancelled agent's own cleanup gets to run.
+    cancelled agent's own cleanup gets to run. A ``timeout_exceeded`` snapshot raises
+    ``BlockingIOError`` if the policy guard is busy; the caller skips that save.
     ``checkpoint`` is called after every completed model call with the episode so far, under
     the stop reason ``checkpoint``. A caller that writes it down (the worker) leaves the work
     so far behind even if the process is killed without warning. Such an episode is not a
@@ -1715,6 +1738,13 @@ async def run_gym_episode(
             # judged for it, so a checkpoint can never change the rollout's verdict. The episode
             # only says that a policy applies and that it carries no verdict.
             episode.runtime.update(benchmark_policy_required="true")
+            # The rules broken so far, from the guard's memory and not from its receipt. A worker
+            # that is killed leaves this checkpoint as its only result, and a run that broke a
+            # rule must not be read as one that only ran out of time.
+            guard = client._required_episode_policy
+            broken = sorted({str(v.get("code")) for v in getattr(guard, "violations", None) or []})
+            if broken:
+                episode.runtime.update(benchmark_policy_violations=",".join(broken))
         elif policy:
             guard = client._required_episode_policy
             if guard is None:
@@ -1753,13 +1783,33 @@ async def run_gym_episode(
                     sorted({str(v.get("code")) for v in receipt.get("violations") or []})
                 ),
             )
-            if receipt["phase"] != "final" or receipt["verdict"] != "pass":
+            # A run stopped at its time budget has no final receipt: the turn was cut before the
+            # coverage check could run. Every call up to the stop was checked as it was made, so
+            # a stop with no broken rule is still a stop at the budget, which Gym grades as it
+            # does for a harness without a policy. A broken rule fails it, as in any other run.
+            cut_at_the_budget = (
+                stop == "timeout_exceeded"
+                and receipt["verdict"] == "incomplete"
+                and not receipt.get("violations")
+            )
+            if not cut_at_the_budget and (
+                receipt["phase"] != "final" or receipt["verdict"] != "pass"
+            ):
                 episode.stop_reason, episode.return_value = "error", None
                 episode.error = "benchmark policy/coverage verdict failed or incomplete"
         return episode
 
+    def render_snapshot(stop: str) -> GymEpisode:
+        guard = client._required_episode_policy
+        if stop == "timeout_exceeded" and guard is not None:
+            # Don't probe and release: the guard could become busy again before a receipt
+            # read, write or violation check. Release before the worker publishes the result.
+            with guard.deadline_snapshot():
+                return render(stop, error=interrupted)
+        return render(stop, error=interrupted)
+
     if snapshot is not None:
-        snapshot(lambda stop: render(stop, error=interrupted))
+        snapshot(render_snapshot)
     if checkpoint is not None:
         client._after_call = lambda: checkpoint(
             render(
@@ -1784,8 +1834,48 @@ async def run_gym_episode(
                     )
                 if client._required_episode_policy is not guard:
                     guard.refuse("client_policy_not_bound_by_harness")
+                if checkpoint is not None and callable(getattr(guard, "violate", None)):
+                    # A broken rule is saved at once. The code that broke it may run on for a
+                    # long time, and a worker killed meanwhile would otherwise leave an earlier
+                    # checkpoint that knows nothing of the violation.
+                    record, save = guard.violate, client._after_call
+
+                    def violate_then_checkpoint(*args: Any, **kwargs: Any) -> Any:
+                        # What is saved so far knows nothing of this rule. It goes before the
+                        # rule is recorded: a worker killed between the record and the save then
+                        # leaves no result, and never one that reads as a clean run. From here
+                        # on the caller must save no result without the rule (model code may
+                        # break one on a thread of its own, while the caller saves).
+                        if discard_checkpoint is not None:
+                            try:
+                                discard_checkpoint()
+                            except Exception:
+                                logger.warning(
+                                    "The earlier episode checkpoint could not be removed",
+                                    exc_info=True,
+                                )
+                        try:
+                            return record(*args, **kwargs)
+                        finally:
+                            try:
+                                save()
+                            except Exception:  # a failed save must not replace the violation
+                                logger.warning(
+                                    "The episode checkpoint could not be written", exc_info=True
+                                )
+
+                    guard.violate = violate_then_checkpoint
             if tools:
+                setup_event(
+                    "tool",
+                    "gym_tools",
+                    "requested",
+                    detail=f"{len(tools)} tool(s): " + ", ".join(tool.name for tool in tools),
+                )
                 bind_tools(agent, list(tools))
+            hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
+            # The root agent's first turn can already collapse: watch it before it is called.
+            hooks._watch(agent)
         except BaseException:
             # The agent is built but its turn will not start: it is asked to take down what
             # it set up at construction (an optional ``discard()``), as the worker does for
@@ -1794,9 +1884,6 @@ async def run_gym_episode(
             if callable(discard):
                 discard()
             raise
-        hooks = _ToolHooks(tool_calls, compactions=compactions, model_calls=model_calls)
-        # The root agent's first turn can already collapse: watch it before it is called.
-        hooks._watch(agent)
         try:
             with hooks_scope(hooks):
                 return_value = await invoke(agent)
