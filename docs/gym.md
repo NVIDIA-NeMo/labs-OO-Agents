@@ -73,6 +73,9 @@ class Solver(Agent):
 - **Images.** A task may carry images. To receive them, declare
   `solve(self, task: str, attachments=None)`. An agent without that parameter
   is refused for such a task, because it would be solving a different task.
+  The run must also say that its model takes images: `media_inputs` in Gym's
+  agent configuration (in a hand-written payload, `"media_inputs": ["image"]`).
+  Without it a task with images is refused as well.
 - **Result.** Return the answer. A returned `TaskResult` gives its `value`
   (or its `report`, when `value` is empty) as the rollout's final text; a
   returned string is used as it is. Many benchmarks ignore the text and grade
@@ -80,7 +83,10 @@ class Solver(Agent):
 - **Tools.** A task's function tools are put on the agent as
   `agent.task_tools`, one method per tool, and each MCP server Gym grants as
   `agent.<server>`. An agent that keeps a list `extra_tools` for a
-  tool-calling loop also gets them as function tools.
+  tool-calling loop also gets them as function tools. An agent that connects
+  MCP servers itself names `mcp_servers` in its constructor: it then receives
+  the grants (name, URL or command, transport, headers) and nothing is
+  connected or put on the agent for it.
 - **Closing.** When the task ends the worker awaits the agent's `aclose()`.
   Close there what the agent started.
 - **Skills.** A plain agent class is refused for a task that brings a folder
@@ -126,9 +132,12 @@ class MyHarness:
   `"connected"`) for each granted server, and
   `setup.report_skill_bindings(...)` for the skills you bound. If the task
   brought tools, a required MCP server or skills and the harness did not say
-  it used them, the rollout ends as an `error` that names the part. A task
-  part is never dropped in silence. Each call also adds a line to the
-  set-up report.
+  it used them, the rollout ends as an `error` that names the part. Each
+  call also adds a line to the set-up report. Know the limits of this check:
+  it sees that the tools were reported at all, each required server by name,
+  and that at least one skill was bound. It does not compare tool by tool or
+  skill by skill. A harness that binds one of two skills passes it, so check
+  every binding in your own code and tests.
 - **Check the class.** `nooa_bench.harness.check_harness(MyHarness)` returns
   the list of what is missing; an empty list means the worker can run it.
   `packages/nooa-bench/tests/test_harness_conformance.py` holds the shipped
@@ -152,7 +161,11 @@ the commit a class comes from with `agent_sources`; see
 
 The worker is an ordinary program. To check that your class loads and runs
 before you involve Gym, write a payload by hand. `model_url` is the base URL
-of any server that implements the OpenAI Responses API.
+of any server that implements the OpenAI Responses API. The worker sends a
+fixed placeholder as the API key, because in Gym the model server holds the
+real one. For a server that needs a key of its own, add the header to the
+payload, for example `"headers": {"Authorization": "Bearer ..."}`, and keep
+that payload file out of version control and out of anything you share.
 
 ```json
 {

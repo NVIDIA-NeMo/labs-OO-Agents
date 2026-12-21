@@ -33,10 +33,10 @@ Check a plain agent class against this list:
 | Constructor takes `llm` | The worker passes the model client. Do not build a model inside the agent: Gym records and budgets the calls of this client only |
 | Shell access | The worker runs inside the task's sandbox. Name `workdir` or `working_dir` in the constructor to receive the workspace path, and open the agent's own shell there. No shell is handed in |
 | Turn method | Gym calls `async def solve(self, task: str)`; wrap another method in `solve` if needed. Only a hand-written worker payload can select another name with its top-level `turn_method` |
-| Images | Declare `solve(self, task, attachments=None)` to take a task's images. Without it such a task is refused |
+| Images | Declare `solve(self, task, attachments=None)` to take a task's images. Without it such a task is refused. The run must also declare that its model takes images (`media_inputs` includes `image`), or the task is refused as well |
 | Result | Return the answer: a `TaskResult` (its `value`, or `report` when `value` is empty, becomes the final text) or a string |
 | Other constructor arguments | Each entry of `agent_kwargs` is passed by name |
-| Task tools and MCP servers | Put on the agent as `agent.task_tools` and `agent.<server>`; also added to `agent.extra_tools` when the agent keeps that list |
+| Task tools and MCP servers | Put on the agent as `agent.task_tools` and `agent.<server>`; also added to `agent.extra_tools` when the agent keeps that list. An agent whose constructor names `mcp_servers` receives the grants and connects them itself; nothing is put on the agent for it |
 | Closing | The worker awaits `aclose()` when the task ends; close the shell there |
 | Task skills | Refused for a plain agent class: a task that brings skills needs a harness |
 
@@ -72,7 +72,7 @@ of `nooa_bench.harness`):
 | Constructor | `__init__(self, llm, setup, **settings)`; `setup` is a `TaskSetup` (workspace, tools, MCP grants, skills folder, metadata, context, session folder); `settings` are the run's `agent_kwargs` |
 | Turn | `async def solve(self, task, attachments=None)`; bind the task's tools and skills here, not in the constructor |
 | Close | `async def close(self)`; releases what the harness started, safe to call twice |
-| Report | Tell the set-up what you used: `setup.report_used("tool", "task_tools")`, `setup.report_used("mcp_server", name, "given")` for each granted server, and `setup.report_skill_bindings(...)` for bound skills. A task's tools, required MCP servers or skills that the harness did not report as used end the rollout as an `error` |
+| Report | Tell the set-up what you used: `setup.report_used("tool", "task_tools")`, `setup.report_used("mcp_server", name, "given")` for each granted server, and `setup.report_skill_bindings(...)` for bound skills. A task's tools, required MCP servers or skills that the harness did not report as used end the rollout as an `error`. The check sees that tools were reported at all, each required server by name and at least one skill; it does not compare item by item, so verify every binding yourself |
 | Check | `nooa_bench.harness.check_harness(MyHarness)` must return an empty list |
 
 Shipped classes to copy from, all in this repository:
@@ -86,7 +86,10 @@ in the Gym run with `agent_sources` (repository and full commit hash).
 ## Step 2: Check it with the worker, without Gym
 
 Write a payload and run the worker in a scratch folder. `model_url` is the
-base URL of a server that implements the OpenAI Responses API.
+base URL of a server that implements the OpenAI Responses API. The worker sends
+a fixed placeholder as the API key. If the user's server needs its own key, the
+user adds `"headers": {"Authorization": "Bearer ..."}` to the payload
+themselves; do not ask for the key, print the payload, or commit it.
 
 ```json
 {
