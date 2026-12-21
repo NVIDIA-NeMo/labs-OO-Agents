@@ -15,6 +15,9 @@ from typing import Any
 
 import pytest
 
+# The LiteLLM SDK is an optional extra (nooa[litellm]); without it these tests do not apply.
+pytest.importorskip("litellm")
+
 from nooa.llm import Capabilities, OutputLimit
 from nooa.llm.adapters.litellm_chat import LiteLLMChatAdapter, LiteLLMChatSettings
 from tests.llm.adapters.litellm_chat_test_helpers import (

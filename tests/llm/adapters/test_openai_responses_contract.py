@@ -14,6 +14,9 @@ from typing import Any
 
 import pytest
 
+# The OpenAI SDK is an optional extra (nooa[openai]); without it these tests do not apply.
+pytest.importorskip("openai")
+
 from nooa.llm import Capabilities, OutputLimit
 from nooa.llm.adapters.openai_responses import OpenAIResponsesAdapter, OpenAIResponsesSettings
 from tests.llm.adapters.openai_responses_test_helpers import (

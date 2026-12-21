@@ -12,6 +12,9 @@ import json
 from typing import Any
 
 import pytest
+
+# The OpenAI SDK is an optional extra (nooa[openai]); without it these tests do not apply.
+pytest.importorskip("openai")
 from nooa_bench.gym_adapter import (
     GymResponsesAdapter,
     GymResponsesSettings,

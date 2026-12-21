@@ -11,8 +11,10 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from typing import Annotated, Any, Literal
 
-import openai
 import pytest
+
+# The OpenAI SDK is an optional extra (nooa[openai]); without it these tests do not apply.
+openai = pytest.importorskip("openai")
 from pydantic import BaseModel, Field, RootModel, ValidationError
 
 from nooa.llm import (

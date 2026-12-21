@@ -252,6 +252,10 @@ def adapter_spec(name: str) -> AdapterSpec:
         ) from None
 
 
+# SDK packages that are optional extras of nooa, by import name -> the extra that installs them.
+_SDK_EXTRAS = {"litellm": "litellm", "openai": "openai"}
+
+
 def _resolve(adapter_name: str, target: Any) -> Any:
     if not isinstance(target, str):
         return target
@@ -259,6 +263,13 @@ def _resolve(adapter_name: str, target: Any) -> Any:
     try:
         module = importlib.import_module(module_name)
     except ImportError as exc:
+        extra = _SDK_EXTRAS.get(getattr(exc, "name", None) or "")
+        if extra is not None:
+            # The adapter's SDK is an optional extra and is not installed: say how to get it.
+            raise ConfigError(
+                f"adapter {adapter_name!r} needs the `{exc.name}` package, which is not "
+                f'installed; install it with `uv add "nooa[{extra}]"`',
+            ) from exc
         raise ConfigError(
             f"adapter {adapter_name!r} is not available: importing {module_name} failed ({exc})",
         ) from exc

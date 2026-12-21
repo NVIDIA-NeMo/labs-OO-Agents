@@ -314,3 +314,74 @@ def test_connect_adapters_are_listed_in_table_order(registered):
     assert connect_adapters("llm", "native")[-1] == "fake-connect"
     assert "fake-connect" not in connect_adapters("llm", "fallback")
     assert connect_adapters("decision")[-1] == "fake-decide"
+
+
+# Optional provider SDKs of nooa, each with an adapter that needs it.
+OPTIONAL_SDKS = [("openai", "openai-chat"), ("litellm", "litellm-chat")]
+
+
+@pytest.mark.parametrize(("sdk", "adapter"), OPTIONAL_SDKS)
+def test_an_adapter_whose_optional_sdk_is_missing_says_how_to_install_it(monkeypatch, sdk, adapter):
+    """The provider SDKs are extras. Without one its adapter refuses to load, by name, with
+    the command that installs it, and not with a bare import error."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def without_sdk(name, *args, **kwargs):
+        if name == sdk or name.startswith(f"{sdk}."):
+            raise ModuleNotFoundError(f"No module named {sdk!r}", name=sdk)
+        return real_import(name, *args, **kwargs)
+
+    module_suffix = "adapters." + adapter.replace("-", "_")
+    for module in [m for m in sys.modules if m.endswith(module_suffix)]:
+        monkeypatch.delitem(sys.modules, module)
+    monkeypatch.setattr(builtins, "__import__", without_sdk)
+    with pytest.raises(ConfigError) as info:
+        load_adapter_classes(adapter)
+    assert f"needs the `{sdk}` package" in info.value.message
+    assert f'uv add "nooa[{sdk}]"' in info.value.message
+
+
+@pytest.mark.parametrize(("sdk", "adapter"), OPTIONAL_SDKS)
+def test_nooa_imports_and_names_the_extra_in_a_process_without_the_sdk(sdk, adapter):
+    """In a fresh interpreter where the SDK cannot be imported, nooa, its model layer, the
+    loader and the registry still import, and loading the adapter fails with the install hint."""
+    import subprocess
+    import textwrap
+
+    script = textwrap.dedent(
+        """
+        import importlib.abc, sys
+
+        SDK = sys.argv[1]
+
+        class Block(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name == SDK or name.startswith(SDK + "."):
+                    raise ModuleNotFoundError(f"No module named {SDK!r}", name=SDK)
+                return None
+
+        sys.meta_path.insert(0, Block())
+        import nooa, nooa.llm, nooa.llm.loader, nooa.llm.registry
+        from nooa.llm.errors import ConfigError
+        from nooa.llm.registry import load_adapter_classes
+
+        assert SDK not in sys.modules
+        try:
+            load_adapter_classes(sys.argv[2])
+        except ConfigError as error:
+            print(error.message)
+        else:
+            raise SystemExit("the adapter loaded without its SDK")
+        """
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script, sdk, adapter],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert f'uv add "nooa[{sdk}]"' in done.stdout

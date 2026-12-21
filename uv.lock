@@ -1556,11 +1556,11 @@ dependencies = [
     { name = "anyio" },
     { name = "filelock", marker = "sys_platform == 'win32'" },
     { name = "httpx" },
-    { name = "litellm" },
-    { name = "openai" },
     { name = "openinference-instrumentation-litellm" },
     { name = "psutil", marker = "os_name == 'posix' and sys_platform != 'linux'" },
     { name = "pydantic" },
+    { name = "python-dotenv" },
+    { name = "pyyaml" },
     { name = "urllib3" },
 ]
 
@@ -1583,6 +1583,10 @@ bench = [
 cli = [
     { name = "nooa-cli" },
 ]
+litellm = [
+    { name = "litellm" },
+    { name = "openai" },
+]
 mcp = [
     { name = "cryptography" },
     { name = "httpx2" },
@@ -1594,6 +1598,9 @@ memory = [
 ]
 nemo-relay = [
     { name = "nemo-relay" },
+]
+openai = [
+    { name = "openai" },
 ]
 sandbox = [
     { name = "openshell" },
@@ -1662,7 +1669,7 @@ requires-dist = [
     { name = "filelock", marker = "sys_platform == 'win32'", specifier = ">=3.29.4" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "httpx2", marker = "extra == 'mcp'", specifier = ">=2.10" },
-    { name = "litellm", specifier = ">=1.100.4,!=1.101.0rc2,!=1.101.0,!=1.101.1,!=1.101.2,!=1.102.0rc2,!=1.102.0,!=1.102.1,!=1.103.0rc1,!=1.103.0,!=1.104.0rc1,!=1.106.0.dev2,!=1.106.0.dev3,!=1.106.0rc1,!=1.106.0rc2,!=1.106.0rc3,!=1.106.0rc4,!=1.106.0,!=1.106.1,!=1.106.2,!=1.106.3,!=1.106.4,!=1.106.5,!=1.106.6,!=1.106.7,!=1.107.0.dev1,!=1.107.0.dev2,!=1.107.0.dev3,!=1.107.0rc1,!=1.107.0rc2,!=1.107.0rc3,!=1.108.0rc1,!=1.108.0,!=1.108.1" },
+    { name = "litellm", marker = "extra == 'litellm'", specifier = ">=1.100.4,!=1.101.0rc2,!=1.101.0,!=1.101.1,!=1.101.2,!=1.102.0rc2,!=1.102.0,!=1.102.1,!=1.103.0rc1,!=1.103.0,!=1.104.0rc1,!=1.106.0.dev2,!=1.106.0.dev3,!=1.106.0rc1,!=1.106.0rc2,!=1.106.0rc3,!=1.106.0rc4,!=1.106.0,!=1.106.1,!=1.106.2,!=1.106.3,!=1.106.4,!=1.106.5,!=1.106.6,!=1.106.7,!=1.107.0.dev1,!=1.107.0.dev2,!=1.107.0.dev3,!=1.107.0rc1,!=1.107.0rc2,!=1.107.0rc3,!=1.108.0rc1,!=1.108.0,!=1.108.1" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3,<2.4" },
     { name = "nemo-relay", marker = "extra == 'nemo-relay'", specifier = ">=0.9.3,<0.10" },
     { name = "nooa-acp", marker = "extra == 'acp'", editable = "packages/nooa-acp" },
@@ -1670,7 +1677,8 @@ requires-dist = [
     { name = "nooa-bench", marker = "extra == 'bench'", editable = "packages/nooa-bench" },
     { name = "nooa-cli", marker = "extra == 'cli'", editable = "packages/nooa-cli" },
     { name = "nooa-memory", marker = "extra == 'memory'", editable = "packages/nooa-memory" },
-    { name = "openai", specifier = ">=2.54.0" },
+    { name = "openai", marker = "extra == 'litellm'", specifier = ">=2.45.0" },
+    { name = "openai", marker = "extra == 'openai'", specifier = ">=2.45.0" },
     { name = "openinference-instrumentation", marker = "extra == 'tracing'", specifier = ">=0.1.42" },
     { name = "openinference-instrumentation-litellm", specifier = ">=0.1.30" },
     { name = "openinference-instrumentation-litellm", marker = "extra == 'tracing'", specifier = ">=0.1.28" },
@@ -1682,13 +1690,15 @@ requires-dist = [
     { name = "psutil", marker = "os_name == 'posix' and sys_platform != 'linux'", specifier = ">=7.2.2" },
     { name = "pydantic", specifier = ">=2.14.2" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'mcp'", specifier = ">=2.15.1" },
+    { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "python-dotenv", marker = "extra == 'viewer'", specifier = ">=1.0.0" },
     { name = "python-multipart", marker = "extra == 'viewer'", specifier = ">=0.0.5" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", marker = "extra == 'arc'", specifier = ">=13.0" },
     { name = "urllib3", specifier = ">=2.8.0" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'viewer'", specifier = ">=0.20.0" },
 ]
-provides-extras = ["acp", "arc", "atom", "bench", "cli", "mcp", "memory", "nemo-relay", "sandbox", "tracing", "viewer"]
+provides-extras = ["acp", "arc", "atom", "bench", "cli", "litellm", "mcp", "memory", "nemo-relay", "openai", "sandbox", "tracing", "viewer"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1753,7 +1763,7 @@ source = { editable = "packages/nooa-atom" }
 dependencies = [
     { name = "agent-client-protocol" },
     { name = "click" },
-    { name = "nooa", extra = ["mcp"] },
+    { name = "nooa", extra = ["litellm", "mcp", "openai"] },
     { name = "nooa-cli" },
     { name = "pydantic" },
     { name = "pyyaml" },
@@ -1811,7 +1821,7 @@ requires-dist = [
     { name = "iniconfig", marker = "extra == 'benchmark'", specifier = "==2.3.1" },
     { name = "kiwisolver", marker = "extra == 'benchmark'", specifier = "==1.5.1" },
     { name = "matplotlib", marker = "extra == 'benchmark'", specifier = "==3.11.2" },
-    { name = "nooa", extras = ["mcp"], editable = "." },
+    { name = "nooa", extras = ["litellm", "mcp", "openai"], editable = "." },
     { name = "nooa-bench", marker = "extra == 'benchmark'", editable = "packages/nooa-bench" },
     { name = "nooa-cli", editable = "packages/nooa-cli" },
     { name = "numpy", marker = "extra == 'benchmark'", specifier = "==2.5.4" },
@@ -1847,14 +1857,14 @@ name = "nooa-bench"
 source = { editable = "packages/nooa-bench" }
 dependencies = [
     { name = "click" },
-    { name = "nooa" },
+    { name = "nooa", extra = ["openai"] },
     { name = "nooa-cli" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.1" },
-    { name = "nooa", editable = "." },
+    { name = "nooa", extras = ["openai"], editable = "." },
     { name = "nooa-cli", editable = "packages/nooa-cli" },
 ]
 
@@ -1863,7 +1873,7 @@ name = "nooa-cli"
 source = { editable = "packages/nooa-cli" }
 dependencies = [
     { name = "click" },
-    { name = "nooa" },
+    { name = "nooa", extra = ["litellm", "openai"] },
     { name = "prompt-toolkit" },
     { name = "pyyaml" },
 ]
@@ -1888,7 +1898,7 @@ datascience = [
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.2.1" },
-    { name = "nooa", editable = "." },
+    { name = "nooa", extras = ["litellm", "openai"], editable = "." },
     { name = "numpy", marker = "extra == 'datascience'", specifier = ">=1.24.0" },
     { name = "pandas", marker = "extra == 'datascience'", specifier = ">=2.0.0" },
     { name = "plotly", marker = "extra == 'datascience'", specifier = ">=5.0.0" },
@@ -1909,14 +1919,14 @@ provides-extras = ["ast", "datascience"]
 name = "nooa-memory"
 source = { editable = "packages/nooa-memory" }
 dependencies = [
-    { name = "nooa" },
+    { name = "nooa", extra = ["litellm"] },
     { name = "numpy" },
     { name = "pydantic" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "nooa", editable = "." },
+    { name = "nooa", extras = ["litellm"], editable = "." },
     { name = "numpy", specifier = ">=1.24.0" },
     { name = "pydantic", specifier = ">=2.14.2" },
 ]

@@ -14,6 +14,9 @@ import asyncio
 
 import pytest
 
+# The LiteLLM SDK is an optional extra (nooa[litellm]); without it these tests do not apply.
+pytest.importorskip("litellm")
+
 from nooa.llm import load_llm
 from nooa.llm.adapters.litellm_chat import LiteLLMChatSettings
 from nooa.llm.adapters.litellm_responses import LiteLLMResponsesSettings

@@ -16,8 +16,10 @@ import sys
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
-import litellm
 import pytest
+
+# The LiteLLM SDK is an optional extra (nooa[litellm]); without it these tests do not apply.
+litellm = pytest.importorskip("litellm")
 from litellm.types.router import RetryPolicy
 from pydantic import BaseModel, Field, RootModel, ValidationError
 
