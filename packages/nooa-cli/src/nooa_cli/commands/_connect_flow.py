@@ -434,26 +434,28 @@ def current_entry(path, alias):
 def read_models(path):
     """The ``models:`` mapping of the file ``path`` (``{}`` when it doesn't exist).
 
-    Read as the loader reads it, so an entry compares equal to what
-    ``write_entry`` sees (``off``/``on`` level names stay strings).
+    Read by the loader's own reader, so an entry compares equal to what
+    ``write_entry`` sees (``off``/``on`` level names stay strings) and a
+    file the loader refuses is refused here too. A YAML error names only
+    its line: the parser's message quotes the file, which may hold a key.
     """
     import yaml
 
-    from nooa.llm.loader import parse_config_text
+    from nooa.llm.errors import ConfigError
+    from nooa.llm.loader import _read_file
 
     path = Path(path)
     if not path.exists():
         return {}
     try:
-        data = parse_config_text(path.read_text(encoding="utf-8")) or {}
-    except yaml.YAMLError as exc:
-        mark = getattr(exc, "problem_mark", None)
-        where = f" (line {mark.line + 1})" if mark is not None else ""
-        raise FlowError(f"{path} is not valid YAML{where}") from None
-    models = data.get("models") if isinstance(data, dict) else None
-    if not isinstance(data, dict) or not isinstance(models, (dict, type(None))):
-        raise FlowError(f"{path} must hold a models: mapping")
-    return dict(models or {})
+        return dict(_read_file(path))
+    except ConfigError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, yaml.YAMLError):
+            mark = getattr(cause, "problem_mark", None)
+            where = f" (line {mark.line + 1})" if mark is not None else ""
+            raise FlowError(f"{path} is not valid YAML{where}") from None
+        raise FlowError(str(exc)) from None
 
 
 def missing(value):

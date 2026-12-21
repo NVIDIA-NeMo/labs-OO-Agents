@@ -83,3 +83,24 @@ def test_entries_are_read_as_the_loader_reads_them(tmp_path):
     assert entry["capabilities"]["reasoning_levels"] == ["off", "on"]
     assert set(entry["reasoning_settings"]) == {"off", "on"}
     assert _connect_flow.parse_sets(["reasoning_level=off"]) == {"reasoning_level": "off"}
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("[]\n", "must be a mapping"),
+        ("models: []\n", "must be a mapping"),
+        ("models: {q: [\n  api_key: sk-secret-value\n", "is not valid YAML (line"),
+    ],
+)
+def test_a_file_the_loader_refuses_is_refused(tmp_path, text, message):
+    path = write(tmp_path / "m.yaml", text)
+    with pytest.raises(_connect_flow.FlowError) as caught:
+        _connect_flow.read_models(path)
+    assert message in str(caught.value)
+    assert "sk-secret-value" not in str(caught.value)
+
+
+def test_an_empty_file_has_no_models(tmp_path):
+    assert _connect_flow.read_models(write(tmp_path / "m.yaml", "")) == {}
+    assert _connect_flow.read_models(write(tmp_path / "n.yaml", "models:\n")) == {}
