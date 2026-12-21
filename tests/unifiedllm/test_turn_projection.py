@@ -213,36 +213,31 @@ def test_replacements_strip_all_native_slots_and_leave_original_untouched():
 
 
 @pytest.mark.parametrize("edited", [False, True])
-def test_relay_json_round_trip_preserves_only_unchanged_turn_references(edited):
+def test_relay_json_round_trip_preserves_parts_and_explicit_edits(edited):
+    from nooa._relay_codec import decode_message, encode_message
+
     original = turn()
-    ctx = LLMCallContext(
-        messages=[
-            {"role": "system", "content": "stable"},
-            original,
-        ]
-    )
-    public = json.loads(json.dumps([dict(m) for m in ctx.messages]))
-    assert "opaque" not in json.dumps(public)
-    assert public[1]["reasoning_content"] == original.reasoning
+    encoded = json.loads(json.dumps(encode_message(original)))
     if edited:
-        public[1]["content"] = "changed"
-    from nooa.nemo_relay_middleware import _reconcile_messages
-
-    resolved = _reconcile_messages(ctx.messages, public)
-    assert (resolved[1] is original) is not edited
+        part = next(part for part in encoded["parts"] if part["kind"] == "text")
+        part["text"] = "changed"
+    restored = decode_message(encoded)
+    assert restored is not original
+    assert restored.replay_scope == original.replay_scope
     if edited:
-        assert resolved[1] == {**original.public_message(), "content": "changed"}
+        assert restored.content == "changedBetween."
+    else:
+        assert restored.parts == original.parts
 
 
-def test_relay_insertion_does_not_attach_state_to_new_neighbors():
+def test_relay_insertion_preserves_original_message_parts():
+    from nooa._relay_codec import decode_message, encode_message
+
     original = turn()
-    ctx = LLMCallContext(messages=[original])
-    from nooa.nemo_relay_middleware import _reconcile_messages
-
-    public = [{"role": "user", "content": "inserted"}, dict(original)]
-    resolved = _reconcile_messages(ctx.messages, public)
-    assert type(resolved[1]) is dict
-    assert resolved[0] == {"role": "user", "content": "inserted"}
+    encoded = [{"role": "user", "content": "inserted"}, encode_message(original)]
+    restored = [decode_message(message) for message in encoded]
+    assert restored[1].parts == original.parts
+    assert restored[0] == {"role": "user", "content": "inserted"}
 
 
 def test_renderer_keeps_reference_and_truncation_replaces_without_native_state():
@@ -622,18 +617,13 @@ def test_search_retains_response_metadata_without_native_parts():
     assert "opaque-one" not in text
 
 
-def test_relay_deletion_conservatively_discards_shifted_native_state():
-    original = turn()
-    ctx = LLMCallContext(
-        messages=[
-            {"role": "user", "content": "removed"},
-            original,
-        ]
-    )
-    from nooa.nemo_relay_middleware import _reconcile_messages
+def test_relay_deletion_preserves_remaining_message_parts():
+    from nooa._relay_codec import decode_message, encode_message
 
-    public = [dict(original)]
-    assert type(_reconcile_messages(ctx.messages, public)[0]) is dict
+    original = turn()
+    restored = decode_message(encode_message(original))
+    assert restored.parts == original.parts
+    assert restored.replay_scope == original.replay_scope
 
 
 def test_native_mapping_is_intentionally_unhashable():

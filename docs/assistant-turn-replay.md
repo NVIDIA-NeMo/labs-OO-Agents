@@ -23,14 +23,14 @@ hit or select a provider cache policy.
 
 Compared with the superseded replay implementation, this removes order ledgers,
 batch identities, content fingerprints, private dict-subclass carriers, and relay
-lookup machinery. It retains provider validation and final wire adapters. The
-relay has one public-content equality check to recover unchanged objects after
-its JSON round trip; that cost is local to the integration, not every dispatch.
+lookup machinery. It retains provider validation and final wire adapters.
+The Relay integration serializes complete ordered parts and restores new
+response objects directly, preserving opaque fields through the JSON boundary.
 
 ## Caller-facing contract
 
 - `LLMResponse.parts` is an immutable tuple. Each part is text, a tool call, or
-  reasoning; each may have an opaque `native` extension read only by UnifiedLLM.
+  reasoning; each may have an opaque `native` extension interpreted by UnifiedLLM.
 - `.content`, `.tool_calls`, and `.reasoning` are derived public views. They are
   not a second stored copy of the response. `.usage` stores normalized input,
   output, cache-read, cache-write, reasoning-token, and estimated-cost fields.
@@ -49,9 +49,10 @@ its JSON round trip; that cost is local to the integration, not every dispatch.
   and rejection of raw opaque fields still apply at the transport boundary.
 - The renderer retains the original object when text and calls are unchanged;
   truncation or omitted calls produce a portable dictionary instead.
-- The relay receives only public JSON. Unchanged entries at the same index regain
-  their original response objects on return. Insertions/deletions conservatively
-  demote shifted entries; they never associate native state by fuzzy matching.
+- Relay receives complete canonical parts, including opaque continuation data.
+  Edits, insertions and deletions round-trip through the explicit codec without
+  recovering original object identities. Relay middleware owns its edits; see
+  [the integration contract](relay.md).
 - Repeated mapping reads share one cached immutable public view. Returned
   dictionaries get their own mutable containers; edits cannot alter that cache.
   Copies with changed parts start with an empty cache.
@@ -163,8 +164,10 @@ a separate decision.
 ## Observability
 
 Readable reasoning remains available to tracing. Opaque native fields are
-excluded from the public journal/search projections and scrubbed from trajectory
-export. SQLite is a replay archive; tracing is not. Usage fields can be zero when
+excluded from public journal/search projections. The optional Relay integration
+receives complete canonical parts, so its telemetry redaction is configured in
+Relay as described in [the integration contract](relay.md). SQLite is a replay
+archive; tracing is not. Usage fields can be zero when
 a route does not expose a measurement: zero reasoning tokens does not prove the
 absence of reasoning, and a zero cost estimate does not prove free inference.
 

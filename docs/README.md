@@ -85,6 +85,7 @@ First [connect a model](model-connect.md). Then:
 | [Multi-agent systems](concepts/multi-agent-systems.md) | When should I use another agent, and what state does it share? |
 | [LLM admission control](concepts/llm-admission-control.md) | How can one process or application bound concurrent outbound LLM calls? |
 | [Tracing](concepts/tracing.md) | How do I inspect the complete Python and LLM call tree? |
+| [NeMo Relay integration](relay.md) | What is the integration contract, and how do local Python references work? |
 | [Safety](concepts/safety.md) | What security boundary does NOOA provide, and what must the deployment provide? |
 | [Workspace trust](workspace-trust.md) | Which folders may run their own code in Atom and `nooa-acp`, and how do I trust one? |
 | [Snapshot model](snapshot-model.md) | How does NOOA cut large values and output, and say what it left out and where the rest is? |
