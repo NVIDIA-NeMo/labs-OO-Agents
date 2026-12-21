@@ -119,6 +119,8 @@ def media_to_content_block(media: Any) -> dict[str, Any]:
     if isinstance(media, Video):
         # LiteLLM video_url format: {"type": "video_url", "video_url": {"url": ...}}
         video_url_dict: dict[str, Any] = {"url": media.data_url}
+        if media.media_type and media.media_type != "application/octet-stream":
+            video_url_dict["format"] = media.media_type
         if media.vendor_metadata:
             video_url_dict.update(media.vendor_metadata)
         return {"type": "video_url", "video_url": video_url_dict}
