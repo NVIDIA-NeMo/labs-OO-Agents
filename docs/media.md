@@ -189,6 +189,19 @@ When the endpoint says a request has too many or too large attachments
 (`MediaLimit`), the runtime keeps the newest images and sends the request
 again.
 
+When the provider can't read an attachment (`MediaRejected`, such as an
+expired link or a broken file), the loaded model remembers the attachments
+of that request, sends it once more with a note in their place, and leaves
+them out of every later request:
+
+```text
+[image/png not shown: the provider could not read it earlier]
+```
+
+If that retry fails as well, or the request had no attachments, the error
+reaches the caller. The stored history keeps the attachments; another loaded
+model, or a restart, sends them again.
+
 ## Connect checks
 
 Connect checks the kinds the model's listing advertises, or the ones you

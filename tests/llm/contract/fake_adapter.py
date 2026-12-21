@@ -44,6 +44,7 @@ from nooa.llm import (
     ToolResult,
     Transient,
 )
+from nooa.llm.adapters._shared import RejectedMedia
 from nooa.media import Image, Media
 
 
@@ -150,15 +151,22 @@ class FakeChatAdapter:
 
     def __init__(self, capabilities: Capabilities, transport: FakeTransport, *, model: str) -> None:
         self.capabilities = capabilities
+        self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens = None  # the made-up API has no reply ceiling
         self._transport = transport
         self._transport.max_retries = 0  # the LLM class is the only retry owner
         self._model = model
 
     def send(self, request: LLMRequest) -> LLMResponse:
-        return self._reply(request, self._post(self._body(request)))
+        return self._rejected.send(request, self._send_once)
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
+        return await self._rejected.asend(request, self._asend_once)
+
+    def _send_once(self, request: LLMRequest) -> LLMResponse:
+        return self._reply(request, self._post(self._body(request)))
+
+    async def _asend_once(self, request: LLMRequest) -> LLMResponse:
         body = self._body(request)
         await asyncio.sleep(0)
         return self._reply(request, self._post(body))

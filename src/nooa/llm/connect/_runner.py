@@ -33,6 +33,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import Any, TypedDict
 
+from nooa.llm.adapters._shared import healed_media_rejections
 from nooa.llm.connect._records import CheckResult, scrub_media
 from nooa.llm.connect._secrets import secret_values
 from nooa.llm.connect._types import Check, ConnectPlugin, Finding
@@ -320,7 +321,13 @@ async def _run_one(
     async def send(call: Any) -> tuple[Any, CheckResult | None]:
         """The reply, or the result that ends the check because the call failed."""
         try:
-            return await asyncio.wait_for(call, check.timeout_seconds + _GRACE_SECONDS), None
+            # a refused attachment is retried without it by the adapter: the
+            # check still failed, the reply never saw the media
+            with healed_media_rejections() as healed:
+                reply = await asyncio.wait_for(call, check.timeout_seconds + _GRACE_SECONDS)
+            if not healed:
+                return reply, None
+            exc: ModelError = healed[0]
         except (ModelError, TimeoutError) as caught:
             exc = (
                 caught

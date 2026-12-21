@@ -61,6 +61,9 @@ responses per case (in order):
   for each class in ``error_classes``: the provider's error that maps to it;
   ``error_case(RateLimited)`` carries a Retry-After of
   ``rate_limit_retry_after`` seconds.
+- ``media_rejected``: ``media_rejected_recordings(rejected, answer)``, made
+  from the ``error_case(MediaRejected)`` failure and any answer; the requests
+  are built in the test (``test_rejected_media_is_masked_and_retried_once``).
 - ``error_connection``: the transport fails with a connection reset.
 - ``error_transport_timeout``: the transport times out.
 
@@ -156,11 +159,15 @@ __all__ = [
     "UnexpectedTransportError",
     "case_requests",
     "error_case",
+    "media_rejected_recordings",
 ]
 
 # a real 1x1 RGBA PNG, so endpoints that decode images accept it
 PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 PNG = base64.b64decode(PNG_BASE64)
+# another real 1x1 PNG (one red pixel): an attachment the rejection cases send next to PNG
+RED_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+RED_PNG = base64.b64decode(RED_PNG_BASE64)
 MID_INSTRUCTIONS = "From now on, answer in French."
 # long enough for providers' prompt caches, which only cache prefixes of 1024+ tokens
 LONG_INSTRUCTIONS = "Be brief.\n" + "\n".join(
@@ -195,6 +202,17 @@ whose answer does not fit (the ``structured_output_mismatch`` case)."""
 def error_case(cls: type[ModelError]) -> str:
     """The name of the recorded case whose provider error maps to ``cls``."""
     return f"error_{cls.__name__}"
+
+
+def media_rejected_recordings(rejected: Any, answer: Any) -> list[Any]:
+    """The ``media_rejected`` recordings, from the provider's ``MediaRejected`` failure and an answer.
+
+    In order: the image is rejected, the retry without it is answered; a
+    later request (the old image masked, a new one sent) is answered; the new
+    image is rejected, and so is the retry; a request without media is
+    rejected.
+    """
+    return [rejected, answer, answer, rejected, rejected, rejected]
 
 
 _CASE_CLASSES = {error_case(cls): cls for cls in ALL_ERRORS}
@@ -252,7 +270,7 @@ _TOOL_CASES = frozenset(
         "media_tool_result",
     }
 )
-_MEDIA_CASES = frozenset({"media_input", "media_tool_result"})
+_MEDIA_CASES = frozenset({"media_input", "media_tool_result", "media_rejected"})
 
 
 class LookupArgs(BaseModel):
@@ -794,6 +812,41 @@ class LLMAdapterContract:
                 sent, part.content_hash
             ), "media another adapter produced were sent instead of a note"
         assert wire_contains(sent, "produced earlier not shown"), "the media's note was not sent"
+
+    async def test_rejected_media_is_masked_and_retried_once(self, mode: str) -> None:
+        adapter = self._adapter("media_rejected")
+        image = Image.from_bytes(PNG, media_type="image/png")
+        red = Image.from_bytes(RED_PNG, media_type="image/png")
+        note = "not shown: the provider could not read it earlier"
+        first = LLMRequest(turns=[Input(parts=["What is in this image?", image])])
+        # rejected, then sent once more without the image, with a note
+        assert isinstance(await self._send(adapter, first, mode), LLMResponse)
+        sent = self.wire_requests()
+        assert len(sent) == 2
+        assert wire_contains(sent[0], PNG_BASE64)
+        assert not wire_contains(sent[1], PNG_BASE64) and wire_contains(sent[1], note)
+        # a later request: the rejected image is masked, a new one goes out
+        later = LLMRequest(
+            turns=[
+                *first.turns,
+                Output(parts=(Text(text="A pixel."),)),
+                Input(parts=["And this one?", red]),
+            ]
+        )
+        assert isinstance(await self._send(adapter, later, mode), LLMResponse)
+        sent = self.wire_requests()
+        assert len(sent) == 3
+        assert not wire_contains(sent[2], PNG_BASE64) and wire_contains(sent[2], note)
+        assert wire_contains(sent[2], RED_PNG_BASE64)
+        # a rejected retry propagates
+        with pytest.raises(MediaRejected):
+            await self._send(adapter, LLMRequest(turns=[Input(parts=["Again.", red])]), mode)
+        sent = self.wire_requests()
+        assert len(sent) == 5 and not wire_contains(sent[4], RED_PNG_BASE64)
+        # without media there is nothing to leave out: no retry
+        with pytest.raises(MediaRejected):
+            await self._send(adapter, case_requests("text_reply")[0], mode)
+        assert len(self.wire_requests()) == 6
 
     # ---- failures ----
 

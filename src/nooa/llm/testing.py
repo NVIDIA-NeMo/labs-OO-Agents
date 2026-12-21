@@ -42,6 +42,7 @@ from typing import Any, ClassVar
 
 from pydantic import ValidationError
 
+from nooa.llm.adapters._shared import RejectedMedia
 from nooa.llm.capabilities import Capabilities, MediaSupport
 from nooa.llm.errors import BadRequest, InvalidOutput, OutputLimit
 from nooa.llm.limiter import Limiter
@@ -91,7 +92,10 @@ class FakeAdapter:
     """An adapter that plays a script and records each request it is sent.
 
     ``requests`` holds every request in order, as the adapter got it (after
-    the ``LLM`` class applied the history rule). ``remaining`` counts the
+    the ``LLM`` class applied the history rule) and sent it: like the real
+    adapters, it leaves out an attachment refused with ``MediaRejected`` and
+    sends the request once more (``RejectedMedia``), so a retry is a request
+    of its own. ``remaining`` counts the
     script items left. When the script is used up, a ``strict`` adapter
     raises ``FakeExhausted``; otherwise it answers with empty text.
     ``max_output_tokens`` is the reply ceiling it reports (``None``: none);
@@ -115,6 +119,7 @@ class FakeAdapter:
         self.strict = strict
         self.usage = usage
         self.requests: list[LLMRequest] = []
+        self._rejected = RejectedMedia()  # the attachments this model refused
         self._script: deque[ScriptItem] = deque(script)
 
     @property
@@ -127,11 +132,11 @@ class FakeAdapter:
         self._script.extend(items)
 
     def send(self, request: LLMRequest) -> LLMResponse:
-        return self._next(request)
+        return self._rejected.send(request, self._next)
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         await asyncio.sleep(0)
-        return self._next(request)
+        return self._rejected.send(request, self._next)
 
     def _next(self, request: LLMRequest) -> LLMResponse:
         self.requests.append(request)

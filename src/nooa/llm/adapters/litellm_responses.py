@@ -67,6 +67,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from nooa._immutable_json import json_containers
 from nooa.llm.adapters._shared import (
+    RejectedMedia,
     StandardSettings,
     check_extra_fields,
     check_standard_settings,
@@ -380,6 +381,7 @@ class LiteLLMResponsesAdapter:
         self._api_key = read_api_key(ADAPTER_NAME, settings.api_key_env)
         self.settings = settings
         self.capabilities = capabilities
+        self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens = settings.max_output_tokens
         for fields in (settings, *settings.reasoning_settings.values()):
             check_extra_fields(ADAPTER_NAME, "extra_body", fields.extra_body or {}, _OWNED_FIELDS)
@@ -391,6 +393,14 @@ class LiteLLMResponsesAdapter:
         self._cache_marks = self._bridged and settings.cache_marks
 
     def send(self, request: LLMRequest) -> LLMResponse:
+        """Send ``request``; a refused attachment is left out and the call made once more."""
+        return self._rejected.send(request, self._send_once)
+
+    async def asend(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``send``."""
+        return await self._rejected.asend(request, self._asend_once)
+
+    def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one ``litellm.responses`` call."""
         kwargs = self._kwargs(request)
         try:
@@ -399,8 +409,8 @@ class LiteLLMResponsesAdapter:
             raise _failure(exc, request) from exc
         return self._response(request, response)
 
-    async def asend(self, request: LLMRequest) -> LLMResponse:
-        """Async twin of ``send``, through ``litellm.aresponses``."""
+    async def _asend_once(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``_send_once``, through ``litellm.aresponses``."""
         kwargs = self._kwargs(request)
         try:
             response = await litellm.aresponses(**kwargs)

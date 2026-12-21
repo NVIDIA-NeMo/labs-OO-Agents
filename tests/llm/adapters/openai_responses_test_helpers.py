@@ -28,7 +28,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.llm_suite import PNG_BASE64, error_case
+from tests.llm.contract.llm_suite import PNG_BASE64, error_case, media_rejected_recordings
 
 MODEL = "gpt-5-mini-2025-08-07"
 ENCRYPTED = (
@@ -266,6 +266,7 @@ RECORDINGS: dict[str, list[dict[str, Any]]] = {
     "error_connection": [{"raise": "connection"}, answer()],
     "error_transport_timeout": [{"raise": "timeout"}, answer()],
     **{error_case(cls): [recording, answer()] for cls, recording in ERRORS.items()},
+    "media_rejected": media_rejected_recordings(ERRORS[MediaRejected], answer()),
 }
 
 

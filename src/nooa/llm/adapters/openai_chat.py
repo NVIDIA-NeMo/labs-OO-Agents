@@ -66,6 +66,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from nooa._immutable_json import json_containers
 from nooa.llm.adapters._shared import (
+    RejectedMedia,
     StandardSettings,
     check_extra_fields,
     check_standard_settings,
@@ -352,12 +353,21 @@ class OpenAIChatAdapter:
         options["timeout"] = settings.timeout
         self.settings = settings
         self.capabilities = capabilities
+        self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens = settings.max_output_tokens
         self._prompt_cache_key = settings.prompt_cache_key or uuid.uuid4().hex
         self._client = openai.AsyncOpenAI(**options, http_client=http_client)
         self._sync_client = openai.OpenAI(**options, http_client=sync_http_client)
 
     def send(self, request: LLMRequest) -> LLMResponse:
+        """Send ``request``; a refused attachment is left out and the call made once more."""
+        return self._rejected.send(request, self._send_once)
+
+    async def asend(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``send``."""
+        return await self._rejected.asend(request, self._asend_once)
+
+    def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one Chat Completions call."""
         body, wrapped = self._body(request)
         try:
@@ -368,8 +378,8 @@ class OpenAIChatAdapter:
             raise _invalid_reply(exc) from exc
         return self._response(request, completion, wrapped)
 
-    async def asend(self, request: LLMRequest) -> LLMResponse:
-        """Async twin of ``send``."""
+    async def _asend_once(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``_send_once``."""
         body, wrapped = self._body(request)
         try:
             completion = await self._client.chat.completions.create(**body)

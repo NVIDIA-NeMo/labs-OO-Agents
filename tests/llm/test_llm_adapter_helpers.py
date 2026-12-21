@@ -19,16 +19,19 @@ from nooa.llm import (
     ConfigError,
     Input,
     LLMRequest,
+    MediaRejected,
     Tool,
     ToolResult,
 )
 from nooa.llm.adapters._shared import (
+    RejectedMedia,
     StandardSettings,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
     effective_settings,
     has_media,
+    healed_media_rejections,
     http_error_detail,
     json_instruction,
     keep_last_breakpoints,
@@ -388,3 +391,112 @@ def test_reasoning_settings_may_only_name_listed_levels():
         check_standard_settings("a", misspelled, caps)
     with pytest.raises(ConfigError, match=r"'low', which is not one of none"):
         check_standard_settings("a", _Settings(reasoning_settings={"low": {}}), Capabilities())
+
+
+# ---- rejected attachments ----
+
+_OTHER_PNG = Image.from_bytes(b"\x89PNG\r\n\x1a\nother", media_type="image/png")
+_LINK = Image.from_url("https://example.com/cat.png")
+_NOTE = "[image/png not shown: the provider could not read it earlier]"
+
+
+def _with_media(*media: Image) -> LLMRequest:
+    result = ToolResult(tool_call_id="c1", content=("shot", *media))
+    return LLMRequest(turns=[Input(parts=["see", *media, result])])
+
+
+def test_rejected_media_key_is_the_sha256_of_the_data_url():
+    import hashlib
+
+    assert RejectedMedia.key(PNG) == hashlib.sha256(PNG.data_url.encode()).hexdigest()
+    same = Image.from_bytes(b"\x89PNG\r\n\x1a\n", media_type="image/png")
+    assert RejectedMedia.key(same) == RejectedMedia.key(PNG)
+    assert RejectedMedia.key(_OTHER_PNG) != RejectedMedia.key(PNG)
+    assert RejectedMedia.key(_LINK) == hashlib.sha256(_LINK.data_url.encode()).hexdigest()
+
+
+def test_rejected_media_masks_remembered_media_in_parts_and_tool_results():
+    rejected = RejectedMedia()
+    request = _with_media(PNG)
+    assert rejected.mask(request) is request  # nothing remembered yet
+    assert rejected.remember(request) is True
+    masked = rejected.mask(_with_media(PNG, _OTHER_PNG))
+    (turn,) = masked.turns
+    assert turn.parts[:3] == ("see", _NOTE, _OTHER_PNG)
+    assert turn.parts[3].content == ("shot", _NOTE, _OTHER_PNG)
+    assert request.turns[0].parts[1] is PNG  # the request given is unchanged
+
+
+def test_rejected_media_remember_says_whether_there_were_attachments():
+    rejected = RejectedMedia()
+    assert rejected.remember(LLMRequest(turns=[Input(parts=["hi"])])) is False
+    assert rejected.remember(_with_media(_LINK)) is True
+    assert not has_media(rejected.mask(_with_media(_LINK)))
+
+
+def test_rejected_media_send_retries_once_without_the_refused_media():
+    rejected = RejectedMedia()
+    sent: list[LLMRequest] = []
+
+    def reject_media(request: LLMRequest) -> str:
+        sent.append(request)
+        if has_media(request):
+            raise MediaRejected("invalid image")
+        return "ok"
+
+    assert rejected.send(_with_media(PNG), reject_media) == "ok"
+    assert len(sent) == 2 and not has_media(sent[1])
+    # a later request is masked before it goes out: one call
+    assert rejected.send(_with_media(PNG), reject_media) == "ok"
+    assert len(sent) == 3
+
+
+def test_rejected_media_send_propagates_a_second_rejection_and_one_without_media():
+    rejected = RejectedMedia()
+    calls: list[LLMRequest] = []
+
+    def always(request: LLMRequest) -> str:
+        calls.append(request)
+        raise MediaRejected("invalid image")
+
+    with pytest.raises(MediaRejected):
+        rejected.send(_with_media(PNG), always)
+    assert len(calls) == 2
+    with pytest.raises(MediaRejected):
+        rejected.send(LLMRequest(turns=[Input(parts=["hi"])]), always)
+    assert len(calls) == 3
+
+
+async def test_rejected_media_asend_behaves_like_send():
+    rejected = RejectedMedia()
+    sent: list[LLMRequest] = []
+
+    async def reject_media(request: LLMRequest) -> str:
+        sent.append(request)
+        if has_media(request):
+            raise MediaRejected("invalid image")
+        return "ok"
+
+    assert await rejected.asend(_with_media(PNG), reject_media) == "ok"
+    assert len(sent) == 2 and not has_media(sent[1])
+    with pytest.raises(MediaRejected):
+        await rejected.asend(_with_media(PNG), lambda _r: _raise())
+
+
+async def _raise() -> str:
+    raise MediaRejected("still invalid")
+
+
+def test_healed_media_rejections_lists_the_rejections_a_retry_answered():
+    rejected = RejectedMedia()
+
+    def reject_media(request: LLMRequest) -> str:
+        if has_media(request):
+            raise MediaRejected("invalid image")
+        return "ok"
+
+    rejected.send(_with_media(PNG), reject_media)  # outside a block: nothing kept
+    with healed_media_rejections() as healed:
+        assert rejected.send(_with_media(_OTHER_PNG), reject_media) == "ok"
+        assert rejected.send(_with_media(PNG), reject_media) == "ok"  # masked: no rejection
+    assert [str(exc) for exc in healed] == ["invalid image"]

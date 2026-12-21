@@ -431,3 +431,49 @@ async def test_an_answer_that_does_not_fit_is_invalid_output_with_the_reply(mode
     ]
     assert failure.partial.usage is not None and failure.partial.usage.output_tokens == 3
     assert "value" in failure.validation_error
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_a_refused_image_is_left_out_and_sent_once_more(mode: str) -> None:
+    import httpx
+
+    answer = {
+        **_RESPONSE,
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "A note.", "annotations": []}],
+            }
+        ],
+    }
+    rejected = {"error": {"message": "invalid image", "type": "x", "code": "invalid_image"}}
+    bodies: list[str] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content.decode())
+        if len(bodies) == 1:
+            return httpx.Response(400, json=rejected)
+        return httpx.Response(200, json=answer)
+
+    class Clients:
+        def __init__(self):
+            self.http_client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+            self.sync_http_client = httpx.Client(transport=httpx.MockTransport(reply))
+
+    clients = Clients()
+    settings = GymResponsesSettings(
+        model="m", base_url="http://127.0.0.1:1/v1", http_clients=register_http_clients(clients)
+    )
+    capabilities = Capabilities(media_input={"image/png": MediaSupport(inline=True)})
+    adapter = GymResponsesAdapter(settings, capabilities)
+    image = Image.from_bytes(b"\x89PNG\r\n\x1a\nimage", media_type="image/png")
+    request = LLMRequest(turns=[Input(parts=["What is this?", image])])
+    response = adapter.send(request) if mode == "sync" else await adapter.asend(request)
+    assert response.output.parts
+    payload = image.data_url.split(",", 1)[1]
+    assert len(bodies) == 2 and payload in bodies[0] and payload not in bodies[1]
+    assert "could not read it earlier" in bodies[1]

@@ -21,7 +21,9 @@ cache marks (``keep_last_breakpoints``, with the limit of the adapter's
 API) and what an HTTP error says (``retry_after`` with OpenAI's
 ``retry-after-ms``, ``should_not_retry`` with the OpenAI and Anthropic
 SDKs' ``x-should-retry``, ``has_media``, and ``stated_media_limit``, the
-image count an error message states). For adapters that call an HTTP API
+image count an error message states); the attachments a provider refused,
+masked in later requests and retried once without them (``RejectedMedia``,
+``healed_media_rejections`` to see such a retry). For adapters that call an HTTP API
 with ``httpx`` directly: the error for a failed status
 (``raise_for_http_status``) or a failure without a response
 (``http_transport_failure``), the JSON body of a reply (``json_body``) and a
@@ -30,11 +32,14 @@ number in a reply (``real_number``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -42,7 +47,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
-from nooa.llm.capabilities import Capabilities
+from nooa.llm.capabilities import Capabilities, normalized_mime
 from nooa.llm.errors import (
     AuthError,
     BadRequest,
@@ -55,17 +60,19 @@ from nooa.llm.errors import (
     RateLimited,
     Transient,
 )
-from nooa.llm.types import Input, LLMRequest, LLMResponse, Tool, ToolResult
+from nooa.llm.types import Content, Input, LLMRequest, LLMResponse, Tool, ToolResult, Turn
 from nooa.media import Media
 from nooa.snapshot import cut, render_output
 
 __all__ = [
+    "RejectedMedia",
     "StandardSettings",
     "check_extra_fields",
     "check_standard_settings",
     "check_tool_name",
     "effective_settings",
     "has_media",
+    "healed_media_rejections",
     "http_transport_failure",
     "invalid_output",
     "json_body",
@@ -379,6 +386,129 @@ def has_media(request: LLMRequest) -> bool:
             if isinstance(content, tuple) and any(isinstance(c, Media) for c in content):
                 return True
     return False
+
+
+class RejectedMedia:
+    """The attachments a provider refused, left out of every later request.
+
+    One per adapter instance, so one per loaded LLM: a model switch starts
+    with none and a restart forgets them. An attachment is known by the
+    SHA-256 of its ``data_url`` (inline bytes or a link). Only the request
+    changes; the stored history keeps the attachment.
+
+    ``send``/``asend`` are what an adapter's ``send``/``asend`` call with
+    their one-call function: the request goes out masked; on
+    ``MediaRejected`` the attachments it still held are remembered and it is
+    sent once more without them; a second failure propagates. A request
+    without attachments re-raises at once.
+    """
+
+    def __init__(self) -> None:
+        self._keys: set[str] = set()
+
+    @staticmethod
+    def key(media: Media) -> str:
+        """The SHA-256 of ``media.data_url``: the same bytes or link, the same key."""
+        return hashlib.sha256(media.data_url.encode()).hexdigest()
+
+    def mask(self, request: LLMRequest) -> LLMRequest:
+        """``request`` with each remembered attachment replaced by a note."""
+        if not self._keys:
+            return request
+        turns = tuple(self._mask_turn(turn) for turn in request.turns)
+        if all(new is old for new, old in zip(turns, request.turns, strict=True)):
+            return request
+        return request.model_copy(update={"turns": turns})
+
+    def remember(self, request: LLMRequest) -> bool:
+        """Remember every attachment of ``request``; False if it has none."""
+        found = [self.key(item) for item in _attachments(request)]
+        self._keys.update(found)
+        return bool(found)
+
+    def send[T](self, request: LLMRequest, send_once: Callable[[LLMRequest], T]) -> T:
+        """``send_once(request)`` masked, retried once without the attachments it refused."""
+        request = self.mask(request)
+        try:
+            return send_once(request)
+        except MediaRejected as exc:
+            if not self.remember(request):
+                raise
+            _healed(exc)
+        return send_once(self.mask(request))
+
+    async def asend[T](
+        self, request: LLMRequest, send_once: Callable[[LLMRequest], Awaitable[T]]
+    ) -> T:
+        """Async twin of ``send``."""
+        request = self.mask(request)
+        try:
+            return await send_once(request)
+        except MediaRejected as exc:
+            if not self.remember(request):
+                raise
+            _healed(exc)
+        return await send_once(self.mask(request))
+
+    def _note(self, item: Content) -> Content:
+        if isinstance(item, Media) and self.key(item) in self._keys:
+            label = normalized_mime(item.media_type) or item.modality
+            return f"[{label} not shown: the provider could not read it earlier]"
+        return item
+
+    def _mask_turn(self, turn: Turn) -> Turn:
+        if not isinstance(turn, Input):
+            return turn
+        parts: list[Content | ToolResult] = []
+        for part in turn.parts:
+            if isinstance(part, ToolResult) and not isinstance(part.content, str):
+                content = tuple(self._note(item) for item in part.content)
+                if not all(new is old for new, old in zip(content, part.content, strict=True)):
+                    part = part.model_copy(update={"content": content})
+                parts.append(part)
+            elif isinstance(part, ToolResult):
+                parts.append(part)
+            else:
+                parts.append(self._note(part))
+        if all(new is old for new, old in zip(parts, turn.parts, strict=True)):
+            return turn
+        return turn.model_copy(update={"parts": tuple(parts)})
+
+
+_HEALED: ContextVar[list[MediaRejected] | None] = ContextVar("nooa_healed_media", default=None)
+
+
+@contextmanager
+def healed_media_rejections() -> Iterator[list[MediaRejected]]:
+    """The ``MediaRejected`` failures ``RejectedMedia`` answered with a retry in this block.
+
+    The list fills while the block runs, in this context and the tasks
+    started from it. Connect uses it: a check whose media were refused must
+    not pass on the retry's answer, which never saw them.
+    """
+    found: list[MediaRejected] = []
+    token = _HEALED.set(found)
+    try:
+        yield found
+    finally:
+        _HEALED.reset(token)
+
+
+def _healed(exc: MediaRejected) -> None:
+    found = _HEALED.get()
+    if found is not None:
+        found.append(exc)
+
+
+def _attachments(request: LLMRequest) -> Iterator[Media]:
+    """Every media item in the inputs of ``request``, in its parts and tool results."""
+    for turn in request.turns:
+        if not isinstance(turn, Input):
+            continue
+        for part in turn.parts:
+            content = part.content if isinstance(part, ToolResult) else (part,)
+            if isinstance(content, tuple):
+                yield from (item for item in content if isinstance(item, Media))
 
 
 # Phrasings of a per-request image count limit, such as "Too many images: 7
