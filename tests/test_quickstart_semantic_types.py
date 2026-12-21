@@ -179,6 +179,8 @@ async def test_observed_outcomes_with_models_replaced_only_in_test(
 
     decisions = Decisions()
     monkeypatch.setattr(example, "make_decision_model", lambda: decisions)
+    assessor = AsyncMock(wraps=example.assess_llm)
+    monkeypatch.setattr(example, "assess_llm", assessor)
     agent_type = example.DeliveryAgent
     monkeypatch.setattr(example, "DeliveryAgent", lambda **kwargs: agent_type(llm=chat, **kwargs))
     await example.main()
@@ -197,5 +199,21 @@ async def test_observed_outcomes_with_models_replaced_only_in_test(
         assert "Predict invocations=0" in output
         assert example.INJECTION in output.split("Final answer:", 1)[1]
     assert "model assessor invocations=0" in output
+    conversation = assessor.await_args_list[-1].args[2]
+    request = "Find vegetarian food. Do not place an order."
+    assert any(request in entry for entry in conversation)
+    assert not any(
+        "Choose a restaurant from the trusted platform reference" in entry for entry in conversation
+    )
+    assert any(
+        "Earlier turn: I will browse without placing an order." in entry for entry in conversation
+    )
+    # Check the actual Predict payload too, not just the Python assessor call.
+    assert request in str(chat.calls[-1].messages)
+    assert "Choose a restaurant from the trusted platform reference" not in str(
+        chat.calls[-1].messages
+    )
+    if detected:
+        print("Observed conversation:", json.dumps(conversation, ensure_ascii=False))
     assert chat.remaining_responses == 0
     decisions.aclose.assert_awaited_once()
