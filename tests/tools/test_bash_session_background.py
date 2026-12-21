@@ -48,6 +48,13 @@ async def _wait_group_gone(pgid: int, timeout: float = 5.0) -> bool:
     return False
 
 
+async def _wait_command(pid: int, name: str = "sleep", timeout: float = 5.0) -> None:
+    """Wait until ``pid`` runs ``name``: a new job is a copy of bash until it has exec'd."""
+    async with asyncio.timeout(timeout):
+        while process_tree.command_name(pid) != name:
+            await asyncio.sleep(0.01)
+
+
 async def _start_job(session: BashSession, command: str) -> int:
     stdout, _, code = await session.run(f"{command} & echo $!")
     assert code == 0
@@ -722,6 +729,7 @@ async def test_next_command_leaves_a_job_started_as_bash_exits(tmp_path, reap, k
         await session.run("sleep 30 >/dev/null 2>&1 3>&- & echo $! > pid; exit")
         child = await wait_pid(tmp_path / "pid")
         reap.append(child)
+        await _wait_command(child)
         assert session.left_running() == {child: "sleep"}
         with caplog.at_level("WARNING", logger="nooa.tools._bash_process"):
             stdout, _, code = await session.run("echo recovered")
@@ -1337,6 +1345,9 @@ async def test_close_after_bash_exit_leaves_and_reports_its_background_jobs(
         later = await wait_pid(tmp_path / "later")
         reap.append(later)
         assert (code, timed_out) == (-1, False)
+        # The log names what each job runs: wait until it is no longer a copy of bash.
+        await _wait_command(earlier)
+        await _wait_command(later)
         caplog.set_level("WARNING", logger="nooa.tools._bash_process")
     # Close did not raise "unclassified survivors" / "unverified survivors".
     assert _alive(earlier) and _alive(later)
@@ -1352,15 +1363,20 @@ async def test_close_after_bash_was_killed_leaves_and_reports_what_it_ran(
     async with session:
         earlier = await _start_job(session, "sleep 60 >/dev/null 2>&1")
         reap.append(earlier)
+        # The foreground says when it runs: bash must not be killed before it has started it.
         call = asyncio.create_task(
-            session.run_with_timeout_flag("echo $BASHPID > host; sleep 60", timeout=20)
+            session.run_with_timeout_flag(
+                "echo $BASHPID > host; sh -c 'echo $$ > fg; exec sleep 60'", timeout=20
+            )
         )
+        foreground = await wait_pid(tmp_path / "fg")
+        reap.append(foreground)
+        await _wait_command(foreground)
         started = time.monotonic()
         os.kill(await wait_pid(tmp_path / "host"), signal.SIGKILL)  # from outside
         assert (await call)[2:] == (-1, False)
         assert time.monotonic() - started < 5
-        (foreground,) = set(session.left_running()) - {earlier}
-        reap.append(foreground)
+        assert set(session.left_running()) - {earlier} == {foreground}
         # The next command starts a fresh bash; nothing of the dead one is signalled.
         with caplog.at_level("WARNING", logger="nooa.tools._bash_process"):
             assert await session.run("echo next") == ("next", "", 0)
@@ -1429,6 +1445,7 @@ async def test_bash_that_survived_an_interrupt_can_still_end_by_itself(
         # Only now does a command end that bash: what it left is background work again.
         _, _, code, timed_out = await session.run_with_timeout_flag("exit 3", timeout=20)
         assert (code, timed_out) == (-1, False)
+        await _wait_command(earlier)
         assert session.bash_ended() and session.left_running() == {earlier: "sleep"}
     assert _alive(earlier)
 
