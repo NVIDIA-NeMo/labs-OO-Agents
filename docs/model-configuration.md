@@ -45,6 +45,9 @@ Pick `model_name` and `client_type` by the endpoint's API:
 | Anthropic Messages | `anthropic/your-model` | `completion` |
 
 For Anthropic, set `api_base` to the server root without the final `/v1`.
+The Anthropic Messages interface needs the Anthropic SDK, which is an optional
+extra: install it with `uv add "nooa[anthropic]"`. Without it, loading such a
+model fails with that command in the error.
 
 For Responses entries, also add:
 

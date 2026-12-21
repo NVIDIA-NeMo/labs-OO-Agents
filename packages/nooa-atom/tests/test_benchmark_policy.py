@@ -5,13 +5,13 @@
 import asyncio
 import inspect
 import json
+import shutil
 
 import pytest
-from atom_test_agents import CellLLM, cell
+from atom_test_agents import CellLLM, atom_harness, cell
 from nooa_atom.agent.base import AtomAgentBase
 from nooa_atom.agent.done_reflection import DoneReflectionPlan
 from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyGuard, BenchmarkPolicyViolation
-from nooa_atom.gym import AtomHarness
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.session import TurnFailedError
@@ -39,7 +39,7 @@ class PolicyFake(CellLLM):
 
 def harness(tmp_path, responses, **kwargs):
     client = PolicyFake(responses)
-    result = AtomHarness(
+    result = atom_harness(
         llm=client,
         workdir=tmp_path,
         sessions_dir=tmp_path / "sessions",
@@ -158,7 +158,7 @@ def test_missing_explicit_configuration_is_rejected_by_constructor_and_options(t
     client = PolicyFake([])
     path = tmp_path / "policy.json"
     with pytest.raises(ValueError):
-        AtomHarness(llm=client, benchmark_policy_path=path, **config)
+        atom_harness(llm=client, benchmark_policy_path=path, **config)
     receipt = json.loads(path.read_text())
     assert receipt["phase"] == "final" and receipt["verdict"] == "fail"
     assert not client.requests
@@ -187,7 +187,7 @@ def test_invalid_policy_is_not_coerced_or_ignored(tmp_path, key, value):
     config = {**CONFIG, key: value}
     path = tmp_path / "policy.json"
     with pytest.raises(ValueError):
-        AtomHarness(llm=PolicyFake([]), benchmark_policy_path=path, **config)
+        atom_harness(llm=PolicyFake([]), benchmark_policy_path=path, **config)
     assert json.loads(path.read_text())["verdict"] == "fail"
     with pytest.raises((TypeError, ValueError)):
         SessionOptions(workspace=tmp_path, agent_spec="unused", **config)
@@ -214,7 +214,7 @@ def test_policy_inheritance_is_explicit_and_preserves_routing_names(tmp_path):
 def test_worker_only_extras_remain_compatible_but_experiment_typos_fail(tmp_path):
     client = PolicyFake([])
     with pytest.raises(ValueError, match="unknown benchmark/experiment keys"):
-        AtomHarness(
+        atom_harness(
             llm=client,
             benchmark_policy_path=tmp_path / "policy.json",
             experimental_unknown=False,
@@ -641,6 +641,101 @@ async def test_repeated_cancellation_does_not_orphan_teardown(tmp_path, monkeypa
     receipt = h.benchmark_policy_receipt()
     assert all(row["closed"] for row in receipt["sessions"])
     assert not h.benchmark_guard._unsubscribe
+
+
+@pytest.mark.parametrize(
+    "ending", ["done", "episode_error", "registry_error", "cancel_cleanup", "retry_succeeds"]
+)
+async def test_guard_waits_for_scope_only_shell_before_sealing_evidence(
+    tmp_path, monkeypatch, ending
+):
+    from nooa.tools._bash_session import BashSession
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    attempts = 0
+    primary = ValueError("episode failed")
+    failure = OSError("private shell cleanup failure")
+
+    async def close():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            entered.set()
+            await release.wait()
+            if ending == "retry_succeeds":
+                return
+        raise failure
+
+    from nooa_atom.gym import AtomHarness
+
+    class Harness(AtomHarness):
+        async def episode(self, root, task):
+            # The invocation scope owns this extra shell, not SessionRegistry.
+            monkeypatch.setattr(BashSession(), "close", close)
+            if ending == "episode_error":
+                raise primary
+            return await super().episode(root, task)
+
+    if ending == "registry_error":
+        close_all = SessionRegistry.close_all
+
+        async def fail_registry(registry):
+            await close_all(registry)
+            raise primary
+
+        monkeypatch.setattr(SessionRegistry, "close_all", fail_registry)
+
+    h = atom_harness(
+        harness=Harness,
+        llm=PolicyFake([cell(DONE)]),
+        workdir=tmp_path,
+        benchmark_policy_path=tmp_path / "policy.json",
+        **CONFIG,
+    )
+    owned = h._owned_root
+    running = asyncio.create_task(solve(h))
+    try:
+        await asyncio.wait_for(entered.wait(), 20)
+        assert all(entry["session"]._closed for entry in h.benchmark_guard.sessions.values())
+        assert json.loads(h.benchmark_guard.path.read_text())["phase"] == "pending"
+        assert owned.exists()
+        if ending == "cancel_cleanup":
+            for _ in range(2):
+                running.cancel("caller cancelled cleanup")
+                await asyncio.sleep(0)
+                assert not running.done()
+        release.set()
+        if ending == "retry_succeeds":
+            assert (await running).report == "accepted"
+            assert h.benchmark_policy_receipt()["verdict"] == "pass"
+            assert not owned.exists()
+        else:
+            if ending == "cancel_cleanup":
+                with pytest.raises(asyncio.CancelledError, match="caller cancelled cleanup"):
+                    await running
+            elif ending == "registry_error":
+                with pytest.raises(BenchmarkPolicyViolation) as raised:
+                    await running
+                assert raised.value.__cause__ is primary
+            else:
+                expected = primary if ending == "episode_error" else failure
+                with pytest.raises(type(expected)) as raised:
+                    await running
+                assert raised.value is expected
+            receipt = h.benchmark_policy_receipt()
+            assert receipt["phase"] == "final" and receipt["verdict"] == "fail"
+            assert receipt["outcome"] == ("cancelled" if ending == "cancel_cleanup" else "error")
+            codes = {"shell_scope_close_failed"}
+            if ending == "registry_error":
+                codes.add("close_failed")
+            assert {v["code"] for v in receipt["violations"]} == codes
+            assert str(failure) not in json.dumps(receipt)
+            assert owned.exists()
+        assert attempts == 2
+    finally:
+        release.set()
+        await asyncio.gather(running, return_exceptions=True)
+        shutil.rmtree(owned, ignore_errors=True)
 
 
 async def test_opaque_runtime_drift_still_has_bounded_final_failure_receipt(tmp_path):
@@ -1204,7 +1299,7 @@ async def test_an_episode_that_ends_on_a_closing_refusal_keeps_its_session_recor
     # The root session is closing and asks for its next model call. The verdict passes, but the
     # episode is an error: what the harness recorded for it must stay for diagnosis.
     client = PolicyFake([cell("self.session._session._closing = True\n")])
-    h = AtomHarness(
+    h = atom_harness(
         llm=client,
         workdir=tmp_path,
         benchmark_policy=POLICY,
@@ -1238,7 +1333,7 @@ async def test_records_are_kept_when_a_refusal_was_handled_but_no_result_came(tm
         "return_result(Done(explanation='no result', result='text, not a TaskResult'))\n"
     )
     client = PolicyFake([cell(parent), cell("self.session._session._closing = True\n")])
-    h = AtomHarness(
+    h = atom_harness(
         llm=client,
         workdir=tmp_path,
         benchmark_policy=POLICY,
@@ -1269,7 +1364,7 @@ async def test_records_are_kept_when_a_rollout_with_a_handled_refusal_succeeds(t
         "try:\n await job\nexcept BaseException:\n pass\n"
     )
     client = PolicyFake([cell(parent), cell("self.session._session._closing = True\n"), cell(DONE)])
-    h = AtomHarness(
+    h = atom_harness(
         llm=client,
         workdir=tmp_path,
         benchmark_policy=POLICY,

@@ -10,8 +10,10 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from typing import Any
 
-import anthropic
 import pytest
+
+# The Anthropic SDK is an optional extra (nooa[anthropic]); without it these tests do not apply.
+anthropic = pytest.importorskip("anthropic")
 from pydantic import BaseModel, Field, ValidationError
 
 from nooa.llm import (

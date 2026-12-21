@@ -44,20 +44,21 @@ dependencies = [
     # from mcp-nemo-oo-agents (now internal)
     "httpx>=0.27.0",
     # the OpenAI adapters of nooa.llm call the OpenAI SDK directly
-    "openai>=2.54.0",
+    # 2.45.0 is the version NeMo Gym pins; the adapters' tests pass on it.
+    "openai>=2.45.0",
     "openinference-instrumentation-litellm>=0.1.30",
     # `nooa connect` locks its registry with fcntl on POSIX and with filelock on
     # native Windows (no fcntl there). Only filelock's Windows lock is used, so
     # CVE-2026-112940 (ReadWriteLock) and CVE-2026-112909 (UnixFileLock) do not apply.
     "filelock>=3.29.4; sys_platform == 'win32'",
-    # the anthropic-messages adapter of nooa.llm calls the Anthropic SDK directly
-    "anthropic>=2.8.0",
     # Security floors for transitive runtime deps (via httpx/openai and
     # requests), so installs that don't use our uv.lock skip the versions
     # nSpect flags: anyio<4.15.1 (CVE-2026-63374) and urllib3<2.8.0
     # (CVE-2026-97687, CVE-2026-97689).
     "anyio>=4.15.1",
     "urllib3>=2.8.0",
+    # Native creation times for shell cleanup on hosts without Linux procfs.
+    "psutil>=7.2.2; os_name == 'posix' and sys_platform != 'linux'",
 ]
 
 [project.urls]
@@ -123,6 +124,10 @@ members = [
 # core/plugin distribution. No version floor, matching the existing policy in
 # packages/*/pyproject.toml: published wheels declare what they actually need
 # rather than being locked to their co-released version.
+# The anthropic-messages adapter of nooa.llm calls the Anthropic SDK directly. It is an
+# extra, not a requirement: a host that brings its own model server (NeMo Gym) never loads
+# that adapter and pins an older SDK. Without it the adapter refuses to load and says so.
+anthropic = ["anthropic>=2.8.0"]
 cli = ["nooa-cli"]
 memory = ["nooa-memory"]
 bench = ["nooa-bench"]
@@ -361,6 +366,10 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "*.ipynb" = ["E402"]  # Notebooks often have config before imports
+# These test modules skip as a whole when the optional Anthropic SDK is not installed, so
+# pytest.importorskip has to run before their imports of the adapter.
+"tests/llm/adapters/test_anthropic_messages.py" = ["E402"]
+"tests/llm/adapters/test_anthropic_messages_contract.py" = ["E402"]
 # Tests intentionally use legacy typing syntax (Optional[X], Union[X,Y], Generic[T])
 # to verify that _get_complex_type() handles those annotation forms correctly.
 "tests/test_pure_functions_gl105.py" = ["UP007", "UP045", "UP046"]

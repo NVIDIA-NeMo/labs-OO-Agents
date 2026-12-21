@@ -15,6 +15,9 @@ from typing import Any
 
 import pytest
 
+# The Anthropic SDK is an optional extra (nooa[anthropic]); without it these tests do not apply.
+pytest.importorskip("anthropic")
+
 from nooa.llm import Capabilities, OutputLimit
 from nooa.llm.adapters.anthropic_messages import (
     AnthropicMessagesAdapter,
