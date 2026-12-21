@@ -8,6 +8,7 @@ request from the compacted history and sends it again, once. Without a
 summarizer there is no recovery: the error propagates.
 """
 
+import asyncio
 import re
 
 import pytest
@@ -326,3 +327,31 @@ async def test_each_forced_summary_covers_exactly_the_events_it_replaces():
     # A fact is gone from the history only if a summary that replaced it kept it.
     history = " ".join(str(event) for event in agent.event_manager.values())
     assert all(f"FACT{index}" in history for index in range(4))
+
+
+@pytest.mark.asyncio
+async def test_applying_a_finished_summary_counts_as_a_compaction():
+    agent = _A(llm=fake_llm("unused"))
+    install_summarizer(SummarizationConfig(preserve_recent=2), agent)
+    summarizer = agent._summarizers[0]
+    for index in range(3):
+        agent.event_manager.add(Message(content=f"old message {index}"))
+    tags = [tag for tag, _event in agent.event_manager.items()]
+
+    async def finished():
+        return None
+
+    summarizer._pending_task = asyncio.ensure_future(finished())
+    await summarizer._pending_task
+    summarizer._pending_range = (tags[0], tags[1])
+    summarizer._pending_summary = "SUMMARY OF OLD MESSAGES"
+    if hasattr(summarizer, "_pending_source"):
+        summarizer._pending_source = tuple(
+            (tag, event.id) for tag, event in list(agent.event_manager.items())[:2]
+        )
+    try:
+        # Two events are left, which the forced compaction keeps as they are.
+        assert await summarizer.compact_now() is True
+    finally:
+        await summarizer.aclose()
+    assert "SUMMARY OF OLD MESSAGES" in str(list(agent.event_manager.items()))

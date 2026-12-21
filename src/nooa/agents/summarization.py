@@ -624,7 +624,9 @@ class SummarizationAgent(Agent):
             return False
         if self._pending_task is not None:
             await asyncio.gather(self._pending_task, return_exceptions=True)
-            self._apply_pending_summary()
+            applied = self._apply_pending_summary()
+        else:
+            applied = False
         budget = self._input_token_budget()
         count = char_approximate_token_counter
         keep = self._compaction_keep()
@@ -665,7 +667,7 @@ class SummarizationAgent(Agent):
             changed = True
             if end == selected[-1][0]:
                 break
-        return changed
+        return changed or applied
 
     @hidden
     @no_trace
@@ -725,8 +727,8 @@ class SummarizationAgent(Agent):
 
     @hidden
     @no_trace
-    def _apply_pending_summary(self) -> None:
-        """Apply a completed summary to the target event manager.
+    def _apply_pending_summary(self) -> bool:
+        """Apply a completed summary to the target event manager; True if it was applied.
 
         Called only from ``_handle_before_turn``. Running exclusively at
         the turn boundary guarantees the next ``_build_messages()`` sees
@@ -734,11 +736,9 @@ class SummarizationAgent(Agent):
         check at AfterTurn reads fresh stats — no cascade from stale
         cached totals possible.
         """
-        if self._pending_task is None:
-            return
-
-        if not self._pending_task.done():
-            return
+        if self._pending_task is None or not self._pending_task.done():
+            return False
+        applied = False
 
         # Get the result (summary is stored in _pending_summary by _run_summarization)
         if self._pending_summary is not None and self._pending_range is not None:
@@ -746,6 +746,7 @@ class SummarizationAgent(Agent):
             try:
                 assert self.target_event_manager is not None
                 self.target_event_manager.collapse(start_tag, end_tag, self._pending_summary)
+                applied = True
                 logger.debug(f"Applied summary: {start_tag} -> {end_tag}")
             except Exception as e:
                 logger.warning(f"Failed to apply summary: {e}")
@@ -754,6 +755,7 @@ class SummarizationAgent(Agent):
         self._pending_task = None
         self._pending_range = None
         self._pending_summary = None
+        return applied
 
     # -------------------------------------------------------------------------
     # Utility methods
@@ -1424,7 +1426,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
 
     @hidden
     @no_trace
-    def _apply_pending_summary(self) -> None:
+    def _apply_pending_summary(self) -> bool:
         if self._pending_task is not None and self._pending_task.done():
             if self._pending_source and self._pending_range:
                 try:
@@ -1436,7 +1438,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                     logger.warning("Discarding stale summary: source events changed")
                     self._pending_summary = None
             self._pending_source = None
-        super()._apply_pending_summary()
+        return super()._apply_pending_summary()
 
     @classmethod
     def install(
