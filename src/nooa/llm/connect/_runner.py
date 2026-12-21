@@ -190,21 +190,17 @@ def _candidate(
     return entry
 
 
-def _media_type(part: Any) -> str | None:
-    """The MIME type of a media part, or ``None`` when ``part`` is not media."""
-    from nooa.media import Audio, File, Image, Video
-
-    if isinstance(part, (Image, Audio, Video, File)):
-        return getattr(part, "media_type", None) or "application/octet-stream"
-    return None
-
-
 def _unclaimed(request: LLMRequest, trial: Any) -> str | None:
     """What the request uses that the trial capabilities don't claim, or ``None``.
 
     The ``LLM`` class would reject the tools or mask the media before the
     request reaches the endpoint, so such a check could never test them.
+    Media are judged by the history rule itself: the media type and how it
+    is sent (inline or as a link).
     """
+    from nooa.llm._history import _media_label, _media_note
+    from nooa.media import Media
+
     if request.tools and not trial.tools:
         return "tools"
     for turn in request.turns:
@@ -215,9 +211,9 @@ def _unclaimed(request: LLMRequest, trial: Any) -> str | None:
             content = getattr(part, "content", None)
             inner = content if isinstance(content, (list, tuple)) else [part]
             for item in inner:
-                media_type = _media_type(item)
-                if media_type is not None and trial.media_support(media_type) is None:
-                    return f"{media_type} media"
+                if isinstance(item, Media) and _media_note(item, trial) is not None:
+                    inline = item.data_url[:5].lower() == "data:"
+                    return f"{_media_label(item)} media {'inline' if inline else 'as a link'}"
     return None
 
 

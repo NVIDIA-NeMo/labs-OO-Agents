@@ -31,6 +31,7 @@ from nooa.llm import (
     LLMUsage,
     MediaLimit,
     MediaRejected,
+    MediaSupport,
     Output,
     OutputLimit,
     RateLimited,
@@ -399,8 +400,19 @@ def test_a_request_the_trial_capabilities_dont_allow_is_invalid():
         [Check("tools", request, passed), Check("media:image/png", with_image, passed)],
     )
     assert [r.status for r in results] == ["invalid", "invalid"]
-    assert "uses tools" in results[0].detail and "uses image/png media" in results[1].detail
+    assert "uses tools" in results[0].detail and "uses image/png media inline" in results[1].detail
     assert not ScriptAdapter.sent and not ScriptAdapter.built
+
+
+def test_a_link_under_an_inline_only_trial_is_invalid():
+    # The history rule would replace the link with a note, so the check
+    # could pass on a text reply without the endpoint ever seeing the image.
+    link = LLMRequest(turns=[Input(parts=["What is this?", Image.from_url("https://x/cat.png")])])
+    trial = Capabilities(media_input={"image/*": MediaSupport(inline=True)})
+    results = run(ScriptPlugin(), SETTINGS, [Check("media:image/png", link, passed, trial=trial)])
+    assert [r.status for r in results] == ["invalid"]
+    assert "uses image/png media as a link" in results[0].detail
+    assert not ScriptAdapter.sent
 
 
 def test_a_judge_that_fails_is_invalid():
