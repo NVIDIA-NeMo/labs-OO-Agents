@@ -393,3 +393,31 @@ async def test_user_parameter_named_llm_is_not_consumed_as_framework_override(
     assert len(default_llm.requests) == 1
     assert routing_hooks.generations[-1]["llm.model_name"] == "default-model"
     assert routing_hooks.generations[-1]["llm.selection_source"] == "agent_default"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hooked", [False, True])
+async def test_the_trace_view_of_a_request_is_built_only_for_a_hook(
+    monkeypatch: pytest.MonkeyPatch, routing_hooks: RoutingHooks, hooked: bool
+) -> None:
+    from nooa.runtime import request_view
+
+    built: list[int] = []
+    real = request_view.request_messages
+
+    def counting(turns: Any) -> list[dict[str, Any]]:
+        built.append(1)
+        return real(turns)
+
+    monkeypatch.setattr(request_view, "request_messages", counting)
+
+    class RoutingAgent(Agent, llm=_llm("default-model", "default")):
+        @strategy(PredictStrategy())
+        async def summarize(self, text: str) -> str:
+            """Summarize text."""
+            ...
+
+    agent = RoutingAgent()
+    set_hooks(cast(Any, routing_hooks) if hooked else None)
+    assert await agent.summarize("hello") == "default"
+    assert len(built) == (1 if hooked else 0)

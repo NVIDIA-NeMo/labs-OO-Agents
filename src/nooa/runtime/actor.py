@@ -77,7 +77,7 @@ from nooa.runtime.harness_metrics import (
     restore_harness_metrics,
     start_harness_metrics,
 )
-from nooa.runtime.hooks import call_after_hook, call_before_hook, call_on_llm_call
+from nooa.runtime.hooks import call_after_hook, call_before_hook, call_on_llm_call, get_hooks
 from nooa.runtime.request_recovery import RequestRecovery, request_recoveries_for
 
 logger = logging.getLogger(__name__)
@@ -970,14 +970,16 @@ class ActorRuntime:
             )
             # Tracing hook fires AFTER middleware pre-processing, so it sees the
             # final (possibly modified) request, in the OpenAI-shaped trace view.
-            call_before_hook(
-                "on_messages_built",
-                agent=self.agent,
-                method_name=self._current_method.__name__,
-                messages=request_messages(ctx.request.turns),
-                generation_id=current_generation_id or "",
-                context_stats=built.stats,
-            )
+            # That view copies inline media, so it is built only for a hook.
+            if get_hooks():
+                call_before_hook(
+                    "on_messages_built",
+                    agent=self.agent,
+                    method_name=self._current_method.__name__,
+                    messages=request_messages(ctx.request.turns),
+                    generation_id=current_generation_id or "",
+                    context_stats=built.stats,
+                )
             assert ctx.client is not None and sent is not None
             ctx.response = await acall_counting(ctx.client, ctx.request)
             return ctx
