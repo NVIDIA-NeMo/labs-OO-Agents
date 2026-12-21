@@ -1166,8 +1166,11 @@ class SessionRegistry:
             )
         info = self.store.get(child_id)
         # The record gives the child's own options; the parent passes on
-        # what it does not record (the depth cap) and a client it shares.
-        shared_llm = parent.options.llm if (info.model or None) == parent.options.model else None
+        # what it does not record (the depth cap) and a client it shares:
+        # only one loaded at the child's own model and saved reasoning level.
+        same_model = (info.model or None) == parent.options.model
+        same_level = (info.reasoning or None) == parent._loaded_level
+        shared_llm = parent.options.llm if same_model and same_level else None
 
         async def trace(child: Session) -> None:
             trace_under_caller(child)

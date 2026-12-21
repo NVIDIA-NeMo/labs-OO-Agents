@@ -493,6 +493,27 @@ async def test_a_same_model_child_shares_the_parents_client(root_options, sessio
         await registry.close_all()
 
 
+async def test_a_reopened_child_on_another_reasoning_level_loads_its_own_model(
+    root_options, sessions_dir
+):
+    factory = LeveledModelFactory()
+    registry = SessionRegistry(
+        SessionStore(sessions_dir), agent_factory=create_session_agent, llm_factory=factory
+    )
+    try:
+        root = await registry.create(root_options.model_copy(update={"model": "alias-a"}))
+        [root_llm] = factory.made
+        kid = await registry.create(root.options.inherit(name="kid", kept=True), parent_id=root.id)
+        await kid.set_reasoning("high")
+        await registry.close(kid.id)
+        reopened = await registry.open_child(root, kid.id)
+        assert reopened.info.reasoning == "high"
+        assert reopened._agent.llm is not root_llm
+        assert factory.loads[-1] == ("alias-a", {"reasoning_level": "high"})
+    finally:
+        await registry.close_all()
+
+
 async def test_set_model_leaves_a_child_on_the_model_it_shares(root_options, sessions_dir):
     factory = ModelFactory({"alias-b": [[done("on b")]]})
     registry = SessionRegistry(
