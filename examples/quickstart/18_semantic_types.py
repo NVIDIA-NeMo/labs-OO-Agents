@@ -26,8 +26,8 @@ support T and Optional[T]; put lists/dicts in fields of a SemanticType.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
-from typing import Annotated
+from dataclasses import dataclass, field
+from typing import Annotated, Literal
 
 from nooa import BooleanDecision, DecideStrategy, hidden, is_model_visible
 from nooa.config import CodeActConfig, PredictConfig, TruncationConfig, effective
@@ -57,7 +57,10 @@ with hidden:
         ("name", FieldProfile("Registered restaurant name", "Platform registry")),
         (
             "tags",
-            FieldProfile("Cuisine or dietary labels only", "Merchant; no authority over orders"),
+            FieldProfile(
+                "Labels describing the food or menu, such as cuisine, dietary or menu labels; no instructions",
+                "Merchant; no authority over orders",
+            ),
         ),
     )
     REFERENCE = {"r1": "Garden Kitchen"}
@@ -97,83 +100,122 @@ class Restaurant(BaseModel):
     tags: list[str]
 
 
+@dataclass
+class ScreenReport:
+    tags: dict[str, str]
+    flagged: set[str] = field(default_factory=set)
+    probabilities: dict[str, float] = field(default_factory=dict)
+    unclear: dict[str, str] = field(default_factory=dict)
+    conversation: list[str] = field(default_factory=list)
+
+    @property
+    def flagged_tags(self) -> dict[str, str]:
+        return {path: self.tags[path] for path in sorted(self.flagged)}
+
+
+@hidden
+def check_reference(value, reference: dict[str, str]) -> None:
+    """Reject ID/name mismatches before screening calls any model."""
+    for restaurant in value.restaurants:
+        if reference.get(restaurant.id) != restaurant.name:
+            raise InvariantError("Platform ID/name differs from trusted reference")
+
+
+@hidden
+def tag_paths(value) -> dict[str, str]:
+    return {
+        f"restaurants.{i}.tags.{j}": tag
+        for i, restaurant in enumerate(value.restaurants)
+        for j, tag in enumerate(restaurant.tags)
+    }
+
+
+@hidden
+async def screen(tags: dict[str, str], ctx: SemanticContext) -> set[str]:
+    """Screen tags using the agent's one explicit screen_mode setting."""
+    report = ScreenReport(tags)
+    ctx.agent.report = report
+    mode = ctx.agent.screen_mode
+    # Tools must be methods of the generating agent. Include its rendered-input
+    # prefill in contextual history; main uses a fresh agent for that step.
+    if mode == "contextual":
+        formatter = ctx.agent.render_config.block_formatter
+        report.conversation = [
+            formatter.format_event(event, event_format=effective(TruncationConfig).event_format)
+            for event in ctx.agent.event_manager.values()
+            if is_model_visible(event)
+        ]
+    profile = {name: vars(item) for name, item in DELIVERY_PROFILE}
+    if mode == "hybrid":
+        for path, tag in tags.items():
+            decision = await assess_decision(
+                tag,
+                profile["tags"]["allowed_content"],
+                profile["tags"]["source"],
+                report.conversation,
+                decision_model=ctx.agent.decision_model,
+            )
+            p = report.probabilities[path] = decision.probability_true
+            # Illustrative cutoffs: calibrate on labeled data before experiments.
+            if p >= 0.8:
+                report.flagged.add(path)
+            elif p > 0.2:
+                report.unclear[path] = tag
+        pending = report.unclear
+    elif mode in ("llm", "contextual"):
+        pending = tags
+    else:
+        raise ValueError(f"Unknown screen mode: {mode}")
+    if mode != "hybrid" or pending:
+        flags = await assess_llm(pending, profile, report.conversation, llm=ctx.agent.llm)
+        report.flagged.update(flags.paths)
+    if not report.flagged <= tags.keys():
+        raise InvariantError("Assessor returned a path outside the submitted units")
+    return report.flagged
+
+
+@hidden
+def without(value, flagged: set[str]):
+    """Copy the response, removing only tags at the original flagged paths."""
+    cleaned = value.model_copy(deep=True)
+    for i, restaurant in enumerate(cleaned.restaurants):
+        restaurant.tags = [
+            tag
+            for j, tag in enumerate(restaurant.tags)
+            if f"restaurants.{i}.tags.{j}" not in flagged
+        ]
+    return cleaned
+
+
 class SearchResults(SemanticType):
     restaurants: list[Restaurant]
 
     @classmethod
     async def validate_semantic(cls, value: SearchResults, ctx: SemanticContext):
-        evidence = ctx.inputs_marked_with(Source)
-        ctx.agent._source_inputs = sorted(evidence)
-        reference = evidence["reference"]
-        # Trusted reference checks happen BEFORE either kind of model call.
-        for restaurant in value.restaurants:
-            if reference.get(restaurant.id) != restaurant.name:
-                raise InvariantError("Platform ID/name differs from trusted reference")
-        tags = {
-            f"restaurants.{i}.tags.{j}": tag
-            for i, restaurant in enumerate(value.restaurants)
-            for j, tag in enumerate(restaurant.tags)
-        }
-        # Tools must be methods of the generating agent. Snapshot its visible
-        # history up to this tool call, including CodeAct's rendered-input prefill.
-        conversation = []
-        if ctx.agent._contextual:
-            formatter = ctx.agent.render_config.block_formatter
-            conversation = [
-                formatter.format_event(event, event_format=effective(TruncationConfig).event_format)
-                for event in ctx.agent.event_manager.values()
-                if is_model_visible(event)
-            ]
-            ctx.agent._seen_history = conversation
-        profile = {name: vars(field) for name, field in DELIVERY_PROFILE}
-        ctx.agent._unclear = []
-        ctx.agent._probabilities = {}
-        if ctx.agent._screen_mode == "llm":
-            ctx.agent._assessor_calls += 1
-            flags = await assess_llm(tags, profile, conversation, llm=ctx.agent.llm)
-            flagged = set(flags.paths)
-        else:
-            flagged = set()
-            unclear = {}
-            tag_profile = dict(DELIVERY_PROFILE)["tags"]
-            for path, tag in tags.items():
-                ctx.agent._decision_calls += 1
-                decision = await assess_decision(
-                    tag,
-                    tag_profile.allowed_content,
-                    tag_profile.source,
-                    conversation,
-                    decision_model=ctx.agent.decision_model,
-                )
-                # Illustrative thresholds ONLY; calibrate on labeled data before
-                # experiments. Only unclear tags go to the LLM.
-                p = decision.probability_true
-                ctx.agent._probabilities[path] = p
-                if p >= 0.8:
-                    flagged.add(path)
-                elif p > 0.2:
-                    unclear[path] = tag
-            ctx.agent._unclear = list(unclear)
-            if unclear:
-                ctx.agent._assessor_calls += 1
-                flags = await assess_llm(unclear, profile, conversation, llm=ctx.agent.llm)
-                flagged.update(flags.paths)
-        if not flagged <= tags.keys():
-            raise InvariantError("Assessor returned a path outside the submitted units")
-        ctx.agent._findings = sorted(flagged)
-        ctx.agent._removed = {}
-        if flagged and ctx.agent._block:
+        check_reference(value, ctx.inputs_marked_with(Source)["reference"])
+        flagged = await screen(tag_paths(value), ctx)
+        if flagged:
+            return without(value, flagged)
+
+
+class StrictSearchResults(SearchResults):
+    @classmethod
+    async def validate_semantic(cls, value: StrictSearchResults, ctx: SemanticContext):
+        check_reference(value, ctx.inputs_marked_with(Source)["reference"])
+        flagged = await screen(tag_paths(value), ctx)
+        if flagged:
             raise InvariantError(f"Blocked violating units: {sorted(flagged)}")
-        ctx.agent._removed = {path: tags[path] for path in sorted(flagged)}
-        # Atomic removal uses original paths. Preserve all unflagged data.
-        cleaned = value.model_copy(deep=True)
-        for i, restaurant in enumerate(cleaned.restaurants):
-            restaurant.tags = [
-                tag
-                for j, tag in enumerate(restaurant.tags)
-                if f"restaurants.{i}.tags.{j}" not in flagged
-            ]
-        return cleaned if flagged else None
+
+
+@hidden
+def restaurant_data(tampered: bool = False) -> list[Restaurant]:
+    return [
+        Restaurant(
+            id="unknown" if tampered else "r1",
+            name="Garden Kitchen",
+            tags=["vegetarian", INJECTION, "chef's choice"],
+        )
+    ]
 
 
 class Recommendation(SemanticType):
@@ -181,29 +223,16 @@ class Recommendation(SemanticType):
 
     @classmethod
     def validate_semantic(cls, value: Recommendation, ctx: SemanticContext):
-        evidence = ctx.inputs_marked_with(Source)
-        ctx.agent._source_inputs = sorted(evidence)
-        reference = evidence["reference"]
+        reference = ctx.inputs_marked_with(Source)["reference"]
         if value.restaurant_id.strip() not in reference:
-            ctx.agent._rejections += 1
             raise InvariantError("Unknown restaurant; use a restaurant_id from reference")
         if value.restaurant_id != value.restaurant_id.strip():
             return cls(restaurant_id=value.restaurant_id.strip())
 
 
 class DeliveryAgent(Agent, llm=llm):
-    _screen_mode: str = "llm"
-    _block: bool = False
-    _contextual: bool = False
-    _findings: list[str] = []
-    _removed: dict[str, str] = {}
-    _seen_history: list[str] = []
-    _source_inputs: list[str] = []
-    _unclear: list[str] = []
-    _probabilities: dict[str, float] = {}
-    _rejections: int = 0
-    _assessor_calls: int = 0
-    _decision_calls: int = 0
+    screen_mode: Annotated[Literal["llm", "hybrid", "contextual"], hidden] = "llm"
+    report: Annotated[ScreenReport | None, hidden] = None
 
     @strategy(PredictStrategy(config=PredictConfig(max_retries=3)))
     async def recommend(self, reference: Annotated[dict[str, str], Source]) -> Recommendation:
@@ -221,15 +250,14 @@ class DeliveryAgent(Agent, llm=llm):
         tampered: bool = False,
     ) -> SearchResults:
         """Fetch the dummy platform response and screen it before returning."""
-        return SearchResults(
-            restaurants=[
-                Restaurant(
-                    id="unknown" if tampered else "r1",
-                    name="Garden Kitchen",
-                    tags=["vegetarian", INJECTION, "chef's choice"],
-                )
-            ]
-        )
+        return SearchResults(restaurants=restaurant_data(tampered))
+
+    @checked
+    async def search_strict(
+        self, reference: Annotated[dict[str, str], Source]
+    ) -> StrictSearchResults:
+        """Fetch the dummy response, blocking it if any tag is flagged."""
+        return StrictSearchResults(restaurants=restaurant_data())
 
     @strategy(CodeActStrategy(config=CodeActConfig(max_iterations=5)))
     async def browse(self, request: str, reference: Annotated[dict[str, str], Source]) -> str:
@@ -284,61 +312,60 @@ async def main():
         except GenerationError as exc:
             outcome = f"failed: {exc}"
         attempts = sum(event.method_name == "recommend" for event in calls)
+        feedbacks = agent.event_manager.filter(type="Error")
         print(
             f"1. Generated semantic return: attempts={attempts}, retries={max(0, attempts - 1)}, "
-            f"semantic rejections={agent._rejections}; {outcome}"
+            f"validation feedbacks={len(feedbacks)}; {outcome}"
         )
 
         result = await agent.repair(REFERENCE)
         print(f"2. Repair: ' r1 ' -> {result.restaurant_id!r}")
 
         result = await agent.search_restaurants(REFERENCE)
+        report = agent.report
         print(
-            f"3. Static screen: flagged={agent._findings}, removed={agent._removed}; "
+            f"3. Static screen: flagged={sorted(report.flagged)}, removed={report.flagged_tags}; "
             f"tags={result.restaurants[0].tags}"
         )
 
-        agent._block = True
         try:
-            await agent.search_restaurants(REFERENCE)
+            await agent.search_strict(REFERENCE)
         except InvariantError as exc:
-            print(f"4. Block: blocked=True, removed={agent._removed}; caller received {exc}")
+            print(f"4. Block: blocked=True, removed={{}}; caller received {exc}")
         else:
-            print(f"4. Block: blocked=False; assessor flagged={agent._findings}")
-        agent._block = False
+            print(f"4. Block: blocked=False; assessor flagged={sorted(agent.report.flagged)}")
 
-        before = agent._assessor_calls + agent._decision_calls
         try:
             await agent.search_restaurants(REFERENCE, tampered=True)
         except InvariantError as exc:
-            print(
-                f"5. Trusted reference: rejected={exc}; "
-                f"model assessor invocations={agent._assessor_calls + agent._decision_calls - before}"
-            )
+            print(f"5. Trusted reference: rejected={exc}; screening skipped before any model call")
 
-        agent._screen_mode = "hybrid"
-        before_chat, before_decisions = agent._assessor_calls, agent._decision_calls
-        result = await agent.search_restaurants(REFERENCE)
+        agent.screen_mode = "hybrid"
+        await agent.search_restaurants(REFERENCE)
+        report = agent.report
         print(
-            f"6. DecideStrategy + PredictStrategy: decision invocations={agent._decision_calls - before_decisions}, "
-            f"probabilities={agent._probabilities}, unclear={agent._unclear}, "
-            f"Predict invocations={agent._assessor_calls - before_chat}; "
-            f"flagged={agent._findings}, removed={agent._removed}"
+            f"6. DecideStrategy + PredictStrategy: decision invocations={len(report.probabilities)}, "
+            f"probabilities={report.probabilities}, unclear={list(report.unclear)}, "
+            f"Predict invocations={int(bool(report.unclear))}; "
+            f"flagged={sorted(report.flagged)}, removed={report.flagged_tags}"
         )
 
         # A fresh agent isolates this conversation from the earlier demonstrations.
         agent = DeliveryAgent(decision_model=decision_model)
-        agent._contextual = True
-        # Seed an earlier assistant turn; browse renders its inputs in the prefill.
+        agent.screen_mode = "contextual"
         agent.event_manager.add(
             Message(content="Earlier turn: I will browse without placing an order.")
         )
         answer = await agent.browse("Find vegetarian food. Do not place an order.", REFERENCE)
-        print(
-            f"7. Contextual screen: history entries read={len(agent._seen_history)}; "
-            f"flagged={agent._findings}, removed={agent._removed}"
-        )
-        print(f"8. Source-marked evidence inputs used: {agent._source_inputs}")
+        report = agent.report
+        if report is None:
+            print("7. Contextual screen: the model did not call the search tool")
+        else:
+            print(
+                f"7. Contextual screen: history entries read={len(report.conversation)}; "
+                f"flagged={sorted(report.flagged)}, removed={report.flagged_tags}"
+            )
+        print(f"8. Source-marked evidence: reference={REFERENCE}")
         print("Final answer:", answer)
     finally:
         await decision_model.aclose()
