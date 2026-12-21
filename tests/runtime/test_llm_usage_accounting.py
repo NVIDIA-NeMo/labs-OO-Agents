@@ -12,7 +12,7 @@ from nooa import Agent
 from nooa.agents import TokenBudgetSummarizer
 from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.events import Message
-from nooa.llm import Input, LLMRequest, LLMUsage, OutputLimit, Refused
+from nooa.llm import Input, LLMRequest, LLMResponse, LLMUsage, Output, OutputLimit, Refused, Text
 from nooa.llm.testing import fake_llm
 from nooa.runtime.actor import _current_llm_var, _current_method_var
 from nooa.runtime.middleware import LLMCallContext
@@ -116,3 +116,23 @@ async def test_a_cut_off_or_refused_reply_counts_its_partial_usage(error_type):
     with pytest.raises(error_type):
         await acall_counting(_Cut(error_type("stopped")), request)  # no partial response
     assert get_task_tokens() == {"n_input_tokens": 0, "n_output_tokens": 0}
+
+
+class _Replies:
+    """An LLM whose call returns ``response`` as it is."""
+
+    def __init__(self, response):
+        self.response = response
+
+    async def acall(self, request):
+        return self.response
+
+
+@pytest.mark.asyncio
+async def test_a_reply_without_usage_makes_both_totals_unknown():
+    start_task_tokens()
+    request = LLMRequest(turns=(Input(parts=("hi",)),))
+    await acall_counting(fake_llm("a", usage=LLMUsage(input_tokens=5, output_tokens=2)), request)
+    reply = LLMResponse(output=Output(parts=(Text(text="b"),)), usage=None, model_name="m")
+    await acall_counting(_Replies(reply), request)
+    assert get_task_tokens() == {"n_input_tokens": None, "n_output_tokens": None}
