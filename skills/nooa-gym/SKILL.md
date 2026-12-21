@@ -72,7 +72,7 @@ of `nooa_bench.harness`):
 | Constructor | `__init__(self, llm, setup, **settings)`; `setup` is a `TaskSetup` (workspace, tools, MCP grants, skills folder, metadata, context, session folder); `settings` are the run's `agent_kwargs` |
 | Turn | `async def solve(self, task, attachments=None)`; bind the task's tools and skills here, not in the constructor |
 | Close | `async def close(self)`; releases what the harness started, safe to call twice |
-| Report | Report each part with `nooa.setup_log.setup_event` and bound skills with `setup.report_skill_bindings`. A task's tools, required MCP servers or skills that the report does not account for end the rollout as an `error` |
+| Report | Tell the set-up what you used: `setup.report_used("tool", "task_tools")`, `setup.report_used("mcp_server", name, "given")` for each granted server, and `setup.report_skill_bindings(...)` for bound skills. A task's tools, required MCP servers or skills that the harness did not report as used end the rollout as an `error` |
 | Check | `nooa_bench.harness.check_harness(MyHarness)` must return an empty list |
 
 Shipped classes to copy from, all in this repository:

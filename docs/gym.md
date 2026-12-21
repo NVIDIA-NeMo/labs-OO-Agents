@@ -120,13 +120,15 @@ class MyHarness:
 - **Bind in `solve`, not in the constructor.** The worker can close only a
   harness it holds. A binding that is refused in the constructor leaves
   nothing to close.
-- **Say what you did with each part.** Report it with
-  `nooa.setup_log.setup_event` (`"tool"`, `"mcp_server"` with the outcome
-  `"bound"`, `"connected"` or `"given"`), and report bound skills with
-  `setup.report_skill_bindings(...)`. The worker reads the report. If the task
-  brought tools, a required MCP server or skills and the report does not
-  account for them, the rollout ends as an `error` that names the part. A
-  task part is never dropped in silence.
+- **Tell the set-up what you used.** Call
+  `setup.report_used("tool", "task_tools")` when the task's tools are on the
+  agent, `setup.report_used("mcp_server", name, "given")` (or `"bound"`,
+  `"connected"`) for each granted server, and
+  `setup.report_skill_bindings(...)` for the skills you bound. If the task
+  brought tools, a required MCP server or skills and the harness did not say
+  it used them, the rollout ends as an `error` that names the part. A task
+  part is never dropped in silence. Each call also adds a line to the
+  set-up report.
 - **Check the class.** `nooa_bench.harness.check_harness(MyHarness)` returns
   the list of what is missing; an empty list means the worker can run it.
   `packages/nooa-bench/tests/test_harness_conformance.py` holds the shipped
