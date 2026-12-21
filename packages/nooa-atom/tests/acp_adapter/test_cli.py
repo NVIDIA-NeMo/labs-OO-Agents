@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The nooa-atom command line: model, agent, sessions directory, tee."""
 
+import pathlib
+import re
 import shutil
 import subprocess
 
@@ -133,3 +135,12 @@ def test_nooa_atom_runs():
     result = subprocess.run([path, "atom", "--help"], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     assert "Serve NOOA Atom over ACP" in result.stdout
+
+
+def test_the_router_guide_lists_only_real_shared_options():
+    guide = pathlib.Path(__file__).parents[2] / "docs" / "acp-router.md"
+    text = " ".join(guide.read_text().split())
+    shared = text.split("The shared options are", 1)[1].split("The router starts", 1)[0]
+    documented = set(re.findall(r"`(--[a-z-]+)`", shared))
+    accepted = {opt for param in command.params for opt in param.opts}
+    assert documented and documented <= accepted
