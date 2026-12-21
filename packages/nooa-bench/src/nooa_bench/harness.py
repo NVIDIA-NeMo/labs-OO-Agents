@@ -599,6 +599,7 @@ class DefaultHarness:
         self._closed = False
         self._prepared = False
         self._mcp_bound = False
+        self._bind_failure: Exception | None = None
         self.agent = agent_class(llm=llm, **given, **agent_kwargs)
         unused = {"metadata": bool(setup.metadata)}
         unused["sessions_dir"] = setup.sessions_dir is not None and "sessions_dir" not in given
@@ -637,20 +638,28 @@ class DefaultHarness:
                 f"{type(self.agent).__name__}.{self.turn_method} takes no `attachments`; running "
                 "it without them would be a different task"
             )
-        if not self._prepared:
-            # Bound here and not in the constructor: a binding can be refused, and only a
-            # harness that exists can be closed by the host.
-            self._prepared = True
-            if self.setup.tools:
-                (type(self).tool_binder or bind_tools)(self.agent, list(self.setup.tools))
-                self.setup.report_used("tool", "task_tools", detail=_describe(self.setup.tools))
-        servers = {} if self._agent_connects else await self.setup.connect_mcp_servers()
-        if servers and not self._mcp_bound:
-            # Once: the connected servers are cached, and a second turn finds them bound.
-            bind_mcp_servers(self.agent, servers)
-            self._mcp_bound = True
-            for name in servers:
-                self.setup.report_used("mcp_server", name, detail=f"agent.{name}")
+        if self._bind_failure is not None:
+            # A binding that failed may have put part of the task on the agent. A later turn
+            # must not run on that, and gets the first failure, not a consequence of it.
+            raise self._bind_failure
+        try:
+            if not self._prepared:
+                # Bound here and not in the constructor: a binding can be refused, and only a
+                # harness that exists can be closed by the host.
+                self._prepared = True
+                if self.setup.tools:
+                    (type(self).tool_binder or bind_tools)(self.agent, list(self.setup.tools))
+                    self.setup.report_used("tool", "task_tools", detail=_describe(self.setup.tools))
+            servers = {} if self._agent_connects else await self.setup.connect_mcp_servers()
+            if servers and not self._mcp_bound:
+                # Once: the connected servers are cached, and a second turn finds them bound.
+                bind_mcp_servers(self.agent, servers)
+                self._mcp_bound = True
+                for name in servers:
+                    self.setup.report_used("mcp_server", name, detail=f"agent.{name}")
+        except Exception as error:
+            self._bind_failure = error
+            raise
         parameter = _parameter(method, "attachments")
         if attachments or (parameter is not None and parameter.default is inspect.Parameter.empty):
             # A method that requires ``attachments`` gets an empty list for a task without any.

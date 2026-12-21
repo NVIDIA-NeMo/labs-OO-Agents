@@ -538,3 +538,18 @@ async def test_a_close_that_was_cancelled_can_be_called_again_and_completes():
     await harness.close()
     await harness.close()  # closed now: nothing more happens
     assert calls == ["start", "start", "done"]
+
+
+async def test_a_turn_after_a_failed_binding_gets_the_first_failure_again():
+    class Taken(Plain):
+        docs = "mine"
+
+    setup = TaskSetup(workdir="/w", mcp_servers={"other": {}, "docs": {}}, _connect=_connecting([]))
+    harness = DefaultHarness.for_agent(Taken)(None, setup)
+    with pytest.raises(ValueError, match="cannot bind MCP server 'docs'") as first:
+        await harness.solve("x")
+    # "other" was bound before the failure. A second turn does not run on that half, and
+    # does not fail on "other" being taken: it gets the same failure.
+    with pytest.raises(ValueError, match="cannot bind MCP server 'docs'") as second:
+        await harness.solve("x")
+    assert second.value is first.value

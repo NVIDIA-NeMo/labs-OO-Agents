@@ -3893,6 +3893,29 @@ async def test_the_local_shell_keeps_its_output_within_the_configured_limit(tmp_
     assert text.startswith("xxx") and text.endswith("END\n[exit 0]")
 
 
+async def test_a_cancellation_during_the_close_lets_the_close_finish_first():
+    """The host closes a harness once. A cancellation that arrives while it closes waits for
+    the release to finish, and then goes on."""
+    from nooa_bench.gym import _close
+
+    steps: list[str] = []
+    started = asyncio.Event()
+
+    class Slow:
+        async def close(self):
+            steps.append("started")
+            started.set()
+            await asyncio.sleep(0.2)
+            steps.append("released")
+
+    closing = asyncio.ensure_future(_close(Slow()))
+    await started.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert steps == ["started", "released"]
+
+
 async def test_a_bench_agent_harness_whose_turn_never_ran_is_closed_by_close(tmp_path):
     from nooa_bench.gym import BenchAgentHarness
 

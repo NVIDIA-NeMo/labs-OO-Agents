@@ -1670,10 +1670,33 @@ def _missing_policy_receipt(path: str | Path | None) -> dict[str, Any]:
 async def _close(harness: Any) -> None:
     """Ask the harness to release what it started: ``close()``, the protocol's last call."""
     closing = getattr(harness, "close", None)
-    if callable(closing):
-        result = closing()
-        if inspect.isawaitable(result):
-            await result
+    if not callable(closing):
+        return
+    result = closing()
+    if not inspect.isawaitable(result):
+        return
+    # The host closes a harness once. A cancellation that arrives while it closes must not
+    # cut the release short, because nobody would finish it: the close runs to its end, and
+    # the cancellation goes on afterwards.
+    release = asyncio.ensure_future(result)
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            await asyncio.shield(release)
+            break
+        except asyncio.CancelledError as exc:
+            if release.done():
+                if release.cancelled():
+                    raise  # the close itself was cancelled
+                break
+            cancelled = exc
+        except Exception:
+            break  # the close failed: reported below
+    if cancelled is not None:
+        if release.exception() is not None:
+            logger.warning("Closing the harness failed", exc_info=release.exception())
+        raise cancelled
+    release.result()
 
 
 async def run_gym_episode(
