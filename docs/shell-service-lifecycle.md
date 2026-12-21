@@ -125,6 +125,16 @@ Processes that a timeout had already identified as the command's are still
 stopped. One case leaves foreground work running: Bash killed from outside while
 its foreground command runs. The harness must tear such a process down.
 
+A Bash that is gone after the session itself signalled it did not end by itself.
+A timed-out command with no child process (a builtin such as a loop or `wait`) is
+stopped with SIGINT to Bash, which ends a Bash that is not interactive; Atom's
+Shell interrupts with SIGUSR1, which ends a program that replaced Bash with `exec`
+or a Bash whose command removed the trap. Close and restart then apply the session's
+policy as if they had ended Bash: by default the earlier background jobs stop, under
+preservation they stay. Code that signals a session's Bash must do it through
+`BashSession.signal_shell()`, which records the signal and the group's members.
+The record is dropped when the same Bash takes its next command.
+
 When close itself ends a running Bash, it enumerates the original process group
 again after Bash exits or TERM grace expires. Bash itself or a previously
 observed member still in its private session must identify the group before

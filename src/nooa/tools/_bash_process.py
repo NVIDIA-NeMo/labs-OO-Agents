@@ -92,6 +92,9 @@ class _BashProcess:
         # True once this owner has signalled bash or closed its stdin. Until then a bash
         # that is gone ended without us: its command made it exit, or it was killed.
         self._ending = False
+        # True from a signal this owner sent to a running bash (signal_shell) until that
+        # bash takes its next command: a bash that is gone meanwhile did not end by itself.
+        self._signalled = False
         self._maps: BinaryIO | None = None
 
     def attach(self, session: object, process: asyncio.subprocess.Process) -> None:
@@ -102,7 +105,7 @@ class _BashProcess:
         self.process = process
         self.interrupted = None
         self._confirmed = False
-        self._ending = False
+        self._ending = self._signalled = False
         self._members.clear()
         self.identity = process_tree.process_identity(process.pid)
         self._program = _program(process.pid)
@@ -197,6 +200,26 @@ class _BashProcess:
             except OSError:
                 self._kill_shell(process)
 
+    def signal_shell(self, process: asyncio.subprocess.Process, sig: int) -> bool:
+        """Send ``sig`` to bash itself (or what replaced it) to stop its command; whether sent.
+
+        The signal can end bash: a builtin interrupted by SIGINT, a program that replaced
+        bash, a trap the command removed. Such an exit is this owner's doing, so it is
+        recorded before the signal, together with the group's members: they identify the
+        group to a later close once bash is gone.
+        """
+        if not self._matches(process):
+            return False
+        with contextlib.suppress(OSError):
+            self._inspect_group(process)
+        self._signalled = True
+        return process_tree.signal_processes({process.pid: self.identity}, sig)
+
+    def command_started(self, process: asyncio.subprocess.Process) -> None:
+        """Bash is given another command: it survived what ``signal_shell`` sent before."""
+        if self._signalled and self.process is process and not self._ended(process):
+            self._signalled = False
+
     def replaced(self, process: asyncio.subprocess.Process) -> bool:
         """Whether ``process`` is no longer the bash that was started (it ran ``exec``)."""
         if not self._confirmed:
@@ -255,6 +278,7 @@ class _BashProcess:
                 if not self._matches(process):
                     raise RuntimeError("could not confirm foreground ownership for transfer")
                 if process.stdin is not None:
+                    self._ending = True
                     process.stdin.close()
                 handed_off = True
         else:
@@ -317,8 +341,10 @@ class _BashProcess:
 
         Bash exits by itself only after its foreground command returned, so what such a
         bash left running is background work: close leaves it running and reports it.
+        A bash that is gone after this owner signalled it, or closed its stdin, did not
+        end by itself: close applies its policy to what that bash left.
         """
-        return not self._ending and self._ended(process)
+        return not (self._ending or self._signalled) and self._ended(process)
 
     def left_running(self, process: asyncio.subprocess.Process) -> dict[int, str]:
         """By pid, the commands still running in the group of a bash that ended by itself."""

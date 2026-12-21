@@ -1903,6 +1903,30 @@ async def test_command_that_ends_bash_returns_although_a_daemon_holds_its_pipes(
             os.kill(daemon, signal.SIGKILL)
 
 
+@pytest.mark.parametrize("command", ["exec sleep 100", "trap - USR1; while :; do :; done"])
+async def test_bash_ended_by_the_shells_interrupt_did_not_end_by_itself(tmp_path, command):
+    import signal
+
+    # The interrupt signals bash itself (USR1). Without the Shell's trap that ends bash
+    # (or the program that replaced it): close then stops the earlier job, as by default.
+    sh = Shell(tmp_path)
+    earlier = None
+    try:
+        await sh.run("sleep 300 >/dev/null 2>&1 & echo $! > earlier")
+        earlier = await wait_pid(tmp_path / "earlier")
+        r = await sh.run(command, timeout=1)
+        assert r.timed_out
+        assert "are still running" not in r.stderr
+        assert (await sh.run("echo next")).stdout == "next\n"
+        await sh.aclose()
+        await until_dead(earlier)
+    finally:
+        await sh.aclose()
+        if earlier is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(earlier, signal.SIGKILL)
+
+
 async def test_close_after_a_command_ended_bash_leaves_its_background_jobs(tmp_path):
     import signal
 

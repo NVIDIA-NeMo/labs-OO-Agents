@@ -230,6 +230,16 @@ class BashSession:
         proc = self._process
         return proc is not None and self._process_owner.ended_by_itself(proc)
 
+    def signal_shell(self, sig: int) -> bool:
+        """Send ``sig`` to this session's bash itself, to stop its command; whether it was sent.
+
+        Use this rather than signalling the pid: if the signal ends bash, the session then
+        knows that bash did not end by itself, and close stops or keeps its background
+        jobs as for a bash that close ended (``bash_ended()`` stays False).
+        """
+        proc = self._process
+        return proc is not None and self._process_owner.signal_shell(proc, sig)
+
     def _bash_gone(self, proc: asyncio.subprocess.Process) -> bool:
         """Whether bash has exited, also before this loop's child watcher has seen it."""
         return proc.returncode is not None or self._process_owner._ended(proc)
@@ -238,6 +248,8 @@ class BashSession:
         # Capture ownership before Bash sees the command. jobs -p alone misses
         # disowned services; their future children belong to them too.
         proc = self._process
+        if proc is not None:
+            self._process_owner.command_started(proc)
         if self.keep_background_on_close and proc is not None:
             self._snapshot_services(proc, checked=False)
         else:
@@ -996,8 +1008,9 @@ class BashSession:
         # Keep checked targets even if TERM orphans them before the next snapshot.
         self._process_owner.retained.update(targets)
         if not process_tree.signal_processes(targets, signal.SIGTERM):
-            # A shell builtin may be waiting without any command children.
-            process_tree.signal_processes({proc.pid: self._process_owner.identity}, signal.SIGINT)
+            # A shell builtin may be waiting without any command children. SIGINT ends a
+            # bash that runs one (a loop, `wait`): the owner records that it sent it.
+            self._process_owner.signal_shell(proc, signal.SIGINT)
         recovered = await try_drain(_SIGTERM_GRACE)
         # Only retain orphaned targets whose identities can be checked after the grace.
         fresh = self._command_descendants(proc)

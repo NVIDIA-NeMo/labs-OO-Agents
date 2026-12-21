@@ -1256,7 +1256,9 @@ class Shell:
         bash = self._running_bash(session)
         targets: dict[int, process_tree.ProcessIdentity] = {}
         if not self._user_usr1 and bash is not None:
-            if not process_tree.signal_processes({bash[0]: bash[1]}, signal.SIGUSR1):
+            # Through the session: USR1 ends a bash without our trap (the command removed
+            # it, or replaced bash with `exec`), and that is not bash ending by itself.
+            if not session.signal_shell(signal.SIGUSR1):
                 bash = None  # cannot skip its tail: restart rather than killing its child first
         for sig in (signal.SIGTERM, signal.SIGKILL):
             if bash is None or self._user_usr1:

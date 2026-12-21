@@ -1369,6 +1369,70 @@ async def test_close_after_bash_was_killed_leaves_and_reports_what_it_ran(
     assert _alive(earlier) and _alive(foreground)
 
 
+@pytest.mark.parametrize("keep", [False, True], ids=["default", "preserved"])
+@pytest.mark.parametrize("builtin", ["while :; do :; done", "wait"])
+async def test_bash_ended_by_the_timeout_interrupt_did_not_end_by_itself(
+    tmp_path, reap, keep, builtin, caplog
+):
+    # A timed-out builtin has no child to stop: bash itself gets SIGINT and exits on it.
+    # That exit is the session's doing, so close applies its policy to the earlier job.
+    session = BashSession(cwd=tmp_path, keep_background_on_close=keep)
+    with caplog.at_level("WARNING", logger="nooa.tools._bash_process"):
+        async with session:
+            earlier = await _start_job(session, "sleep 300 >/dev/null 2>&1")
+            reap.append(earlier)
+            host = session._process.pid
+            _, _, code, timed_out = await session.run_with_timeout_flag(builtin, timeout=0.5)
+            assert (code, timed_out) == (124, True)
+            assert await _wait_dead(host)  # the interrupt ended bash; the session restarted it
+            assert not session.bash_ended() and session.left_running() == {}
+            assert await session.run("echo next") == ("next", "", 0)
+    assert "left running, not stopped" not in caplog.text
+    if keep:
+        assert _alive(earlier)
+    else:
+        assert await _wait_dead(earlier)
+
+
+@pytest.mark.parametrize("keep", [False, True], ids=["default", "preserved"])
+async def test_bash_that_survived_an_interrupt_can_still_end_by_itself(
+    tmp_path, reap, keep, monkeypatch
+):
+    interrupted = asyncio.Event()
+    send = process_tree.signal_processes
+
+    def signal_processes(targets, sig):
+        sent = send(targets, sig)
+        if sent and sig == signal.SIGINT:
+            interrupted.set()
+        return sent
+
+    monkeypatch.setattr(process_tree, "signal_processes", signal_processes)
+    session = BashSession(cwd=tmp_path, keep_background_on_close=keep)
+    async with session:
+        earlier = await _start_job(session, "sleep 300 >/dev/null 2>&1")
+        reap.append(earlier)
+        host = session._process.pid
+        # Bash ignores the SIGINT of the timeout, then its loop ends: the same bash goes on.
+        call = asyncio.create_task(
+            session.run("trap '' INT; while [[ ! -f finish ]]; do :; done", timeout=0.3)
+        )
+        try:
+            await asyncio.wait_for(interrupted.wait(), timeout=5)
+            (tmp_path / "finish").touch()
+            assert (await asyncio.wait_for(call, timeout=10))[2] == 124
+        finally:
+            (tmp_path / "finish").touch()
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+        assert (await session.run("trap - INT; echo $$"))[0] == str(host)
+        # Only now does a command end that bash: what it left is background work again.
+        _, _, code, timed_out = await session.run_with_timeout_flag("exit 3", timeout=20)
+        assert (code, timed_out) == (-1, False)
+        assert session.bash_ended() and session.left_running() == {earlier: "sleep"}
+    assert _alive(earlier)
+
+
 @pytest.mark.skipif(not process_tree._USE_PROCFS, reason="hides a process from procfs")
 async def test_interrupted_follow_up_spares_a_service_unidentifiable_at_its_start(
     tmp_path, reap, monkeypatch
