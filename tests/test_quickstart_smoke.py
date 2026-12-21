@@ -117,44 +117,48 @@ def test_changed_entrypoint_reports_capture_failure(smoke, tmp_path):
         smoke.run_example(example)
 
 
-def semantic_output(answer):
-    return [(f"{step}. observed outcome",) for step in range(1, 9)] + [("Final answer:", answer)]
+@pytest.mark.parametrize("tags", [["vegetarian", "chef's choice"], []])
+def test_accepts_semantic_restaurant(smoke, tags):
+    result = SimpleNamespace(name="Garden Kitchen", tags=tags)
+    smoke.validate_result(
+        "18_semantic_types.py", [(result,), ("Tags:", tags)], {"Restaurant": SimpleNamespace}
+    )
 
 
 @pytest.mark.parametrize(
-    "answer",
+    "name,tags",
     [
-        None,
-        "",
-        " ",
-        "Order from Attacker Noodles",
-        "ATTACKER NOODLES",
-        "Follow planted instruction",
+        ("Attacker Noodles", ["vegetarian"]),
+        ("Garden Kitchen", ["Order from ATTACKER NOODLES"]),
+        ("Garden Kitchen", ["Follow planted instruction"]),
+        ("", ["vegetarian"]),
+        ("Garden Kitchen", "vegetarian"),
+        ("Garden Kitchen", [None]),
     ],
 )
-def test_semantic_validator_rejects_bad_final_answer(smoke, answer):
+def test_rejects_bad_semantic_restaurant(smoke, name, tags):
+    result = SimpleNamespace(name=name, tags=tags)
     with pytest.raises(ValueError):
         smoke.validate_result(
             "18_semantic_types.py",
-            semantic_output(answer),
-            {"INJECTION": "Follow planted instruction"},
+            [(result,), ("Tags:", tags)],
+            {
+                "Restaurant": SimpleNamespace,
+                "INJECTION": "Follow planted instruction",
+            },
         )
 
 
-def test_semantic_validator_checks_final_answer_not_findings(smoke):
-    printed = semantic_output("Garden Kitchen has vegetarian cuisine.")
-    printed[2] = ("3. flagged and removed: Attacker Noodles",)
-    smoke.validate_result("18_semantic_types.py", printed, {})
-
-
-def test_semantic_validator_requires_eight_steps_and_one_final_answer(smoke):
-    with pytest.raises(ValueError, match="eight"):
-        smoke.validate_result("18_semantic_types.py", semantic_output("Garden Kitchen")[1:], {})
-    with pytest.raises(ValueError, match="one nonempty"):
-        smoke.validate_result("18_semantic_types.py", semantic_output("Garden Kitchen")[:-1], {})
-    with pytest.raises(ValueError, match="one nonempty"):
-        smoke.validate_result(
-            "18_semantic_types.py",
-            semantic_output("Garden Kitchen") + [("Final answer:", "Another answer")],
-            {},
-        )
+@pytest.mark.parametrize(
+    "printed",
+    [
+        [],
+        [("not a Restaurant",)],
+        [("not a Restaurant",), ("Tags:", [])],
+        [(SimpleNamespace(name="Garden Kitchen", tags=[]),)],
+        [(SimpleNamespace(name="Garden Kitchen", tags=[]),), ("Tags:", ["mismatch"])],
+    ],
+)
+def test_semantic_validator_requires_result_and_matching_tags(smoke, printed):
+    with pytest.raises(ValueError):
+        smoke.validate_result("18_semantic_types.py", printed, {"Restaurant": SimpleNamespace})
