@@ -436,8 +436,8 @@ uses `Threshold`, raises `DecisionModelRequiredError` before any request.
 Scores are whole levels. A reply that does not match the schema is asked again
 once (`max_attempts=2`), then fails with `nooa.llm.BadRequest`.
 
-A custom decision model is a `nooa.DecisionModel` (the `nooa.llm` class)
-built on its own decision adapter; set `provides_probabilities = False` on a
+A custom decision model is a `nooa.DecisionModel` (defined in the `nooa.llm`
+package) built on its own decision adapter; set `provides_probabilities = False` on a
 subclass to get the same checks.
 
 Every decision call stores a `DecisionRecord` with the request state,
@@ -541,8 +541,8 @@ async def is_urgent(message: str) -> bool:
 
 `load_decision_model` takes `retry=` and `limiter=` like `load_llm` (see
 [LLM admission control](llm-admission-control.md)); `load_llm` refuses a
-decision entry and names the right loader. Decision models are distinct from
-chat models: a chat model does not provide calibrated distributions.
+decision entry and names the right loader. A decision model returns a
+calibrated probability distribution over the options of each question.
 
 `nooa connect` sets up a decision model with the `systemone-decisions` or
 `openai-decisions` adapter; see
