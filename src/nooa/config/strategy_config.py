@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Strategy configuration for CodeAct, Predict, and Reflexion strategies."""
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -16,6 +17,11 @@ from nooa.strategy_validation import (
 
 if TYPE_CHECKING:
     from nooa.strategies.prefill import Prefill  # noqa: F401
+
+# A function name every supported provider accepts (OpenAI and Anthropic:
+# letters, digits, '_' and '-', 1-64 characters; Gemini also needs a letter or
+# '_' first).
+_PYTHON_TOOL_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 
 
 def _default_prefill() -> Any:
@@ -133,6 +139,30 @@ class CodeActConfig(BaseModel):
     top_p: float | None = None
     max_tool_calls: int | None = None
     translate_tool_calls: bool = False
+    # Model-facing name of the Python cell tool. ``None`` keeps the strategy's
+    # own name (``execute_python`` for CodeActStrategy, ``python_cell`` for
+    # CodeActV2). Every model-visible text uses the configured name; internal
+    # identifiers (the ``execute_python`` middleware hook, trace attributes)
+    # keep theirs.
+    python_tool_name: str | None = None
+
+    @field_validator("python_tool_name")
+    @classmethod
+    def _check_python_tool_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        if not _PYTHON_TOOL_NAME_PATTERN.fullmatch(value):
+            raise ValueError(
+                f"python_tool_name {value!r} is not a valid tool name: use 1-64 letters, "
+                "digits, '_' or '-', starting with a letter or '_'."
+            )
+        if value == "return_result":
+            raise ValueError(
+                "python_tool_name cannot be 'return_result': CodeAct uses that name "
+                "for its result tool and in-cell builtin."
+            )
+        return value
+
     # Opt-in detection of repeated identical tool calls; ``None`` disables it.
     loop_guard: LoopGuardConfig | None = None
     restrictions: RestrictionsConfig = RestrictionsConfig()

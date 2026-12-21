@@ -44,6 +44,8 @@ class CodeActV2(CodeActStrategy):
             on_text_only=self._retry_text_only_response,
         )
 
+    _DEFAULT_PYTHON_TOOL_NAME = "python_cell"
+
     @property
     def name(self) -> str:
         return "CODEACT_V2"
@@ -74,7 +76,7 @@ class CodeActV2(CodeActStrategy):
         lines = [
             "```python",
             "# Python cell context",
-            "# Already in scope inside python_cell(); state persists across cells.",
+            f"# Already in scope inside {self._python_tool_name()}(); state persists across cells.",
             "# Use these names directly; do not re-import or re-define them.",
             "# Import anything else you need (os, re, json...).",
             "# Use print(doc(name)) for details about any type or function.",
@@ -199,9 +201,6 @@ class CodeActV2(CodeActStrategy):
     def _always_available_builtins(self) -> tuple[str, ...]:
         return (*super()._always_available_builtins(), "python_cell_state()")
 
-    def _python_tool_name(self) -> str:
-        return "python_cell"
-
     def _build_execute_python_tool(self) -> Any:
         """Build the sole provider tool, including its complete operating contract."""
         tool = super()._build_execute_python_tool()
@@ -242,7 +241,7 @@ Restrictions (will throw):
         return False
 
     def _available_tool_names(self) -> str:
-        return "python_cell"
+        return self._python_tool_name()
 
     def _python_output_value(self, result: Any) -> Any:
         if result.has_return and not result.error:
@@ -252,8 +251,10 @@ Restrictions (will throw):
         return None
 
     @strategy(TemplateStrategy())
-    async def _tool_use_reminder(self, runtime: RuntimeServices, reason: str) -> str:
-        """{reason} Call `python_cell(code)`. To finish, call `return_result(value)` inside the cell."""
+    async def _tool_use_reminder(
+        self, runtime: RuntimeServices, reason: str, python_tool: str
+    ) -> str:
+        """{reason} Call `{python_tool}(code)`. To finish, call `return_result(value)` inside the cell."""
         ...
 
     def _retry_text_only_response(self, context: TextOnlyResponseContext) -> TextOnlyResponseAction:

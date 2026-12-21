@@ -71,6 +71,60 @@ does not rebind a helper is not rejected by the binding guard.
 This is an accidental-rebinding guard, not a Python security boundary; dynamic
 namespace mutation is outside its contract.
 
+### Renaming the Python tool
+
+The model runs code by calling one tool whose argument is Python source. It is
+named `execute_python` in `CodeActStrategy` and `python_cell` in `CodeActV2`.
+Set `python_tool_name` when a model expects another name, for example a model
+fine-tuned to call a tool named `python`:
+
+```python
+@strategy(CodeActStrategy(config=CodeActConfig(python_tool_name="python")))
+async def investigate(self, question: str) -> str:
+    """Investigate the question."""
+    ...
+```
+
+The tool definition, the strategy prompt, reminders, corrections and error
+messages then use the configured name, and a call to the default name is
+handled like any other unknown tool. Text-only handlers receive the name as
+`TextOnlyResponseContext.python_tool_name`. The strategy always sets this
+field; code that builds a `TextOnlyResponseContext` itself, for example a test
+of a handler, must pass the name. The name must have 1 to 64
+letters, digits, `_` or `-`, start with a letter or `_`, and differ from
+`return_result`. `InteractiveAgent.handle` accepts a strategy override per call
+(`_strategy=CodeActStrategy(config=...)`), and its instructions name no tool.
+
+The setting applies to the instructions and calls of the method that uses the
+strategy. History recorded earlier keeps the names it was recorded with: when
+one agent runs a method with the default name and then a method with a
+configured name, the second request still shows the earlier calls under the
+default name. Use one name for all methods of an agent, or start from a fresh
+history, when the default name must not appear in a request at all.
+
+Internal names do not change: middleware still intercepts `"execute_python"`,
+and traces keep their attribute names. Tools that read events or stored traces
+without the strategy configuration recognise the Python tool only by its
+default names:
+
+- the trace explorer shows a renamed call's arguments as JSON instead of code;
+- the viewer playground replays a request with the tools `execute_python` and
+  `return_result` (plus `python_cell` when the history calls it), so a renamed
+  tool is missing from the replayed tool list;
+- the ACP event bridges show no "Running Python" card for a renamed call;
+- the ACP event bridges open a "Running Python" card for a call under a
+  default name that the strategy rejects as an unknown tool, and the card
+  stays open after the model retries under the configured name, until a turn
+  fails or is cancelled or the session closes (this also happens without a
+  rename, for a `python_cell` call under `CodeActStrategy` or an
+  `execute_python` call under `CodeActV2`);
+- the `nooa-bench` behavior analyzer does not count renamed calls as Python
+  cells and does not analyse their code.
+
+Recording the configured name on `ToolCallEvent` and in traces, so that these
+readers recognise a renamed tool, is tracked in
+[issue #789](https://github.com/NVIDIA-NeMo/labs-OO-Agents/issues/789).
+
 ### Recovering from a text-only CodeAct turn
 
 CodeAct expects every model turn to call `execute_python` or `return_result`,

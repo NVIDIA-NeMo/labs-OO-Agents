@@ -369,3 +369,36 @@ def test_require_task_result_no_longer_duck_types_a_session_attribute():
 
     stranger = SimpleNamespace(session=SimpleNamespace(may_ask=False))
     require_task_result(stranger, NeedInput(question="Which branch?"), None)
+
+
+@pytest.mark.parametrize("strategy_type", ["CodeActStrategy", "CodeActV2"])
+async def test_handle_instructions_do_not_name_the_default_python_tool(strategy_type):
+    """With a renamed Python tool, the inherited turn instructions name no other tool."""
+    import re
+
+    from nooa.config import CodeActConfig
+    from nooa.strategies.codeact_v2 import CodeActV2
+
+    strategy_cls = CodeActV2 if strategy_type == "CodeActV2" else CodeActStrategy
+    code = 'return_result(Done(explanation="finished"))'
+    llm = FakeLLMClient(
+        [
+            LLMResponse(
+                tool_calls=[
+                    ToolCall(id="c1", name="run_code", arguments=json.dumps({"code": code}))
+                ],
+                finish_reason="tool_calls",
+            )
+        ]
+    )
+    agent = _Host(llm=llm)
+    result = await agent.handle(
+        _NOTIFICATION,
+        _strategy=strategy_cls(config=CodeActConfig(python_tool_name="run_code")),
+    )
+
+    assert type(result) is Done
+    assert [tool.name for tool in llm.calls[0].tools][0] == "run_code"
+    contents = "\n".join(str(message.get("content", "")) for message in llm.calls[0].messages)
+    assert "Use as many code cells as" in contents
+    assert not re.search(r"(?<![A-Za-z0-9_])(execute_python|python_cell)(?![A-Za-z0-9_])", contents)
