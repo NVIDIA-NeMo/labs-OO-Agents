@@ -210,7 +210,10 @@ def _data_url_type(url: str) -> str:
     """The media type a ``data:`` URL declares, or ``""``."""
     if url[:5].lower() != "data:":
         return ""
-    return url[5:].split(",", 1)[0].split(";", 1)[0].strip().lower()
+    # Read only the header: slicing or splitting the whole URL copies the payload.
+    end = url.find(",", 5)
+    header = url[5:end] if end >= 0 else url[5:]
+    return header.split(";", 1)[0].strip().lower()
 
 
 def show(obj: Any) -> None:

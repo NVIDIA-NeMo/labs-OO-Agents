@@ -295,3 +295,14 @@ class TestAutoConvert:
         assert block is not None
         assert block["type"] == "image_url"
         assert block["image_url"]["format"] == "image/png"
+
+
+def test_data_url_type_reads_the_header_only():
+    from nooa.media import _url_media_type
+    from nooa.runtime.media_capture import _data_url_type
+
+    url = "data:video/webm;base64," + "A" * 1000
+    assert _data_url_type(url) == "video/webm"
+    assert _url_media_type(url, "video/") == "video/webm"
+    assert _data_url_type("data:Image/PNG") == "image/png"
+    assert _data_url_type("https://example.test/a.png") == ""

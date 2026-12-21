@@ -39,7 +39,10 @@ def _url_media_type(url: str, prefix: str) -> str:
     from urllib.parse import urlsplit
 
     if url[:5].lower() == "data:":
-        declared = url[5:].split(",", 1)[0].split(";", 1)[0].strip().lower()
+        # Read only the header: slicing or splitting the whole URL copies the payload.
+        end = url.find(",", 5)
+        header = url[5:end] if end >= 0 else url[5:]
+        declared = header.split(";", 1)[0].strip().lower()
         return declared if declared.startswith(prefix) else ""
     mime, _ = mimetypes.guess_type(urlsplit(url).path)
     return mime if mime and mime.startswith(prefix) else ""
