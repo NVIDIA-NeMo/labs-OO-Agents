@@ -241,9 +241,10 @@ class BashSession:
     def _snapshot_services(self, proc: asyncio.subprocess.Process, *, checked: bool = True) -> None:
         """Protect the services that preceded a command or an EXIT hook.
 
-        Unless ``checked``, an unidentifiable group member does not stop the command:
-        only ancestry protects services then, and cleanup of an interrupt of that
-        command re-checks the group and fails closed.
+        Unless ``checked``, an unidentifiable group member does not stop the command.
+        It is recorded without an identity, so an interrupt of that command never
+        signals it or its subtree, even once it can be identified again; cleanup of
+        that interrupt re-checks the group and fails closed.
         """
         self._started_without_services = False
         if root := self.running_process:
@@ -254,6 +255,9 @@ class BashSession:
                 if checked:
                     raise
                 members, owned = {}, False
+                for pid, started in process_tree.group_members(proc.pid).items():
+                    if started is None:
+                        self._background_pids.setdefault(pid, None)
             if owned:
                 members.pop(root[0], None)
                 self._background_pids.update(members)

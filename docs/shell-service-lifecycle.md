@@ -99,7 +99,9 @@ scope after it has closed raises an error instead of silently orphaning them.
 Timeout and interrupt recovery snapshot command descendants, excluding earlier
 service subtrees. Under preservation, each command records the descendants already
 present before it is sent. This also protects disowned services and children they
-start during the new command. Linux reads `/proc` without needing `ps`; other POSIX hosts
+start during the new command. A group member whose identity cannot be read at that
+snapshot is recorded as present before the command: an interrupt of the command
+never signals it or its subtree, even if it is identifiable again by then. Linux reads `/proc` without needing `ps`; other POSIX hosts
 use psutil's native process creation times. Escalation retains the original
 PID/start-time pairs even if TERM reparents a child. Each signal to a saved
 PID is preceded by an identity check; an unreadable or changed identity is

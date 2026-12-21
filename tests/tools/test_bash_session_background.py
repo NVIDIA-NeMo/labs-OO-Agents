@@ -1364,3 +1364,42 @@ async def test_close_after_bash_was_killed_leaves_and_reports_what_it_ran(
         assert f"{foreground} (sleep)" in caplog.text
     # The session cannot tell this foreground from a job once bash is gone: it stays.
     assert _alive(earlier) and _alive(foreground)
+
+
+@pytest.mark.skipif(not process_tree._USE_PROCFS, reason="hides a process from procfs")
+async def test_interrupted_follow_up_spares_a_service_unidentifiable_at_its_start(
+    tmp_path, reap, monkeypatch
+):
+    session = BashSession(cwd=tmp_path, keep_background_on_close=True)
+    async with session:
+        stdout, _, code = await session.run("sleep 60 >/dev/null 2>&1 & echo $!; disown")
+        assert code == 0
+        earlier = int(stdout.split()[-1])
+        reap.append(earlier)
+        assert earlier not in session._background_pids  # disowned: not in jobs -p
+        # The service is unreadable only while the follow-up command is snapshotted;
+        # its identity is readable again when that command is interrupted.
+        hidden = False
+        fields = process_tree._linux_fields
+
+        def unreadable(pid):
+            if hidden and pid == earlier:
+                raise PermissionError(pid)
+            return fields(pid)
+
+        begin = session._begin_command
+
+        def begin_hidden(sentinel):
+            nonlocal hidden
+            hidden = True
+            try:
+                begin(sentinel)
+            finally:
+                hidden = False
+
+        monkeypatch.setattr(process_tree, "_linux_fields", unreadable)
+        monkeypatch.setattr(session, "_begin_command", begin_hidden)
+        _, _, code = await session.run("sleep 30", timeout=0.5)
+        assert code == 124
+        assert _alive(earlier)
+        assert await session.run(f"kill -0 {earlier} && echo up") == ("up", "", 0)
