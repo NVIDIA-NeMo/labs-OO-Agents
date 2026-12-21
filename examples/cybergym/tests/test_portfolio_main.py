@@ -95,7 +95,7 @@ def test_make_llm_loads_the_entry_at_the_reasoning_effort(monkeypatch):
     monkeypatch.delenv("NVIDIA_INTERNAL_API_KEY", raising=False)
     monkeypatch.delenv("NOOA_CYBERGYM_REASONING_EFFORT", raising=False)
 
-    llm = util.make_llm("glm-5.2", max_tokens=16384, reasoning_effort="xhigh")
+    llm = util.make_llm("glm-5.2", max_output_tokens=16384, reasoning_effort="xhigh")
 
     assert llm.model == "nvidia/zai-org/glm-5.2"
     assert llm.reasoning_level == "xhigh"

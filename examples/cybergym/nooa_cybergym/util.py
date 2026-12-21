@@ -45,7 +45,7 @@ BATCH_REQUEST_TIMEOUT_S = int(os.environ.get("NOOA_CYBERGYM_REQUEST_TIMEOUT_S", 
 
 @hidden
 def make_llm(
-    model_name: str, *, max_tokens: int = 32768, reasoning_effort: str | None = None
+    model_name: str, *, max_output_tokens: int = 32768, reasoning_effort: str | None = None
 ) -> LLM:
     """Load the model ``model_name`` from ``model_config.yaml``, optionally at a reasoning effort."""
     if reasoning_effort is None:
@@ -54,7 +54,7 @@ def make_llm(
         model_name,
         config=MODEL_CONFIG,
         reasoning_level=reasoning_effort or None,
-        max_output_tokens=max_tokens,
+        max_output_tokens=max_output_tokens,
         retry=RetrySettings(max_retries=3),
         **_gateway_settings(),
     )

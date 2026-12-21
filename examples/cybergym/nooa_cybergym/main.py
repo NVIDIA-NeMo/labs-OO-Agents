@@ -130,7 +130,7 @@ def _shutdown_tracing_with_timeout(timeout_sec: float = TRACING_SHUTDOWN_TIMEOUT
 
 @hidden
 async def amain(prompt: str, model: str, reasoning_effort: str | None) -> str:
-    llm = make_llm(model, max_tokens=MAX_OUTPUT_TOKENS, reasoning_effort=reasoning_effort)
+    llm = make_llm(model, max_output_tokens=MAX_OUTPUT_TOKENS, reasoning_effort=reasoning_effort)
     if llm.capabilities.context_window is None:
         logger.warning(
             "no context_window for model=%r; summarizer will use the 100K fallback budget.",
