@@ -1042,15 +1042,7 @@ class ShellTools(Skill):
         stdout, stderr, code, timed_out = await session.run_with_timeout_flag(
             run_cmd, timeout=timeout
         )
-        if session.bash_ended():
-            # Read before the next command, which starts a fresh bash.
-            left = len(session.left_running())
-            note = (
-                "[the command ended the shell (exit, errexit or a kill); the next command "
-                "starts a new one: environment and shell variables are lost"
-                + (f"; {left} process(es) it started are still running" if left else "")
-                + "]"
-            )
+        if note := self._ended_shell_note(session):
             stderr = f"{stderr}\n{note}" if stderr else note
         # Track cwd changes for read/replace/write_file path resolution
         pwd_out, _, _, _ = await session.run_with_timeout_flag("pwd", timeout=5.0)
@@ -1111,6 +1103,8 @@ class ShellTools(Skill):
         the chunk) incrementally, then a final ``StreamDone`` (``.returncode``,
         ``.timed_out``) once the command completes. Runs in the persistent
         session, like ``run``. Pass a payload as ``stdin=`` instead of heredocs.
+        If the command ended the shell (``exit``, errexit, a kill), the last
+        "stderr" event is a note that says so, as in ``run``'s stderr.
 
         Consume output directly and check the final exit status::
 
@@ -1138,7 +1132,25 @@ class ShellTools(Skill):
                 timed_out = bool(int(parts[1])) if len(parts) > 1 else False
                 break
             yield StreamEvent(kind=stream_name, text=chunk)
+        if note := self._ended_shell_note(session):
+            yield StreamEvent(kind="stderr", text=f"{note}\n")
         yield StreamDone(kind="done", returncode=exit_code, timed_out=timed_out)
+
+    @staticmethod
+    def _ended_shell_note(session: BashSession) -> str | None:
+        """The stderr note for a command that ended the shell; None if the shell still runs.
+
+        Read it when the command returns: the next command starts a fresh bash.
+        """
+        if not session.bash_ended():
+            return None
+        left = len(session.left_running())
+        return (
+            "[the command ended the shell (exit, errexit or a kill); the next command "
+            "starts a new one: environment and shell variables are lost"
+            + (f"; {left} process(es) it started are still running" if left else "")
+            + "]"
+        )
 
     @staticmethod
     def _in_directory(command: str, cwd: str | Path | None) -> str:

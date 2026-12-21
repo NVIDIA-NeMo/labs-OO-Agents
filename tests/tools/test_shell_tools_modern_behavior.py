@@ -427,3 +427,24 @@ async def test_command_that_ends_bash_returns_although_a_daemon_holds_its_pipes(
         await sh.close()
         if daemon is not None:
             os.kill(daemon, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["exit 3", "set -o errexit\nfalse"], ids=["exit", "errexit"])
+async def test_streamed_command_that_ends_bash_says_so_before_it_is_done(tmp_path, ending):
+    sh = ShellTools(cwd=str(tmp_path), default_timeout=20)
+    try:
+        events = [event async for event in sh.run_stream(f"echo started\n{ending}")]
+        done = events[-1]
+        assert (done.kind, done.returncode, done.timed_out) == ("done", -1, False)
+        assert "".join(e.text for e in events[:-1] if e.kind == "stdout") == "started\n"
+        # As run() does: the last stderr event tells why there is no status.
+        note = events[-2]
+        assert note.kind == "stderr"
+        assert note.text.startswith("[the command ended the shell") and "new one" in note.text
+        # A command that leaves the shell running gets no note.
+        events = [event async for event in sh.run_stream("echo next; false")]
+        assert [(e.kind, e.text) for e in events[:-1]] == [("stdout", "next\n")]
+        assert (events[-1].returncode, events[-1].timed_out) == (1, False)
+    finally:
+        await sh.close()
