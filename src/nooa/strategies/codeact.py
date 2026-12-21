@@ -1324,7 +1324,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         # telemetry or passed to its string-only API.
                         result_preview = action.value if isinstance(action.value, str) else None
                         get_harness_metrics().stop_to_return_result(result_preview)
-                        validated, validation_error = self._handle_return_result(
+                        validated, validation_error = await self._handle_return_result(
                             runtime,
                             {"result": action.value},
                             return_type,
@@ -2013,7 +2013,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 args = alias
                 get_harness_metrics().return_result_tool_alias()
             try:
-                validated, error_msg = self._handle_return_result(
+                validated, error_msg = await self._handle_return_result(
                     runtime,
                     args,
                     return_type,
@@ -2257,7 +2257,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             # again: a validator that changes the value would apply twice.
             finish = ({"result": fit[0]}, "return")
         if finish is not None:
-            return self._finish_cell(
+            return await self._finish_cell(
                 runtime,
                 result,
                 code,
@@ -2320,7 +2320,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             return None
         return (validated,) if fits else None
 
-    def _finish_cell(
+    async def _finish_cell(
         self,
         runtime: RuntimeServices,
         result: Any,
@@ -2351,7 +2351,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         args, label = finish
         exhausted: GenerationError | None = None
         try:
-            validated, validation_error = self._handle_return_result(
+            validated, validation_error = await self._handle_return_result(
                 runtime, args, return_type, session, call, prevalidated=label == "return"
             )
         except GenerationError as error:  # record the cell's output, then raise
@@ -2470,7 +2470,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
-    def _handle_return_result(
+    async def _handle_return_result(
         self,
         runtime: RuntimeServices,
         args: dict[str, Any],
@@ -2536,8 +2536,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                         f"Call return_result() with no arguments."
                     )
                     return (None, error_msg)
-                run_postconditions(runtime.agent, None, call, self.config.postconditions)
-                return (None, None)  # Success - return None
+                validated = await run_postconditions(
+                    runtime.agent, None, call, self.config.postconditions
+                )
+                return (validated, None)
 
             if prevalidated:
                 # A cell's `return x`: the value was validated to decide that
@@ -2640,7 +2642,9 @@ Standard Python builtins and agent instance (`self`) are available."""
             # express (e.g. live agent state). An ``InvariantError`` is caught by
             # the handler below and routed as model-correctable retry feedback;
             # any other exception surfaces as an infrastructure error.
-            run_postconditions(runtime.agent, validated, call, self.config.postconditions)
+            validated = await run_postconditions(
+                runtime.agent, validated, call, self.config.postconditions
+            )
 
             return (validated, None)
 

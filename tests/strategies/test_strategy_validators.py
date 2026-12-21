@@ -17,11 +17,12 @@ import json
 import pytest
 
 from nooa import Agent, InvariantError, strategy
-from nooa.config import CodeActConfig
+from nooa.config import CodeActConfig, PredictConfig
 from nooa.llm import ToolCall
 from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
+from nooa.strategies.predict import PredictStrategy
 from nooa.strategy_validation import normalize_conditions, run_postconditions, run_preconditions
 
 
@@ -62,18 +63,18 @@ def test_invariant_error_is_valueerror():
     assert issubclass(InvariantError, ValueError)
 
 
-def test_run_postconditions_reraises_invariant_wraps_others():
+async def test_run_postconditions_reraises_invariant_wraps_others():
     def raises_invariant(agent, result, call):
         raise InvariantError("bad")
 
     with pytest.raises(InvariantError):
-        run_postconditions(object(), 1, object(), [raises_invariant])
+        await run_postconditions(object(), 1, object(), [raises_invariant])
 
     def raises_other(agent, result, call):
         raise KeyError("boom")
 
     with pytest.raises(RuntimeError):  # non-InvariantError -> infra error
-        run_postconditions(object(), 1, object(), [raises_other])
+        await run_postconditions(object(), 1, object(), [raises_other])
 
 
 def test_run_preconditions_passes_agent_and_call():
@@ -207,3 +208,76 @@ async def test_return_result_cancellation_is_reported_to_tool_hook() -> None:
 
     assert len(exceptions) == 1
     assert isinstance(exceptions[0], asyncio.CancelledError)
+
+
+async def test_ordered_sync_async_postconditions_and_false_replacement():
+    seen = []
+
+    def accept(agent, result, call):
+        seen.append(result)
+
+    async def replace(agent, result, call):
+        return 0
+
+    assert await run_postconditions(None, 4, None, [accept, replace, accept]) == 0
+    assert seen == [4, 0]
+
+    async def broken(agent, result, call):
+        raise KeyError("bug")
+
+    with pytest.raises(RuntimeError, match="postcondition") as exc:
+        await run_postconditions(None, 4, None, [broken])
+    assert isinstance(exc.value.__cause__, KeyError)
+
+
+async def test_predict_bug_is_not_retried():
+    def bug(agent, result, call):
+        raise TypeError("broken check")
+
+    fake = fake_llm('{"value": "ok"}')
+
+    class Writer(Agent, llm=fake):
+        @strategy(PredictStrategy(config=PredictConfig(postconditions=[bug])))
+        async def answer(self) -> str:
+            """Answer."""
+            ...
+
+    with pytest.raises(RuntimeError, match="postcondition"):
+        await Writer().answer()
+    assert len(fake.requests) == 1
+
+
+async def test_sync_postcondition_returning_awaitable():
+    async def repaired():
+        return "repaired"
+
+    def condition(agent, result, call):
+        return repaired()
+
+    assert await run_postconditions(None, "original", None, [condition]) == "repaired"
+
+
+@pytest.mark.parametrize("strategy_cls", [CodeActStrategy, PredictStrategy])
+async def test_async_postcondition_retry_and_replacement(strategy_cls):
+    async def reject_or_repair(agent, result, call):
+        if result == "bad":
+            raise InvariantError("Use good instead")
+        return result.strip()
+
+    if strategy_cls is CodeActStrategy:
+        config = CodeActConfig(postconditions=[reject_or_repair])
+        responses = [_resp([_return_result_call(value)]) for value in ["bad", " good "]]
+    else:
+        config = PredictConfig(postconditions=[reject_or_repair])
+        responses = [json.dumps({"value": value}) for value in ["bad", " good "]]
+    fake = fake_llm(*responses)
+
+    class Validated(Agent, llm=fake):
+        @strategy(strategy_cls(config=config))
+        async def solve(self) -> str:
+            """Return a good result."""
+            ...
+
+    assert await Validated().solve() == "good"
+    assert len(fake.requests) == 2
+    assert "Use good instead" in str(fake.requests[1])
