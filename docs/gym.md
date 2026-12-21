@@ -210,8 +210,12 @@ print(episode.stop_reason, episode.error, len(episode.model_calls), "model calls
 Commands run on your machine, in `workdir`, with your permissions. Use a
 scratch folder. `workdir` is where commands start, not a limit on what they
 can reach: for a task text you do not trust (for example one copied from a
-benchmark rollout), run the worker in a container or under a throwaway
-account, and without a real key in the payload. All payload keys are listed in the module text of
+benchmark rollout), run the worker in a container that can reach only the
+model server, start it with an environment that holds no credentials (for
+example `env -i PATH="$PATH" HOME="$HOME" ...`: the agent's commands inherit
+the worker's environment), keep real keys out of the payload,
+and copy only the task text from the rollout, not its tool or server grants
+(`tools`, `tool_access`, `mcp_servers`). All payload keys are listed in the module text of
 `nooa_bench.gym_worker`.
 
 ## Run it in Gym

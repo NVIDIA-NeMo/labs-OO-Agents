@@ -208,8 +208,11 @@ failed task.
    [`nooa-trace-viewer`](../nooa-trace-viewer/SKILL.md).
 4. Reproduce with the worker (step 2) and the task text of that rollout.
    The worker's commands run with the user's permissions and are not confined
-   to `workdir`. For a task text that is not trusted, run it in a container or
-   under a throwaway account, with no real key in the payload.
+   to `workdir`. For a task text that is not trusted, run it in a container
+   that can reach only the model server, with an environment that holds no
+   credentials (`env -i PATH="$PATH" HOME="$HOME" ...`) and no real key in the
+   payload, and take only the task text from the
+   rollout, not its tool or server grants.
 5. Many `timeout_exceeded` rollouts with few model calls point at slow model
    calls, not at the agent. Compare the model call durations in the trace
    before changing the agent.
