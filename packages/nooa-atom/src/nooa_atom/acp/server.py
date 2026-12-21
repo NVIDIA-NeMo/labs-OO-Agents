@@ -347,12 +347,15 @@ def model_aliases(workspace: Path) -> list[str]:
     Its own ``.nooa/model_config.yaml`` included (``workspace_models``). The
     files are read again whenever one was added, removed or changed, so a
     model connected with ``nooa connect`` in a terminal shows up in the
-    picker without restarting the server.
+    picker without restarting the server. Only entries an agent can run
+    on are listed: a decision-model entry is left out.
     """
-    from nooa_atom.workspace.models import workspace_models
+    from nooa_atom.workspace.models import _is_llm_entry, workspace_models
 
     try:
-        return sorted(workspace_models(workspace))
+        return sorted(
+            alias for alias, entry in workspace_models(workspace).items() if _is_llm_entry(entry)
+        )
     except Exception:
         logger.warning("Could not load the model configuration of %s", workspace, exc_info=True)
         return []
