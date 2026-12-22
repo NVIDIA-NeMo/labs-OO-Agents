@@ -117,7 +117,7 @@ class LLM:
 
     Each ``acall`` and ``call`` adds the usage of its reply to a
     ``UsageCounter``: the ``usage`` counter given here, else the current one
-    (see ``counting_usage``), else none. A reply that ends in ``OutputLimit``,
+    (see ``counting_usage``), else none; only that one counter gets it. A reply that ends in ``OutputLimit``,
     ``Refused`` or ``InvalidOutput`` adds the usage of its partial response
     (it was still paid for); another failure adds nothing. A call is counted
     once, for its final reply, not for each retry. A reply without usage

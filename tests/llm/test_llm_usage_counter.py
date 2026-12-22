@@ -161,3 +161,22 @@ async def test_child_tasks_add_to_the_counter_of_the_code_that_started_them():
             asyncio.create_task(llm.acall(REQUEST)), asyncio.create_task(llm.acall(REQUEST))
         )
     assert counter.as_dict() == {"input_tokens": 4, "output_tokens": 2}
+
+
+def test_threads_sharing_a_counter_lose_no_counts():
+    from concurrent.futures import ThreadPoolExecutor
+
+    counter = UsageCounter()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda _: counter.add(_usage(1, 2)), range(2000)))
+    assert counter.as_dict() == {"input_tokens": 2000, "output_tokens": 4000}
+
+
+def test_an_inner_counter_replaces_the_outer_one():
+    llm = fake_llm("a", "b", usage=_usage(5, 1))
+    with counting_usage() as outer:
+        with counting_usage() as inner:
+            llm.call(REQUEST)
+        llm.call(REQUEST)
+    assert inner.as_dict() == {"input_tokens": 5, "output_tokens": 1}
+    assert outer.as_dict() == {"input_tokens": 5, "output_tokens": 1}

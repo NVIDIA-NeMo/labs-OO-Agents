@@ -49,4 +49,5 @@ def get_task_tokens() -> dict[str, int | None]:
     counter = current_usage_counter()
     if counter is None:
         return {"n_input_tokens": 0, "n_output_tokens": 0}
-    return {"n_input_tokens": counter.input_tokens, "n_output_tokens": counter.output_tokens}
+    totals = counter.as_dict()
+    return {"n_input_tokens": totals["input_tokens"], "n_output_tokens": totals["output_tokens"]}
