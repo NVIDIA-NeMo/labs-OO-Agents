@@ -12,4 +12,6 @@ paths = [
 regexes = [
   # Fake API keys in the connect tests (sk-<word>-<digits>); the tests check that a key never leaks.
   '''sk-(?:stage-secret|test|env|removal)-[0-9]+''',
+  # Conversation names passed as LLMRequest.cache_key in the adapter tests; they are prompt-cache keys, not secrets.
+  '''^conversation-[0-9]+$''',
 ]
