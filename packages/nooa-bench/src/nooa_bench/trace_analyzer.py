@@ -62,7 +62,7 @@ def _without_duplicate_llm_calls(spans: list[dict[str, Any]]) -> list[dict[str, 
     candidates, one with the same parent span (both sit under the generation)
     wins, then one reporting the same token counts (the copy reports the
     provider's usage). A match that stays ambiguous hides nothing: counting a
-    call twice is safer than dropping another call's tokens.
+    call twice is safer than dropping another call or its model's statistics.
     """
     calls = [span for span in spans if span["name"] == _LLM_CALL_SPAN]
     providers = sorted(
@@ -83,8 +83,7 @@ def _without_duplicate_llm_calls(spans: list[dict[str, Any]]) -> list[dict[str, 
         if len(candidates) > 1:
             usage = _usage(provider)
             same_usage = [c for c in candidates if usage is not None and _usage(c) == usage]
-            # Equal counts: whichever is hidden, the totals are the same.
-            candidates = same_usage[:1] if same_usage else candidates
+            candidates = same_usage or candidates
         if len(candidates) == 1:
             hidden.add(id(candidates[0]))
     return [span for span in spans if id(span) not in hidden]

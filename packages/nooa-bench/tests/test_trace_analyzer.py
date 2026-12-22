@@ -423,3 +423,19 @@ def test_an_ambiguous_match_hides_no_llm_call(tmp_path: Path) -> None:
     stats = TraceAnalyzer().analyze_trace(str(trace_path))
 
     assert stats.total_llm_calls == 3
+
+
+def test_two_llm_calls_with_the_providers_usage_stay_ambiguous(tmp_path: Path) -> None:
+    # A native model-b call and a model-a wrapper both hold the provider span
+    # and report its usage: which one is the copy is unknown, so both stay.
+    trace_path = tmp_path / "same_usage.jsonl"
+    native = _llm_call(10.0, 100.0, 20, 10, **{"llm.model_name": "model-b"})
+    _write_jsonl(
+        trace_path,
+        _otlp(native, _llm_call(20.0, 95.0, 20, 10), _acompletion(30.0, 90.0, 20, 10)),
+    )
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 3
+    assert {m.model_name: m.call_count for m in stats.models_used} == {"model-a": 2, "model-b": 1}
