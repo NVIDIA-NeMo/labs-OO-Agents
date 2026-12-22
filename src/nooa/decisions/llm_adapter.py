@@ -120,11 +120,13 @@ class _LLMDecisionAdapter:
         self._max_attempts = max_attempts
 
     async def asend(self, request: DecisionRequest) -> DecisionResponse:
+        from nooa.runtime.token_usage import acall_counting
+
         chat = _chat_request(request)
         error: Exception | None = None
         for _ in range(self._max_attempts):
             try:
-                response = await self._llm.acall(chat)
+                response = await acall_counting(self._llm, chat)
             except InvalidOutput as exc:
                 error = exc
                 continue
@@ -135,11 +137,13 @@ class _LLMDecisionAdapter:
         raise _no_valid_answer(self._llm.model, self._max_attempts, error)
 
     def send(self, request: DecisionRequest) -> DecisionResponse:
+        from nooa.runtime.token_usage import call_counting
+
         chat = _chat_request(request)
         error: Exception | None = None
         for _ in range(self._max_attempts):
             try:
-                response = self._llm.call(chat)
+                response = call_counting(self._llm, chat)
             except InvalidOutput as exc:
                 error = exc
                 continue
