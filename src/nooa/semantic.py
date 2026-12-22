@@ -4,11 +4,14 @@
 
 Structure validation belongs to the generation strategy. These checks validate
 meaning afterwards. Plain tools are checked only when decorated with ``checked``.
+``GroundedText`` repairs text against Source inputs using the agent's models.
 """
 
 from __future__ import annotations
 
 import inspect
+import logging
+import re
 import types
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -16,6 +19,10 @@ from functools import cache, wraps
 from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
 from pydantic import BaseModel
+
+from nooa.strategy_validation import InvariantError
+
+logger = logging.getLogger(__name__)
 
 
 class Source:
@@ -49,13 +56,71 @@ class SemanticType(BaseModel):
 
     Override ``validate_semantic`` with a sync or async classmethod. Return None
     to accept, a value to repair, or raise ``InvariantError`` to reject. There
-    is no implicit model assessor: the author must implement the check.
+    is no implicit assessor on this base class; ``GroundedText`` supplies one.
     """
 
     @classmethod
     def validate_semantic(cls, value: Any, ctx: SemanticContext) -> Any:
         """Validate meaning after structure validation; subclasses implement this."""
         raise NotImplementedError(f"{cls.__name__} must implement validate_semantic")
+
+
+class SemanticCheckConfigError(RuntimeError):
+    """A semantic check is misconfigured; changing the generated value cannot fix it."""
+
+
+class GroundedText(SemanticType):
+    """Text whose every sentence is supported by the method's Source inputs.
+
+    Uses the agent's decision model, or its chat LLM when none is configured.
+    Unsupported sentences are removed; an entirely unsupported text is rejected.
+    """
+
+    text: str
+
+    @classmethod
+    async def validate_semantic(cls, value: Any, ctx: SemanticContext) -> Any:
+        from nooa import DecideStrategy, PredictStrategy, strategy
+
+        sources = ctx.inputs_marked_with(Source)
+        if not sources:
+            raise SemanticCheckConfigError("GroundedText needs at least one Source input")
+        sentences = [
+            sentence for sentence in re.split(r"(?<=[.!?])\s+", value.text.strip()) if sentence
+        ]
+        model = ctx.agent.decision_model
+        if model is not None:
+            logger.debug(
+                "GroundedText checking with decision model %s",
+                getattr(model, "model", type(model).__name__),
+            )
+
+            @strategy(DecideStrategy(), decision_model=model)
+            async def supported(sentence: str, sources: dict) -> bool:
+                """Is every claim in the sentence supported by the sources?"""
+                ...
+
+        else:
+            try:
+                llm = ctx.agent.llm
+            except RuntimeError as exc:
+                raise SemanticCheckConfigError(
+                    "GroundedText needs a decision_model or llm on the agent"
+                ) from exc
+            logger.debug(
+                "GroundedText checking with chat LLM %s", getattr(llm, "model", type(llm).__name__)
+            )
+
+            @strategy(PredictStrategy(), llm=llm)
+            async def supported(sentence: str, sources: dict) -> bool:
+                """Is every claim in the sentence supported by the sources?"""
+                ...
+
+        kept = [sentence for sentence in sentences if await supported(sentence, sources)]
+        if not kept:
+            raise InvariantError("GroundedText has no supported sentences")
+        if len(kept) != len(sentences):
+            return value.model_copy(update={"text": " ".join(kept)})
 
 
 def _contains_semantic(annotation: Any) -> bool:
