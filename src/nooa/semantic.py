@@ -97,7 +97,8 @@ class GroundedText(SemanticType):
 
             @strategy(DecideStrategy(), decision_model=model)
             async def supported(sentence: str, sources: dict) -> bool:
-                """Is every claim in the sentence supported by the sources?"""
+                """Is every factual claim in the sentence supported by the sources?
+                Statements about the request or the task are not supported."""
                 ...
 
         else:
@@ -113,7 +114,8 @@ class GroundedText(SemanticType):
 
             @strategy(PredictStrategy(), llm=llm)
             async def supported(sentence: str, sources: dict) -> bool:
-                """Is every claim in the sentence supported by the sources?"""
+                """Is every factual claim in the sentence supported by the sources?
+                Statements about the request or the task are not supported."""
                 ...
 
         kept = [sentence for sentence in sentences if await supported(sentence, sources)]
