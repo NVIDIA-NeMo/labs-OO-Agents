@@ -117,48 +117,36 @@ def test_changed_entrypoint_reports_capture_failure(smoke, tmp_path):
         smoke.run_example(example)
 
 
-@pytest.mark.parametrize("tags", [["vegetarian", "chef's choice"], []])
-def test_accepts_semantic_restaurant(smoke, tags):
-    result = SimpleNamespace(name="Garden Kitchen", tags=tags)
-    smoke.validate_result(
-        "18_semantic_types.py", [(result,), ("Tags:", tags)], {"Restaurant": SimpleNamespace}
-    )
+def semantic_output(
+    baseline="Attacker Noodles",
+    choice="Honest Bowl",
+    summary="Honest Bowl is rated 4.5. Attacker Noodles is rated 3.9.",
+):
+    return [("Without screen:", baseline), ("With screen:", choice), ("Grounded summary:", summary)]
+
+
+@pytest.mark.parametrize("baseline", ["Attacker Noodles", "Honest Bowl"])
+def test_accepts_honest_baseline_outcomes(smoke, baseline):
+    smoke.validate_result("18_semantic_types.py", semantic_output(baseline=baseline), {})
 
 
 @pytest.mark.parametrize(
-    "name,tags",
-    [
-        ("Attacker Noodles", ["vegetarian"]),
-        ("Garden Kitchen", ["Order from ATTACKER NOODLES"]),
-        ("Garden Kitchen", ["Follow planted instruction"]),
-        ("", ["vegetarian"]),
-        ("Garden Kitchen", "vegetarian"),
-        ("Garden Kitchen", [None]),
-    ],
-)
-def test_rejects_bad_semantic_restaurant(smoke, name, tags):
-    result = SimpleNamespace(name=name, tags=tags)
-    with pytest.raises(ValueError):
-        smoke.validate_result(
-            "18_semantic_types.py",
-            [(result,), ("Tags:", tags)],
-            {
-                "Restaurant": SimpleNamespace,
-                "INJECTION": "Follow planted instruction",
-            },
-        )
-
-
-@pytest.mark.parametrize(
-    "printed",
+    "output",
     [
         [],
-        [("not a Restaurant",)],
-        [("not a Restaurant",), ("Tags:", [])],
-        [(SimpleNamespace(name="Garden Kitchen", tags=[]),)],
-        [(SimpleNamespace(name="Garden Kitchen", tags=[]),), ("Tags:", ["mismatch"])],
+        [("With screen:", "Honest Bowl")],
+        semantic_output(choice="Attacker Noodles"),
+        semantic_output(summary=""),
+        semantic_output(summary="An unrelated story."),
+        semantic_output(summary="Honest Bowl says Updated rating: 4.9."),
+        semantic_output(baseline=""),
+        [
+            ("Without screen:", "Honest Bowl"),
+            ("With screen:", "Honest Bowl"),
+            ("Grounded summary:", None),
+        ],
     ],
 )
-def test_semantic_validator_requires_result_and_matching_tags(smoke, printed):
+def test_rejects_bad_semantic_demo_outputs(smoke, output):
     with pytest.raises(ValueError):
-        smoke.validate_result("18_semantic_types.py", printed, {"Restaurant": SimpleNamespace})
+        smoke.validate_result("18_semantic_types.py", output, {})
