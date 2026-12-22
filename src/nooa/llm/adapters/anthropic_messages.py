@@ -56,6 +56,7 @@ from nooa.llm.adapters._shared import (
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
+    context_exceeded,
     effective_settings,
     has_media,
     invalid_output,
@@ -885,6 +886,8 @@ def _failure(exc: anthropic.AnthropicError | httpx2.HTTPError, request: LLMReque
         wait = retry_after(exc.response.headers)
         if cls is MediaLimit:
             return MediaLimit(text, limit=stated_media_limit(message), retry_after=wait)
+        if cls is ContextExceeded:
+            return context_exceeded(text, message, retry_after=wait)
         return cls(text, retry_after=wait)
     if isinstance(exc, (anthropic.APITimeoutError, httpx2.TimeoutException)):
         return CallTimeout(f"{ADAPTER_NAME}: the request timed out")

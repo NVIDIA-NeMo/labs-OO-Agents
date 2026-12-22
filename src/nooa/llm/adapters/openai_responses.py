@@ -84,6 +84,7 @@ from nooa.llm.adapters._shared import (
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
+    context_exceeded,
     effective_settings,
     has_media,
     image_error,
@@ -1194,6 +1195,8 @@ def _response_failure(error: Any) -> ModelError:
     text = f"{ADAPTER_NAME}: the response failed{f' ({code})' if code else ''}{detail}"
     if cls is MediaLimit:
         return _media_failure(text, message)
+    if cls is ContextExceeded:
+        return context_exceeded(text, message)
     return cls(text)
 
 
@@ -1229,6 +1232,8 @@ def _failure(exc: openai.OpenAIError | httpx.HTTPError, request: LLMRequest) -> 
         wait = retry_after(exc.response.headers)
         if cls is MediaLimit:
             return _media_failure(text, message, retry_after=wait)
+        if cls is ContextExceeded:
+            return context_exceeded(text, message, retry_after=wait)
         return cls(text, retry_after=wait)
     if isinstance(exc, (openai.APITimeoutError, httpx.TimeoutException)):
         return CallTimeout(f"{ADAPTER_NAME}: the request timed out")

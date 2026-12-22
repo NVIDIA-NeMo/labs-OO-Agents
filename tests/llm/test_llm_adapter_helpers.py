@@ -30,6 +30,7 @@ from nooa.llm.adapters._shared import (
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
+    context_exceeded,
     effective_settings,
     has_media,
     healed_media_rejections,
@@ -41,7 +42,9 @@ from nooa.llm.adapters._shared import (
     request_fields,
     retry_after,
     should_not_retry,
+    stated_context_window,
     stated_media_limit,
+    stated_prompt_tokens,
     strip_fence,
     tool_schema,
     usage_count,
@@ -248,6 +251,86 @@ def test_stated_media_limit(text, limit):
 def test_stated_media_limit_reads_each_text_in_turn():
     assert stated_media_limit(None, "Bad request", "Too many images: 3 (max 2)") == 2
     assert stated_media_limit() is None
+
+
+@pytest.mark.parametrize(
+    ("text", "prompt", "window"),
+    [
+        pytest.param(
+            "This model's maximum context length is 128000 tokens. However, your messages "
+            "resulted in 130000 tokens. Please reduce the length of the messages.",
+            130_000,
+            128_000,
+            id="openai-resulted-in",
+        ),
+        pytest.param(
+            "This model's maximum context length is 32768 tokens. However, you requested "
+            "33000 tokens (32000 in the messages, 1000 in the completion).",
+            32_000,
+            32_768,
+            id="openai-requested-with-breakdown",
+        ),
+        pytest.param(
+            "This model's maximum context length is 8192 tokens, however you requested "
+            "9000 tokens. Please reduce your prompt.",
+            9_000,
+            8_192,
+            id="openai-requested",
+        ),
+        pytest.param(
+            "This model's maximum context length is 262144 tokens. However, your request "
+            "has 270000 input tokens. Please reduce the length of the input messages.",
+            270_000,
+            262_144,
+            id="vllm-request-has-input-tokens",
+        ),
+        pytest.param("Your prompt (270,000 tokens) is too long.", 270_000, None, id="prompt-paren"),
+        pytest.param(
+            "The decoder prompt (length 300000) is longer than the maximum model length of 262144.",
+            300_000,
+            262_144,
+            id="vllm-decoder-prompt-length",
+        ),
+        pytest.param(
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            210_000,
+            200_000,
+            id="anthropic",
+        ),
+        pytest.param(
+            "The input token count (1200000) exceeds the maximum number of tokens allowed "
+            "(1048576).",
+            1_200_000,
+            None,
+            id="gemini",
+        ),
+        pytest.param("Input validation error: prompt is too long.", None, None, id="no-number"),
+        pytest.param("Request entity too large.", None, None, id="no-sizes"),
+        pytest.param("", None, None, id="empty"),
+    ],
+)
+def test_stated_prompt_tokens_and_window(text, prompt, window):
+    assert stated_prompt_tokens(text) == prompt
+    assert stated_context_window(text) == window
+
+
+def test_stated_sizes_read_each_text_in_turn():
+    assert stated_prompt_tokens(None, "too long", "prompt is too long: 5 tokens > 4 maximum") == 5
+    assert stated_prompt_tokens() is None
+    assert stated_context_window() is None
+
+
+def test_context_exceeded_carries_the_stated_sizes():
+    failure = context_exceeded(
+        "a: HTTP 400: too long", "prompt is too long: 210000 tokens > 200000 maximum", retry_after=1
+    )
+    assert (failure.message, failure.prompt_tokens, failure.context_window) == (
+        "a: HTTP 400: too long",
+        210_000,
+        200_000,
+    )
+    assert failure.retry_after == 1
+    assert context_exceeded("a: too long", None).prompt_tokens is None
 
 
 def test_check_extra_fields_refuses_fields_the_adapter_sets():

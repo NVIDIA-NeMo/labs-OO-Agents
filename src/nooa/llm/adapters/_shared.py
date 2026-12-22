@@ -22,7 +22,9 @@ cache marks (``keep_last_breakpoints``, with the limit of the adapter's
 API) and what an HTTP error says (``retry_after`` with OpenAI's
 ``retry-after-ms``, ``should_not_retry`` with the OpenAI and Anthropic
 SDKs' ``x-should-retry``, ``has_media``, ``stated_media_limit``, the
-image count an error message states, and ``image_error``, the failure an
+image count an error message states, ``context_exceeded`` with the prompt
+size and window an overflow message states (``stated_prompt_tokens``,
+``stated_context_window``), and ``image_error``, the failure an
 error message about an image stands for); the attachments a provider refused,
 masked in later requests and retried once without them (``RejectedMedia``,
 ``healed_media_rejections`` to see such a retry). For adapters that call an HTTP API
@@ -55,6 +57,7 @@ from nooa.llm.errors import (
     BadRequest,
     CallTimeout,
     ConfigError,
+    ContextExceeded,
     InvalidOutput,
     MediaLimit,
     MediaRejected,
@@ -82,6 +85,7 @@ __all__ = [
     "add_user_text",
     "check_extra_fields",
     "check_standard_settings",
+    "context_exceeded",
     "check_tool_name",
     "effective_settings",
     "has_media",
@@ -99,7 +103,9 @@ __all__ = [
     "request_fields",
     "retry_after",
     "should_not_retry",
+    "stated_context_window",
     "stated_media_limit",
+    "stated_prompt_tokens",
     "strip_fence",
     "tool_schema",
     "usage_count",
@@ -639,6 +645,88 @@ def stated_media_limit(*texts: str | None) -> int | None:
                 if not _SIZE_UNIT.match(lowered, match.end(1)):
                     return int(match.group(1))
     return None
+
+
+# Phrasings of the prompt size in a context overflow message; the first
+# pattern that matches wins, so the more precise ones come first:
+#   OpenAI / vLLM: "you requested 33000 tokens (32000 in the messages, 1000
+#     in the completion)" gives 32000 (the requested total counts the reply);
+#   OpenAI: "your messages resulted in 130000 tokens";
+#   vLLM: "your request has 270000 input tokens", "your prompt (270000
+#     tokens)", "the decoder prompt (length 270000)";
+#   Anthropic: "prompt is too long: 210000 tokens > 200000 maximum";
+#   others: "prompt contains at least 5000 tokens", "input token count
+#     (1200000) exceeds", "you requested 140000 tokens".
+_NUMBER = r"(\d[\d,]*)"
+_PROMPT_TOKENS_PHRASES = (
+    re.compile(_NUMBER + r"\s+(?:tokens?\s+)?in\s+the\s+(?:messages|prompt|input)"),
+    re.compile(r"resulted\s+in\s+" + _NUMBER + r"\s+tokens"),
+    re.compile(
+        r"(?:prompt|request|input|messages)\b[^0-9.]{0,40}?"
+        r"(?:contains?|has|have|is\s+too\s+long\s*:?)\s+(?:at\s+least\s+)?"
+        + _NUMBER
+        + r"\s*(?:input\s+)?tokens"
+    ),
+    re.compile(r"prompt\s*\(\s*(?:length\s+)?" + _NUMBER + r"(?:\s*tokens?)?\s*\)"),
+    re.compile(r"input\s+token\s+count\s*(?:\(|of|is|:)?\s*" + _NUMBER),
+    re.compile(_NUMBER + r"\s+tokens\s*>\s*\d[\d,]*\s+maximum"),
+    re.compile(r"requested\s+" + _NUMBER + r"\s+tokens"),
+)
+# Phrasings of the model's window in a context overflow message:
+# "maximum context length is 128000 tokens", "context window of 128000
+# tokens", "210000 tokens > 200000 maximum", "maximum model length of 262144".
+_CONTEXT_WINDOW_PHRASES = (
+    re.compile(r"maximum\s+context\s+length\s+(?:is|of)\s+" + _NUMBER),
+    re.compile(r"context\s+window\s+(?:of|is)\s+(?:this\s+model\s+is\s+)?" + _NUMBER),
+    re.compile(r"\d[\d,]*\s+tokens\s*>\s*" + _NUMBER + r"\s+maximum"),
+    re.compile(r"maximum\s+model\s+length\s+(?:is|of)\s+" + _NUMBER),
+)
+
+
+def _first_number(
+    patterns: tuple[re.Pattern[str], ...], texts: tuple[str | None, ...]
+) -> int | None:
+    for text in texts:
+        lowered = (text or "").lower()
+        for pattern in patterns:
+            match = pattern.search(lowered)
+            if match:
+                return int(match.group(1).replace(",", ""))
+    return None
+
+
+def stated_prompt_tokens(*texts: str | None) -> int | None:
+    """The prompt size in tokens a context overflow message states, else ``None``.
+
+    For ``ContextExceeded.prompt_tokens``. No API reports it in a structured
+    field, so this is phrase matching over the provider's error texts:
+    ``"However, your messages resulted in 130000 tokens"`` gives 130000,
+    ``"prompt is too long: 210000 tokens > 200000 maximum"`` 210000. The
+    first text that states it wins.
+    """
+    return _first_number(_PROMPT_TOKENS_PHRASES, texts)
+
+
+def stated_context_window(*texts: str | None) -> int | None:
+    """The model's context window a context overflow message states, else ``None``.
+
+    For ``ContextExceeded.context_window``: ``"maximum context length is
+    128000 tokens"`` gives 128000, ``"210000 tokens > 200000 maximum"``
+    200000.
+    """
+    return _first_number(_CONTEXT_WINDOW_PHRASES, texts)
+
+
+def context_exceeded(
+    text: str, *details: str | None, retry_after: float | None = None
+) -> ContextExceeded:
+    """``ContextExceeded`` with message ``text`` and the sizes the provider's ``details`` state."""
+    return ContextExceeded(
+        text,
+        prompt_tokens=stated_prompt_tokens(*details),
+        context_window=stated_context_window(*details),
+        retry_after=retry_after,
+    )
 
 
 def retry_after(headers: Mapping[str, str]) -> float | None:

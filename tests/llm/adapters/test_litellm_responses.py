@@ -1620,3 +1620,17 @@ async def test_the_requests_cache_key_is_the_prompt_cache_key_of_any_adapter(
     wire = Wire(monkeypatch, ANTHROPIC, [message()])
     await wire.adapter.asend(request(cache_key="conversation-7"))
     assert "conversation-7" not in json.dumps(wire.body)
+
+
+async def test_context_overflow_carries_the_stated_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    overflow = openai_error(
+        400,
+        "This model's maximum context length is 262144 tokens. However, your request has "
+        "270000 input tokens. Please reduce the length of the input messages.",
+        code="context_length_exceeded",
+    )
+    wire = Wire(monkeypatch, OPENAI, [overflow])
+    failure = await fail(wire.adapter, request())
+    assert type(failure) is ContextExceeded
+    assert failure.prompt_tokens == 270_000
+    assert failure.context_window == 262_144

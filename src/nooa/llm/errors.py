@@ -85,7 +85,45 @@ class CallTimeout(ModelError):
 
 
 class ContextExceeded(ModelError):
-    """The request is longer than the model's context window."""
+    """The request is longer than the model's context window.
+
+    ``prompt_tokens`` is the size of the request in tokens and
+    ``context_window`` the model's window, when the provider stated them in
+    its error (``None`` when it did not).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        prompt_tokens: int | None = None,
+        context_window: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, retry_after=retry_after)
+        if prompt_tokens is not None and prompt_tokens < 0:
+            raise ValueError("prompt_tokens must not be negative")
+        if context_window is not None and context_window < 0:
+            raise ValueError("context_window must not be negative")
+        self.prompt_tokens = prompt_tokens
+        self.context_window = context_window
+
+    def __reduce__(self) -> _Reduced:
+        state = {
+            "prompt_tokens": self.prompt_tokens,
+            "context_window": self.context_window,
+            "retry_after": self.retry_after,
+        }
+        return (_rebuild_with, (type(self), self.message, state))
+
+    def __repr__(self) -> str:
+        text = super().__repr__()
+        extra = ""
+        if self.prompt_tokens is not None:
+            extra += f", prompt_tokens={self.prompt_tokens}"
+        if self.context_window is not None:
+            extra += f", context_window={self.context_window}"
+        return f"{text[:-1]}{extra})" if extra else text
 
 
 class MediaLimit(ModelError):

@@ -1322,3 +1322,13 @@ async def test_an_unreadable_200_reply_is_a_bad_request(body: bytes, mode: str) 
             await adapter.asend(ask("Q"))
     assert type(caught.value) is BadRequest
     assert "invalid reply" in caught.value.message
+
+
+def test_context_overflow_carries_the_stated_sizes() -> None:
+    adapter, _ = make(
+        error(400, "invalid_request_error", "prompt is too long: 210000 tokens > 200000 maximum")
+    )
+    with pytest.raises(ContextExceeded) as caught:
+        adapter.send(ask("Q"))
+    assert caught.value.prompt_tokens == 210_000
+    assert caught.value.context_window == 200_000

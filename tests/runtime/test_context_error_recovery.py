@@ -86,6 +86,32 @@ async def test_the_archive_sheds_down_to_the_target_of_the_usable_window():
     assert 1 < archived < 30
 
 
+@pytest.mark.asyncio
+async def test_the_archive_is_sized_by_the_prompt_size_the_provider_stated():
+    """The estimate can be far below the real prompt (digit-heavy history): the stated size wins."""
+    seen = []
+
+    def overflow(request):
+        estimated = agent.runtime.estimated_prompt_tokens
+        seen.append(estimated)
+        raise ContextExceeded("too long", prompt_tokens=estimated * 3)
+
+    llm = fake_llm(overflow, "answer", capabilities=_window(10_000))
+    agent = _A(llm=llm)
+    for index in range(30):
+        agent.event_manager.add(Message(content=f"message {index} " + "x" * 200))
+
+    response, _event_id = await _generate(agent, llm)
+
+    assert response.content == "answer"
+    [estimated] = seen
+    [summary] = _summaries(agent)
+    assert f"total_tokens={estimated * 3:,}" in summary.summary_text
+    # Three times the estimate: the events' share is about three times as large,
+    # so (nearly) all the history is archived; by the estimate alone, 20 events.
+    assert len(summary.children_tags) >= 28
+
+
 class _Args(BaseModel):
     query: str
 

@@ -564,6 +564,14 @@ class ActorRuntime:
         if total_tok is None:
             total_tok = self._estimated_tokens(stats)
         events_tok = stats.events_tokens
+        # The prompt size the provider stated in its error, when above ours:
+        # the estimate can be far below the real count (digit-heavy history).
+        # The events' share grows with it.
+        stated_tok = exc.prompt_tokens if isinstance(exc, ContextExceeded) else None
+        if stated_tok is not None and stated_tok > total_tok:
+            if events_tok is not None and total_tok > 0:
+                events_tok = round(events_tok * stated_tok / total_tok)
+            total_tok = stated_tok
         if events_tok is None:
             # The events' share of the estimate, by their share of the characters.
             total_chars = stats.context_blocks_chars + stats.events_chars

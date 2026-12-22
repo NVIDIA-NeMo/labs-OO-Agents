@@ -1672,3 +1672,26 @@ def test_the_requests_cache_key_is_the_prompt_cache_key_of_any_adapter() -> None
     adapter, replay = make(completion(), prompt_cache_key="llm-1")
     adapter.send(LLMRequest(turns=[Input(parts=["Hi"])]))
     assert replay.bodies[0]["prompt_cache_key"] == "llm-1"  # no cache_key: the setting
+
+
+def test_context_overflow_carries_the_stated_sizes() -> None:
+    adapter, _ = make(
+        error(
+            400,
+            "This model's maximum context length is 128000 tokens. However, your messages "
+            "resulted in 130000 tokens. Please reduce the length of the messages.",
+            code="context_length_exceeded",
+        )
+    )
+    with pytest.raises(ContextExceeded) as caught:
+        adapter.send(ask("Q"))
+    assert caught.value.prompt_tokens == 130_000
+    assert caught.value.context_window == 128_000
+
+
+def test_context_overflow_without_sizes_has_none() -> None:
+    adapter, _ = make(error(413, "Request entity too large."))
+    with pytest.raises(ContextExceeded) as caught:
+        adapter.send(ask("Q"))
+    assert caught.value.prompt_tokens is None
+    assert caught.value.context_window is None

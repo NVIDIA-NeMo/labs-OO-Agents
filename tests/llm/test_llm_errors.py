@@ -109,6 +109,28 @@ def test_media_limit_carries_the_stated_count():
         MediaLimit("x", limit=-1)
 
 
+def test_context_exceeded_carries_the_stated_sizes():
+    failure = ContextExceeded("too long", prompt_tokens=270_000, context_window=262_144)
+    assert (failure.prompt_tokens, failure.context_window) == (270_000, 262_144)
+    plain = ContextExceeded("too long")
+    assert (plain.prompt_tokens, plain.context_window) == (None, None)
+    assert repr(plain) == "ContextExceeded('too long')"
+    assert repr(failure) == (
+        "ContextExceeded('too long', prompt_tokens=270000, context_window=262144)"
+    )
+    restored = pickle.loads(pickle.dumps(ContextExceeded("x", prompt_tokens=5, retry_after=1.0)))
+    assert (type(restored), restored.prompt_tokens, restored.context_window) == (
+        ContextExceeded,
+        5,
+        None,
+    )
+    assert restored.retry_after == 1.0
+    with pytest.raises(ValueError):
+        ContextExceeded("x", prompt_tokens=-1)
+    with pytest.raises(ValueError):
+        ContextExceeded("x", context_window=-1)
+
+
 def test_can_chain_the_original_error():
     try:
         try:
