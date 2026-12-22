@@ -21,7 +21,6 @@ from nooa.tools import process_tree
 
 logger = logging.getLogger(__name__)
 
-_PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2  # Linux uapi (6.9+)
 _CLOSE_GRACE = 3.0  # Seconds close() waits for bash to exit before SIGKILL
 
 # Reads the inherited pipe fds (argv) until every writer has exited, so
@@ -43,29 +42,6 @@ with selectors.DefaultSelector() as selector:
             except BlockingIOError:
                 pass
 """
-
-
-class _GroupPidfd:
-    """Optional Linux handle for the original group, even after its leader is reaped."""
-
-    def __init__(self, pid: int) -> None:
-        # Portable Python builds can lack the pidfd wrappers even on capable
-        # kernels. Use the named libc functions, never raw syscall numbers.
-        import ctypes
-
-        libc = ctypes.CDLL(None)
-        self._send = libc.pidfd_send_signal
-        self._fd = libc.pidfd_open(pid, 0)
-        if self._fd < 0:
-            raise OSError("pidfd_open unavailable")
-
-    def kill(self) -> bool:
-        # Linux >= 6.9: the kernel resolves the process group via the struct
-        # pid pinned at open(), not via a possibly recycled numeric PGID.
-        return self._send(self._fd, signal.SIGKILL, None, _PIDFD_SIGNAL_PROCESS_GROUP) == 0
-
-    def close(self) -> None:
-        os.close(self._fd)
 
 
 def _program(pid: object) -> str | None:
@@ -113,7 +89,12 @@ class _BashProcess:
         # False until bash itself has answered (confirm_started). What ran before that may be
         # a launcher that execs bash, so it is no evidence that a command replaced bash.
         self._confirmed = False
-        self._group_fd: _GroupPidfd | None = None
+        # True once this owner has signalled bash or closed its stdin. Until then a bash
+        # that is gone ended without us: its command made it exit, or it was killed.
+        self._ending = False
+        # True from a signal this owner sent to a running bash (signal_shell) until that
+        # bash takes its next command: a bash that is gone meanwhile did not end by itself.
+        self._signalled = False
         self._maps: BinaryIO | None = None
 
     def attach(self, session: object, process: asyncio.subprocess.Process) -> None:
@@ -124,17 +105,11 @@ class _BashProcess:
         self.process = process
         self.interrupted = None
         self._confirmed = False
+        self._ending = self._signalled = False
         self._members.clear()
         self.identity = process_tree.process_identity(process.pid)
         self._program = _program(process.pid)
         self._close_handles()
-        if sys.platform == "linux":
-            with contextlib.suppress(AttributeError, ImportError, OSError):
-                handle = _GroupPidfd(process.pid)
-                if self._matches(process):
-                    self._group_fd = handle
-                else:
-                    handle.close()
         # An open Linux maps file belongs to the address space at open(), not
         # to whatever this PID runs later. It reaches EOF after even a bash-to-bash exec.
         with contextlib.suppress(OSError, TypeError, ValueError):
@@ -161,9 +136,6 @@ class _BashProcess:
         self._confirmed = True
 
     def _close_handles(self) -> None:
-        if self._group_fd is not None:
-            self._group_fd.close()
-            self._group_fd = None
         if self._maps is not None:
             self._maps.close()
             self._maps = None
@@ -192,8 +164,10 @@ class _BashProcess:
             _spawn_output_drainer(process)
             return
         if not self.keep_background:
-            if self._group_fd is None or not self._group_fd.kill():
-                self._signal_group(process, signal.SIGKILL)
+            if self.ended_by_itself(process):  # as in close(): what it left stays
+                process_tree.signal_processes(self.retained, signal.SIGKILL)
+                return
+            self._signal_group(process, signal.SIGKILL)
             process_tree.signal_processes(self._members, signal.SIGKILL)
             process_tree.signal_processes(self.retained, signal.SIGKILL)
             return
@@ -212,6 +186,7 @@ class _BashProcess:
 
     def _kill_shell(self, process: asyncio.subprocess.Process) -> None:
         if self._matches(process):
+            self._ending = True
             with contextlib.suppress(OSError):
                 process.kill()
 
@@ -219,10 +194,31 @@ class _BashProcess:
         # Bash was started as a session/group leader. Never resolve a new group
         # from a stale PID, including on delayed escalation or cross-loop cleanup.
         if self._matches(process):
+            self._ending = True
             try:
                 os.killpg(process.pid, sig)
             except OSError:
                 self._kill_shell(process)
+
+    def signal_shell(self, process: asyncio.subprocess.Process, sig: int) -> bool:
+        """Send ``sig`` to bash itself (or what replaced it) to stop its command; whether sent.
+
+        The signal can end bash: a builtin interrupted by SIGINT, a program that replaced
+        bash, a trap the command removed. Such an exit is this owner's doing, so it is
+        recorded before the signal, together with the group's members: they identify the
+        group to a later close once bash is gone.
+        """
+        if not self._matches(process):
+            return False
+        with contextlib.suppress(OSError):
+            self._inspect_group(process)
+        self._signalled = True
+        return process_tree.signal_processes({process.pid: self.identity}, sig)
+
+    def command_started(self, process: asyncio.subprocess.Process) -> None:
+        """Bash is given another command: it survived what ``signal_shell`` sent before."""
+        if self._signalled and self.process is process and not self._ended(process):
+            self._signalled = False
 
     def replaced(self, process: asyncio.subprocess.Process) -> bool:
         """Whether ``process`` is no longer the bash that was started (it ran ``exec``)."""
@@ -238,6 +234,7 @@ class _BashProcess:
     async def exit_on_eof(self, process: asyncio.subprocess.Process) -> bool:
         """Give an idle Bash on this loop a bounded chance to run its EXIT trap."""
         if process.stdin is not None and self._matches(process):
+            self._ending = True
             process.stdin.close()
             try:
                 await self._confirm_exit(process)
@@ -260,6 +257,7 @@ class _BashProcess:
         if process is None:
             return False
         handed_off = False
+        left = self.ended_by_itself(process)
         if self.keep_background:
             if not self._ended(process) and not self._matches(process):
                 raise RuntimeError(f"could not confirm ownership of bash {process.pid}")
@@ -280,18 +278,22 @@ class _BashProcess:
                 if not self._matches(process):
                     raise RuntimeError("could not confirm foreground ownership for transfer")
                 if process.stdin is not None:
+                    self._ending = True
                     process.stdin.close()
                 handed_off = True
         else:
-            try:
-                await self._close_group(process, interrupt=interrupt)
-            except (OSError, RuntimeError):
-                # Group verification failure does not invalidate prior identities.
-                if self.retained:
-                    process_tree.signal_processes(self.retained, signal.SIGKILL)
-                raise
+            if not left:
+                try:
+                    await self._close_group(process, interrupt=interrupt)
+                except (OSError, RuntimeError):
+                    # Group verification failure does not invalidate prior identities.
+                    if self.retained:
+                        process_tree.signal_processes(self.retained, signal.SIGKILL)
+                    raise
             if self.retained:
                 await self.end_retained_targets()
+        if left:
+            self._report_left_running(process)
         if finalizer is not None:
             finalizer.detach()
         if self.process is process:
@@ -334,27 +336,33 @@ class _BashProcess:
                 f"could not confirm exit of command processes {list(self.retained)}; cleanup incomplete"
             ) from exc
 
-    def remember_jobs(self, jobs: dict[int, process_tree.ProcessIdentity | None]) -> None:
-        """Keep same-group witnesses from completed commands, before a possible leader exit."""
-        process = self.process
-        if process is None:
-            return
-        checked = {}
-        for pid, started in jobs.items():
-            try:
-                if started is not None and os.getpgid(pid) == process.pid:
-                    checked[pid] = started
-            except ProcessLookupError:
-                continue
-        if self._matches(process):
-            # These witnesses span commands. Forget stale witnesses rather
-            # than retaining every short-lived job for the shell's lifetime.
-            self._members = {
-                pid: start
-                for pid, start in self._members.items()
-                if process_tree.process_identity(pid) == start
-            }
-            self._members.update(checked)
+    def ended_by_itself(self, process: asyncio.subprocess.Process) -> bool:
+        """Whether bash ended before this owner began to end it (it exited, or was killed).
+
+        Bash exits by itself only after its foreground command returned, so what such a
+        bash left running is background work: close leaves it running and reports it.
+        A bash that is gone after this owner signalled it, or closed its stdin, did not
+        end by itself: close applies its policy to what that bash left.
+        """
+        return not (self._ending or self._signalled) and self._ended(process)
+
+    def left_running(self, process: asyncio.subprocess.Process) -> dict[int, str]:
+        """By pid, the commands still running in the group of a bash that ended by itself."""
+        if not self.ended_by_itself(process):
+            return {}
+        try:
+            members = process_tree.group_members(process.pid)
+        except OSError:
+            return {}
+        return {pid: process_tree.command_name(pid) for pid in members}
+
+    def _report_left_running(self, process: asyncio.subprocess.Process) -> None:
+        if left := self.left_running(process):
+            logger.warning(
+                "bash %s had ended before its session closed; left running, not stopped: %s",
+                process.pid,
+                ", ".join(f"{pid} ({name})" for pid, name in left.items()),
+            )
 
     def group_snapshot(
         self, process: asyncio.subprocess.Process
@@ -427,9 +435,8 @@ class _BashProcess:
                         break
                     if not complete:
                         # Never interpret a partial scan as exit. Escalate using
-                        # only the original group handle, leader or saved identities.
-                        if self._group_fd is None or not self._group_fd.kill():
-                            self._signal_group(process, signal.SIGKILL)
+                        # only the leader or saved identities.
+                        self._signal_group(process, signal.SIGKILL)
                         process_tree.signal_processes(self._members, signal.SIGKILL)
                     elif owned:
                         if not interrupt:
@@ -437,7 +444,7 @@ class _BashProcess:
                             # leader still authorizes a numeric group signal.
                             self._signal_group(process, signal.SIGKILL)
                         process_tree.signal_processes(members, signal.SIGKILL)
-                    elif self._group_fd is None or not self._group_fd.kill():
+                    else:
                         raise RuntimeError(
                             f"unverified survivors of bash group {process.pid}; cleanup incomplete"
                         )

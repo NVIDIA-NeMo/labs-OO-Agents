@@ -380,3 +380,24 @@ async def test_run_stream_after_a_cancelled_call(tmp_path):
         assert ("stdout", "streamed bar\n") in items and items[-1] == ("__done__", "0,0")
     finally:
         await s.close()
+
+
+async def test_call_cancelled_as_its_sentinel_arrives_leaves_the_sentinel_to_recovery():
+    # The sentinel reaches the reader in the loop iteration in which the call is
+    # cancelled. A read that had taken the line would lose it, and recovery would stop,
+    # as timed out, a command that had finished. No bash is needed: only the reader.
+    session = BashSession()
+    reader = session._control_reader = asyncio.StreamReader()
+    session._outstanding_sentinel = "sentinel"
+    call = asyncio.create_task(session._read_control_until("sentinel", 30))
+    while reader._waiter is None:  # until the call waits for its control line
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    reader.feed_data(b"sentinel\n")
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert session._outstanding_sentinel == "sentinel"
+
+    assert await session._read_control_until("sentinel", 1.0) == ([], False)
+    assert session._outstanding_sentinel is None

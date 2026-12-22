@@ -302,6 +302,8 @@ class AtomCodeAct(CodeActV2):
             for var, token in reversed(tokens):
                 var.reset(token)
         if isinstance(result, TaskResult):
+            if contract is not None and contract.settle_work:
+                await owner.accept_handoff(result)
             result = finished(result)
         if (
             call.method_name == "handle"
@@ -501,21 +503,29 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
 
     Idle resources (an open shell or kept subagent with nothing in flight)
     may stay; the session closes them. Under a host's
-    ``preserve_background_services()`` scope the refusal also says how to
-    leave a server running for after the turn.
+    ``preserve_background_services()`` scope a ``TaskResult`` may name jobs in
+    ``leave_running``: those are accepted and left running when the session
+    closes, and the refusal of any other running job names that field and
+    says that a Shell's background processes stay up.
     """
     if not isinstance(result, (Done, TaskResult)):
         return
-    live = [job.name for job in agent.jobs.running() if _active(job)]
+    running = {job.name: job for job in agent.jobs.running() if _active(job)}
+    keeps = shell_service_scope.get() is not None  # a host that keeps a Shell's processes
+    leave = list(dict.fromkeys(getattr(result, "leave_running", None) or ()))
+    handoff = _check_leave_running(leave, running, keeps) if leave else {}
+    live = [name for name in running if name not in leave]
     if live:
         names = ", ".join(repr(name) for name in live)
         finished = type(result).__name__
-        # Refused under a service scope too: closing the session cancels a job, which stops
-        # its command; only a Shell's background processes are left for the host.
+        # Closing the session cancels a job, which stops its command. Under a service scope
+        # the agent can name the jobs to keep (their commands are left to the host), and a
+        # Shell's background processes stay up.
         services = (
-            " Jobs stop when you finish; a Shell's background processes stay up. Run a server "
-            "that must still answer after you finish with `await sh.run('cmd > cmd.log 2>&1 &')`."
-            if shell_service_scope.get() is not None
+            " To finish and leave a job running, for a server that must still answer after "
+            f"you finish, name it: TaskResult(..., leave_running=[{names}]). A Shell's "
+            "background processes stay up too: `await sh.run('cmd > cmd.log 2>&1 &')`."
+            if keeps
             else ""
         )
         raise InvariantError(
@@ -523,6 +533,53 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
             "(await self.jobs.get(name).cancel()), or return Waiting(on=[...]) until it "
             "delivers. Idle shells and subagents may stay open." + services
         )
+    agent._shells.propose_handoff(handoff)
+
+
+@hidden
+def _check_leave_running(
+    leave: list[str], running: dict[str, Job], keeps: bool
+) -> dict[Job, Shell]:
+    """``TaskResult.leave_running`` names running jobs whose Shell command a host can keep."""
+    shown = ", ".join(repr(name) for name in leave)
+    if not keeps:
+        raise InvariantError(
+            f"leave_running names {shown}, but nothing keeps a job running after this task "
+            "ends here: jobs stop when you finish. Cancel them or wait for them, and return "
+            "the TaskResult without leave_running."
+        )
+    unknown = [name for name in leave if name not in running]
+    if unknown:
+        raise InvariantError(
+            "leave_running names no running job: "
+            + ", ".join(repr(name) for name in unknown)
+            + ". Running jobs: "
+            + (", ".join(repr(name) for name in running) or "none")
+            + "."
+        )
+    handoff = {}
+    for name in leave:
+        job = running[name]
+        shell = _launched_shell(job._work)
+        if shell is None:
+            raise InvariantError(
+                "Only a job that runs a Shell command can be left running, as in "
+                f"self.jobs.launch(sh.run('cmd'), name=...): {name!r} is not one. "
+                "Cancel it or wait for it."
+            )
+        if shell in handoff.values():
+            raise InvariantError("Only one foreground command per Shell can be left running.")
+        handoff[job] = shell
+    return handoff
+
+
+@hidden
+def _launched_shell(work: Any) -> Shell | None:
+    """Recognize a direct Shell.run at launch, even before its task is scheduled."""
+    if not inspect.iscoroutine(work) or work.cr_code is not Shell.run.__code__:
+        return None
+    frame = work.cr_frame
+    return frame.f_locals["self"] if frame is not None else None
 
 
 _CHILD_ASKS: Annotated[str, hidden] = (
@@ -1137,6 +1194,9 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
             raise RuntimeError("an executing turn cannot close its own agent")
         try:
             try:
+                # A selected command may itself be running on a resource job's Shell.
+                # Transfer it before ordinary resource-first cancellation closes that bash.
+                await self._shells.handoff_on_close()
                 await self.jobs.aclose()
             finally:
                 await self._shells.aclose()

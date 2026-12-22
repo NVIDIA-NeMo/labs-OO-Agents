@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 
 _DRAIN_TIMEOUT = 0.05  # Seconds to wait for remaining output after sentinel
 _DRAIN_BUDGET = 0.5  # Seconds in all to read one stream's remaining output after sentinel
+_EXIT_POLL = 0.1  # Seconds between checks, while a command runs, that bash itself still runs
+# Seconds to wait, at end of file on the control pipe, until bash is seen to have exited
+_EXIT_SETTLE = 1.0
 _SIGTERM_GRACE = 5.0  # Seconds to wait for sentinel after SIGTERM
 _SIGKILL_GRACE = 2.0  # Seconds to wait for sentinel after SIGKILL
 
@@ -70,6 +73,23 @@ async def _drain_remaining(
             if not chunk:
                 break
             yield index, chunk
+
+
+def _discard_output(proc: asyncio.subprocess.Process) -> list[asyncio.Task[None]]:
+    """Start tasks that read and drop bash's stdout and stderr; the caller cancels them."""
+
+    async def discard(stream: asyncio.StreamReader) -> None:
+        try:
+            while await stream.read(65536):
+                pass
+        except Exception:
+            pass
+
+    return [
+        asyncio.create_task(discard(stream))
+        for stream in (proc.stdout, proc.stderr)
+        if stream is not None
+    ]
 
 
 def _bounded(text: str) -> str:
@@ -196,22 +216,68 @@ class BashSession:
             return None
         return (proc.pid, identity) if process_tree.process_identity(proc.pid) == identity else None
 
+    def left_running(self) -> dict[int, str]:
+        """By pid, the commands a bash that has ended left running in its process group.
+
+        Empty while bash runs. Bash ended because its command made it exit (``exit N``,
+        errexit) or because it was killed; ``close()`` and the restart before the next
+        command leave these processes running and log them.
+        """
+        proc = self._process
+        return self._process_owner.left_running(proc) if proc is not None else {}
+
+    def bash_ended(self) -> bool:
+        """Whether this session's bash ended by itself: its command made it exit, or it was
+        killed. The next command starts a fresh bash."""
+        proc = self._process
+        return proc is not None and self._process_owner.ended_by_itself(proc)
+
+    def signal_shell(self, sig: int) -> bool:
+        """Send ``sig`` to this session's bash itself, to stop its command; whether it was sent.
+
+        Use this rather than signalling the pid: if the signal ends bash, the session then
+        knows that bash did not end by itself, and close stops or keeps its background
+        jobs as for a bash that close ended (``bash_ended()`` stays False).
+        """
+        proc = self._process
+        return proc is not None and self._process_owner.signal_shell(proc, sig)
+
+    def _bash_gone(self, proc: asyncio.subprocess.Process) -> bool:
+        """Whether bash has exited, also before this loop's child watcher has seen it."""
+        return proc.returncode is not None or self._process_owner._ended(proc)
+
     def _begin_command(self, sentinel: str) -> None:
         # Capture ownership before Bash sees the command. jobs -p alone misses
         # disowned services; their future children belong to them too.
         proc = self._process
+        if proc is not None:
+            self._process_owner.command_started(proc)
         if self.keep_background_on_close and proc is not None:
-            self._snapshot_services(proc)
+            self._snapshot_services(proc, checked=False)
         else:
             self._started_without_services = False
         self._outstanding_sentinel, self._outstanding_record = sentinel, []
 
-    def _snapshot_services(self, proc: asyncio.subprocess.Process) -> None:
-        """Protect the services that preceded a command or an EXIT hook."""
+    def _snapshot_services(self, proc: asyncio.subprocess.Process, *, checked: bool = True) -> None:
+        """Protect the services that preceded a command or an EXIT hook.
+
+        Unless ``checked``, an unidentifiable group member does not stop the command.
+        It is recorded without an identity, so an interrupt of that command never
+        signals it or its subtree, even once it can be identified again; cleanup of
+        that interrupt re-checks the group and fails closed.
+        """
         self._started_without_services = False
         if root := self.running_process:
             # Earlier jobs can already be orphans in the original group.
-            members, owned = self._process_owner.group_snapshot(proc)
+            try:
+                members, owned = self._process_owner.group_snapshot(proc)
+            except RuntimeError:
+                if checked:
+                    raise
+                members, owned = {}, False
+                for pid, started in process_tree.group_members(proc.pid).items():
+                    if started is None:
+                        self._background_pids.setdefault(pid, None)
             if owned:
                 members.pop(root[0], None)
                 self._background_pids.update(members)
@@ -403,9 +469,9 @@ class BashSession:
         process.stdin.write(f"echo {sentinel} >&3\n".encode())
         await process.stdin.drain()
         _, timed_out = await self._read_control_until(sentinel, timeout=5.0)
-        if reader.at_eof():
-            # The control channel closed before bash answered: the launcher of a staged
-            # shell refused the directory, or bash died. That is a failed start.
+        if reader.at_eof() or (not timed_out and self._process_owner._ended(process)):
+            # The control channel closed, or bash exited, before bash answered: the launcher
+            # of a staged shell refused the directory, or bash died. That is a failed start.
             raise RuntimeError("bash ended before it answered on its control channel")
         if not timed_out:
             # Bash has answered: record it as the shell this session owns (not its launcher).
@@ -631,7 +697,7 @@ class BashSession:
 
         proc = self._process
         ctrl = self._control_reader
-        if proc is None or proc.stdin is None or ctrl is None or proc.returncode is not None:
+        if proc is None or proc.stdin is None or ctrl is None or self._bash_gone(proc):
             self._diagnose_death("run_stream_pre_check")
             await self.reset()
             proc = self._process
@@ -754,7 +820,7 @@ class BashSession:
         """
         proc = self._process
         ctrl = self._control_reader
-        if proc is None or proc.stdin is None or ctrl is None or proc.returncode is not None:
+        if proc is None or proc.stdin is None or ctrl is None or self._bash_gone(proc):
             self._diagnose_death("send_and_wait_pre_check")
             logger.warning("Bash process dead or missing — resetting session")
             await self.reset()
@@ -844,13 +910,15 @@ class BashSession:
         while True:
             try:
                 async with asyncio.timeout(timeout):
-                    raw = await ctrl.readline()
+                    raw = await self._control_line(ctrl)
             except TimeoutError:
                 timed_out = True
                 break
             if not raw:
-                # No matching record. Bash may already be gone, but its group
-                # can outlive it; leave ownership outstanding for close/reset.
+                # No matching record: bash is gone (the pipe may still be open in a
+                # process it started). Its group can outlive it; leave ownership
+                # outstanding for close/reset.
+                await self._settle_exit()
                 self._diagnose_death("control_fd_eof")
                 break  # EOF — bash died
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
@@ -883,6 +951,56 @@ class BashSession:
 
         return lines, timed_out
 
+    async def _settle_exit(self) -> None:
+        """At end of file on the control pipe: wait, bounded, until bash is seen to have exited.
+
+        An exiting bash closes its descriptors before the process table shows it as
+        exited. A caller that asks right after the command returned (``bash_ended()``,
+        ``left_running()``, the check before the next command) must not find it running.
+        A bash that only closed fd 3 keeps running: that costs the wait, once per command.
+        """
+        proc = self._process
+        if proc is None:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _EXIT_SETTLE
+        while not self._process_owner._ended(proc) and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+
+    async def _control_line(self, ctrl: asyncio.StreamReader) -> bytes:
+        """The next control line; ``b""`` at end of file, or once bash itself has exited.
+
+        Every process a command starts inherits fd 3. One that outlives bash (a daemon,
+        ``server &``) keeps the pipe open, so it does not reach end of file when the
+        command ends bash (``exit N``, errexit) or bash is killed: without this check
+        the call would wait for its whole timeout.
+
+        The check polls the process owner rather than awaiting ``Process.wait()``:
+        on Python 3.12 that also waits for bash's output pipes, which the same daemon
+        holds, and it cannot be awaited from another event loop. A command that
+        replaced bash (``exec server``) keeps bash's process and is not an exit.
+
+        Cancelling this call never loses a line: one that is not returned stays in ``ctrl``.
+        """
+        proc = self._process
+        while True:
+            # Read in this task, never in one of its own: a cancel or a caller's timeout
+            # then ends readline() where it waits for data, before it takes the line from
+            # the reader's buffer. A line read by a separate task that finished as this
+            # one was cancelled would be lost, and with it a finished command's record.
+            try:
+                async with asyncio.timeout(_EXIT_POLL):
+                    return await ctrl.readline()
+            except TimeoutError:
+                pass
+            if proc is not None and self._process_owner._ended(proc):
+                # What bash wrote before it exited is already in the pipe.
+                try:
+                    async with asyncio.timeout(_DRAIN_TIMEOUT):
+                        return await ctrl.readline()
+                except TimeoutError:
+                    return b""
+
     async def _interrupt_and_recover(
         self,
         proc: asyncio.subprocess.Process,
@@ -900,7 +1018,8 @@ class BashSession:
         async def try_drain(grace: float) -> bool:
             while True:
                 try:
-                    raw = await asyncio.wait_for(ctrl.readline(), timeout=grace)
+                    # Also ends when the signalled command takes bash with it (errexit).
+                    raw = await asyncio.wait_for(self._control_line(ctrl), timeout=grace)
                 except TimeoutError:
                     return False
                 if not raw:
@@ -914,8 +1033,9 @@ class BashSession:
         # Keep checked targets even if TERM orphans them before the next snapshot.
         self._process_owner.retained.update(targets)
         if not process_tree.signal_processes(targets, signal.SIGTERM):
-            # A shell builtin may be waiting without any command children.
-            process_tree.signal_processes({proc.pid: self._process_owner.identity}, signal.SIGINT)
+            # A shell builtin may be waiting without any command children. SIGINT ends a
+            # bash that runs one (a loop, `wait`): the owner records that it sent it.
+            self._process_owner.signal_shell(proc, signal.SIGINT)
         recovered = await try_drain(_SIGTERM_GRACE)
         # Only retain orphaned targets whose identities can be checked after the grace.
         fresh = self._command_descendants(proc)
@@ -952,7 +1072,7 @@ class BashSession:
         if (
             sentinel is None
             or proc is None
-            or proc.returncode is not None
+            or self._bash_gone(proc)
             or self._control_reader is None
             or proc.stdout is None
             or proc.stderr is None
@@ -968,15 +1088,8 @@ class BashSession:
             "stopping that command if it still runs"
         )
 
-        async def discard(stream: asyncio.StreamReader) -> None:
-            try:
-                while await stream.read(65536):
-                    pass
-            except Exception:
-                pass
-
         # Keep the pipes read meanwhile: the command may be blocked writing to a full one.
-        readers = [asyncio.create_task(discard(stream)) for stream in (proc.stdout, proc.stderr)]
+        readers = _discard_output(proc)
         try:
             # Returns at once if the command has finished; else it times out and stops the
             # command as a timeout does, and resets the session if that fails.
@@ -1009,7 +1122,6 @@ class BashSession:
                     pid: process_tree.process_identity(pid)
                     for pid in (int(line) for line in record[2:] if line.strip().isdigit())
                 }
-                self._process_owner.remember_jobs(self._background_pids)
 
     def _sentinel_done(self, sentinel: str) -> None:
         """``sentinel`` is no longer outstanding: it was read, or bash is gone."""
@@ -1119,6 +1231,10 @@ class BashSession:
         was_ready = self._ready
         self._ready = False
         self._close_pending = True
+        if proc is not None and self._process_owner.ended_by_itself(proc):
+            # Its command made bash exit, or bash was killed: no foreground is left to
+            # stop. The owner's close leaves what bash started running and reports it.
+            self._outstanding_sentinel = None
         if (
             self.keep_background_on_close
             and self._started_on_loop is asyncio.get_running_loop()
@@ -1147,7 +1263,7 @@ class BashSession:
                     or (
                         self.keep_background_on_close
                         and proc is not None
-                        and (proc.returncode is not None or not self._process_owner.replaced(proc))
+                        and not self._process_owner.replaced(proc)
                     )
                 )
             )
@@ -1167,7 +1283,14 @@ class BashSession:
             self._snapshot_services(proc)
             self._check_interrupted_group = True
             self._process_owner.interrupted = _InterruptedClose(self._background_pids)
-            interrupt = not await self._process_owner.exit_on_eof(proc)
+            # The completed run() stopped reading: drain while the hook may write.
+            readers = _discard_output(proc)
+            try:
+                interrupt = not await self._process_owner.exit_on_eof(proc)
+            finally:
+                for task in readers:
+                    task.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
             self._check_interrupted_group = interrupt
         if interrupt:
             services = (
