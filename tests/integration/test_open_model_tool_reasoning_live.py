@@ -62,6 +62,7 @@ def load_family(family: str):
         "base_url": "https://inference-api.nvidia.com/v1",
         "api_key_env": "NVIDIA_INFERENCE_API_KEY",
         "max_output_tokens": 1536,
+        "reasoning_field": "reasoning_content",
         "timeout": 120,
         "capabilities": {"tools": True, "context_window": 128_000},
     }

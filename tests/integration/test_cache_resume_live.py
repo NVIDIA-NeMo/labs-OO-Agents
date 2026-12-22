@@ -177,9 +177,13 @@ def _client(family, **settings):
     return _load(family, {"model": MODELS[family], **entry, **settings})
 
 
+CACHE_KEY = "conversation-1"
+
+
 async def _call(llm, turns, tools=()):
-    """One call; the response as the stored assistant turn."""
-    response = await llm.acall(LLMRequest(turns=tuple(turns), tools=tuple(tools)))
+    """One call under a fixed conversation cache key; the response as the stored assistant turn."""
+    request = LLMRequest(turns=tuple(turns), tools=tuple(tools), cache_key=CACHE_KEY)
+    response = await llm.acall(request)
     return LLMResponse.from_response(response)
 
 
@@ -486,7 +490,8 @@ async def test_plain_reasoning_from_hub_models_survives_resume(
             "adapter": "openai-chat",
             "model": model,
             "base_url": f"https://{HUB}/v1",
-            "max_output_tokens": 1536,
+            "max_output_tokens": 4096,
+            "reasoning_field": "reasoning_content",
             "capabilities": {"tools": True, "context_window": 128_000},
         },
     )
