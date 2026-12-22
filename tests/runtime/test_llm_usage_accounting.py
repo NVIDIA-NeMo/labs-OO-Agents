@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Token usage is counted once for every model call the runtime makes.
 
-``acall_counting`` adds the reply's usage to the task total for the actor's
-call and the summary fork alike.
+The ``LLM`` adds the reply's usage to the task total for the actor's call
+and the summary fork alike.
 """
 
 import pytest
@@ -16,7 +16,7 @@ from nooa.llm import Input, LLMRequest, LLMResponse, LLMUsage, Output, OutputLim
 from nooa.llm.testing import fake_llm
 from nooa.runtime.actor import _current_llm_var, _current_method_var
 from nooa.runtime.middleware import LLMCallContext
-from nooa.runtime.token_usage import acall_counting, get_task_tokens, start_task_tokens
+from nooa.runtime.token_usage import get_task_tokens, start_task_tokens
 
 
 class _A(Agent):
@@ -63,9 +63,9 @@ async def test_the_cached_summary_fork_is_counted():
 
     async def dispatch(call):
         # The parent's own call, counted as the actor counts it.
-        call.response = await acall_counting(
-            fake_llm("parent", usage=LLMUsage(input_tokens=100, output_tokens=1)), call.request
-        )
+        call.response = await fake_llm(
+            "parent", usage=LLMUsage(input_tokens=100, output_tokens=1)
+        ).acall(call.request)
         return call
 
     try:
@@ -81,20 +81,10 @@ async def test_the_cached_summary_fork_is_counted():
 async def test_an_unreported_count_makes_the_task_total_unknown():
     start_task_tokens()
     request = LLMRequest(turns=(Input(parts=("hi",)),))
-    await acall_counting(fake_llm("a", usage=LLMUsage(input_tokens=5, output_tokens=2)), request)
-    await acall_counting(fake_llm("b", usage=LLMUsage(output_tokens=1)), request)
+    await fake_llm("a", usage=LLMUsage(input_tokens=5, output_tokens=2)).acall(request)
+    await fake_llm("b", usage=LLMUsage(output_tokens=1)).acall(request)
     # The input of the second call is unknown, so the input total is too.
     assert get_task_tokens() == {"n_input_tokens": None, "n_output_tokens": 3}
-
-
-class _Cut:
-    """An LLM whose call ends with ``error``, the partial response carrying usage."""
-
-    def __init__(self, error):
-        self.error = error
-
-    async def acall(self, request):
-        raise self.error
 
 
 @pytest.mark.asyncio
@@ -108,31 +98,21 @@ async def test_a_cut_off_or_refused_reply_counts_its_partial_usage(error_type):
 
     start_task_tokens()
     with pytest.raises(error_type) as raised:
-        await acall_counting(_Cut(error), request)
-    assert raised.value is error
+        await fake_llm(error).acall(request)
+    assert raised.value.partial is not None
     assert get_task_tokens() == {"n_input_tokens": 100, "n_output_tokens": 50}
 
     start_task_tokens()
     with pytest.raises(error_type):
-        await acall_counting(_Cut(error_type("stopped")), request)  # no partial response
+        await fake_llm(error_type("stopped")).acall(request)  # no partial response
     assert get_task_tokens() == {"n_input_tokens": 0, "n_output_tokens": 0}
-
-
-class _Replies:
-    """An LLM whose call returns ``response`` as it is."""
-
-    def __init__(self, response):
-        self.response = response
-
-    async def acall(self, request):
-        return self.response
 
 
 @pytest.mark.asyncio
 async def test_a_reply_without_usage_makes_both_totals_unknown():
     start_task_tokens()
     request = LLMRequest(turns=(Input(parts=("hi",)),))
-    await acall_counting(fake_llm("a", usage=LLMUsage(input_tokens=5, output_tokens=2)), request)
+    await fake_llm("a", usage=LLMUsage(input_tokens=5, output_tokens=2)).acall(request)
     reply = LLMResponse(output=Output(parts=(Text(text="b"),)), usage=None, model_name="m")
-    await acall_counting(_Replies(reply), request)
+    await fake_llm(reply).acall(request)
     assert get_task_tokens() == {"n_input_tokens": None, "n_output_tokens": None}

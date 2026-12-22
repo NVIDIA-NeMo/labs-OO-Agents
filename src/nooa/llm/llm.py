@@ -22,10 +22,11 @@ from nooa.llm._history import apply_history_rule
 from nooa.llm._retry import raise_as_failure, send_with_retries, send_with_retries_sync
 from nooa.llm.adapter import LLMAdapter
 from nooa.llm.capabilities import Capabilities
-from nooa.llm.errors import BadRequest, InvalidOutput, ModelError
+from nooa.llm.errors import BadRequest, InvalidOutput, ModelError, OutputLimit, Refused
 from nooa.llm.estimate import Part
 from nooa.llm.limiter import Limiter
 from nooa.llm.types import LLMRequest, LLMResponse, LLMUsage, Text, ToolCall, Turn
+from nooa.llm.usage import UsageCounter, current_usage_counter
 from nooa.media import Audio, Image, Video
 
 __all__ = ["LLM", "RetrySettings"]
@@ -114,6 +115,14 @@ class LLM:
     rule; when the known counts break it, it keeps them as reported and logs
     one warning per ``LLM`` naming the rule, the model and the numbers.
 
+    Each ``acall`` and ``call`` adds the usage of its reply to a
+    ``UsageCounter``: the ``usage`` counter given here, else the current one
+    (see ``counting_usage``), else none. A reply that ends in ``OutputLimit``,
+    ``Refused`` or ``InvalidOutput`` adds the usage of its partial response
+    (it was still paid for); another failure adds nothing. A call is counted
+    once, for its final reply, not for each retry. A reply without usage
+    makes both totals unknown.
+
     ``limiter`` (with ``limiter_key``, which names the endpoint) admits
     each attempt of ``acall``: the ``LLM`` holds a slot around each send and
     releases it before waiting to retry; after a rate limit it calls
@@ -154,6 +163,7 @@ class LLM:
         sleep_sync: Callable[[float], object] = time.sleep,
         limiter: Limiter | None = None,
         limiter_key: str | None = None,
+        usage: UsageCounter | None = None,
     ) -> None:
         if limiter is not None and not limiter_key:
             raise ValueError("a limiter needs a limiter_key naming the endpoint")
@@ -169,6 +179,7 @@ class LLM:
         self._sleep = sleep
         self._sleep_sync = sleep_sync
         self._usage_warned = False
+        self._usage = usage
 
     @property
     def model(self) -> str:
@@ -212,9 +223,10 @@ class LLM:
                 limiter=self._limiter,
                 limiter_key=self._limiter_key,
             )
-            return self._tagged(_held_to(sent, _checked(response)))
+            return self._counted(self._tagged(_held_to(sent, _checked(response))))
         except Exception as exc:
             self._tag_partial(exc, request)
+            self._count_partial(exc)
             raise_as_failure(exc)
 
     def call(self, request: LLMRequest) -> LLMResponse:
@@ -230,9 +242,10 @@ class LLM:
                 retry=self._retry,
                 sleep_sync=self._sleep_sync,
             )
-            return self._tagged(_held_to(sent, _checked(response)))
+            return self._counted(self._tagged(_held_to(sent, _checked(response))))
         except Exception as exc:
             self._tag_partial(exc, request)
+            self._count_partial(exc)
             raise_as_failure(exc)
 
     def estimate_tokens(self, items: LLMRequest | Sequence[Turn | Part]) -> int:
@@ -299,6 +312,25 @@ class LLM:
             self._model,
             problem,
         )
+
+    def _counted(self, response: LLMResponse) -> LLMResponse:
+        """Add ``response``'s usage to the counter (see ``_add_usage``) and return it."""
+        self._add_usage(response.usage)
+        return response
+
+    def _count_partial(self, exc: Exception) -> None:
+        """Add the usage of the partial response of ``OutputLimit``, ``Refused`` or ``InvalidOutput``, if any."""
+        partial = getattr(exc, "partial", None)
+        if isinstance(exc, (OutputLimit, Refused, InvalidOutput)) and isinstance(
+            partial, LLMResponse
+        ):
+            self._add_usage(partial.usage)
+
+    def _add_usage(self, usage: LLMUsage | None) -> None:
+        """Add ``usage`` to this ``LLM``'s ``usage`` counter, else to the current one, if any."""
+        counter = self._usage if self._usage is not None else current_usage_counter()
+        if counter is not None:
+            counter.add(usage)
 
     def _tag_partial(self, exc: Exception, request: LLMRequest) -> None:
         """Tag the partial response of a failure (``OutputLimit``, ``Refused``, ``InvalidOutput``) like a response.

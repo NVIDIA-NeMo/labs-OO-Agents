@@ -980,7 +980,6 @@ class ActorRuntime:
         from nooa.runtime.media_recovery import record_unsendable_media
         from nooa.runtime.middleware import LLMCallContext
         from nooa.runtime.request_view import request_messages
-        from nooa.runtime.token_usage import acall_counting
 
         # Get the LLM from the context var (set by _execute_with_generation).
         llm = _current_llm_var.get()
@@ -1089,7 +1088,7 @@ class ActorRuntime:
                     context_stats=built.stats,
                 )
             assert ctx.client is not None and sent is not None
-            ctx.response = await acall_counting(ctx.client, ctx.request)
+            ctx.response = await ctx.client.acall(ctx.request)
             return ctx
 
         has_mw = bool(em._middleware.get("llm_call"))
@@ -1187,7 +1186,7 @@ class ActorRuntime:
         response.generation_id = current_generation_id or ""
         response.dynamic_context = built.dynamic_context
         _notify_llm_call(response=response)
-        # Token usage is counted where the request is sent (acall_counting).
+        # Token usage is counted by the LLM itself (see nooa.llm.UsageCounter).
         usage = response.usage
         # An unreported count (None) leaves the estimate of this request.
         if usage is not None and usage.input_tokens:

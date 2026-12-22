@@ -7,7 +7,8 @@
 of chat turns), and ``close_llm_connections`` closes the HTTP clients loads
 share; the loader's
 helpers live in ``nooa.llm.loader`` and the adapter table in
-``nooa.llm.registry``.
+``nooa.llm.registry``. ``UsageCounter`` and ``counting_usage`` count the
+tokens of ``LLM`` calls.
 """
 
 from nooa.llm.adapter import DecisionAdapter, LLMAdapter, LLMAdapterBase
@@ -49,6 +50,7 @@ from nooa.llm.types import (
     ToolResult,
     Turn,
 )
+from nooa.llm.usage import UsageCounter, counting_usage, current_usage_counter
 
 __all__ = [
     "LLM",
@@ -91,7 +93,10 @@ __all__ = [
     "ToolResult",
     "Transient",
     "Turn",
+    "UsageCounter",
     "close_llm_connections",
+    "counting_usage",
+    "current_usage_counter",
     "load_decision_model",
     "load_llm",
 ]
