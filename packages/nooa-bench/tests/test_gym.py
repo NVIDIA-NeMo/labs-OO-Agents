@@ -19,6 +19,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from nooa_bench.gym import (
+    CompactionRecord,
     GymEpisode,
     ModelCallRecord,
     OutputTokenLimitExceeded,
@@ -324,6 +325,27 @@ def test_episode_json_round_trip():
     )
     restored = GymEpisode.from_json(episode.to_json())
     assert restored == episode
+
+
+def test_compaction_reason_is_written_only_when_set():
+    plain = CompactionRecord("inv", "automatic", "s", ["1", "2"], 1.0)
+    guarded = CompactionRecord("inv", "automatic", "s", ["3"], 2.0, reason="context_guard")
+    episode = GymEpisode(
+        output_items=[],
+        conversation=[],
+        model_calls=[],
+        tool_calls=[],
+        return_value=None,
+        stop_reason="completed",
+        compactions=[plain, guarded],
+    )
+    text = episode.to_json()
+    written = json.loads(text)["compactions"]
+    # Readers that predate the field build CompactionRecord(**record): no key when unset.
+    assert "reason" not in written[0]
+    assert written[1]["reason"] == "context_guard"
+    assert GymEpisode.from_json(text).compactions == [plain, guarded]
+    assert episode.compactions[0].reason is None  # serializing does not edit the episode
 
 
 # --- resource tools ---------------------------------------------------------------------------
