@@ -69,6 +69,20 @@ def test_the_command_passes_the_role_options_to_run(served):
     assert served["single_process"] is True
 
 
+def test_no_trust_prompt_turns_the_trust_question_off(served, monkeypatch):
+    import os
+
+    from nooa_atom.acp.server import TRUST_PROMPT_ENV, trust_prompt_enabled
+
+    # Restored after the test, whatever the command set.
+    monkeypatch.setenv(TRUST_PROMPT_ENV, "1")
+    assert CliRunner().invoke(cli.command, []).exit_code == 0
+    assert trust_prompt_enabled()
+    assert CliRunner().invoke(cli.command, ["--no-trust-prompt"]).exit_code == 0
+    assert os.environ[TRUST_PROMPT_ENV] == "0"
+    assert not trust_prompt_enabled()
+
+
 @pytest.mark.parametrize(
     "args",
     [
