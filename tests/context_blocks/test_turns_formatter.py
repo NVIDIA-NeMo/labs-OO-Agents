@@ -18,7 +18,7 @@ from nooa.context_blocks import (
     XMLBlockFormatter,
     render_context,
 )
-from nooa.context_blocks.events import ToolCallEvent, ToolResult
+from nooa.context_blocks.events import ToolCallEvent, ToolResult, stored_call_id
 from nooa.context_blocks.models import ToolCallInfo
 from nooa.context_view import Block, CacheBoundary
 from nooa.events import Message, Task
@@ -229,7 +229,7 @@ def test_synthetic_assistant_turns_have_no_replay_scope():
     )
 
 
-def test_calls_without_ids_get_matching_stand_ins():
+def test_calls_stored_without_ids_get_matching_ids():
     # A response stored with an id-less call, and a call recorded without a response.
     reply = LLMResponse(
         parts=(lenient_tool_call({"id": "", "name": "run", "arguments": "{}"}),),
@@ -251,20 +251,23 @@ def test_calls_without_ids_get_matching_stand_ins():
         result=ToolResult(tool_call_id="", content="loose result"),
         tag="4",
     )
+    linked_id = stored_call_id(reply.id, 0)
+    loose_id = stored_call_id(loose.id)
+    assert reply.tool_calls[0].id == linked.tool_call_id == linked.result.tool_call_id == linked_id
+    assert loose.tool_call_id == loose.result.tool_call_id == loose_id
     openai, turns = render([task("Go", "1"), reply, linked, loose])
 
-    assert openai[2] == {"role": "tool", "tool_call_id": "", "content": "linked result"}
-    stand_in = reply.fallback_call_id(0)
-    assert turns[1].parts == (llm.ToolCall(id=stand_in, name="run", arguments="{}"),)
+    assert openai[2] == {"role": "tool", "tool_call_id": linked_id, "content": "linked result"}
+    assert turns[1].parts == (llm.ToolCall(id=linked_id, name="run", arguments="{}"),)
     assert turns[2] == llm.Input(
-        parts=(llm.ToolResult(tool_call_id=stand_in, content="linked result"),)
+        parts=(llm.ToolResult(tool_call_id=linked_id, content="linked result"),)
     )
     assert turns[3] == llm.Output(
-        parts=(llm.ToolCall(id="nooa_call_1", name="python", arguments='{"code": "1"}'),),
+        parts=(llm.ToolCall(id=loose_id, name="python", arguments='{"code": "1"}'),),
         replay_scope=None,
     )
     assert turns[4] == llm.Input(
-        parts=(llm.ToolResult(tool_call_id="nooa_call_1", content="loose result"),)
+        parts=(llm.ToolResult(tool_call_id=loose_id, content="loose result"),)
     )
     llm.LLMRequest(turns=turns)
 
@@ -274,33 +277,15 @@ def call(call_id):
 
 
 @pytest.mark.parametrize(
-    "messages",
+    "message",
     [
-        # A call already named like a stand-in, then one without an id, in one batch.
-        [
-            RenderedMessage(role=Role.ASSISTANT, tool_calls=(call("nooa_call_1"), call(""))),
-            RenderedMessage(role=Role.TOOL, tool_call_id="nooa_call_1", content="explicit"),
-            RenderedMessage(role=Role.TOOL, tool_call_id="", content="missing"),
-        ],
-        # The id-less call first; a later turn uses the stand-in's name.
-        [
-            RenderedMessage(role=Role.ASSISTANT, tool_calls=(call(""),)),
-            RenderedMessage(role=Role.TOOL, tool_call_id="", content="missing"),
-            RenderedMessage(role=Role.ASSISTANT, tool_calls=(call("nooa_call_1"),)),
-            RenderedMessage(role=Role.TOOL, tool_call_id="nooa_call_1", content="explicit"),
-        ],
+        RenderedMessage(role=Role.ASSISTANT, tool_calls=(call(""),)),
+        RenderedMessage(role=Role.TOOL, tool_call_id="", content="missing"),
     ],
 )
-def test_a_stand_in_never_takes_an_id_the_request_uses(messages):
-    turns = TurnsProviderFormatter().format(messages)
-    calls = [p.id for t in turns for p in t.parts if isinstance(p, llm.ToolCall)]
-    results = {
-        p.content: p.tool_call_id for t in turns for p in t.parts if isinstance(p, llm.ToolResult)
-    }
-    assert len(set(calls)) == 2
-    assert results["explicit"] == "nooa_call_1"
-    assert results["missing"] in calls and results["missing"] != "nooa_call_1"
-    llm.LLMRequest(turns=turns)
+def test_a_call_or_result_without_an_id_is_refused(message):
+    with pytest.raises(UnsupportedContextLayout, match="no tool call id|has no id"):
+        TurnsProviderFormatter().format([message])
 
 
 def test_roles_the_turns_cannot_carry():

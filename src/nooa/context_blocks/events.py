@@ -24,7 +24,7 @@ from enum import StrEnum
 from typing import Annotated, Any, ClassVar
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from nooa.agentdoc import spec
 from nooa.context_blocks.roles import Role
@@ -33,6 +33,19 @@ _logger = logging.getLogger(__name__)
 
 # Trace-only marker: no provider-issued tool call exists to replay.
 CODEACT_INLINE_RETURN = "codeact_inline_return"
+
+
+def stored_call_id(event_id: str, index: int | None = None) -> str:
+    """The id a tool call stored without one gets, made from its event's id.
+
+    ``call_<first 16 hex digits of event_id>``, with ``_<index>`` for the
+    ``index``-th call without an id in an ``LLMResponse`` (counted from 0).
+    The same stored event always gets the same id, so a session loaded again
+    pairs its calls and results as before.
+    """
+    base = f"call_{event_id.replace('-', '')[:16]}"
+    return base if index is None else f"{base}_{index}"
+
 
 # === Global Event Registry ===
 
@@ -316,6 +329,34 @@ class ToolCallEvent(EventBase):
     result: ToolResult | None = Field(
         default=None, description="Result of the tool call, added after execution"
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _assign_call_id(cls, value: Any) -> Any:
+        """Give a call recorded (or stored) without an id one, and its result the same.
+
+        A call linked to an ``LLMResponse`` takes the id that response gives its
+        first call without an id (``stored_call_id(llm_response_id, 0)``), as
+        the formatter paired them before ids were required: the result with an
+        empty id took the first stand-in. Any other call gets
+        ``stored_call_id`` of its own event id.
+        """
+        if not isinstance(value, dict):
+            return value
+        value = dict(value)
+        call_id = value.get("tool_call_id")
+        if not call_id:
+            if not value.get("id"):
+                value["id"] = str(uuid4())
+            response_id = value.get("llm_response_id")
+            call_id = stored_call_id(response_id, 0) if response_id else stored_call_id(value["id"])
+            value["tool_call_id"] = call_id
+        result = value.get("result")
+        if isinstance(result, ToolResult) and not result.tool_call_id:
+            value["result"] = result.model_copy(update={"tool_call_id": call_id})
+        elif isinstance(result, dict) and not result.get("tool_call_id"):
+            value["result"] = {**result, "tool_call_id": call_id}
+        return value
 
 
 # === Metadata Extension Point ===

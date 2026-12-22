@@ -150,17 +150,47 @@ def test_tool_call_without_id_or_name_still_loads():
     backend = _backend_with_rows([("1", row)])
     event = backend.get("1")
     assert isinstance(event, LLMResponse)
-    assert [(call.id, call.name) for call in event.tool_calls] == [("", "run"), ("c2", "")]
-    # The JSON round-trips unchanged...
-    assert json.loads(event.model_dump_json())["parts"][0]["id"] == ""
-    # ...and the output is valid nooa.llm data: stand-ins for the missing values.
+    # A call without an id gets one from the event id when it is loaded; the name stays.
+    assert [(call.id, call.name) for call in event.tool_calls] == [
+        ("call_0123456789abcdef_0", "run"),
+        ("c2", ""),
+    ]
+    # Loading the same row again gives the same id, and the id is kept once saved.
+    assert backend.get("1").tool_calls[0].id == "call_0123456789abcdef_0"
+    assert json.loads(event.model_dump_json())["parts"][0]["id"] == "call_0123456789abcdef_0"
+    # The output is valid nooa.llm data: a stand-in for the missing name.
     output = event.output
     assert [(part.id, part.name) for part in output.parts] == [
-        (event.fallback_call_id(0), "run"),
+        ("call_0123456789abcdef_0", "run"),
         ("c2", "unknown_tool"),
     ]
-    assert event.fallback_call_id(0) == "call_0123456789abcdef_0"
     llm.Output.model_validate(output.model_dump())  # passes the strict checks
+
+
+def test_an_old_execution_without_an_id_pairs_with_its_call_when_loaded():
+    response = {
+        **OLD_ROW,
+        "id": "0123456789abcdef-rest",
+        "parts": [
+            {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
+        ],
+    }
+    execution = {
+        "event_type": "ToolCallEvent",
+        "id": "fedcba9876543210-rest",
+        "tool_call_id": "",
+        "name": "run",
+        "arguments": {},
+        "llm_response_id": response["id"],
+        "result": {"tool_call_id": "", "content": "ok", "result_status": "complete"},
+    }
+    loose = {**execution, "id": "aaaabbbbccccdddd-rest", "llm_response_id": None}
+    backend = _backend_with_rows([("1", response), ("2", execution), ("3", loose)])
+    call_id = backend.get("1").tool_calls[0].id
+    assert call_id == "call_0123456789abcdef_0"
+    assert backend.get("2").tool_call_id == backend.get("2").result.tool_call_id == call_id
+    assert backend.get("3").tool_call_id == backend.get("3").result.tool_call_id
+    assert backend.get("3").tool_call_id == "call_aaaabbbbccccdddd"
 
 
 def test_lenient_tool_call_still_rejects_other_errors():

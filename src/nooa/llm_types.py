@@ -13,6 +13,7 @@ import logging
 from collections.abc import Iterable, Mapping
 from functools import cached_property
 from typing import Annotated, Any, ClassVar, Literal, Protocol
+from uuid import uuid4
 
 from pydantic import (
     BaseModel,
@@ -26,7 +27,7 @@ from pydantic import (
 
 from nooa._immutable_json import freeze, json_containers
 from nooa.agentdoc import spec
-from nooa.context_blocks.events import EventBase
+from nooa.context_blocks.events import EventBase, stored_call_id
 from nooa.context_blocks.roles import Role
 from nooa.llm import types as llm
 from nooa.llm.types import Output, Reasoning, Text, ToolCall
@@ -129,9 +130,10 @@ def lenient_tool_call(value: Any) -> ToolCall:
 
     ``nooa.llm.ToolCall`` needs a non-empty id and name, but some providers
     reply with calls without an id, and stored sessions may hold such calls.
-    They are kept as they are (built without validation, so the event still
-    loads); ``LLMResponse.output`` gives them an id and a name before they go
-    back to a model.
+    They are built without validation, so the event still loads;
+    ``LLMResponse`` then gives each call without an id one when the turn is
+    recorded or loaded, and ``LLMResponse.output`` names a call without a name
+    before it goes back to a model.
     """
     if isinstance(value, ToolCall):
         return value
@@ -166,6 +168,37 @@ def _stored_part(part: Any) -> Any:
     if isinstance(part, Mapping) and part.get("kind") == "tool_call":
         return lenient_tool_call(part)
     return part
+
+
+def _assign_call_ids(value: dict[str, Any]) -> None:
+    """Give each tool call in ``value["parts"]`` without an id one, in place.
+
+    The ``n``-th call without an id (counted from 0) gets
+    ``stored_call_id(<event id>, n)``; the event id is assigned here when
+    ``value`` has none yet, so the id is fixed when the turn is recorded and
+    the same each time a stored turn is loaded.
+    """
+    parts = value.get("parts")
+    if not isinstance(parts, tuple) or not any(
+        isinstance(part, ToolCall) and not part.id for part in parts
+    ):
+        return
+    if not value.get("id"):
+        value["id"] = str(uuid4())
+    filled: list[Any] = []
+    missing = 0
+    for part in parts:
+        if isinstance(part, ToolCall) and not part.id:
+            part = ToolCall.model_construct(
+                kind="tool_call",
+                id=stored_call_id(value["id"], missing),
+                name=part.name,
+                arguments=part.arguments,
+                native=part.native,
+            )
+            missing += 1
+        filled.append(part)
+    value["parts"] = tuple(filled)
 
 
 class LLMUsage(BaseModel):
@@ -414,6 +447,7 @@ class LLMResponse(EventBase):
             value["replay_scope"] = None
         elif isinstance(value["parts"], (list, tuple)):
             value["parts"] = tuple(_stored_part(part) for part in value["parts"])
+        _assign_call_ids(value)
         for field in ("content", "tool_calls", "reasoning", "llm_state"):
             value.pop(field, None)
         return value
@@ -461,25 +495,18 @@ class LLMResponse(EventBase):
     def output(self) -> Output:
         """This turn as a ``nooa.llm.Output``, to send back to a model.
 
-        Parts and ``replay_scope`` are kept as stored. A tool call stored
-        without an id gets ``call_<event id>_<n>`` (``n`` counts the parts),
-        one without a name ``unknown_tool``, so the output is a valid one.
+        Parts and ``replay_scope`` are kept as stored. Every stored tool call
+        has an id (given when the turn is recorded or loaded); one stored
+        without a name gets ``unknown_tool``, so the output is a valid one.
         """
         parts: list[AssistantPart] = []
-        for index, part in enumerate(self.parts):
-            if isinstance(part, ToolCall) and not (part.id and part.name):
+        for part in self.parts:
+            if isinstance(part, ToolCall) and not part.name:
                 part = ToolCall(
-                    id=part.id or self.fallback_call_id(index),
-                    name=part.name or "unknown_tool",
-                    arguments=part.arguments,
-                    native=part.native,
+                    id=part.id, name="unknown_tool", arguments=part.arguments, native=part.native
                 )
             parts.append(part)
         return Output(parts=tuple(parts), replay_scope=self.replay_scope)
-
-    def fallback_call_id(self, index: int) -> str:
-        """The id ``output`` gives the tool call at ``parts[index]`` when it has none."""
-        return f"call_{self.id.replace('-', '')[:16]}_{index}"
 
     @property
     def content(self) -> Annotated[str, spec(max_string=None)]:

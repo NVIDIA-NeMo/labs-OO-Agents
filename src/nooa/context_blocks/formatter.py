@@ -610,44 +610,6 @@ class OpenAIProviderFormatter(ProviderFormatter):
         return out
 
 
-class _CallIds:
-    """Ids for tool calls stored without one, and for the results that answer them.
-
-    ``nooa.llm`` needs an id on every call and result. A call stored without
-    one gets a stand-in (from its event, or ``nooa_call_<n>`` counted along
-    the request, skipping the ids in ``reserved``: those the request already
-    uses); results with an empty id take the stand-ins in call order.
-    """
-
-    def __init__(self, reserved: set[str] | None = None) -> None:
-        self._count = 0
-        self._pending: list[str] = []
-        self._reserved = set(reserved or ())
-
-    def _new(self) -> str:
-        while True:
-            self._count += 1
-            stand_in = f"nooa_call_{self._count}"
-            if stand_in not in self._reserved:
-                self._reserved.add(stand_in)
-                return stand_in
-
-    def call(self, call_id: str, stand_in: str | None = None) -> str:
-        if call_id:
-            return call_id
-        if stand_in is None:
-            stand_in = self._new()
-        self._pending.append(stand_in)
-        return stand_in
-
-    def result(self, call_id: str) -> str:
-        if call_id:
-            return call_id
-        if self._pending:
-            return self._pending.pop(0)
-        return self._new()
-
-
 class TurnsProviderFormatter(ProviderFormatter):
     """Emit the turns of a ``nooa.llm.LLMRequest`` (``tuple[Turn, ...]``).
 
@@ -666,8 +628,8 @@ class TurnsProviderFormatter(ProviderFormatter):
       ``Input``;
     - the cache boundary becomes ``nooa.llm.CacheBoundary``.
 
-    Tool calls stored without an id get a stand-in id, and their results the
-    same one.
+    Every tool call and tool result must have an id (stored tool calls get
+    one when they are recorded); one without is an ``UnsupportedContextLayout``.
     """
 
     def format(self, messages: list[RenderedMessage]) -> tuple[Any, ...]:
@@ -677,7 +639,6 @@ class TurnsProviderFormatter(ProviderFormatter):
         from nooa.runtime.media_capture import content_block_to_media
 
         turns: list[Any] = []
-        ids = _CallIds(_request_call_ids(messages))
         for msg in messages:
             replay = msg.replay_message
             if isinstance(replay, CacheBoundary):
@@ -685,22 +646,22 @@ class TurnsProviderFormatter(ProviderFormatter):
             elif isinstance(replay, LLMResponse):
                 kept = replay.render_message(msg.content, msg.tool_calls, reasoning=msg.reasoning)
                 if kept is replay:
-                    for index, part in enumerate(replay.parts):
-                        if part.kind == "tool_call" and not part.id:
-                            ids.call("", replay.fallback_call_id(index))
                     turns.append(replay.output)
                 else:
-                    turns.append(_synthetic_output(msg, ids))
+                    turns.append(_synthetic_output(msg))
             elif msg.role in (Role.RUNTIME_EVENT, Role.METADATA):
                 raise UnsupportedContextLayout(
                     f"nooa.llm turns cannot represent context role {msg.role.value!r}"
                 )
             elif msg.tool_calls or msg.role is Role.ASSISTANT:
-                turns.append(_synthetic_output(msg, ids))
+                turns.append(_synthetic_output(msg))
             elif msg.tool_call_id is not None:
-                result = ToolResult(
-                    tool_call_id=ids.result(msg.tool_call_id), content=msg.content or ""
-                )
+                if not msg.tool_call_id:
+                    raise UnsupportedContextLayout(
+                        "a tool result has no tool call id; stored tool calls get one "
+                        "when they are recorded"
+                    )
+                result = ToolResult(tool_call_id=msg.tool_call_id, content=msg.content or "")
                 last = turns[-1] if turns else None
                 if isinstance(last, Input) and all(
                     isinstance(part, ToolResult) for part in last.parts
@@ -717,23 +678,7 @@ class TurnsProviderFormatter(ProviderFormatter):
         return tuple(turns)
 
 
-def _request_call_ids(messages: list[RenderedMessage]) -> set[str]:
-    """Every tool call id the messages already use: no stand-in may take one."""
-    from nooa.llm_types import LLMResponse
-
-    used: set[str] = set()
-    for msg in messages:
-        used.update(call.id for call in msg.tool_calls if call.id)
-        if msg.tool_call_id:
-            used.add(msg.tool_call_id)
-        if isinstance(msg.replay_message, LLMResponse):
-            used.update(
-                part.id for part in msg.replay_message.parts if part.kind == "tool_call" and part.id
-            )
-    return used
-
-
-def _synthetic_output(msg: RenderedMessage, ids: _CallIds) -> Any:
+def _synthetic_output(msg: RenderedMessage) -> Any:
     """An ``Output`` from a message's public fields, without provider data."""
     from nooa.llm.types import Output, Reasoning, Text, ToolCall
 
@@ -743,10 +688,15 @@ def _synthetic_output(msg: RenderedMessage, ids: _CallIds) -> Any:
     if msg.content or not msg.tool_calls:
         parts.append(Text(text=msg.content or ""))
     for call in msg.tool_calls:
+        if not call.id:
+            raise UnsupportedContextLayout(
+                f"tool call {call.name!r} has no id; stored tool calls get one "
+                "when they are recorded"
+            )
         arguments = call.arguments
         parts.append(
             ToolCall(
-                id=ids.call(call.id),
+                id=call.id,
                 name=call.name or "unknown_tool",
                 arguments=arguments if isinstance(arguments, str) else json.dumps(arguments),
             )
