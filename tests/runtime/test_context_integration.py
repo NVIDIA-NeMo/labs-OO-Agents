@@ -54,7 +54,7 @@ class TestContextManager:
         assert agent.context_manager["notes"] == "My notes"
 
     def test_set_dynamic_value(self):
-        """self.context.set_dynamic() stores a dynamic block."""
+        """Expression assignment stores a dynamic block."""
         scripted_llm = fake_llm()
 
         class TestAgent(Agent, llm=scripted_llm):
@@ -115,7 +115,8 @@ class TestContextManager:
             pass
 
         agent = TestAgent()
-        agent.context.disable("self", "strategy_prompt")
+        agent.context["self"] = None
+        agent.context["strategy_prompt"] = None
         snapshot = AgentSnapshot.from_agent(agent)
 
         restored = TestAgent()
