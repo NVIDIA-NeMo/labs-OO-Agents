@@ -154,8 +154,17 @@ def render_document(objs: list[Any], *, concise: bool, inline_depth: int) -> str
     sections = [_format_document_subject(subject, concise=concise) for subject in subjects]
     references = collect_subject_references(subjects, max_depth=inline_depth)
     if references:
-        sections.extend(("", "## Referenced Types"))
-        sections.extend(_format_document_subject(subject, concise=True) for subject in references)
+        # A blank line separates referenced definitions, as in direct pformat(),
+        # so consecutive classes do not run together in prompt text.
+        sections.extend(
+            (
+                "",
+                "## Referenced Types",
+                "\n\n".join(
+                    _format_document_subject(subject, concise=True) for subject in references
+                ),
+            )
+        )
     return "\n".join(sections)
 
 

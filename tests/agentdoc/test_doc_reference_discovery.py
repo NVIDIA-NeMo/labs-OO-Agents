@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Review fixes for PR #213: reference discovery follows what the document shows."""
+"""Reference discovery follows what the document shows (repr=False, instance visibility, labels)."""
 
 from __future__ import annotations
 

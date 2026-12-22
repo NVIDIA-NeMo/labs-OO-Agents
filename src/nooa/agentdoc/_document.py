@@ -48,6 +48,18 @@ class DocumentSubject:
     represented_type: type | None = None
 
 
+def _with_instance_overrides(obj: Any, obj_type: type, info: TypeInfo) -> TypeInfo:
+    """Re-read class-hidden fields so per-instance ``spec(hidden=False)`` can show them."""
+    raw = extract_type_info(obj_type, _skip_protocol=True, _include_hidden=True)
+    return TypeInfo(
+        info.name,
+        info.base,
+        [f for f in raw.fields if not is_hidden_field(obj, f.name)],
+        info.methods,
+        info.docstring,
+    )
+
+
 def _extract_instance(obj: Any) -> tuple[TypeInfo, dict[str, Any]] | None:
     if not _is_structured_instance(obj, respect_custom_repr=False):
         return None
@@ -62,30 +74,14 @@ def _extract_instance(obj: Any) -> tuple[TypeInfo, dict[str, Any]] | None:
             info, values = result
         else:
             info, values = result, _extract_instance_values(obj, result)
-    elif isinstance(obj, SupportsInstanceValues):
-        info = extract_type_info(obj_type)
-        if has_overrides:
-            raw = extract_type_info(obj_type, _skip_protocol=True, _include_hidden=True)
-            info = TypeInfo(
-                info.name,
-                info.base,
-                [f for f in raw.fields if not is_hidden_field(obj, f.name)],
-                info.methods,
-                info.docstring,
-            )
-        values = obj.__instance_values__()
     else:
         info = extract_type_info(obj_type)
         if has_overrides:
-            raw = extract_type_info(obj_type, _skip_protocol=True, _include_hidden=True)
-            info = TypeInfo(
-                info.name,
-                info.base,
-                [f for f in raw.fields if not is_hidden_field(obj, f.name)],
-                info.methods,
-                info.docstring,
-            )
-        values = _extract_instance_values(obj, info)
+            info = _with_instance_overrides(obj, obj_type, info)
+        if isinstance(obj, SupportsInstanceValues):
+            values = obj.__instance_values__()
+        else:
+            values = _extract_instance_values(obj, info)
 
     info = TypeInfo(
         info.name,
@@ -183,9 +179,12 @@ def collect_references(
     seen = {id(item) for item in exclude}
     found: list[DocumentSubject] = []
     frontier = [item for item in seed_types if id(item) not in seen and not is_expand_false(item)]
-    for _ in range(max_depth):
+    for depth in range(max_depth):
         if not frontier:
             break
+        # The last level is rendered but not followed, so its outgoing
+        # references are not discovered (no annotation evaluation for them).
+        is_last_level = depth == max_depth - 1
         following: list[type] = []
         for ref_type in frontier:
             if id(ref_type) in seen:
@@ -193,7 +192,8 @@ def collect_references(
             seen.add(id(ref_type))
             subject = normalize_subject(ref_type)
             found.append(subject)
-            following.extend(reference_seeds(subject))
+            if not is_last_level:
+                following.extend(reference_seeds(subject))
         frontier = [
             item for item in following if id(item) not in seen and not is_expand_false(item)
         ]
