@@ -86,6 +86,7 @@ from nooa.llm.adapters._shared import (
     check_tool_name,
     effective_settings,
     has_media,
+    image_error,
     invalid_output,
     json_instruction,
     keep_last_breakpoints,
@@ -1269,11 +1270,9 @@ def _status_failure(status: int, code: str, message: str, request: LLMRequest) -
         return ConfigError  # the reply ceiling set at load is above what the model allows
     if any(phrase in text for phrase in _CONTEXT_PHRASES):
         return ContextExceeded
-    if "image" in text:
-        if "too large" in text or "too many" in text or "exceed" in text:
-            return MediaLimit
-        if "invalid" in text or "unsupported" in text or "could not" in text:
-            return MediaRejected
+    media_error = image_error(text)
+    if media_error is not None:
+        return media_error
     return BadRequest
 
 

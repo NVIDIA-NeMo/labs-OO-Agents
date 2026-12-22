@@ -32,6 +32,7 @@ from nooa.llm import (
     Instructions,
     LLMRequest,
     MediaLimit,
+    MediaRejected,
     MediaSupport,
     ModelError,
     Output,
@@ -1068,6 +1069,8 @@ async def test_tool_call_reply_is_not_parsed(monkeypatch: pytest.MonkeyPatch) ->
             {**openai_error(503, "Unavailable"), "headers": {"x-should-retry": "false"}},
             BadRequest,
         ),
+        (OPENAI, openai_error(400, "Failed to load image: cannot identify image"), MediaRejected),
+        (OPENAI, openai_error(400, "cannot identify image file <_io.BytesIO>"), MediaRejected),
     ],
 )
 async def test_error_classes(

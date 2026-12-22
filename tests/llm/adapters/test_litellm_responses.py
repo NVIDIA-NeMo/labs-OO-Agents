@@ -36,6 +36,7 @@ from nooa.llm import (
     LLMResponse,
     LLMUsage,
     MediaLimit,
+    MediaRejected,
     MediaSupport,
     ModelError,
     Output,
@@ -1143,6 +1144,8 @@ async def test_failed_response(
             {**openai_error(503, "Unavailable"), "headers": {"x-should-retry": "false"}},
             BadRequest,
         ),
+        (OPENAI, openai_error(400, "Failed to load image: cannot identify image"), MediaRejected),
+        (OPENAI, openai_error(400, "cannot identify image file <_io.BytesIO>"), MediaRejected),
         (ANTHROPIC, anthropic_error(529, "overloaded_error", "Overloaded"), Transient),
     ],
 )

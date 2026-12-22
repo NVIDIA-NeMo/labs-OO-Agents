@@ -836,6 +836,8 @@ _IMAGE = Image.from_bytes(PNG, media_type="image/png")
         ),
         (error(400, "Invalid image.", code="invalid_base64_image"), MediaRejected),
         (error(400, "Could not fetch.", code="failed_to_download_image"), MediaRejected),
+        (error(400, "Failed to load image: cannot identify image file"), MediaRejected),
+        (error(400, "cannot identify image file <_io.BytesIO>"), MediaRejected),
         (error(400, "Image too big.", code="image_file_too_large"), MediaLimit),
         (
             error(

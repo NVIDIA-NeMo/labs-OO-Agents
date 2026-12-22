@@ -658,6 +658,16 @@ _IMAGE = Image.from_bytes(PNG, media_type="image/png")
             ConfigError,
         ),
         (error(400, "Invalid image.", code="invalid_image"), MediaRejected),
+        pytest.param(
+            error(400, "Failed to load image: cannot identify image file <_io.BytesIO>"),
+            MediaRejected,
+            id="vllm-failed-to-load-image",
+        ),
+        pytest.param(
+            error(400, "cannot identify image file <_io.BytesIO>"),
+            MediaRejected,
+            id="vllm-cannot-identify-image",
+        ),
         (error(400, "Image is too large: 25 MB, max 20 MB."), MediaLimit),
         (error(413, "Request entity too large."), ContextExceeded),
         pytest.param(

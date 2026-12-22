@@ -21,8 +21,9 @@ request fields that would replace one the adapter sets
 cache marks (``keep_last_breakpoints``, with the limit of the adapter's
 API) and what an HTTP error says (``retry_after`` with OpenAI's
 ``retry-after-ms``, ``should_not_retry`` with the OpenAI and Anthropic
-SDKs' ``x-should-retry``, ``has_media``, and ``stated_media_limit``, the
-image count an error message states); the attachments a provider refused,
+SDKs' ``x-should-retry``, ``has_media``, ``stated_media_limit``, the
+image count an error message states, and ``image_error``, the failure an
+error message about an image stands for); the attachments a provider refused,
 masked in later requests and retried once without them (``RejectedMedia``,
 ``healed_media_rejections`` to see such a retry). For adapters that call an HTTP API
 with ``httpx`` directly: the error for a failed status
@@ -85,6 +86,7 @@ __all__ = [
     "effective_settings",
     "has_media",
     "healed_media_rejections",
+    "image_error",
     "http_transport_failure",
     "invalid_output",
     "json_body",
@@ -568,6 +570,33 @@ def _attachments(request: LLMRequest) -> Iterator[Media]:
             content = part.content if isinstance(part, ToolResult) else (part,)
             if isinstance(content, tuple):
                 yield from (item for item in content if isinstance(item, Media))
+
+
+_IMAGE_LIMIT_WORDS = ("too large", "too many", "exceed")
+_IMAGE_REJECTED_WORDS = (
+    "invalid",
+    "unsupported",
+    "could not",
+    "failed to load",  # vLLM: "Failed to load image: ..."
+    "cannot identify",  # PIL through vLLM: "cannot identify image file ..."
+)
+
+
+def image_error(text: str) -> type[MediaLimit] | type[MediaRejected] | None:
+    """The failure an error message about an image stands for, else ``None``.
+
+    ``text`` is the lowercased message of a 400 reply. A message naming an
+    image is ``MediaLimit`` when it says the image is too large or there
+    are too many, ``MediaRejected`` when it says the image was invalid or
+    could not be loaded (OpenAI, vLLM).
+    """
+    if "image" not in text:
+        return None
+    if any(word in text for word in _IMAGE_LIMIT_WORDS):
+        return MediaLimit
+    if any(word in text for word in _IMAGE_REJECTED_WORDS):
+        return MediaRejected
+    return None
 
 
 # Phrasings of a per-request image count limit, such as "Too many images: 7
