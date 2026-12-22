@@ -114,6 +114,18 @@ def test_yes_runs_without_prompts_and_needs_the_connection_options(tmp_path):
     assert "--yes needs MODEL, --provider or --endpoint" in result.output
 
 
+def test_yes_with_a_remote_http_endpoint_stops_with_the_reason(tmp_path):
+    target = tmp_path / "model_config.yaml"
+    args = ["qwen3", "--endpoint", "http://vllm.example/v1", "--api-key-env", "SERVER_KEY"]
+    result = CliRunner().invoke(command, [*args, "--as", "q", "--output", str(target), "--yes"])
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    out = " ".join(result.output.split())
+    assert "Use HTTPS for a remote endpoint: http://vllm.example/v1" in out
+    assert "Nothing was saved." in out and "Traceback" not in out
+    assert not target.exists()
+
+
 def test_a_refused_key_stops_before_saving(tmp_path):
     target = tmp_path / "model_config.yaml"
     result, _ = guided(

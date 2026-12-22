@@ -269,6 +269,8 @@ def _connection(setup):
     if setup.base_url is None:
         label = "Decisions URL (full request URL)" if setup.kind == "decision" else "API base URL"
         setup.base_url = prompts.prompt(label, default=preset.base_url if preset else None).strip()
+    if setup.kind == "llm":
+        _check_address(setup.base_url)
     if setup.edit_source is None:
         setup.api_key_env = opts.api_key_env
     view.fields([("Address", setup.base_url)])
@@ -298,6 +300,16 @@ def _connection(setup):
     else:
         setup.api_key_env = source
         _check_variable(setup)
+
+
+def _check_address(base_url):
+    """Stop with the reason when ``base_url`` can't be an endpoint (such as remote plain HTTP)."""
+    from nooa.llm.connect import normalize_endpoint
+
+    try:
+        normalize_endpoint(base_url)
+    except ValueError as exc:
+        raise Stop(f"{exc}: {base_url}") from None
 
 
 def _variable_name(setup, preset):
