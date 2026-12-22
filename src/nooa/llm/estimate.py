@@ -109,8 +109,9 @@ def default_estimate(
     Rounding is per item of the sequence: ``[Input(parts=(a, b))]`` rounds
     once, ``[a, b]`` twice, so a non-empty item is never 0 tokens and the
     sum is over by less than one token per item. A request is its turns plus
-    its tools and output type (rounded up once). A bare string counts as
-    one text part.
+    its tools and output type (rounded up once). A ``str`` part is text
+    (``Content``); a bare ``str`` given as ``items`` counts as one text part,
+    not as a sequence of characters.
     """
     if isinstance(items, LLMRequest):
         extra = _request_chars(items)
@@ -134,6 +135,11 @@ def calibrated(
     ``CALIBRATION_DECAY`` and the reply's reported ``input_tokens`` and the
     request's characters are added. No reported count, or a request without
     characters, keeps ``calibration``.
+
+    Media count as a fixed allowance of characters (``MEDIA_CHARS``), not by
+    their real token cost. So media-heavy requests influence the ratio: when
+    the provider charges more (or fewer) tokens for media than that
+    allowance, the ratio, and with it the text estimates, rises (or falls).
     """
     if usage is None or not usage.input_tokens:
         return calibration

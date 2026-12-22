@@ -242,8 +242,13 @@ class LLM:
         network call or other I/O. For turns and parts the estimate counts
         only those items, with no per-request or per-message overhead, so it
         is additive: ``estimate_tokens([a, b]) == estimate_tokens([a]) +
-        estimate_tokens([b])``. A request counts its turns plus its tools,
-        output type and whatever overhead the adapter models.
+        estimate_tokens([b])``. A ``str`` part is text (``Content``), and a
+        bare ``str`` given as ``items`` counts as one text part, not as a
+        sequence of characters. A request counts its turns plus its tools and
+        output type; the default estimate adds no overhead to that. An
+        adapter that overrides the estimate may add a request-level overhead
+        (e.g. the framing of the tool list), but only for an ``LLMRequest``,
+        so turns and parts stay additive.
 
         A request is estimated as given: ``call``/``acall`` first apply the
         history rule (turns this model can't take are masked, other scopes'
