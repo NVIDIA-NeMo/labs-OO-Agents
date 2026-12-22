@@ -18,13 +18,14 @@ from nooa.context_blocks import (
     XMLBlockFormatter,
     render_context,
 )
-from nooa.context_blocks.events import ToolCallEvent, ToolResult
+from nooa.context_blocks.events import ToolCallEvent, ToolResult, stored_call_id
 from nooa.context_blocks.models import ToolCallInfo
 from nooa.context_view import Block, CacheBoundary
 from nooa.events import Message, Task
-from nooa.llm_types import LLMResponse, lenient_tool_call
+from nooa.llm_types import LLMResponse
 from nooa.media import Audio, File, Image, Video
 from nooa.runtime.media_capture import content_block_to_media, media_to_content_block
+from nooa.storage.sqlite import assign_stored_call_ids
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
@@ -229,44 +230,92 @@ def test_synthetic_assistant_turns_have_no_replay_scope():
     )
 
 
-def test_calls_without_ids_get_matching_stand_ins():
-    # A response stored with an id-less call, and a call recorded without a response.
-    reply = LLMResponse(
-        parts=(lenient_tool_call({"id": "", "name": "run", "arguments": "{}"}),),
-        finish_reason="tool_calls",
-        tag="2",
-    )
-    linked = ToolCallEvent(
-        tool_call_id="",
-        name="run",
-        arguments={},
-        llm_response_id=reply.id,
-        result=ToolResult(tool_call_id="", content="linked result"),
-        tag="3",
-    )
-    loose = ToolCallEvent(
-        tool_call_id="",
-        name="python",
-        arguments={"code": "1"},
-        result=ToolResult(tool_call_id="", content="loose result"),
-        tag="4",
-    )
+def test_calls_stored_without_ids_get_matching_ids():
+    # Rows of an old session: a reply with an id-less call, its execution, and
+    # a call recorded without a reply. Storage gives them ids when it loads them.
+    reply_row = {
+        "event_type": "LLMResponse",
+        "id": "0123456789abcdef-reply",
+        "tag": "2",
+        "finish_reason": "tool_calls",
+        "parts": [{"kind": "tool_call", "id": "", "name": "run", "arguments": "{}"}],
+    }
+    linked_row = {
+        "event_type": "ToolCallEvent",
+        "id": "fedcba9876543210-linked",
+        "tag": "3",
+        "tool_call_id": "",
+        "name": "run",
+        "arguments": {},
+        "llm_response_id": reply_row["id"],
+        "result": {"tool_call_id": "", "content": "linked result"},
+    }
+    loose_row = {
+        "event_type": "ToolCallEvent",
+        "id": "aaaabbbbccccdddd-loose",
+        "tag": "4",
+        "tool_call_id": "",
+        "name": "python",
+        "arguments": {"code": "1"},
+        "result": {"tool_call_id": "", "content": "loose result"},
+    }
+    assign_stored_call_ids([reply_row, linked_row, loose_row])
+    reply = LLMResponse.model_validate(reply_row)
+    linked = ToolCallEvent.model_validate(linked_row)
+    loose = ToolCallEvent.model_validate(loose_row)
+    linked_id = stored_call_id(reply.id, 0)
+    loose_id = stored_call_id(loose.id)
+    assert reply.tool_calls[0].id == linked.tool_call_id == linked.result.tool_call_id == linked_id
+    assert loose.tool_call_id == loose.result.tool_call_id == loose_id
     openai, turns = render([task("Go", "1"), reply, linked, loose])
 
-    assert openai[2] == {"role": "tool", "tool_call_id": "", "content": "linked result"}
-    stand_in = reply.fallback_call_id(0)
-    assert turns[1].parts == (llm.ToolCall(id=stand_in, name="run", arguments="{}"),)
+    assert openai[2] == {"role": "tool", "tool_call_id": linked_id, "content": "linked result"}
+    assert turns[1].parts == (llm.ToolCall(id=linked_id, name="run", arguments="{}"),)
     assert turns[2] == llm.Input(
-        parts=(llm.ToolResult(tool_call_id=stand_in, content="linked result"),)
+        parts=(llm.ToolResult(tool_call_id=linked_id, content="linked result"),)
     )
     assert turns[3] == llm.Output(
-        parts=(llm.ToolCall(id="nooa_call_1", name="python", arguments='{"code": "1"}'),),
+        parts=(llm.ToolCall(id=loose_id, name="python", arguments='{"code": "1"}'),),
         replay_scope=None,
     )
     assert turns[4] == llm.Input(
-        parts=(llm.ToolResult(tool_call_id="nooa_call_1", content="loose result"),)
+        parts=(llm.ToolResult(tool_call_id=loose_id, content="loose result"),)
     )
     llm.LLMRequest(turns=turns)
+
+
+def test_a_reply_with_some_call_ids_numbers_the_missing_one_like_its_execution():
+    # An old reply whose first call kept its id: the second call and its
+    # execution both count by their place among all the reply's calls.
+    reply_row = {
+        "event_type": "LLMResponse",
+        "id": "0123456789abcdef-mixed",
+        "tag": "2",
+        "finish_reason": "tool_calls",
+        "parts": [
+            {"kind": "tool_call", "id": "kept", "name": "run", "arguments": "{}"},
+            {"kind": "tool_call", "id": "", "name": "run", "arguments": "{}"},
+        ],
+    }
+    rows = [reply_row]
+    for n, call_id in enumerate(("kept", "")):
+        rows.append(
+            {
+                "event_type": "ToolCallEvent",
+                "id": f"fedcba987654321{n}-exec",
+                "tag": str(3 + n),
+                "tool_call_id": call_id,
+                "name": "run",
+                "arguments": {},
+                "llm_response_id": reply_row["id"],
+                "result": {"tool_call_id": call_id, "content": f"result {n}"},
+            }
+        )
+    assign_stored_call_ids(rows)
+    reply = LLMResponse.model_validate(reply_row)
+    second = ToolCallEvent.model_validate(rows[2])
+    assert [c.id for c in reply.tool_calls] == ["kept", stored_call_id(reply.id, 1)]
+    assert second.tool_call_id == second.result.tool_call_id == stored_call_id(reply.id, 1)
 
 
 def call(call_id):
@@ -274,33 +323,15 @@ def call(call_id):
 
 
 @pytest.mark.parametrize(
-    "messages",
+    "message",
     [
-        # A call already named like a stand-in, then one without an id, in one batch.
-        [
-            RenderedMessage(role=Role.ASSISTANT, tool_calls=(call("nooa_call_1"), call(""))),
-            RenderedMessage(role=Role.TOOL, tool_call_id="nooa_call_1", content="explicit"),
-            RenderedMessage(role=Role.TOOL, tool_call_id="", content="missing"),
-        ],
-        # The id-less call first; a later turn uses the stand-in's name.
-        [
-            RenderedMessage(role=Role.ASSISTANT, tool_calls=(call(""),)),
-            RenderedMessage(role=Role.TOOL, tool_call_id="", content="missing"),
-            RenderedMessage(role=Role.ASSISTANT, tool_calls=(call("nooa_call_1"),)),
-            RenderedMessage(role=Role.TOOL, tool_call_id="nooa_call_1", content="explicit"),
-        ],
+        RenderedMessage(role=Role.ASSISTANT, tool_calls=(call(""),)),
+        RenderedMessage(role=Role.TOOL, tool_call_id="", content="missing"),
     ],
 )
-def test_a_stand_in_never_takes_an_id_the_request_uses(messages):
-    turns = TurnsProviderFormatter().format(messages)
-    calls = [p.id for t in turns for p in t.parts if isinstance(p, llm.ToolCall)]
-    results = {
-        p.content: p.tool_call_id for t in turns for p in t.parts if isinstance(p, llm.ToolResult)
-    }
-    assert len(set(calls)) == 2
-    assert results["explicit"] == "nooa_call_1"
-    assert results["missing"] in calls and results["missing"] != "nooa_call_1"
-    llm.LLMRequest(turns=turns)
+def test_a_call_or_result_without_an_id_is_refused(message):
+    with pytest.raises(UnsupportedContextLayout, match="no tool call id|has no id"):
+        TurnsProviderFormatter().format([message])
 
 
 def test_roles_the_turns_cannot_carry():

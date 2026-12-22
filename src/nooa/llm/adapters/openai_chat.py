@@ -71,6 +71,7 @@ from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
+    call_ids,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
@@ -80,6 +81,7 @@ from nooa.llm.adapters._shared import (
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
+    new_call_id,
     read_api_key,
     request_fields,
     retry_after,
@@ -500,11 +502,11 @@ class OpenAIChatAdapter(LLMAdapterBase):
         reason = choice.finish_reason
         # a custom (non-function) tool call is left out; NOOA tools are functions
         calls = [call for call in message.tool_calls or [] if call.type == "function"]
-        taken = _call_ids(request) | {call.id for call in calls if call.id}
+        taken = call_ids(request) | {call.id for call in calls if call.id}
         for i, call in enumerate(calls):
             parts.append(
                 ToolCall(
-                    id=call.id or _new_call_id(i, taken),
+                    id=call.id or new_call_id(i, taken),
                     name=call.function.name,
                     arguments=call.function.arguments,
                     native=_extras(call) or None,
@@ -554,30 +556,6 @@ class OpenAIChatAdapter(LLMAdapterBase):
 
 
 # ---- capabilities ----
-
-
-def _call_ids(request: LLMRequest) -> set[str]:
-    """The ids of the tool calls and tool results already in the request's history."""
-    ids: set[str] = set()
-    for turn in request.turns:
-        if isinstance(turn, (Input, Output)):
-            for part in turn.parts:
-                if isinstance(part, ToolCall):
-                    ids.add(part.id)
-                elif isinstance(part, ToolResult):
-                    ids.add(part.tool_call_id)
-    return ids
-
-
-def _new_call_id(position: int, taken: set[str]) -> str:
-    """``call_<position>``, or ``call_<position>_<k>`` if that is taken; added to ``taken``."""
-    new_id = f"call_{position}"
-    k = 1
-    while new_id in taken:
-        new_id = f"call_{position}_{k}"
-        k += 1
-    taken.add(new_id)
-    return new_id
 
 
 def _check_capabilities(capabilities: Capabilities, settings: OpenAIChatSettings) -> None:

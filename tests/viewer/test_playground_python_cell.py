@@ -73,8 +73,11 @@ async def test_playground_declares_historical_python_tool(monkeypatch, loaded, t
         "capabilities": {
             "tools": True,
             "media_input": {
-                kind: {"inline": True, "url": True}
-                for kind in ("image/*", "audio/*", "video/*", "application/pdf")
+                "image/*": {"inline": True, "url": True},
+                "video/*": {"inline": True, "url": True},
+                "audio/wav": {"inline": True, "url": False},
+                "audio/mpeg": {"inline": True, "url": False},
+                "application/pdf": {"inline": True, "url": False},
             },
         },
     }
@@ -284,3 +287,28 @@ async def test_audio_video_and_pdf_blocks_reach_the_model(monkeypatch, loaded):
     assert isinstance(audio, Audio) and audio.media_type == "audio/wav"
     assert isinstance(video, Video) and video.media_type == "video/mp4"
     assert isinstance(file, File) and file.media_type == "application/pdf"
+
+
+@pytest.mark.parametrize(
+    "model_config", [None, {"endpoint": "https://gw.example/v1", "api_key_env": "VIEWER_KEY"}]
+)
+def test_the_playground_entry_loads_with_the_real_loader(monkeypatch, model_config):
+    """The entry claims only what litellm-chat can send, so loading it succeeds."""
+    pytest.importorskip("litellm")
+    from nooa.llm import load_llm
+
+    monkeypatch.setenv("VIEWER_KEY", "sk-test")
+    monkeypatch.setattr(trace_routes, "get_model_config", lambda model: model_config)
+    monkeypatch.setattr(trace_routes, "get_known_api_key_patterns", lambda: ["VIEWER_KEY"])
+    request = trace_routes.InferenceRequest(
+        model="openai/model", messages=[{"role": "user", "content": "hi"}]
+    )
+    llm = load_llm(
+        request.model,
+        config={request.model: trace_routes._playground_entry(request)},
+        max_output_tokens=4096,
+    )
+    media = llm.capabilities.media_input
+    assert media["image/*"].url and media["video/*"].url
+    assert media["audio/wav"].inline and not media["audio/wav"].url
+    assert media["application/pdf"].inline and not media["application/pdf"].url

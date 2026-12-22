@@ -17,7 +17,7 @@ from nooa.llm_types import (
     ToolCall,
     lenient_tool_call,
 )
-from nooa.storage.sqlite import SQLiteEventBackend, _ensure_schema
+from nooa.storage.sqlite import SQLiteEventBackend, _ensure_schema, assign_stored_call_ids
 
 # A row as the previous release stored it: the old part classes put ``native``
 # before ``id``, and usage carries ``total_tokens``.
@@ -150,24 +150,127 @@ def test_tool_call_without_id_or_name_still_loads():
     backend = _backend_with_rows([("1", row)])
     event = backend.get("1")
     assert isinstance(event, LLMResponse)
-    assert [(call.id, call.name) for call in event.tool_calls] == [("", "run"), ("c2", "")]
-    # The JSON round-trips unchanged...
-    assert json.loads(event.model_dump_json())["parts"][0]["id"] == ""
-    # ...and the output is valid nooa.llm data: stand-ins for the missing values.
+    # A call without an id gets one from the event id when it is loaded; the name stays.
+    assert [(call.id, call.name) for call in event.tool_calls] == [
+        ("call_0123456789abcdef_0", "run"),
+        ("c2", ""),
+    ]
+    # Loading the same row again gives the same id, and the id is kept once saved.
+    assert backend.get("1").tool_calls[0].id == "call_0123456789abcdef_0"
+    assert json.loads(event.model_dump_json())["parts"][0]["id"] == "call_0123456789abcdef_0"
+    # The output is valid nooa.llm data: a stand-in for the missing name.
     output = event.output
     assert [(part.id, part.name) for part in output.parts] == [
-        (event.fallback_call_id(0), "run"),
+        ("call_0123456789abcdef_0", "run"),
         ("c2", "unknown_tool"),
     ]
-    assert event.fallback_call_id(0) == "call_0123456789abcdef_0"
     llm.Output.model_validate(output.model_dump())  # passes the strict checks
+
+
+def test_an_old_execution_without_an_id_pairs_with_its_call_when_loaded():
+    response = {
+        **OLD_ROW,
+        "id": "0123456789abcdef-rest",
+        "parts": [
+            {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
+        ],
+    }
+    execution = {
+        "event_type": "ToolCallEvent",
+        "id": "fedcba9876543210-rest",
+        "tool_call_id": "",
+        "name": "run",
+        "arguments": {},
+        "llm_response_id": response["id"],
+        "result": {"tool_call_id": "", "content": "ok", "result_status": "complete"},
+    }
+    loose = {**execution, "id": "aaaabbbbccccdddd-rest", "llm_response_id": None}
+    backend = _backend_with_rows([("1", response), ("2", execution), ("3", loose)])
+    call_id = backend.get("1").tool_calls[0].id
+    assert call_id == "call_0123456789abcdef_0"
+    assert backend.get("2").tool_call_id == backend.get("2").result.tool_call_id == call_id
+    assert backend.get("3").tool_call_id == backend.get("3").result.tool_call_id
+    assert backend.get("3").tool_call_id == "call_aaaabbbbccccdddd"
+
+
+def test_an_old_turn_with_two_calls_without_ids_replays_with_paired_ids():
+    from nooa.context_view import replayable
+
+    call = {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
+    response = {**OLD_ROW, "id": "0123456789abcdef-rest", "parts": [call, call]}
+    executions = [
+        {
+            "event_type": "ToolCallEvent",
+            "id": f"fedcba987654321{n}-rest",
+            "tool_call_id": "",
+            "name": "run",
+            "arguments": {},
+            "llm_response_id": response["id"],
+            "result": {"tool_call_id": "", "content": f"ok {n}", "result_status": "complete"},
+        }
+        for n in range(2)
+    ]
+    rows = [("1", response), ("2", executions[0]), ("3", executions[1])]
+    backend = _backend_with_rows(rows)
+    events = [backend.get(tag) for tag in ("1", "2", "3")]
+    ids = ["call_0123456789abcdef_0", "call_0123456789abcdef_1"]
+    # The k-th call and the k-th execution of the reply get the same id.
+    assert [call.id for call in events[0].tool_calls] == ids
+    assert [event.tool_call_id for event in events[1:]] == ids
+    assert [event.result.tool_call_id for event in events[1:]] == ids
+    # So the turn and both results replay.
+    assert replayable(events) == tuple(events)
+    # Loading again (other reads, a new backend) gives the same ids.
+    assert [event.tool_call_id for event in list(backend.all_events())[1:]] == ids
+    again = _backend_with_rows(rows)
+    assert [call.id for call in again.get_by_id(response["id"]).tool_calls] == ids
+    assert [again.get(tag).tool_call_id for tag in ("2", "3")] == ids
+
+
+def test_a_row_written_again_keeps_its_ids():
+    response = {
+        **OLD_ROW,
+        "id": "0123456789abcdef-rest",
+        "parts": [
+            {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
+        ],
+    }
+    backend = _backend_with_rows([("1", response)])
+    assert backend.update("1", metadata={"seen": True})
+    event = backend.get("1")
+    assert event.metadata["seen"] is True
+    assert event.tool_calls[0].id == "call_0123456789abcdef_0"
+
+
+def test_assign_stored_call_ids_only_changes_rows_without_ids():
+    with_ids = {
+        "event_type": "ToolCallEvent",
+        "id": "e1",
+        "tool_call_id": "c1",
+        "result": {"tool_call_id": "c1", "content": "ok"},
+    }
+    flat = {"event_type": "LLMOutput", "id": "abcd-ef", "tool_calls": [{"id": "", "name": "f"}]}
+    assert assign_stored_call_ids([with_ids, flat]) == [flat]
+    assert with_ids["tool_call_id"] == "c1"
+    assert flat["tool_calls"][0]["id"] == "call_abcdef_0"
+
+
+def test_live_events_need_tool_call_ids():
+    from nooa.context_blocks.events import ToolCallEvent
+
+    with pytest.raises(ValidationError):
+        ToolCallEvent(tool_call_id="", name="run", arguments={})
+    with pytest.raises(ValidationError):
+        LLMResponse(parts=({"kind": "tool_call", "id": "", "name": "run", "arguments": "{}"},))
 
 
 def test_lenient_tool_call_still_rejects_other_errors():
     with pytest.raises(ValidationError):
-        lenient_tool_call({"id": "", "name": "run", "arguments": 5})
+        lenient_tool_call({"id": "", "name": "", "arguments": "{}"})
     with pytest.raises(ValidationError):
-        lenient_tool_call({"id": "", "name": "run", "arguments": "{}", "surprise": 1})
+        lenient_tool_call({"id": "c", "name": "", "arguments": 5})
+    with pytest.raises(ValidationError):
+        lenient_tool_call({"id": "c", "name": "", "arguments": "{}", "surprise": 1})
     with pytest.raises(ValidationError):
         llm.ToolCall(id="", name="run", arguments="{}")
 
@@ -232,3 +335,44 @@ def test_from_response_keeps_an_unknown_cost_unknown_and_a_text_reply_stops():
     event = LLMResponse.from_response(response)
     assert event.finish_reason == "stop"
     assert event.usage is not None and event.usage.cost_usd is None
+
+
+def test_an_execution_written_again_keeps_its_place_in_the_batch():
+    """Only the second execution still lacks an id: it still pairs with the second call."""
+    from nooa.context_view import replayable
+
+    call = {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
+    response = {**OLD_ROW, "id": "0123456789abcdef-rest", "parts": [call, call]}
+    ids = ["call_0123456789abcdef_0", "call_0123456789abcdef_1"]
+    executions = [
+        {
+            "event_type": "ToolCallEvent",
+            "id": f"fedcba987654321{n}-rest",
+            "tool_call_id": ids[0] if n == 0 else "",  # the first was written again
+            "name": "run",
+            "arguments": {},
+            "llm_response_id": response["id"],
+            "result": {
+                "tool_call_id": ids[0] if n == 0 else "",
+                "content": f"ok {n}",
+                "result_status": "complete",
+            },
+        }
+        for n in range(2)
+    ]
+    backend = _backend_with_rows([("1", response), ("2", executions[0]), ("3", executions[1])])
+    events = [backend.get(tag) for tag in ("1", "2", "3")]
+    assert [call.id for call in events[0].tool_calls] == ids
+    assert [event.tool_call_id for event in events[1:]] == ids
+    assert replayable(events) == tuple(events)
+
+
+def test_an_archived_reply_with_calls_without_ids_restores_from_a_snapshot():
+    call = {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
+    archived = {**OLD_ROW, "id": "0123456789abcdef-rest", "parts": [call, dict(call)]}
+    restored = LLMResponse.__restore_snapshot__(archived)
+    assert [c.id for c in restored.tool_calls] == [
+        "call_0123456789abcdef_0",
+        "call_0123456789abcdef_1",
+    ]
+    assert archived["parts"][0]["id"] == ""  # the archive itself is not changed

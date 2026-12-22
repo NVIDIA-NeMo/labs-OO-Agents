@@ -313,3 +313,35 @@ async def test_images_are_refused_before_any_call() -> None:
     with pytest.raises(BadRequest, match="can't take images"):
         await model.adecide(request)
     assert llm.requests == []
+
+
+def _urgent_request() -> DecisionRequest:
+    return DecisionRequest(
+        state={"inputs": {"message": "The API is down"}},
+        questions={"urgent": BooleanQuestion(instructions="Is it urgent?")},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_decision_call_counts_toward_the_task_tokens() -> None:
+    from nooa.llm import LLMUsage
+    from nooa.runtime.token_usage import get_task_tokens, start_task_tokens
+
+    llm = fake_llm(
+        '{"urgent": true}', model="chat-model", usage=LLMUsage(input_tokens=11, output_tokens=3)
+    )
+    start_task_tokens()
+    await decisions_from_llm(llm).adecide(_urgent_request())
+    assert get_task_tokens() == {"n_input_tokens": 11, "n_output_tokens": 3}
+
+
+def test_a_blocking_decision_call_counts_toward_the_task_tokens() -> None:
+    from nooa.llm import LLMUsage
+    from nooa.runtime.token_usage import get_task_tokens, start_task_tokens
+
+    llm = fake_llm(
+        '{"urgent": true}', model="chat-model", usage=LLMUsage(input_tokens=7, output_tokens=2)
+    )
+    start_task_tokens()
+    decisions_from_llm(llm).decide(_urgent_request())
+    assert get_task_tokens() == {"n_input_tokens": 7, "n_output_tokens": 2}

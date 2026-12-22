@@ -8,6 +8,7 @@ The stored assistant turn (``LLMResponse``, an event) holds the parts of
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from collections.abc import Iterable, Mapping
@@ -26,7 +27,7 @@ from pydantic import (
 
 from nooa._immutable_json import freeze, json_containers
 from nooa.agentdoc import spec
-from nooa.context_blocks.events import EventBase
+from nooa.context_blocks.events import EventBase, fill_reply_call_ids
 from nooa.context_blocks.roles import Role
 from nooa.llm import types as llm
 from nooa.llm.types import Output, Reasoning, Text, ToolCall
@@ -125,13 +126,14 @@ stored in the turn; see ``LLMResponse.from_response``."""
 
 
 def lenient_tool_call(value: Any) -> ToolCall:
-    """A ``ToolCall`` from ``value`` (a mapping or a ``ToolCall``), also with an empty id or name.
+    """A ``ToolCall`` from ``value`` (a mapping or a ``ToolCall``), also with an empty name.
 
-    ``nooa.llm.ToolCall`` needs a non-empty id and name, but some providers
-    reply with calls without an id, and stored sessions may hold such calls.
-    They are kept as they are (built without validation, so the event still
-    loads); ``LLMResponse.output`` gives them an id and a name before they go
-    back to a model.
+    ``nooa.llm.ToolCall`` needs a non-empty id and name. Old stored sessions
+    may hold calls without either: storage gives each such call an id when the
+    session is loaded (``nooa.storage.sqlite.assign_stored_call_ids``), but a
+    missing name stays as stored, so a call without a name is built without
+    validation and the event still loads. ``LLMResponse.output`` names it
+    before it goes back to a model. An empty id is still an error.
     """
     if isinstance(value, ToolCall):
         return value
@@ -148,21 +150,21 @@ def lenient_tool_call(value: Any) -> ToolCall:
             raise
         if value.get("kind", "tool_call") != "tool_call":
             raise
-        if fields["id"] and fields["name"]:
-            raise  # the id and name are fine, so something else is wrong
-        # Validate the rest with placeholders, then keep the stored id and name.
-        checked = ToolCall.model_validate({**value, "id": "x", "name": "x"})
+        if fields["name"]:
+            raise  # the name is fine, so something else is wrong
+        # Validate the rest with a placeholder name, then keep the stored empty name.
+        checked = ToolCall.model_validate({**value, "name": "x"})
         return ToolCall.model_construct(
             kind="tool_call",
-            id=fields["id"],
-            name=fields["name"],
+            id=checked.id,
+            name="",
             arguments=checked.arguments,
             native=checked.native,
         )
 
 
 def _stored_part(part: Any) -> Any:
-    """A stored part as a ``nooa.llm`` part; tool calls may have an empty id or name."""
+    """A stored part as a ``nooa.llm`` part; a tool call may have an empty name."""
     if isinstance(part, Mapping) and part.get("kind") == "tool_call":
         return lenient_tool_call(part)
     return part
@@ -292,8 +294,10 @@ class LLMResponse(EventBase):
 
     ``parts`` are the ``nooa.llm`` output parts (``Text``, ``ToolCall``,
     ``Reasoning``); ``output`` gives the turn as a ``nooa.llm.Output`` and
-    ``from_response`` builds the turn from a ``nooa.llm.LLMResponse``. Stored
-    tool calls without an id or a name still load (see ``lenient_tool_call``).
+    ``from_response`` builds the turn from a ``nooa.llm.LLMResponse``. Every
+    tool call needs an id; old stored calls without one get it when storage
+    loads the session. A stored call without a name still loads (see
+    ``lenient_tool_call``).
 
     The runtime builds a fresh object for every call and records it;
     renderers project its conversational fields while telemetry consumers read
@@ -461,25 +465,18 @@ class LLMResponse(EventBase):
     def output(self) -> Output:
         """This turn as a ``nooa.llm.Output``, to send back to a model.
 
-        Parts and ``replay_scope`` are kept as stored. A tool call stored
-        without an id gets ``call_<event id>_<n>`` (``n`` counts the parts),
-        one without a name ``unknown_tool``, so the output is a valid one.
+        Parts and ``replay_scope`` are kept as stored. Every stored tool call
+        has an id (given when the turn is recorded or loaded); one stored
+        without a name gets ``unknown_tool``, so the output is a valid one.
         """
         parts: list[AssistantPart] = []
-        for index, part in enumerate(self.parts):
-            if isinstance(part, ToolCall) and not (part.id and part.name):
+        for part in self.parts:
+            if isinstance(part, ToolCall) and not part.name:
                 part = ToolCall(
-                    id=part.id or self.fallback_call_id(index),
-                    name=part.name or "unknown_tool",
-                    arguments=part.arguments,
-                    native=part.native,
+                    id=part.id, name="unknown_tool", arguments=part.arguments, native=part.native
                 )
             parts.append(part)
         return Output(parts=tuple(parts), replay_scope=self.replay_scope)
-
-    def fallback_call_id(self, index: int) -> str:
-        """The id ``output`` gives the tool call at ``parts[index]`` when it has none."""
-        return f"call_{self.id.replace('-', '')[:16]}_{index}"
 
     @property
     def content(self) -> Annotated[str, spec(max_string=None)]:
@@ -591,7 +588,15 @@ class LLMResponse(EventBase):
 
     @classmethod
     def __restore_snapshot__(cls, data: dict[str, Any]) -> LLMResponse:
-        """Migrate flat archives before a generic loader filters unknown fields."""
+        """Migrate flat archives before a generic loader filters unknown fields.
+
+        A reply archived by an older release can hold tool calls without an id;
+        they get the same ids as when its session is loaded from storage.
+        """
+        event_id = data.get("id") if isinstance(data, dict) else None
+        if isinstance(event_id, str) and event_id:
+            data = copy.deepcopy(data)
+            fill_reply_call_ids(data, event_id)
         return cls.model_validate(data, context={"archive": True})
 
     def replace_parts(self, parts: tuple[AssistantPart, ...]) -> LLMResponse:

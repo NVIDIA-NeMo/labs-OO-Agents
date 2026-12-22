@@ -61,8 +61,8 @@ def get_task_tokens() -> dict[str, int | None]:
 async def acall_counting(llm: Any, request: LLMRequest) -> LLMResponse:
     """``await llm.acall(request)``, adding the reply's token usage to the task total.
 
-    The one place the runtime sends a request to an ``LLM`` (the actor's call
-    and the summary fork), so every call is counted once, a reply that ends
+    The one place the runtime sends a request to an ``LLM`` (the actor's call,
+    the summary fork and the chat-model decision adapter), so every call is counted once, a reply that ends
     in ``OutputLimit``, ``Refused`` or ``InvalidOutput`` with the usage of its partial response
     (the error is raised again). A reply without usage makes both totals
     unknown; an error without a partial response adds nothing.
@@ -73,6 +73,20 @@ async def acall_counting(llm: Any, request: LLMRequest) -> LLMResponse:
         response = await llm.acall(request)
     except (OutputLimit, Refused, InvalidOutput) as exc:
         # A cut-off, refused or invalid reply was still paid for: count its usage.
+        if exc.partial is not None:
+            _count(exc.partial)
+        raise
+    _count(response)
+    return response
+
+
+def call_counting(llm: Any, request: LLMRequest) -> LLMResponse:
+    """``llm.call(request)``, counted as ``acall_counting`` counts ``acall``."""
+    from nooa.llm import InvalidOutput, OutputLimit, Refused
+
+    try:
+        response = llm.call(request)
+    except (OutputLimit, Refused, InvalidOutput) as exc:
         if exc.partial is not None:
             _count(exc.partial)
         raise
