@@ -49,6 +49,7 @@ from anthropic.types import Message
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
@@ -271,7 +272,7 @@ def connection_options() -> dict[str, Any]:
     }
 
 
-class AnthropicMessagesAdapter:
+class AnthropicMessagesAdapter(LLMAdapterBase):
     """Adapter for the Anthropic Messages API; see the module docstring.
 
     The API key is read from ``settings.api_key_env`` here, once; a missing

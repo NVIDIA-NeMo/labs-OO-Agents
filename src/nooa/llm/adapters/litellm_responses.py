@@ -66,6 +66,7 @@ from litellm.utils import ProviderConfigManager
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
@@ -362,7 +363,7 @@ class LiteLLMResponsesSettings(StandardSettings, LiteLLMResponsesRequestFields):
         return value
 
 
-class LiteLLMResponsesAdapter:
+class LiteLLMResponsesAdapter(LLMAdapterBase):
     """Adapter for models LiteLLM routes, in the Responses API format.
 
     See the module docstring. The API key is read from

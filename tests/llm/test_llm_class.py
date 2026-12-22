@@ -133,6 +133,7 @@ def test_public_surface():
         "capabilities",
         "acall",
         "call",
+        "estimate_tokens",
     }
     adapter = Scripted()
     assert LLM(adapter, model="m").capabilities is adapter.capabilities

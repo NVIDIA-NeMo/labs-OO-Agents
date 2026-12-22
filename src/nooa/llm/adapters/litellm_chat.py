@@ -70,6 +70,7 @@ from pydantic import (
 )
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
@@ -343,7 +344,7 @@ class LiteLLMChatSettings(StandardSettings, LiteLLMChatRequestFields):
         return value
 
 
-class LiteLLMChatAdapter:
+class LiteLLMChatAdapter(LLMAdapterBase):
     """Adapter for any model LiteLLM routes (see the module docstring).
 
     The API key is read once, here, when ``api_key_env`` is set. A missing key

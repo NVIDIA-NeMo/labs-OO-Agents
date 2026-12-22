@@ -77,6 +77,7 @@ from openai.types.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
@@ -327,7 +328,7 @@ conversation it sends (``instructions``, ``previous_response_id``,
 name them."""
 
 
-class OpenAIResponsesAdapter:
+class OpenAIResponsesAdapter(LLMAdapterBase):
     """Adapter for the OpenAI Responses API; see the module docstring.
 
     Building it reads the API key and checks the capabilities: what this

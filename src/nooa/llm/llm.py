@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -23,8 +23,9 @@ from nooa.llm._retry import raise_as_failure, send_with_retries, send_with_retri
 from nooa.llm.adapter import LLMAdapter
 from nooa.llm.capabilities import Capabilities
 from nooa.llm.errors import BadRequest, InvalidOutput, ModelError
+from nooa.llm.estimate import DEFAULT_TOKENS_PER_CHAR, Part, calibrated, default_estimate
 from nooa.llm.limiter import Limiter
-from nooa.llm.types import LLMRequest, LLMResponse, LLMUsage, Text, ToolCall
+from nooa.llm.types import LLMRequest, LLMResponse, LLMUsage, Text, ToolCall, Turn
 from nooa.media import Audio, Image, Video
 
 __all__ = ["LLM", "RetrySettings"]
@@ -80,7 +81,7 @@ def public_endpoint(endpoint: str | None) -> str | None:
 
 
 class LLM:
-    """A model to call: ``model``, ``capabilities``, ``acall`` and ``call``.
+    """A model to call: ``model``, ``capabilities``, ``acall``, ``call`` and ``estimate_tokens``.
 
     ``model`` is the provider model id of the loaded entry (such as
     ``"gpt-5-2025-08"``), for logs and traces.
@@ -103,6 +104,13 @@ class LLM:
     secret in the address reaches the stored history or traces.
 
     ``sleep`` and ``sleep_sync`` wait between retries; tests replace them.
+
+    ``estimate_tokens`` estimates the input tokens of a request, or of some
+    turns and parts, through the adapter (see ``LLMAdapterBase``); it is
+    synchronous and local. After each reply the ``LLM`` passes the sent
+    request and the reply's usage to the adapter's ``observe_usage``, which
+    calibrates the default estimate. For an adapter without these methods
+    the ``LLM`` keeps the same default estimate itself.
 
     The ``LLM`` checks each reply's usage against the ``LLMUsage`` counting
     rule; when the known counts break it, it keeps them as reported and logs
@@ -163,6 +171,7 @@ class LLM:
         self._sleep = sleep
         self._sleep_sync = sleep_sync
         self._usage_warned = False
+        self._tokens_per_char: float | None = None  # only for an adapter without an estimate
 
     @property
     def model(self) -> str:
@@ -206,7 +215,9 @@ class LLM:
                 limiter=self._limiter,
                 limiter_key=self._limiter_key,
             )
-            return self._tagged(_held_to(sent, _checked(response)))
+            response = self._tagged(_held_to(sent, _checked(response)))
+            self._observe_usage(sent, response)
+            return response
         except Exception as exc:
             self._tag_partial(exc, request)
             raise_as_failure(exc)
@@ -224,10 +235,38 @@ class LLM:
                 retry=self._retry,
                 sleep_sync=self._sleep_sync,
             )
-            return self._tagged(_held_to(sent, _checked(response)))
+            response = self._tagged(_held_to(sent, _checked(response)))
+            self._observe_usage(sent, response)
+            return response
         except Exception as exc:
             self._tag_partial(exc, request)
             raise_as_failure(exc)
+
+    def estimate_tokens(self, items: LLMRequest | Sequence[Turn | Part]) -> int:
+        """The estimated input tokens of a request, or of some turns and parts.
+
+        Synchronous and local by contract: it never awaits and makes no
+        network call or other I/O. For turns and parts the estimate counts
+        only those items, with no per-request or per-message overhead, so it
+        is additive: ``estimate_tokens([a, b]) == estimate_tokens([a]) +
+        estimate_tokens([b])``. A request counts its turns plus its tools,
+        output type and whatever overhead the adapter models. The adapter
+        estimates (by default characters times a ratio calibrated from
+        earlier replies).
+        """
+        estimate = getattr(self._adapter, "estimate_tokens", None)
+        if estimate is not None:
+            return estimate(items)
+        ratio = self._tokens_per_char
+        return default_estimate(items, DEFAULT_TOKENS_PER_CHAR if ratio is None else ratio)
+
+    def _observe_usage(self, sent: LLMRequest, response: LLMResponse) -> None:
+        """Pass the reply's usage to the adapter's ``observe_usage`` (else calibrate our own)."""
+        observe = getattr(self._adapter, "observe_usage", None)
+        if observe is not None:
+            observe(sent, response.usage)
+        else:
+            self._tokens_per_char = calibrated(self._tokens_per_char, sent, response.usage)
 
     def _prepare(self, request: LLMRequest) -> LLMRequest:
         """Check the request, then apply the history rule to a copy of it."""

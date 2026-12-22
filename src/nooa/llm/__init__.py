@@ -10,7 +10,7 @@ helpers live in ``nooa.llm.loader`` and the adapter table in
 ``nooa.llm.registry``.
 """
 
-from nooa.llm.adapter import DecisionAdapter, LLMAdapter
+from nooa.llm.adapter import DecisionAdapter, LLMAdapter, LLMAdapterBase
 from nooa.llm.capabilities import Capabilities, MediaSupport
 from nooa.llm.decision_model import DecisionModel
 from nooa.llm.errors import (
@@ -53,6 +53,7 @@ from nooa.llm.types import (
 __all__ = [
     "LLM",
     "LLMAdapter",
+    "LLMAdapterBase",
     "AuthError",
     "BadRequest",
     "CacheBoundary",
