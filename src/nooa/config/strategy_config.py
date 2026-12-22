@@ -135,6 +135,15 @@ class CodeActConfig(BaseModel):
     translate_tool_calls: bool = False
     # Opt-in detection of repeated identical tool calls; ``None`` disables it.
     loop_guard: LoopGuardConfig | None = None
+    # Where the model sees the output of a Python cell it wrote. Off (default):
+    # the cell's tool message is a short receipt (normally ``status: accepted``)
+    # and the output follows as a separate user message. On: the output is the
+    # content of the cell's tool message and is not sent again, the standard
+    # tool-calling layout. A cell that ran a generation method of the same
+    # agent, a cell whose output has images, and prefill cells keep the default
+    # layout. When the output of a cell stays a user message, the later cells of
+    # the same model turn keep the default layout too.
+    cell_output_as_tool_result: bool = False
     restrictions: RestrictionsConfig = RestrictionsConfig()
 
     # Method-local deterministic validators (see nooa.strategy_validation).

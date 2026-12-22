@@ -57,12 +57,20 @@ class Worker(Agent, llm=FakeLLMClient()):
         ...
 
 
+class ToolResultWorker(Agent, llm=FakeLLMClient()):
+    @strategy(CodeActStrategy(config=CodeActConfig(cell_output_as_tool_result=True)))
+    async def work(self) -> str:
+        """Do the work."""
+        ...
+
+
 @pytest.mark.asyncio
-async def test_cancel_during_cell_records_cancelled_output():
+@pytest.mark.parametrize("worker", [Worker, ToolResultWorker])
+async def test_cancel_during_cell_records_cancelled_output(worker):
     global CELL_STARTED, CELL_BLOCKER
     CELL_STARTED = asyncio.Event()
     CELL_BLOCKER = asyncio.Event()
-    agent = Worker(llm=FakeLLMClient([_cell_response(_CELL, "call_cell")]))
+    agent = worker(llm=FakeLLMClient([_cell_response(_CELL, "call_cell")]))
 
     task = asyncio.create_task(agent.work())
     await asyncio.wait_for(CELL_STARTED.wait(), timeout=10)
@@ -87,6 +95,8 @@ async def test_cancel_during_cell_records_cancelled_output():
     # receipt it had when the cell started. The appended PythonOutput is the record.
     assert calls[0].result is not None
     assert calls[0].result.result_status is ResultStatus.RUNNING
+    # With cell_output_as_tool_result the cancelled output is shown as the call's result.
+    assert output.result_of == (calls[0].id if worker is ToolResultWorker else None)
 
 
 @pytest.mark.asyncio
