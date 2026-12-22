@@ -61,7 +61,7 @@ from nooa.events import (
 )
 from nooa.llm.errors import ContextExceeded, InvalidOutput, OutputLimit, Refused
 from nooa.llm.estimate import DEFAULT_TOKENS_PER_CHAR, estimate_text_tokens
-from nooa.llm.types import Text
+from nooa.llm.types import LLMRequest, Text
 from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
@@ -459,8 +459,8 @@ class ActorRuntime:
         self._last_context_event_ids: frozenset[str] = frozenset()
         self._event_format_cache: dict[tuple[tuple[str, Any], ...], Any] = {}
         self._event_format_cache_max_entries = 32
-        # The LLM's estimate of the last built request's turns
-        # (llm.estimate_tokens, calibrated by the adapter from real usage),
+        # The LLM's estimate of the last built request: turns, tools and
+        # output type (llm.estimate_tokens, calibrated by the adapter from real usage),
         # for the paths that need a token count before the provider reports one.
         self._last_estimated_prompt_tokens: int | None = None
         # Compact decision provenance keyed by generation_id, added to the
@@ -737,8 +737,9 @@ class ActorRuntime:
     def estimated_prompt_tokens(self) -> int | None:
         """Prompt tokens of the most recent request: the provider count, else an estimate.
 
-        Without a reported count the LLM's estimate of the request's turns
-        (``llm.estimate_tokens``, the one eviction sizing uses) stands in.
+        Without a reported count the LLM's estimate of the whole request
+        (turns, tools and output type; ``llm.estimate_tokens``, the estimate
+        eviction sizing uses) stands in.
         ``None`` before the first request is built.
         """
         stats = self._last_context_stats
@@ -967,7 +968,6 @@ class ActorRuntime:
         if self._current_method is None:
             raise RuntimeError("generate() called with no current method context")
 
-        from nooa.llm.types import LLMRequest
         from nooa.runtime.context_limits import llm_context_limits
         from nooa.runtime.media_recovery import record_unsendable_media
         from nooa.runtime.middleware import LLMCallContext
@@ -992,6 +992,8 @@ class ActorRuntime:
                 call_args=self._current_call.args if self._current_call else (),
                 call_kwargs=self._current_call.kwargs if self._current_call else {},
                 llm_client=llm,
+                tools=call_tools,
+                output_type=output_model,
             )
 
         built = await build()
@@ -2884,8 +2886,14 @@ class ActorRuntime:
         call_kwargs: dict[str, Any] | None = None,
         *,
         llm_client: Any = None,
+        tools: tuple[Any, ...] = (),
+        output_type: type | None = None,
     ) -> _BuiltRequest:
         """Build one LLM request: its turns and what they were built from.
+
+        ``tools`` and ``output_type`` are what the request will be sent with;
+        they count in the estimate of the whole request
+        (``estimated_prompt_tokens``, the shed sizing of a context error).
 
         Calls _prepare_context() to gather and resolve all blocks, then
         render_context() to format them with the agent's block formatter;
@@ -2992,10 +3000,17 @@ class ActorRuntime:
                 }
             ),
         )
-        estimate = getattr(llm_client, "estimate_tokens", None)
         # Mirrors of the latest request for agent.context_stats and recoveries.
         self._last_context_event_ids = request.event_ids
         self._last_context_stats = request.stats
-        self._last_estimated_prompt_tokens = estimate(request.turns) if estimate else None
+        # The estimate of the whole request as it will be sent: turns, tools
+        # and output type (per-block counts above are of the blocks alone).
+        self._last_estimated_prompt_tokens = (
+            llm_client.estimate_tokens(
+                LLMRequest(turns=request.turns, tools=tools, output_type=output_type)
+            )
+            if llm_client is not None
+            else None
+        )
         self._last_prompt_tokens_actual = None
         return request

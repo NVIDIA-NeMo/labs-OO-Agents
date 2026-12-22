@@ -9,11 +9,13 @@ every agent, with or without an installed summarizer.
 """
 
 import pytest
+from pydantic import BaseModel
 
 from nooa import Agent
 from nooa.events import Message, Summary
 from nooa.interactive import SummarizationConfig, install_summarizer
-from nooa.llm import BadRequest, ContextExceeded
+from nooa.llm import BadRequest, ContextExceeded, LLMRequest, LLMUsage, Tool
+from nooa.llm.estimate import default_estimate
 from nooa.llm.testing import FAKE_CAPABILITIES, fake_llm
 from nooa.runtime.actor import _current_llm_var, _current_method_var
 from nooa.runtime.harness_metrics import harness_metrics_session
@@ -82,6 +84,75 @@ async def test_the_archive_sheds_down_to_the_target_of_the_usable_window():
     assert "cap=" in summary.summary_text and "60% utilization" in summary.summary_text
     archived = len(summary.children_tags)
     assert 1 < archived < 30
+
+
+class _Args(BaseModel):
+    query: str
+
+
+def _big_tool() -> Tool:
+    """A tool whose description alone is about 5,000 tokens at the default estimate."""
+    return Tool(name="lookup", description="d" * 20_000, parameters_model=_Args)
+
+
+async def _generate_with(agent, llm, tools):
+    llm_token = _current_llm_var.set(llm)
+    method_token = _current_method_var.set(_A.respond)
+    try:
+        return await agent.runtime.generate(tools=tools)
+    finally:
+        _current_llm_var.reset(llm_token)
+        _current_method_var.reset(method_token)
+
+
+@pytest.mark.asyncio
+async def test_a_cold_start_shed_counts_the_tools_in_the_estimate():
+    """With no usage yet, the shed is sized by the whole request: turns and tools."""
+    seen = []
+
+    def overflow(request):
+        seen.append((request, agent.runtime.estimated_prompt_tokens))
+        raise ContextExceeded("too long")
+
+    llm = fake_llm(overflow, "answer", capabilities=_window(10_000))
+    agent = _A(llm=llm)
+    for index in range(30):
+        agent.event_manager.add(Message(content=f"message {index} " + "x" * 200))
+
+    await _generate_with(agent, llm, (_big_tool(),))
+
+    [(request, estimated)] = seen
+    assert request.tools
+    turns_only = llm.estimate_tokens(request.turns)
+    assert estimated == llm.estimate_tokens(request)
+    assert estimated >= turns_only + 5_000
+    [summary] = _summaries(agent)
+    assert f"total_tokens={estimated:,}" in summary.summary_text
+
+
+@pytest.mark.asyncio
+async def test_estimated_prompt_tokens_before_and_after_a_reply():
+    seen = []
+
+    def answer(request):
+        seen.append((request, agent.runtime.estimated_prompt_tokens))
+        return "answer"
+
+    llm = fake_llm(answer, usage=LLMUsage(input_tokens=1_234))
+    agent = _A(llm=llm)
+    agent.event_manager.add(Message(content="hello " * 100))
+    assert agent.runtime.estimated_prompt_tokens is None  # nothing built yet
+
+    await _generate_with(agent, llm, (_big_tool(),))
+
+    [(request, before)] = seen
+    # before the reply: the default (not yet calibrated) estimate of the whole request
+    assert before == default_estimate(
+        LLMRequest(turns=request.turns, tools=request.tools, output_type=request.output_type)
+    )
+    assert before > default_estimate(request.turns) + 5_000
+    # after it: the count the provider reported
+    assert agent.runtime.estimated_prompt_tokens == 1_234
 
 
 @pytest.mark.asyncio

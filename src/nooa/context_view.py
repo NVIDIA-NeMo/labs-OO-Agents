@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Composable context assembly contracts and reusable mechanisms."""
 
-import functools
 import logging
 from collections.abc import AsyncIterator, Iterable, Sequence
 from datetime import datetime
@@ -174,9 +173,9 @@ def apply_context_budget(
         return tuple(items)
     counter = call.context_token_counter
     if counter is None:
-        from nooa.llm.estimate import estimate_text_tokens
+        from nooa.llm.estimate import default_text_estimate
 
-        counter = functools.partial(estimate_text_tokens, None)  # no model: the default estimate
+        counter = default_text_estimate
 
     result = list(items)
     total = sum(

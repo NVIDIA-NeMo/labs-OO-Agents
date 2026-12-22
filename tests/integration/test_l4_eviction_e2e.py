@@ -16,6 +16,7 @@ from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockForma
 from nooa.context_blocks.renderer import render_context
 from nooa.context_view import Block, apply_context_budget
 from nooa.events import PythonOutput
+from nooa.llm.estimate import Calibration
 from nooa.llm.testing import FAKE_CAPABILITIES, FakeAdapter, FakeLLM
 from nooa.runtime.actor import _current_llm_var
 from nooa.runtime.harness_metrics import harness_metrics_session
@@ -391,7 +392,9 @@ class TestDefaultBudgetSplit:
         # The budget covers framework blocks too. Leave room for them:
         # 12,000 chars → 3,000 tokens at 0.25 (evicted), or 960 at 0.08 (fits).
         agent.context["mid"] = "z " * 6000
-        agent._llm._tokens_per_char = ratio  # the fake adapter has no estimate of its own
+        agent._llm._adapter._calibration = Calibration(
+            tokens=ratio, chars=1.0
+        )  # ratio = tokens / chars
 
         method = type(agent).respond
         token = _current_llm_var.set(agent._llm)
