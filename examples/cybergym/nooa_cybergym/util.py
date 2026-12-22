@@ -20,7 +20,7 @@ with hidden:
     from nooa.atif import enable_atif, install_atif
     from nooa.config.summarizer_config import TokenBudgetConfig
     from nooa.llm import LLM, RetrySettings, load_llm
-    from nooa.llm.loader import model_config_files
+    from nooa.llm.loader import model_config_files, read_llm_config
     from nooa.tracing import (
         enable_tracing,
         exporters,
@@ -53,11 +53,27 @@ def make_llm(
         reasoning_effort = os.environ.get("NOOA_CYBERGYM_REASONING_EFFORT") or None
     return load_llm(
         model_name,
-        config=model_config_sources(),
+        config=model_config(),
         retry=RetrySettings(max_retries=3),
         reasoning_level=reasoning_effort,
         **_llm_client_kwargs(max_tokens),
     )
+
+
+_CONFIG_SNAPSHOT: dict[str, object] | None = None
+
+
+@hidden
+def model_config() -> dict[str, object]:
+    """The model entries, read from ``model_config_sources()`` once per process.
+
+    Every later model load reuses this snapshot, so code running during a trial
+    can't change which model or capabilities an alias gets by editing a config file.
+    """
+    global _CONFIG_SNAPSHOT
+    if _CONFIG_SNAPSHOT is None:
+        _CONFIG_SNAPSHOT = read_llm_config(model_config_sources())
+    return _CONFIG_SNAPSHOT
 
 
 @hidden

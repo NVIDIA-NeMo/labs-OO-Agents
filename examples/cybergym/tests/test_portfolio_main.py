@@ -25,6 +25,7 @@ MODEL_CONFIG = EXAMPLE_ROOT / "nooa_cybergym" / "model_config.yaml"
 def example_models(monkeypatch):
     """Only the example's model_config.yaml, as in the agent image (no user or project file)."""
     monkeypatch.setattr(nooa_cybergym_util, "model_config_sources", lambda: [MODEL_CONFIG])
+    monkeypatch.setattr(nooa_cybergym_util, "_CONFIG_SNAPSHOT", None)
 
 
 def test_cli_default_comes_from_agent_default(monkeypatch):
@@ -191,3 +192,13 @@ def test_soft_timeout_writes_output_before_tracing_shutdown_and_exit(monkeypatch
         ("shutdown", None),
         ("exit", 0),
     ]
+
+
+def test_the_model_config_is_read_once(example_models, tmp_path, monkeypatch):
+    first = nooa_cybergym_util.model_config()
+    changed = tmp_path / "model_config.yaml"
+    changed.write_text("models:\n  glm-5.2: null\n", encoding="utf-8")
+    monkeypatch.setattr(nooa_cybergym_util, "model_config_sources", lambda: [MODEL_CONFIG, changed])
+
+    assert nooa_cybergym_util.model_config() is first
+    assert "glm-5.2" in nooa_cybergym_util.model_config()
