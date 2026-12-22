@@ -60,9 +60,11 @@ the API base URL, not a full request URL: leave off `/chat/completions`,
 endpoint none of them can talk to.
 
 Each adapter calls its provider's SDK, an optional extra of `nooa`:
-`nooa[openai]` for the `openai-*` adapters, `nooa[anthropic]` for
-`anthropic-messages` and `nooa[litellm]` for the `litellm-*` adapters
-(`nooa-atom` and `nooa-cli` install all three). Without the extra, loading
+`nooa[openai]` for `openai-chat` and `openai-responses`, `nooa[anthropic]`
+for `anthropic-messages` and `nooa[litellm]` for the `litellm-*` adapters
+(`nooa-atom` and `nooa-cli` install all three). The decision adapters
+(`openai-decisions`, `systemone-decisions`) call their APIs over HTTP and
+need no extra. Without the extra, loading
 such a model fails with the install command in the error, for example
 `uv add "nooa[anthropic]"`.
 

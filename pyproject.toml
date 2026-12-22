@@ -101,7 +101,8 @@ members = [
 # The provider SDKs are extras, not requirements: each adapter of nooa.llm needs only its own,
 # and without it the adapter refuses to load with the command that installs it. nooa-atom and
 # nooa-cli install them all.
-# The openai-chat, openai-responses and openai-decisions adapters call the OpenAI SDK directly.
+# The openai-chat and openai-responses adapters call the OpenAI SDK directly; openai-decisions
+# calls its API with httpx and needs no extra.
 # 2.45.0 is the version NeMo Gym pins.
 openai = ["openai>=2.45.0"]
 # The anthropic-messages adapter calls the Anthropic SDK directly. A host that brings its own

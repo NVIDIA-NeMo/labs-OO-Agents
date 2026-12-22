@@ -375,3 +375,17 @@ def test_reply_numbers_may_be_ints_or_floats(value):
     assert response.answers["urgent"].probability_true == float(value)
     assert response.answers["team"].confidence == float(value)
     assert response.answers["frustration"].score == float(value)
+
+
+def test_the_adapter_needs_no_openai_sdk() -> None:
+    """It calls the API with httpx: the ``nooa[openai]`` extra is not needed."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.modules['openai'] = None\n"
+        "from nooa.llm.registry import load_adapter_classes\n"
+        "load_adapter_classes('openai-decisions')\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
