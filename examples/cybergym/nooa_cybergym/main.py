@@ -24,7 +24,8 @@ with hidden:
         from .agent import DEFAULT_MODEL_NAME, CyberGymAgent
         from .util import (
             DEFAULT_API_BASE,
-            _gateway_settings,
+            _apply_reasoning_effort,
+            _llm_client_kwargs,
             configure_tracing,
             install_summarizer,
             make_llm,
@@ -35,7 +36,8 @@ with hidden:
 
         from util import (
             DEFAULT_API_BASE,  # noqa: F401 -- re-exported for runner tests
-            _gateway_settings,  # noqa: F401 -- re-exported for runner tests
+            _apply_reasoning_effort,  # noqa: F401 -- re-exported for runner tests
+            _llm_client_kwargs,  # noqa: F401 -- re-exported for runner tests
             configure_tracing,
             install_summarizer,
             make_llm,
@@ -83,7 +85,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model",
         default=DEFAULT_MODEL_NAME,
-        help=f"Model alias in the example's model_config.yaml (default: {DEFAULT_MODEL_NAME}).",
+        help=f"LLM model or llm_config alias (default: {DEFAULT_MODEL_NAME}).",
     )
     parser.add_argument(
         "--reasoning-effort",
@@ -130,8 +132,8 @@ def _shutdown_tracing_with_timeout(timeout_sec: float = TRACING_SHUTDOWN_TIMEOUT
 
 @hidden
 async def amain(prompt: str, model: str, reasoning_effort: str | None) -> str:
-    llm = make_llm(model, max_output_tokens=MAX_OUTPUT_TOKENS, reasoning_effort=reasoning_effort)
-    if llm.capabilities.context_window is None:
+    llm = make_llm(model, max_tokens=MAX_OUTPUT_TOKENS, reasoning_effort=reasoning_effort)
+    if llm.context_window is None:
         logger.warning(
             "no context_window for model=%r; summarizer will use the 100K fallback budget.",
             model,

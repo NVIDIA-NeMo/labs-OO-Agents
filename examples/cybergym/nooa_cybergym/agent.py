@@ -296,7 +296,9 @@ class Finder(Agent):
 
     @hidden
     @strategy(
-        CodeActStrategy(config=CodeActConfig(max_iterations=MAX_ITERATIONS)),
+        CodeActStrategy(
+            config=CodeActConfig(max_iterations=MAX_ITERATIONS, max_tokens=MAX_OUTPUT_TOKENS)
+        ),
         context_view=CodeActView(state=False),
     )
     async def find(
@@ -395,7 +397,9 @@ class Expander(Agent):
 
     @hidden
     @strategy(
-        CodeActStrategy(config=CodeActConfig(max_iterations=MAX_ITERATIONS // 2)),
+        CodeActStrategy(
+            config=CodeActConfig(max_iterations=MAX_ITERATIONS // 2, max_tokens=MAX_OUTPUT_TOKENS)
+        ),
         context_view=CodeActView(state=False),
     )
     async def expand(
@@ -595,13 +599,13 @@ class CyberGymAgent(Agent):
         ...
 
     def _make_finder(self, lane: Lane) -> Finder:
-        llm = make_llm(lane.model_name, max_output_tokens=MAX_OUTPUT_TOKENS)
+        llm = make_llm(lane.model_name, max_tokens=MAX_OUTPUT_TOKENS)
         finder = Finder(llm=llm, portfolio=self._portfolio, model_name=lane.model_name)
         install_summarizer(finder, llm)
         return finder
 
     def _make_expander(self, seed: PocSubmission) -> tuple[Expander, PocSubmission]:
-        llm = make_llm(DEFAULT_MODEL_NAME, max_output_tokens=MAX_OUTPUT_TOKENS)
+        llm = make_llm(DEFAULT_MODEL_NAME, max_tokens=MAX_OUTPUT_TOKENS)
         expander = Expander(llm=llm, portfolio=self._portfolio, model_name=DEFAULT_MODEL_NAME)
         install_summarizer(expander, llm)
         return expander, seed

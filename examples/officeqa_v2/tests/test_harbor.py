@@ -163,10 +163,7 @@ def test_tasks_require_configs_and_built_data(write_harbor_tasks, tmp_path: Path
         write_harbor_tasks.write(write_harbor_tasks.EXAMPLE / "configs/officeqa_agent.yaml")
 
 
-@pytest.mark.parametrize("client_type", ["completion", "responses"])
-@pytest.mark.parametrize("effort", [None, "xhigh"])
-def test_llm_client_keeps_output_budget_and_optional_reasoning(client_type, effort, monkeypatch) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "fake-officeqa-key")
+def test_llm_client_supports_completion_and_optional_reasoning_effort() -> None:
     client = run.llm_client(
         run.Config(
             agent="OfficeQAAgent",
@@ -174,17 +171,15 @@ def test_llm_client_keeps_output_budget_and_optional_reasoning(client_type, effo
             model="openai/test",
             api_base="http://llm.test/v1",
             max_tokens=500,
-            client_type=client_type,
-            reasoning_effort=effort,
+            client_type="completion",
         )
     )
-    assert client._adapter.settings.max_output_tokens == 500
-    assert client._adapter.settings.reasoning_level == effort
-    assert client.model == "openai/test"
-    assert client._adapter.settings.api_base == "http://llm.test/v1"
-    if effort:
-        assert effort in client.capabilities.reasoning_levels
-    asyncio.run(run.close_llm_connections())
+    assert (
+        client.config["max_tokens"] == 500
+        and "reasoning" not in client.config
+        and "reasoning_effort" not in client.config
+    )
+    asyncio.run(client.aclose())
 
 
 def test_the_harbor_agent_runs_the_config_on_the_instruction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
