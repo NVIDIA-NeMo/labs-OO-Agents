@@ -54,24 +54,42 @@ def _without_duplicate_llm_calls(spans: list[dict[str, Any]]) -> list[dict[str, 
 
     NOOA records every LLM round-trip as an ``llm_call`` span. When LiteLLM's
     OpenInference instrumentor is active, an LLM-kind span (``acompletion``)
-    records the same call and starts inside the ``llm_call`` span's time range,
-    in the same trace; that one is kept. Native adapters emit only ``llm_call``.
+    records the same call; that one is kept. Native adapters emit only
+    ``llm_call``.
+
+    Each provider span hides at most one ``llm_call``: one of the same trace
+    whose time range contains the provider span's start. Among those it
+    prefers one with the same parent span (both sit under the generation),
+    then the shortest range, so a longer concurrent call in the same trace is
+    not dropped by mistake.
     """
-    provider_starts = [
-        (span["trace_id"], span["start_ns"]) for span in spans if span["name"] != _LLM_CALL_SPAN
-    ]
+    calls = [span for span in spans if span["name"] == _LLM_CALL_SPAN]
+    providers = sorted(
+        (span for span in spans if span["name"] != _LLM_CALL_SPAN),
+        key=lambda span: span["start_ns"],
+    )
+    hidden: set[int] = set()
+    for provider in providers:
+        when = provider["start_ns"]
+        candidates = [
+            call
+            for call in calls
+            if id(call) not in hidden
+            and call["trace_id"] == provider["trace_id"]
+            and call["start_ns"] <= when <= (call["end_ns"] or call["start_ns"])
+        ]
+        if not candidates:
+            continue
 
-    def recorded_elsewhere(call: dict[str, Any]) -> bool:
-        start, end = call["start_ns"], call["end_ns"] or call["start_ns"]
-        return any(
-            (not trace_id or not call["trace_id"] or trace_id == call["trace_id"])
-            and start <= when <= end
-            for trace_id, when in provider_starts
-        )
+        parent = provider["parent_id"]
 
-    return [
-        span for span in spans if span["name"] != _LLM_CALL_SPAN or not recorded_elsewhere(span)
-    ]
+        def rank(call: dict[str, Any], parent: str = parent) -> tuple[bool, int]:
+            same_parent = bool(parent) and call["parent_id"] == parent
+            length = (call["end_ns"] or call["start_ns"]) - call["start_ns"]
+            return (not same_parent, length)
+
+        hidden.add(id(min(candidates, key=rank)))
+    return [span for span in spans if id(span) not in hidden]
 
 
 def _extract_any_value(value_obj: dict[str, Any]) -> Any:
@@ -133,6 +151,7 @@ def _iter_trace_spans(doc: dict[str, Any]):
                 for span in scope_spans.get("spans", []):
                     yield {
                         "trace_id": span.get("traceId", ""),
+                        "parent_id": span.get("parentSpanId", ""),
                         "name": span.get("name", ""),
                         "start_ns": _parse_time_ns(span.get("startTimeUnixNano")),
                         "end_ns": _parse_time_ns(span.get("endTimeUnixNano")),
@@ -148,6 +167,7 @@ def _iter_trace_spans(doc: dict[str, Any]):
 
     yield {
         "trace_id": doc.get("trace_id", doc.get("traceId", "")),
+        "parent_id": doc.get("parent_id", doc.get("parentSpanId", "")) or "",
         "name": doc.get("name", ""),
         "start_ns": _parse_time_ns(
             doc.get("start_time_unix_nano", doc.get("startTimeUnixNano", doc.get("start_time")))

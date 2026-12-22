@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from nooa_bench.trace_analyzer import TraceAnalyzer
 
 
@@ -305,3 +306,63 @@ def test_provider_span_in_another_trace_does_not_hide_llm_call(tmp_path: Path) -
 
     assert stats.total_llm_calls == 2
     assert stats.models_used[0].total_tokens == 20
+
+
+def _with_parent(span: dict, parent: str) -> dict:
+    span["parentSpanId"] = parent
+    return span
+
+
+@pytest.mark.parametrize("provider_first", [False, True])
+def test_concurrent_native_and_litellm_calls_are_both_counted(
+    tmp_path: Path, provider_first: bool
+) -> None:
+    # Native call A [10, 100] and LiteLLM call B [20, 60] run at the same time
+    # in one trace; B's provider span starts at 30. Only B's llm_call is a copy.
+    trace_path = tmp_path / "concurrent.jsonl"
+    native = _llm_call(10.0, 100.0, 100, 50)
+    wrapper = _llm_call(20.0, 60.0, 10, 5)
+    provider = _acompletion(30.0, 59.0, 10, 5)
+    spans = [provider, native, wrapper] if provider_first else [native, wrapper, provider]
+    _write_jsonl(trace_path, _otlp(*spans))
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 2
+    [model] = stats.models_used
+    assert (model.prompt_tokens, model.completion_tokens) == (110, 55)
+
+
+def test_a_provider_span_prefers_the_llm_call_with_its_parent(tmp_path: Path) -> None:
+    # The longer call shares the provider span's parent (same generation), so
+    # it is the copy, not the shorter one from another generation.
+    trace_path = tmp_path / "parents.jsonl"
+    _write_jsonl(
+        trace_path,
+        _otlp(
+            _with_parent(_llm_call(10.0, 100.0, 10, 5), "gen-b"),
+            _with_parent(_llm_call(20.0, 60.0, 100, 50), "gen-a"),
+            _with_parent(_acompletion(30.0, 90.0, 10, 5), "gen-b"),
+        ),
+    )
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 2
+    [model] = stats.models_used
+    assert (model.prompt_tokens, model.completion_tokens) == (110, 55)
+
+
+def test_one_provider_span_hides_at_most_one_llm_call(tmp_path: Path) -> None:
+    trace_path = tmp_path / "nested.jsonl"
+    _write_jsonl(
+        trace_path,
+        _otlp(
+            _llm_call(1.0, 9.0, 100, 50), _llm_call(2.0, 8.0, 10, 5), _acompletion(3.0, 7.0, 10, 5)
+        ),
+    )
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 2
+    assert stats.models_used[0].prompt_tokens == 110
