@@ -126,6 +126,7 @@ def resolved_config() -> ResolvedConfig:
     models: dict[str, ModelEntry] = {}
     for alias, entry in read_llm_config().items():
         if not isinstance(entry, dict):
+            log.warning("Leaving out model %r: its entry is not a mapping", str(alias))
             continue
         try:
             models[str(alias)] = ModelEntry.from_entry(str(alias), dict(entry))

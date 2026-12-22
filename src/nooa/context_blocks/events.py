@@ -336,9 +336,11 @@ class ToolCallEvent(EventBase):
         """Give a call recorded (or stored) without an id one, and its result the same.
 
         A call linked to an ``LLMResponse`` takes the id that response gives its
-        first call without an id (``stored_call_id(llm_response_id, 0)``), as
-        the formatter paired them before ids were required: the result with an
-        empty id took the first stand-in. Any other call gets
+        first call without an id (``stored_call_id(llm_response_id, 0)``). An
+        old reply with one such call pairs with its execution. An old reply
+        with two or more gives them distinct ids, but its executions all take
+        the first one, so ``replayable()`` leaves that turn out of replay with
+        a warning, as before ids were required. Any other call gets
         ``stored_call_id`` of its own event id.
         """
         if not isinstance(value, dict):

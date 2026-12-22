@@ -102,6 +102,16 @@ class TestResolvedConfig:
         assert list(rc.models) == ["good"]
         assert "'bad'" in caplog.text
 
+    def test_a_non_mapping_entry_is_left_out_with_a_warning(self, _isolate, caplog):
+        good = {"adapter": "openai-chat", "model": "gpt-x"}
+        (_isolate / "model_config.yaml").write_text(
+            yaml.safe_dump({"models": {"bad": "gpt-x", "good": good}})
+        )
+        with caplog.at_level("WARNING", logger="nooa.config.resolved"):
+            rc = resolved_config()
+        assert list(rc.models) == ["good"]
+        assert "'bad'" in caplog.text
+
     def test_from_entry_names_the_alias_of_a_bad_entry(self):
         with pytest.raises(ValueError, match="'bad'"):
             ModelEntry.from_entry("bad", {"model": "gpt-x"})

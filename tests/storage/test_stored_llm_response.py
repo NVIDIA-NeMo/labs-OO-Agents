@@ -193,6 +193,37 @@ def test_an_old_execution_without_an_id_pairs_with_its_call_when_loaded():
     assert backend.get("3").tool_call_id == "call_aaaabbbbccccdddd"
 
 
+def test_an_old_turn_with_two_calls_without_ids_is_left_out_of_replay(caplog):
+    from nooa.context_view import replayable
+
+    call = {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
+    response = {**OLD_ROW, "id": "0123456789abcdef-rest", "parts": [call, call]}
+    executions = [
+        {
+            "event_type": "ToolCallEvent",
+            "id": f"fedcba987654321{n}-rest",
+            "tool_call_id": "",
+            "name": "run",
+            "arguments": {},
+            "llm_response_id": response["id"],
+            "result": {"tool_call_id": "", "content": "ok", "result_status": "complete"},
+        }
+        for n in range(2)
+    ]
+    backend = _backend_with_rows([("1", response), ("2", executions[0]), ("3", executions[1])])
+    events = [backend.get(tag) for tag in ("1", "2", "3")]
+    # The calls get distinct ids, but both executions take the first one.
+    assert [call.id for call in events[0].tool_calls] == [
+        "call_0123456789abcdef_0",
+        "call_0123456789abcdef_1",
+    ]
+    assert {event.tool_call_id for event in events[1:]} == {"call_0123456789abcdef_0"}
+    # They cannot be paired, so the turn and its results are left out with a warning.
+    with caplog.at_level("WARNING", logger="nooa.context_view"):
+        assert replayable(events) == ()
+    assert "incomplete execution batch" in caplog.text
+
+
 def test_lenient_tool_call_still_rejects_other_errors():
     with pytest.raises(ValidationError):
         lenient_tool_call({"id": "", "name": "run", "arguments": 5})
