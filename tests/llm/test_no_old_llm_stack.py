@@ -5,9 +5,7 @@
 - the package does not exist and cannot be imported;
 - no Python file in the repository (``src/``, ``packages/``, ``tests/``,
   ``examples/``, ``util/``, ``scripts/``, the root ``conftest.py``) and no
-  notebook imports it, and no removal TODO marker for it is left (an
-  example pinned to a released NOOA runs against that release and is not
-  scanned);
+  notebook imports it, and no removal TODO marker for it is left;
 - at run time: in a fresh process, ``import nooa``, one agent call and one
   Atom headless turn, both on ``nooa.llm.testing.fake_llm``, import neither
   ``nooa.unifiedllm`` nor LiteLLM.
@@ -33,9 +31,6 @@ OLD_STACK = "nooa.unifiedllm"
 
 _SCANNED = ("src", "packages", "tests", "examples", "util", "scripts")
 _SKIPPED_DIRS = {".venv", "node_modules", "__pycache__", ".git", "build", "dist"}
-# Examples that pin a released NOOA (their pyproject.toml) and run against that
-# release; they move to nooa.llm when their pin does.
-_PINNED_EXAMPLES = (Path("examples/officeqa_v2"), Path("examples/cybergym"))
 
 
 def _repo_files(suffix: str) -> list[Path]:
@@ -43,9 +38,7 @@ def _repo_files(suffix: str) -> list[Path]:
     for top in _SCANNED:
         for path in sorted((ROOT / top).rglob(f"*{suffix}")):
             rel = path.relative_to(ROOT)
-            if _SKIPPED_DIRS.isdisjoint(rel.parts) and not any(
-                rel.is_relative_to(pinned) for pinned in _PINNED_EXAMPLES
-            ):
+            if _SKIPPED_DIRS.isdisjoint(rel.parts):
                 files.append(path)
     return files
 

@@ -19,12 +19,11 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
 
 import yaml
 
+from nooa.llm import LLM, close_llm_connections
 from nooa.tracing import enable_tracing, exporters
-from nooa.unifiedllm import UnifiedLLM, get_llm_client
 from nooa_officeqa.agent import (
     REQUEST_MISSES,
     Corpus,
@@ -33,6 +32,7 @@ from nooa_officeqa.agent import (
     OfficeQAResult,
     SemanticIndex,
 )
+from nooa_officeqa.llm import Adapter, load_model
 
 # The agents that a config can name: the generic prompt, and the generic prompt with the task-specific rules.
 AGENTS = {"OfficeQAAgent": OfficeQAAgent, "OfficeQAAgentWithRules": OfficeQAAgentWithRules}
@@ -45,15 +45,15 @@ LOGS = Path("/logs/agent")
 
 @dataclass(frozen=True)
 class Config:
-    """Agent class, concurrency, and LLM client settings for a Harbor evaluation."""
+    """Agent class, concurrency, and model settings for a Harbor evaluation."""
 
     agent: str  # "OfficeQAAgent" or "OfficeQAAgentWithRules"
     concurrency: int
-    model: str  # a LiteLLM model name, such as openai/gpt-6.1-sol
-    api_base: str
-    max_tokens: int  # per model reply
-    reasoning_effort: str | None = None
-    client_type: Literal["responses", "completion"] = "responses"
+    model: str  # the endpoint's model id, such as gpt-6.1-sol
+    base_url: str  # the endpoint's API base URL
+    max_output_tokens: int  # per model reply
+    reasoning_level: str | None = None
+    adapter: Adapter = "openai-responses"  # or openai-chat for Chat Completions
 
 
 def load_config(path: Path) -> Config:
@@ -64,18 +64,16 @@ def load_config(path: Path) -> Config:
     return Config(**yaml.safe_load(text))
 
 
-def llm_client(config: Config) -> UnifiedLLM:
-    """Create the LLM client. LiteLLM reads API keys from the environment (e.g. OPENAI_API_KEY) rather than client
-    settings, so model-generated code cannot inspect the key on the client."""
-    if config.client_type == "responses":
-        extra: dict[str, Any] = {"max_output_tokens": config.max_tokens}
-        if config.reasoning_effort:
-            extra["reasoning"] = {"effort": config.reasoning_effort}
-    else:
-        extra = {"max_tokens": config.max_tokens}
-        if config.reasoning_effort:
-            extra["reasoning_effort"] = config.reasoning_effort
-    return get_llm_client(config.model, client_type=config.client_type, api_base=config.api_base, **extra)
+def llm_client(config: Config) -> LLM:
+    """Load the model. The adapter reads the API key from OPENAI_API_KEY rather than from settings, so
+    model-generated code cannot inspect the key on the model object."""
+    return load_model(
+        config.model,
+        config.base_url,
+        adapter=config.adapter,
+        max_output_tokens=config.max_output_tokens,
+        reasoning_level=config.reasoning_level,
+    )
 
 
 class Misses(logging.Handler):
@@ -94,7 +92,7 @@ async def answer(config: Config, instruction: str) -> OfficeQAResult:
         agent = AGENTS[config.agent](llm=llm, corpus=corpus, index=SemanticIndex(INDEX, corpus))
         return await agent.answer(instruction)
     finally:
-        await llm.aclose()
+        await close_llm_connections()
 
 
 def main() -> None:
