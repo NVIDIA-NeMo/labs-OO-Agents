@@ -837,6 +837,8 @@ class _NotStrict(Exception):
     """The schema can't be sent in strict mode."""
 
 
+# A strict schema needs one of these: a type, or what stands for one.
+_TYPED_KEYWORDS = frozenset({"type", "anyOf", "$ref", "enum", "const"})
 _UNWALKED_KEYWORDS = frozenset(
     {
         "oneOf",
@@ -900,7 +902,10 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
     return strict
 
 
-def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) -> dict[str, Any]:
+def _strict_node(
+    node: Any, root: dict[str, Any], expanding: tuple[str, ...], typed: bool = True
+) -> dict[str, Any]:
+    # ``typed=False``: an ``allOf`` branch, merged into a node that has the type.
     if not isinstance(node, dict):
         raise _NotStrict("a schema that is not an object")
     unwalked = _UNWALKED_KEYWORDS.intersection(node)
@@ -925,7 +930,7 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
             raise _NotStrict(f"a $ref with a different constraint beside it: {ref}")
         node.clear()
         node.update({**target, **rest})  # the node's own keys win
-        return _strict_node(node, root, (*expanding, ref))
+        return _strict_node(node, root, (*expanding, ref), typed)
     if node.get("type") == "object":
         properties = node.get("properties", {})
         if not isinstance(properties, dict):
@@ -947,7 +952,9 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
     for keyword in ("anyOf", "allOf"):
         variants = node.get(keyword)
         if isinstance(variants, list):
-            node[keyword] = [_strict_node(sub, root, expanding) for sub in variants]
+            node[keyword] = [
+                _strict_node(sub, root, expanding, typed=keyword == "anyOf") for sub in variants
+            ]
     all_of = node.pop("allOf", None)
     if all_of is not None:
         if not isinstance(all_of, list) or len(all_of) != 1:
@@ -956,6 +963,10 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
         if any(key in node and node[key] != value for key, value in branch.items()):
             raise _NotStrict("an allOf that adds to a constraint beside it")
         node.update(branch)
+    if typed and not _TYPED_KEYWORDS.intersection(node):
+        # An unconstrained schema (``{}``, from an ``Any`` field) has no type,
+        # which strict mode requires of every schema.
+        raise _NotStrict("a schema without a type")
     if "default" in node and node["default"] is None:
         node.pop("default")
     return node
