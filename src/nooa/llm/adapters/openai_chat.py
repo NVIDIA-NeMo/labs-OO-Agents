@@ -88,6 +88,7 @@ from nooa.llm.adapters._shared import (
     keep_last_breakpoints,
     merge_fields,
     new_call_id,
+    plain_call_id,
     read_api_key,
     request_fields,
     retry_after,
@@ -512,7 +513,7 @@ class OpenAIChatAdapter(LLMAdapterBase):
         reason = choice.finish_reason
         # a custom (non-function) tool call is left out; NOOA tools are functions
         calls = [call for call in message.tool_calls or [] if call.type == "function"]
-        ids = [_plain_call_id(call.id) for call in calls]
+        ids = [plain_call_id(call.id) for call in calls]
         taken = call_ids(request) | {call_id for call_id in ids if call_id}
         for i, call in enumerate(calls):
             parts.append(
@@ -651,22 +652,6 @@ def _tool_message(tool_call_id: str, text: str) -> dict[str, Any]:
 
 
 _MAX_ID_LENGTH = 40  # the longest tool-call id Chat Completions takes
-_THOUGHT_SEPARATOR = "__thought__"
-
-
-def _plain_call_id(call_id: str | None) -> str | None:
-    """``call_id`` without a Gemini thought signature that a proxy appended to it.
-
-    LiteLLM-based proxies return Gemini tool calls with ids like
-    ``call_1__thought__<signature>``. The signature is the model's private
-    state: kept in the id, it would go to any other model the turn is sent
-    to. The signature itself also comes in the call's own fields, which are
-    kept as ``native`` data, so the id is not needed to send it back.
-    """
-    if call_id is None:
-        return None
-    plain, separator, _ = call_id.partition(_THOUGHT_SEPARATOR)
-    return plain if separator and plain else call_id
 
 
 def _wire_id(tool_call_id: str) -> str:

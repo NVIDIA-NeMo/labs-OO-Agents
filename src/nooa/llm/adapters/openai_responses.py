@@ -92,6 +92,7 @@ from nooa.llm.adapters._shared import (
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
+    plain_call_id,
     read_api_key,
     request_fields,
     retry_after,
@@ -405,11 +406,12 @@ class OpenAIResponsesAdapter(LLMAdapterBase):
         options = settings.prompt_cache_options
         explicit_cache = options is not None and options.mode == "explicit"
         marks: list[dict[str, Any]] = []
+        wire_ids = _wire_call_ids(request)
         for turn in request.turns:
             if isinstance(turn, Instructions):
                 items.append(_message(settings.instruction_role, turn.text))
             elif isinstance(turn, Input):
-                items.extend(_input_items(turn))
+                items.extend(_input_items(turn, wire_ids))
             elif isinstance(turn, Output):
                 items.extend(_output_items(turn, settings.store))
             elif isinstance(turn, CacheBoundary) and explicit_cache:
@@ -503,7 +505,8 @@ class OpenAIResponsesAdapter(LLMAdapterBase):
             elif kind == "function_call":
                 parts.append(
                     ToolCall(
-                        id=item.call_id,
+                        # the full id stays in ``native`` for this model's replay
+                        id=plain_call_id(item.call_id) or item.call_id,
                         name=item.name,
                         arguments=item.arguments,
                         native=_native(item),
@@ -649,7 +652,26 @@ def _message(role: str, text: str) -> dict[str, Any]:
     return {"type": "message", "role": role, "content": text}
 
 
-def _input_items(turn: Input) -> list[dict[str, Any]]:
+def _wire_call_ids(request: LLMRequest) -> dict[str, str]:
+    """The ``call_id`` each earlier call went out with, where it differs from the call's id.
+
+    A call keeps its own item in ``native``; that item can hold the id as the
+    server wrote it (a Gemini signature appended by a proxy, see
+    ``plain_call_id``). The call's output must name the same ``call_id``.
+    """
+    wire_ids: dict[str, str] = {}
+    for turn in request.turns:
+        if not isinstance(turn, Output):
+            continue
+        for part in turn.parts:
+            if isinstance(part, ToolCall) and isinstance(part.native, Mapping):
+                call_id = part.native.get("call_id")
+                if isinstance(call_id, str) and call_id != part.id:
+                    wire_ids[part.id] = call_id
+    return wire_ids
+
+
+def _input_items(turn: Input, wire_ids: Mapping[str, str]) -> list[dict[str, Any]]:
     """Items for an input, in order: tool outputs, and user messages for the rest."""
     items: list[dict[str, Any]] = []
     user: list[dict[str, Any]] = []
@@ -667,7 +689,11 @@ def _input_items(turn: Input) -> list[dict[str, Any]]:
             else:
                 output = [_content_part(item) for item in output]
         items.append(
-            {"type": "function_call_output", "call_id": part.tool_call_id, "output": output}
+            {
+                "type": "function_call_output",
+                "call_id": wire_ids.get(part.tool_call_id, part.tool_call_id),
+                "output": output,
+            }
         )
     if user:
         items.append({"type": "message", "role": "user", "content": user})

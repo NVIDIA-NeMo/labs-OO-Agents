@@ -495,6 +495,29 @@ def test_output_items_round_trip_exactly() -> None:
     assert json.dumps(ENCRYPTED) in raw
 
 
+def test_thought_signature_is_cut_from_a_proxy_call_id() -> None:
+    """The call's id drops a proxy's Gemini signature; this model's replay still sends it."""
+    wire_id = "call_7__thought__AY89a1+8g+Zgpy/sig=="
+    item = function_call(call_id=wire_id)
+    adapter, replay = make(response(item), answer("2.1 million."))
+    request = LLMRequest(turns=[Input(parts=["Population of Paris?"])], tools=[LOOKUP])
+    reply = adapter.send(request)
+    (call,) = reply.output.parts
+    assert isinstance(call, ToolCall) and call.id == "call_7"
+    result = Input(parts=[ToolResult(tool_call_id="call_7", content="2.1 million")])
+    adapter.send(request.model_copy(update={"turns": [*request.turns, reply.output, result]}))
+    sent = replay.bodies[1]["input"]
+    assert sent[1] == item  # the call as the server wrote it
+    assert sent[2]["call_id"] == wire_id  # and its output under the same id
+    # another model gets no native data: only the plain id, with no signature
+    bare = call.model_copy(update={"native": None})
+    adapter, replay = make(answer("ok"))
+    adapter.send(LLMRequest(turns=[*request.turns, Output(parts=(bare,)), result], tools=[LOOKUP]))
+    sent = replay.bodies[0]["input"]
+    assert [entry.get("call_id") for entry in sent[1:]] == ["call_7", "call_7"]
+    assert "__thought__" not in json.dumps(sent)
+
+
 def test_reasoning_part_mapping() -> None:
     adapter, _ = make(response(reasoning(), message("391")), capabilities=REASONING)
     reply = adapter.send(ask("17 * 23?"))

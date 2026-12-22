@@ -864,3 +864,21 @@ def real_number(adapter: str, value: Any, field: str) -> float:
     if number is None or not math.isfinite(number):
         raise BadRequest(f"{adapter}: invalid reply: {field} must be a real number, got {value!r}")
     return number
+
+
+THOUGHT_SEPARATOR = "__thought__"
+
+
+def plain_call_id(call_id: str | None) -> str | None:
+    """``call_id`` without a Gemini thought signature that a proxy appended to it.
+
+    LiteLLM-based proxies return Gemini tool calls with ids like
+    ``call_1__thought__<signature>``. The signature is the model's private
+    state: kept in the id, it would go to any other model the turn is sent
+    to. The signature itself also comes in the call's own fields, which are
+    kept as ``native`` data, so the id is not needed to send it back.
+    """
+    if call_id is None:
+        return None
+    plain, separator, _ = call_id.partition(THOUGHT_SEPARATOR)
+    return plain if separator and plain else call_id
