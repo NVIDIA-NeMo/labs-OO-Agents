@@ -366,3 +366,60 @@ def test_one_provider_span_hides_at_most_one_llm_call(tmp_path: Path) -> None:
 
     assert stats.total_llm_calls == 2
     assert stats.models_used[0].prompt_tokens == 110
+
+
+@pytest.mark.parametrize("provider_first", [False, True])
+def test_a_shorter_native_call_is_not_taken_for_a_longer_litellm_call(
+    tmp_path: Path, provider_first: bool
+) -> None:
+    # Native call [20, 60] and LiteLLM call [10, 100] with its provider span
+    # [30, 90]: the native call can't hold the provider span, so it stays.
+    trace_path = tmp_path / "reversed.jsonl"
+    native = _llm_call(20.0, 60.0, 100, 50)
+    wrapper = _llm_call(10.0, 100.0, 20, 10)
+    provider = _acompletion(30.0, 90.0, 20, 10)
+    spans = [provider, native, wrapper] if provider_first else [native, wrapper, provider]
+    _write_jsonl(trace_path, _otlp(*spans))
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 2
+    [model] = stats.models_used
+    assert model.total_tokens == 180
+
+
+@pytest.mark.parametrize("provider_first", [False, True])
+def test_the_llm_call_with_the_providers_usage_is_the_copy(
+    tmp_path: Path, provider_first: bool
+) -> None:
+    # Both calls hold the provider span and there are no parent ids: the
+    # one reporting the provider's token counts is the copy.
+    trace_path = tmp_path / "usage.jsonl"
+    native = _llm_call(10.0, 100.0, 100, 50)
+    wrapper = _llm_call(20.0, 95.0, 20, 10)
+    provider = _acompletion(30.0, 90.0, 20, 10)
+    spans = [provider, native, wrapper] if provider_first else [native, wrapper, provider]
+    _write_jsonl(trace_path, _otlp(*spans))
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 2
+    assert stats.models_used[0].total_tokens == 180
+
+
+def test_an_ambiguous_match_hides_no_llm_call(tmp_path: Path) -> None:
+    # Neither parent nor usage tells which call the provider span belongs to:
+    # nothing is dropped, so no call loses its tokens.
+    trace_path = tmp_path / "ambiguous.jsonl"
+    _write_jsonl(
+        trace_path,
+        _otlp(
+            _llm_call(10.0, 100.0, 100, 50),
+            _llm_call(20.0, 95.0, 7, 3),
+            _acompletion(30.0, 90.0, 20, 10),
+        ),
+    )
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 3

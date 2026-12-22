@@ -58,10 +58,11 @@ def _without_duplicate_llm_calls(spans: list[dict[str, Any]]) -> list[dict[str, 
     ``llm_call``.
 
     Each provider span hides at most one ``llm_call``: one of the same trace
-    whose time range contains the provider span's start. Among those it
-    prefers one with the same parent span (both sit under the generation),
-    then the shortest range, so a longer concurrent call in the same trace is
-    not dropped by mistake.
+    whose time range contains the whole provider span. With several such
+    candidates, one with the same parent span (both sit under the generation)
+    wins, then one reporting the same token counts (the copy reports the
+    provider's usage). A match that stays ambiguous hides nothing: counting a
+    call twice is safer than dropping another call's tokens.
     """
     calls = [span for span in spans if span["name"] == _LLM_CALL_SPAN]
     providers = sorted(
@@ -70,26 +71,41 @@ def _without_duplicate_llm_calls(spans: list[dict[str, Any]]) -> list[dict[str, 
     )
     hidden: set[int] = set()
     for provider in providers:
-        when = provider["start_ns"]
         candidates = [
             call
             for call in calls
             if id(call) not in hidden
             and call["trace_id"] == provider["trace_id"]
-            and call["start_ns"] <= when <= (call["end_ns"] or call["start_ns"])
+            and _contains(call, provider)
         ]
-        if not candidates:
-            continue
-
-        parent = provider["parent_id"]
-
-        def rank(call: dict[str, Any], parent: str = parent) -> tuple[bool, int]:
-            same_parent = bool(parent) and call["parent_id"] == parent
-            length = (call["end_ns"] or call["start_ns"]) - call["start_ns"]
-            return (not same_parent, length)
-
-        hidden.add(id(min(candidates, key=rank)))
+        if parent := provider["parent_id"]:
+            candidates = [c for c in candidates if c["parent_id"] == parent] or candidates
+        if len(candidates) > 1:
+            usage = _usage(provider)
+            same_usage = [c for c in candidates if usage is not None and _usage(c) == usage]
+            # Equal counts: whichever is hidden, the totals are the same.
+            candidates = same_usage[:1] if same_usage else candidates
+        if len(candidates) == 1:
+            hidden.add(id(candidates[0]))
     return [span for span in spans if id(span) not in hidden]
+
+
+def _contains(call: dict[str, Any], provider: dict[str, Any]) -> bool:
+    """Whether ``call``'s time range holds ``provider``'s (its start, and its end when known)."""
+    call_end = call["end_ns"] or call["start_ns"]
+    if not call["start_ns"] <= provider["start_ns"] <= call_end:
+        return False
+    return not provider["end_ns"] or provider["end_ns"] <= call_end
+
+
+def _usage(span: dict[str, Any]) -> tuple[Any, Any] | None:
+    """The span's (prompt, completion) token counts, or None when it reports neither."""
+    attrs = span["attributes"]
+    usage = (
+        _first_attr(attrs, _PROMPT_TOKEN_ATTRS, None),
+        _first_attr(attrs, _COMPLETION_TOKEN_ATTRS, None),
+    )
+    return None if usage == (None, None) else usage
 
 
 def _extract_any_value(value_obj: dict[str, Any]) -> Any:
