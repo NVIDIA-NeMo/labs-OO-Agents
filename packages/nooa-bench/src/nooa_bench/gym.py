@@ -306,9 +306,11 @@ class _RecordingClient(ResponsesClient):
         self._required_episode_policy: Any = None
         # Called after every completed model call, so the episode runner can checkpoint.
         self._after_call: Callable[[], None] | None = None
+        # Added after the client's own hooks, which refuse a redirect from https to http.
+        hooks = self._http.httpx_async.event_hooks
         self._http.httpx_async.event_hooks = {
-            "request": [self._on_request],
-            "response": [self._on_response],
+            "request": [*hooks["request"], self._on_request],
+            "response": [*hooks["response"], self._on_response],
         }
 
     @property
