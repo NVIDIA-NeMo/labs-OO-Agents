@@ -17,9 +17,24 @@ from pathlib import Path
 from typing import Any, Literal
 
 from nooa.context_blocks.models import Context
+from nooa.setup_log import setup_event
 from nooa.skill import Skill, TextSkill
 
 logger = logging.getLogger(__name__)
+
+
+def _report_skipped(name: str, reason: str) -> None:
+    """Publish only a skill identifier and a fixed reason; worker logs hold the traceback."""
+    setup_event("skill", name, "skipped", detail=reason, level=logging.WARNING)
+
+
+def _warn_replacement(message: str, *args: str) -> None:
+    """A host logging failure must not interrupt a committed skill replacement."""
+    try:
+        logger.warning(message, *args, stacklevel=2)
+    except Exception:
+        pass
+
 
 ENTRY_POINT_GROUP = "nooa.skills"
 
@@ -71,7 +86,9 @@ def _package_search_paths(lib_dir: Path, top_package: str) -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 
-def skill_from_module(module: Any, module_name: str, source: str = "") -> "Skill | None":
+def skill_from_module(
+    module: Any, module_name: str, source: str = "", *, report_name: str | None = None
+) -> "Skill | None":
     """Extract a ``Skill`` instance from an already-imported module.
 
     Resolution order:
@@ -103,6 +120,8 @@ def skill_from_module(module: Any, module_name: str, source: str = "") -> "Skill
             reexported.append(obj)
     candidates = local + reexported
     if not candidates:
+        if report_name is not None:
+            _report_skipped(report_name, "module does not export a Skill")
         return None
     if len(candidates) > 1:
         picked = candidates[0]
@@ -124,6 +143,8 @@ def skill_from_module(module: Any, module_name: str, source: str = "") -> "Skill
             cls.__name__,
             exc_info=True,
         )
+        if report_name is not None:
+            _report_skipped(report_name, "skill constructor failed")
         return None
     except Exception:
         logger.warning(
@@ -132,6 +153,8 @@ def skill_from_module(module: Any, module_name: str, source: str = "") -> "Skill
             cls.__name__,
             exc_info=True,
         )
+        if report_name is not None:
+            _report_skipped(report_name, "skill constructor failed")
         return None
 
 
@@ -149,6 +172,7 @@ def _load_python_skill(
         spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:
             logger.warning("Skill file %s skipped: could not build import spec", path)
+            _report_skipped(path.name, "import spec unavailable")
             return None, None
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
@@ -159,10 +183,13 @@ def _load_python_skill(
             raise
     except Exception:
         logger.warning("Skill file %s skipped: import failed", path, exc_info=True)
+        _report_skipped(path.name, "module import failed")
         return None, None
 
     try:
-        skill = skill_from_module(module, module_name, source=f"Skill file {path}")
+        skill = skill_from_module(
+            module, module_name, source=f"Skill file {path}", report_name=path.name
+        )
         if skill is None:
             sys.modules.pop(module_name, None)
             return None, None
@@ -284,6 +311,7 @@ class SkillRegistry(Skill):
         try:
             eps = entry_points(group=ENTRY_POINT_GROUP)
         except Exception:
+            _report_skipped(ENTRY_POINT_GROUP, "entry point discovery failed")
             eps = []
         for ep in eps:
             self._discovered[ep.name] = _SkillEntry(
@@ -371,6 +399,7 @@ class SkillRegistry(Skill):
                     )
             except Exception:
                 logger.warning("Library %s skipped", lib_name, exc_info=True)
+                _report_skipped(lib_name, "package import or registration failed")
 
     @staticmethod
     def _read_skill_entry(lib_dir: "Path", lib_name: str) -> tuple[str, str | None]:
@@ -495,6 +524,7 @@ class SkillRegistry(Skill):
             self._sources[reg_name] = _SkillSource("text", entry.resolve())
         except Exception:
             logger.warning("TextSkill %s skipped", entry, exc_info=True)
+            _report_skipped(entry.name, "text skill registration failed")
 
     def name_conflicts(self) -> list[str]:
         """One line per skill skipped because the agent already has its attribute name."""
@@ -522,6 +552,7 @@ class SkillRegistry(Skill):
         )
         if self._name_conflicts.get(reg_name) != line:
             logger.warning("Skill %s: %s", reg_name, line)
+            setup_event("skill", reg_name, "skipped", detail=line, level=logging.WARNING)
         self._name_conflicts[reg_name] = line
 
     def _attr_taken(self, name: str) -> bool:
@@ -547,6 +578,7 @@ class SkillRegistry(Skill):
             self._sources[reg_name] = _SkillSource("text", entry.resolve())
         except Exception:
             logger.warning("Text skill %s skipped", entry, exc_info=True)
+            _report_skipped(entry.name, "text skill registration failed")
 
     def _register_python_skill(self, entry: "Path") -> None:
         """Register a Python skill from a .py file."""
@@ -579,6 +611,7 @@ class SkillRegistry(Skill):
             if module_name is not None:
                 sys.modules.pop(module_name, None)
             logger.warning("Python skill %s skipped", entry, exc_info=True)
+            _report_skipped(entry.name, "Python skill registration failed")
 
     def _next_module_instance_key(self) -> str:
         """Return a unique key for a freshly loaded standalone skill module."""
@@ -614,11 +647,19 @@ class SkillRegistry(Skill):
                     skill = skill_cls
                 else:
                     logger.warning("Entry point %s did not resolve to a Skill", name)
+                    _report_skipped(name, "entry point did not resolve to a Skill")
                     continue
                 attr_name = name.split(".")[-1] if "." in name else name
                 attr_name = attr_name.replace("-", "_")
                 if attr_name.startswith("_") or attr_name in _RESERVED_ATTRS:
                     logger.warning("Refusing to load skill with reserved name %s", attr_name)
+                    setup_event(
+                        "skill",
+                        name,
+                        "skipped",
+                        detail=f"the name {attr_name} is reserved",
+                        level=logging.WARNING,
+                    )
                     continue
                 held_by = self._protected_conflict(name, attr_name, skill)
                 if held_by is not None:
@@ -627,6 +668,13 @@ class SkillRegistry(Skill):
                         name,
                         attr_name,
                         held_by,
+                    )
+                    setup_event(
+                        "skill",
+                        name,
+                        "skipped",
+                        detail=f"cannot be self.{attr_name}: {held_by}",
+                        level=logging.WARNING,
                     )
                     continue
                 # A discovered skill never takes an attribute that is already
@@ -642,8 +690,10 @@ class SkillRegistry(Skill):
                 self._hide_skill(name)
                 changed = True
                 logger.info("Loaded skill %s as self.%s", name, attr_name)
+                setup_event("skill", name, "loaded", detail=f"self.{attr_name}")
             except Exception:
                 logger.warning("Failed to load skill %s", name, exc_info=True)
+                _report_skipped(name, "entry point load or attachment failed")
         if changed:
             self._refresh_host_commands()
 
@@ -684,14 +734,14 @@ class SkillRegistry(Skill):
         """Return the registry name that owns *attr*, if any."""
         return next((held for held, held_attr in self._attr_map.items() if held_attr == attr), None)
 
-    def _replace_inactive_owner(self, name: str, attr: str) -> bool:
+    def _replace_inactive_owner(self, name: str, attr: str) -> str | None:
         """Unload the inactive skill holding *attr* so *name* becomes its only owner.
 
-        Returns True when a different skill was unloaded.
+        Return the unloaded owner's name, if any.
         """
         owner = self._attr_owner(attr)
         if owner is None or owner == name:
-            return False
+            return None
         previous: Any = getattr(self._agent, attr, None)
         if previous is not None and getattr(previous, "_agent", None) is self._agent:
             detach = getattr(previous, "detach", None)
@@ -705,8 +755,7 @@ class SkillRegistry(Skill):
         self._loaded.discard(owner)
         del self._attr_map[owner]
         self._load_order.remove(owner)
-        logger.warning("Skill %s replaces inactive skill %s as agent attr '%s'", name, owner, attr)
-        return True
+        return owner
 
     def register(
         self, name: str, skill_or_cls: "Skill | type[Skill] | None" = None, /, **kwargs
@@ -758,9 +807,12 @@ class SkillRegistry(Skill):
                 f"Cannot register skill {name!r}: it is attached to another agent and its "
                 "detach() is async; await skill.detach() first, or register a new instance"
             )
-        self._replace_inactive_owner(name, attr)
-        if hasattr(self._agent, attr) and attr not in set(self._attr_map.values()):
-            logger.warning("Skill %s overwrites existing agent attr '%s'", name, attr)
+        owner = self._replace_inactive_owner(name, attr)
+        overwrites = (
+            owner is None
+            and name not in self._loaded
+            and getattr(self._agent, attr, skill) is not skill
+        )
         setattr(self._agent, attr, skill)
         if hasattr(skill, "attach"):
             if existing_agent is not None and existing_agent is not self._agent:
@@ -781,6 +833,27 @@ class SkillRegistry(Skill):
             category = name.split(".")[0] if "." in name else ""
             self._discovered[name] = _SkillEntry(name=name, entry_point=None, category=category)
         self._refresh_host_commands()
+        if owner is not None:
+            _warn_replacement(
+                "Skill %s replaces inactive skill %s as agent attr '%s'", name, owner, attr
+            )
+            setup_event(
+                "skill",
+                name,
+                "replaced",
+                detail=f"takes self.{attr} from the inactive skill {owner}",
+                level=logging.WARNING,
+            )
+        elif overwrites:
+            _warn_replacement("Skill %s overwrites existing agent attr '%s'", name, attr)
+            setup_event(
+                "skill",
+                name,
+                "replaced",
+                detail=f"overwrites the agent's existing attribute {attr}",
+                level=logging.WARNING,
+            )
+        setup_event("skill", name, "loaded", detail=f"self.{attr}")
 
     def _refresh_host_commands(self) -> None:
         """Notify an attached interactive host that loaded commands changed."""

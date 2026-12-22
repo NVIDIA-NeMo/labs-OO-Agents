@@ -353,6 +353,10 @@ Shell has its own folder, removed when the Shell closes (`aclose`, `async with`
 exit). Files are otherwise deleted only at interpreter exit, never by garbage
 collection. This does not provide a PTY or live-input API.
 
+A Shell's bash finds the `rg` that nooa-atom installs (`ripgrep-bin`) even in an
+image without ripgrep: a folder holding only `rg` goes at the end of its `PATH`,
+so the image's own `rg`, `python` and other tools still come first.
+
 ## Python session namespace and optional Done reflection
 
 Atom always retains coherent Python globals across its live session's `handle`
@@ -460,8 +464,20 @@ attempts and closure are checked. Missing/incomplete evidence cannot become a cl
 completed episode. Operational session IDs and job names are not display titles.
 
 The native Gym plumbing and typed iteration/retry stop classification are a separate
-harness prerequisite, not the persistence treatment itself. Supervisor SIGTERM
-checkpoint/cancellation behavior is retained. Tests against fake/local model servers
+harness prerequisite, not the persistence treatment itself. At SIGTERM the worker tries
+to publish a lean checkpoint, then requests cancellation even if the save failed. It skips
+the deadline snapshot after a policy violation invalidates the output, if another thread
+holds the policy guard when rendering begins, or if the output publication lock is busy.
+This is not an I/O timeout: rendering, updating the receipt, or writing or renaming a file
+can still stall past the supervisor's grace period.
+
+The host must corroborate a budget stop with its supervisor record and check the episode's
+policy evidence against the receipt for this run before accepting the output. An interrupted
+checkpoint is not a policy pass. A kill before invalidation reaches disk can leave both
+files from before the violation. If acceptance requires proof that no rule was broken,
+the host must have evidence covering the stop or reject the run; two matching stale files
+are not that proof.
+Tests against fake/local model servers
 are not a benchmark result, sealed dependency parity or raw-capture reconciliation.
 The separate HCB adapter is **not certified** by this native guard.
 
@@ -540,7 +556,10 @@ ordinary message. `/mcp auth NAME ADDRESS` still works. The agent is told
 when the server connects.
 Tokens are kept in `~/.config/nooa/mcp_oauth.json`, readable only by the
 user, so later connections need no sign-in. The `oauth_open_browser` and
-`oauth_manual` server settings are accepted but no longer used.
+`oauth_manual` server settings are accepted but no longer used. The core
+library's `oauth_grant`, `oauth_client_secret` and `oauth_authorization_server`
+settings (see `skills/nooa-tools-and-skills/SKILL.md`) are not supported here: a
+server definition with them is rejected as having unsupported fields.
 
 When the ACP client advertises URL elicitation (`clientCapabilities.elicitation.url`),
 nothing usually needs pasting: NOOA opens a one-off listener on `127.0.0.1:<ephemeral port>/callback`, uses it as that

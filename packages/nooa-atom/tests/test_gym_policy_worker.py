@@ -10,11 +10,17 @@ import traceback
 
 import httpx
 import pytest
-from nooa_atom.benchmark_policy import POLICY
+from atom_test_agents import atom_harness
+from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyViolation
 from nooa_bench.gym import GymEpisode, _RecordingClient
 from nooa_bench.gym_worker import main
 
-DONE = "return_result(Done(explanation='done', result=TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted')))"
+DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted'))"
+
+
+def _atom(tools, llm, **kwargs):
+    """An AtomHarness for one episode, with the environment's tools in its set-up."""
+    return atom_harness(llm, tools=tools, **kwargs)
 
 
 class IgnoringHarness:
@@ -148,14 +154,37 @@ def read(output):
     return episode, receipt
 
 
-async def test_worker_actual_constructor_to_session_and_wire_map(tmp_path, wire):
+async def test_worker_actual_constructor_to_session_and_wire_map(tmp_path, wire, monkeypatch):
+    from contextvars import ContextVar
+
+    from nooa_atom import gym
+
+    parent_marker = ContextVar("parent_marker", default=False)
+    factory = gym.create_session_agent
+
+    def isolated_factory(options, storage):
+        assert not parent_marker.get()
+        return factory(options, storage)
+
+    monkeypatch.setattr(gym, "create_session_agent", isolated_factory)
     scripts, calls, _ = wire
     scripts.append(DONE)
     _, inputs, output = payload(tmp_path)
-    await main(inputs, output)
+    token = parent_marker.set(True)
+    try:
+        await main(inputs, output)
+    finally:
+        parent_marker.reset(token)
     episode, receipt = read(output)
     assert episode.stop_reason == "completed" and receipt["verdict"] == "pass"
     assert episode.return_value["report"] == "accepted"
+    # The receipt's path is the worker's and travels in the set-up, not as a constructor argument.
+    assert not [
+        e for e in json.loads(episode.runtime["setup"]) if e["item"] == "benchmark_policy_path"
+    ]
+    assert [
+        e["outcome"] for e in json.loads(episode.runtime["setup"]) if e["item"] == "nemo.reflection"
+    ] == ["loaded"]
     assert len(calls) == len(episode.model_calls) == 1
     [session] = receipt["sessions"]
     assert session["runtime_namespace"] == "session" and session["runtime_reflection"] is False
@@ -301,7 +330,7 @@ async def test_worker_sigterm_checkpoint_is_incomplete_until_final_coverage_and_
 ):
     import signal
 
-    scripts, calls, clients = wire
+    scripts, calls, _ = wire
     callbacks = {}
     loop = asyncio.get_running_loop()
     monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.__setitem__(sig, fn))
@@ -316,13 +345,31 @@ async def test_worker_sigterm_checkpoint_is_incomplete_until_final_coverage_and_
     task = asyncio.create_task(main(inputs, output))
     try:
         async with asyncio.timeout(30):
-            while not calls or (
-                violation and clients[0]._required_episode_policy.counts["rename"] == 0
-            ):
+            while not calls:
                 await asyncio.sleep(0.01)
+            if violation:
+                while True:
+                    try:
+                        before = output.read_bytes()
+                    except FileNotFoundError:  # the earlier checkpoint has been invalidated
+                        pass
+                    else:
+                        if GymEpisode.from_json(before).runtime.get("benchmark_policy_violations"):
+                            break
+                    await asyncio.sleep(0.01)
         callbacks[signal.SIGTERM]()
-        checkpoint, interim = read(output)
-        assert checkpoint.stop_reason == "error" and interim["phase"] == "pending"
+        if violation:
+            assert output.read_bytes() == before
+            checkpoint = GymEpisode.from_json(before)
+            assert (
+                checkpoint.stop_reason == "error"
+                and checkpoint.runtime["benchmark_policy_violations"]
+            )
+        else:
+            checkpoint, interim = read(output)
+            assert interim["phase"] == "pending"
+            assert checkpoint.stop_reason == "timeout_exceeded"
+            assert checkpoint.runtime["benchmark_policy_verdict"] == "incomplete"
         await task
     finally:
         if not task.done():
@@ -334,6 +381,358 @@ async def test_worker_sigterm_checkpoint_is_incomplete_until_final_coverage_and_
     assert episode.stop_reason == ("error" if violation else "timeout_exceeded")
     assert receipt["verdict"] == ("fail" if violation else "pass")
     assert not callbacks
+
+
+@pytest.mark.parametrize("late_violation", [False, True])
+async def test_sigterm_skips_a_busy_policy_guard(tmp_path, wire, monkeypatch, late_violation):
+    import signal
+    import threading
+
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.update({sig: fn}))
+    monkeypatch.setattr(loop, "remove_signal_handler", callbacks.pop)
+    requested = asyncio.Event()
+
+    class StalledCall(asyncio.Event):
+        async def wait(self):
+            loop.call_soon_threadsafe(requested.set)
+            return await super().wait()
+
+    scripts, _, clients = wire
+    scripts.extend(["print('working')", StalledCall()])
+    _, inputs, output = payload(tmp_path)
+    task = asyncio.create_task(main(inputs, output))
+    held, release, expired = threading.Event(), threading.Event(), threading.Event()
+
+    def hold_guard():
+        guard = clients[0]._required_episode_policy
+        with guard._lock:
+            held.set()
+            if not release.wait(5):  # unblock a regressed deadline render
+                expired.set()
+            if late_violation:
+                guard.violate("title_mutation")
+
+    holder = threading.Thread(target=hold_guard)
+    try:
+        await asyncio.wait_for(requested.wait(), 30)
+        holder.start()
+        assert held.wait(5)
+        before = output.read_bytes()
+        receipt_path = output.with_name(output.name + ".atom-policy.json")
+        before_receipt = receipt_path.read_bytes()
+        assert GymEpisode.from_json(before).stop_reason == "checkpoint"
+        callbacks[signal.SIGTERM]()
+        assert task.cancelling() and not expired.is_set()
+        assert output.read_bytes() == before  # no unverified timeout result
+        assert receipt_path.read_bytes() == before_receipt
+        release.set()
+        holder.join(5)
+        assert not holder.is_alive()
+        await task
+    finally:
+        release.set()
+        if holder.ident is not None:
+            holder.join(5)
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    episode, receipt = read(output)
+    assert receipt["phase"] == "final" and episode.runtime["stop_signal"] == "SIGTERM"
+    assert episode.stop_reason == ("error" if late_violation else "timeout_exceeded")
+    assert receipt["verdict"] == ("fail" if late_violation else "pass")
+    assert episode.runtime["benchmark_policy_violations"] == (
+        "title_mutation" if late_violation else ""
+    )
+
+
+@pytest.mark.parametrize("violation", [False, True])
+async def test_a_checkpoint_under_a_policy_stays_a_checkpoint_unless_a_rule_was_broken(
+    tmp_path, wire, violation
+):
+    """A worker that is killed without warning leaves its last checkpoint as the result. Gym
+    recognises it by the stop reason `checkpoint` and, when it stopped the worker at its time
+    budget, grades the rollout as unfinished. Under a policy the checkpoint was saved as an
+    error, so such a rollout failed and was run again. The checkpoint of a run that broke a rule
+    is still an error, and it is saved when the rule is broken: a kill must not hide it."""
+    scripts, calls, clients = wire
+    if violation:
+        # The cell breaks a rule and runs on; no model call follows that could save anything.
+        scripts.append(
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\nawait asyncio.sleep(1000)"
+        )
+    else:
+        scripts.extend(["print('working')", asyncio.Event()])
+    _, inputs, output = payload(tmp_path)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or (
+                violation and clients[0]._required_episode_policy.counts["rename"] == 0
+            ):
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        saved = GymEpisode.from_json(output.read_text())
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    # What the result file held while the worker was still running, as after a SIGKILL.
+    assert saved.runtime["benchmark_policy_required"] == "true"
+    assert "benchmark_policy_verdict" not in saved.runtime
+    assert "stop_signal" not in saved.runtime
+    if violation:
+        assert saved.stop_reason == "error"
+        assert saved.runtime["benchmark_policy_violations"]
+        assert "benchmark policy verdict missing" in saved.error
+    else:
+        assert saved.stop_reason == "checkpoint", saved.error
+        assert "benchmark_policy_violations" not in saved.runtime
+
+
+async def test_a_failed_save_of_a_broken_rule_does_not_leave_the_earlier_checkpoint(
+    tmp_path, wire, monkeypatch
+):
+    """The checkpoint before the violation says nothing of it. If the save that records the
+    violation fails and the worker is then killed, that earlier checkpoint must not be what Gym
+    reads: it would be graded as a run that only ran out of time."""
+    from pathlib import Path
+
+    scripts, calls, clients = wire
+    scripts.extend(
+        [
+            "print('working')",
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\nawait asyncio.sleep(1000)",
+        ]
+    )
+    _, inputs, output = payload(tmp_path)
+    original = Path.write_text
+    clean: list[str] = []
+
+    def failing(self, data, *args, **kwargs):
+        if self.parent == output.parent and self.name.startswith(f".{output.name}."):
+            if "benchmark_policy_violations" in data:
+                raise OSError("disk full")
+            clean.append(GymEpisode.from_json(data).stop_reason)
+        return original(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", failing)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        assert clean and set(clean) == {"checkpoint"}  # a clean checkpoint was on disk before
+        assert not output.exists()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_rule_broken_after_the_stop_takes_back_the_result_the_stop_saved(
+    tmp_path, wire, monkeypatch
+):
+    """The stop at the time budget saves a result Gym may grade. A rule the agent breaks while it
+    winds down comes after that save. If the worker is then killed before its final write, the
+    stop's clean result must not be what Gym reads."""
+    import signal
+
+    scripts, calls, clients = wire
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.__setitem__(sig, fn))
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: callbacks.pop(sig, None))
+    scripts.append(
+        "try:\n await asyncio.sleep(1000)\nexcept asyncio.CancelledError:\n pass\n"
+        "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\n"
+        "await asyncio.sleep(2)"  # the run is still winding down while the test looks
+    )
+    _, inputs, output = payload(tmp_path)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while not calls:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)  # the cell is asleep
+            callbacks[signal.SIGTERM]()
+            saved, _ = read(output)
+            assert saved.stop_reason == "timeout_exceeded"  # gradable, as no rule was broken
+            while clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+        # The worker has not ended: the cell sleeps on. This is what a kill would leave.
+        assert not task.done()
+        left = GymEpisode.from_json(output.read_text())
+        assert left.stop_reason == "error"
+        assert left.runtime["benchmark_policy_violations"]
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    episode, receipt = read(output)
+    assert episode.stop_reason == "error" and receipt["verdict"] == "fail"
+
+
+def read_late_policy_error(output):
+    episode, receipt = read(output)
+    assert episode.stop_reason == "error" and episode.return_value is None
+    assert episode.runtime["benchmark_policy_phase"] == receipt["phase"] == "final"
+    assert episode.runtime["benchmark_policy_verdict"] == receipt["verdict"] == "fail"
+    codes = [row["code"] for row in receipt["violations"]]
+    assert codes == ["title_mutation"]
+    assert episode.runtime["benchmark_policy_violations"] == ",".join(codes)
+    return episode
+
+
+@pytest.mark.parametrize("fail_final_save", [False, True])
+async def test_a_rule_broken_after_the_final_result_was_built_is_not_saved_as_a_clean_run(
+    tmp_path, wire, monkeypatch, fail_final_save
+):
+    """Model code can leave a thread behind that breaks a rule after the turn has ended. If
+    that happens between building the final result and saving it, the result is out of date:
+    it must not be saved as the clean, finished run it describes."""
+    scripts, calls, clients = wire
+    scripts.append(DONE)
+    _, inputs, output = payload(tmp_path)
+    original = GymEpisode.to_json
+    late: list[str] = []
+
+    def to_json(self, *args, **kwargs):
+        if self.stop_reason == "completed" and not late:
+            late.append("broken")
+            clients[0]._required_episode_policy.violate("title_mutation")
+        if fail_final_save and late and self.stop_reason == "error" and kwargs.get("requests"):
+            raise OSError("cannot save final policy error")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(GymEpisode, "to_json", to_json)
+    if fail_final_save:
+        with pytest.raises(OSError, match="cannot save final policy error"):
+            await main(inputs, output)
+        if output.exists():  # An earlier error checkpoint is safe; a gradable result is not.
+            left = GymEpisode.from_json(output.read_text())
+            assert left.stop_reason == "error" and left.return_value is None
+            assert left.runtime["benchmark_policy_violations"] == "title_mutation"
+    else:
+        await main(inputs, output)
+        read_late_policy_error(output)
+    assert late
+
+
+async def test_a_rule_broken_after_a_stopped_run_wound_down_is_not_saved_as_a_stop(
+    tmp_path, wire, monkeypatch
+):
+    """The same late violation, after a stop at the time budget whose turn wound down with a
+    passing verdict. The stop must not turn the error back into a gradable `timeout_exceeded`."""
+    import signal
+
+    scripts, calls, clients = wire
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, fn: callbacks.__setitem__(sig, fn))
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: callbacks.pop(sig, None))
+    scripts.append(asyncio.Event())
+    _, inputs, output = payload(tmp_path)
+    original = GymEpisode.to_json
+    late: list[str] = []
+
+    def to_json(self, *args, **kwargs):
+        final = self.runtime.get("benchmark_policy_verdict") == "pass"
+        if self.stop_reason == "timeout_exceeded" and final and not late:
+            late.append("broken")
+            clients[0]._required_episode_policy.violate("title_mutation")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(GymEpisode, "to_json", to_json)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while not calls:
+                await asyncio.sleep(0.01)
+        callbacks[signal.SIGTERM]()
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert late
+    assert read_late_policy_error(output).runtime["stop_signal"] == "SIGTERM"
+
+
+async def test_two_threads_that_break_rules_at_once_do_not_block_each_other(
+    tmp_path, wire, monkeypatch
+):
+    """The guard refuses some calls while it holds its own lock, and model code can run on
+    several threads. Saving a violation must therefore never hold the worker's file lock while
+    it waits for the guard's lock, or two threads could wait for each other for ever."""
+    import threading
+    from pathlib import Path
+
+    scripts, calls, clients = wire
+    scripts.extend(
+        [
+            "print('working')",
+            "try:\n await self.rename_session('denied')\nexcept RuntimeError:\n pass\n"
+            "await asyncio.sleep(1000)",
+        ]
+    )
+    _, inputs, output = payload(tmp_path)
+    original_unlink = Path.unlink
+    threads: list[threading.Thread] = []
+    holds_guard_lock = threading.Event()
+
+    def refuse_under_the_guard_lock(guard):
+        with guard._lock:
+            holds_guard_lock.set()
+            try:
+                guard.refuse("identity_or_title_bound_exceeded")
+            except BenchmarkPolicyViolation:
+                pass  # The refusal is expected; its recorded code is asserted below.
+
+    def unlink(self, *args, **kwargs):
+        result = original_unlink(self, *args, **kwargs)
+        guard = clients[0]._required_episode_policy if clients else None
+        if self == output and guard is not None and not threads:
+            # This thread is removing the earlier checkpoint for its own violation. A second
+            # thread now takes the guard's lock and breaks a rule under it.
+            thread = threading.Thread(target=refuse_under_the_guard_lock, args=(guard,))
+            threads.append(thread)
+            thread.start()
+            assert holds_guard_lock.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    task = asyncio.create_task(main(inputs, output))
+    try:
+        async with asyncio.timeout(30):
+            while scripts or clients[0]._required_episode_policy.counts["rename"] == 0:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+        assert threads
+        threads[0].join(timeout=10)
+        assert not threads[0].is_alive()
+        left = GymEpisode.from_json(output.read_text())
+        assert left.stop_reason == "error"
+        assert "identity_or_title_bound_exceeded" in left.runtime["benchmark_policy_violations"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_model_that_only_replies_in_plain_text_ends_as_a_named_stop(tmp_path, wire):
+    """The model's own failure to act is a stop Gym can grade, like an iteration limit: the worker
+    names it, and the policy still passes. It used to be reported as a plain error, which Gym
+    treats as a broken run and runs again."""
+    scripts, calls, _ = wire
+    scripts.extend([{"note": "I am done"}] * 6)  # replies with text and no tool call
+    _, inputs, output = payload(tmp_path)
+    await main(inputs, output)
+    episode, receipt = read(output)
+    assert episode.stop_reason == "text_only_limit_exceeded", episode.error
+    assert "plain text without a tool call" in episode.error
+    assert receipt["verdict"] == "pass" and receipt["phase"] == "final"
+    assert episode.return_value is None
 
 
 async def test_worker_missing_final_verdict_interface_cannot_be_replaced_by_done(
@@ -688,7 +1087,6 @@ async def test_worker_rejects_removed_namespace_selector_before_model_call(
 
 
 async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path, wire):
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
     from pydantic import BaseModel, Field
 
@@ -707,7 +1105,8 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
     scripts.extend(["print(await self.task_tools.message_user(text='which day?'))", DONE])
     receipt_path = tmp_path / "output.json.atom-policy.json"
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -749,7 +1148,6 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
 async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_the_prompt(
     tmp_path, wire, monkeypatch, presentation
 ):
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     from nooa.unifiedllm import Tool
@@ -768,7 +1166,8 @@ async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_th
         ]
     )
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -819,7 +1218,6 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
     tmp_path, wire, monkeypatch
 ):
     """A worker the root delegates to has no ``self.task_tools``: the root has to know."""
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     from nooa.unifiedllm import Tool
@@ -832,7 +1230,8 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
     scripts, calls, _ = wire
     scripts.append(DONE)
     await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             turn_method="handle_orchestrate",
             workdir=str(tmp_path),
@@ -855,7 +1254,6 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
 async def test_a_delegated_worker_is_told_that_it_does_not_have_the_tasks_tools(
     tmp_path, wire, monkeypatch
 ):
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     from nooa.unifiedllm import Tool
@@ -870,7 +1268,8 @@ async def test_a_delegated_worker_is_told_that_it_does_not_have_the_tasks_tools(
         ["await self.jobs.launch(Subagent('child').run('work'), name='kid')\n" + DONE, DONE]
     )
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -900,7 +1299,6 @@ async def test_a_checkpoint_never_touches_the_policy_receipt(tmp_path, wire, mon
     import inspect
 
     from nooa_atom.benchmark_policy import BenchmarkPolicyGuard
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     monkeypatch.chdir(tmp_path)
@@ -924,7 +1322,8 @@ async def test_a_checkpoint_never_touches_the_policy_receipt(tmp_path, wire, mon
     scripts.extend(["print('working')", DONE])
     path = tmp_path / "output.json.atom-policy.json"
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -952,7 +1351,6 @@ async def test_a_checkpoint_never_touches_the_policy_receipt(tmp_path, wire, mon
 async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     tmp_path, wire, monkeypatch
 ):
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import run_gym_episode
 
     from nooa.unifiedllm import Tool
@@ -968,7 +1366,8 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
         [f"for q in {queries!r}:\n    print('Q:' + q + '=' + self.skills.search(q) + ':END')", DONE]
     )
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -1011,27 +1410,37 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     assert by_description in found["shell command"]
 
 
-def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_path):
-    from nooa_atom.gym import AtomHarness
-
-    harness = AtomHarness(object(), workdir=str(tmp_path))
+async def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_path):
+    harness = atom_harness(object(), workdir=str(tmp_path))
     owned = harness._owned_root
     assert owned is not None and owned.exists()
-    harness.discard()
+    await harness.close()
     assert not owned.exists()
+    await harness.close()  # a second close does nothing
     # A directory the caller supplied is the caller's.
     supplied = tmp_path / "sessions"
     supplied.mkdir()
-    AtomHarness(object(), workdir=str(tmp_path), sessions_dir=str(supplied)).discard()
+    await atom_harness(object(), workdir=str(tmp_path), sessions_dir=str(supplied)).close()
     assert supplied.exists()
+
+
+async def test_close_keeps_the_directory_of_a_harness_whose_turn_was_started(tmp_path):
+    """Once a turn was started, ``solve`` decides whether the records are kept (a failed
+    verdict keeps them). ``close`` must not delete what ``solve`` kept."""
+    harness = atom_harness(object(), workdir=str(tmp_path))
+    owned = harness._owned_root
+    harness._used = True  # what solve() sets before it starts the session
+    await harness.close()
+    assert owned is not None and owned.exists()
+    harness._used = False
+    await harness.close()
+    assert not owned.exists()
 
 
 async def test_a_failed_receipt_update_for_task_images_leaves_no_directory_behind(tmp_path):
     from types import SimpleNamespace
 
-    from nooa_atom.gym import AtomHarness
-
-    harness = AtomHarness(object(), workdir=str(tmp_path))
+    harness = atom_harness(object(), workdir=str(tmp_path))
     owned = harness._owned_root
     assert owned is not None and owned.exists()
 
@@ -1046,10 +1455,9 @@ async def test_a_failed_receipt_update_for_task_images_leaves_no_directory_behin
 
 
 def test_an_unknown_presentation_is_refused():
-    from nooa_atom.gym import AtomHarness
 
     with pytest.raises(ValueError, match="one of: prefix, index, skill, deferred"):
-        AtomHarness(object(), task_tools_presentation="banner")
+        atom_harness(object(), task_tools_presentation="banner")
 
 
 _PNG = bytes.fromhex(
@@ -1062,7 +1470,6 @@ _PNG = bytes.fromhex(
 async def test_atom_is_shown_the_tasks_images_with_the_task(
     tmp_path, wire, monkeypatch, media_inputs
 ):
-    from nooa_atom.gym import AtomHarness
     from nooa_bench.gym import load_task_media, run_gym_episode
 
     monkeypatch.chdir(tmp_path)
@@ -1072,7 +1479,8 @@ async def test_atom_is_shown_the_tasks_images_with_the_task(
     scripts, calls, _ = wire
     scripts.append(DONE)
     episode = await run_gym_episode(
-        lambda llm: AtomHarness(
+        lambda llm, tools: _atom(
+            tools,
             llm,
             workdir=str(tmp_path),
             sessions_dir=str(tmp_path / "sessions"),
@@ -1104,3 +1512,88 @@ async def test_atom_is_shown_the_tasks_images_with_the_task(
         assert len(parts) == 1 and parts[0]["image_url"].startswith("data:image/png;base64,")
     else:
         assert parts == []  # a text-only model is told an image was left out, never sent it
+
+
+@pytest.mark.parametrize("problem", ["empty", "unreadable", "unbound"])
+async def test_invalid_task_skill_is_an_actionable_pre_turn_worker_error(
+    tmp_path, monkeypatch, wire, problem
+):
+    root = tmp_path / "skills"
+    root.mkdir()
+    if problem != "empty":
+        folder = root / "guide"
+        folder.mkdir()
+        (folder / "SKILL.md").write_bytes(
+            b"\xff"
+            if problem == "unreadable"
+            else b"---\nname: example\ndescription: A guide\n---\nInstructions."
+        )
+    if problem == "unbound":
+        from nooa.skill_registry import SkillRegistry
+
+        original = SkillRegistry.register
+
+        def skip_task_skill(registry, name, *args, **kwargs):
+            if name != "cmd.example":
+                return original(registry, name, *args, **kwargs)
+
+        monkeypatch.setattr(SkillRegistry, "register", skip_task_skill)
+    _, inputs, output = payload(tmp_path, task_context={"skills_dir": str(root)})
+    await main(inputs, output)
+    episode, _ = read(output)
+    assert episode.stop_reason == "error" and not wire[1]
+    # Staging refuses malformed declarations before construction. A binding
+    # failure happens later, after the skills directory reached the harness.
+    # The result names the non-empty parts the task brought, once the harness is being built.
+    assert episode.runtime.get("task_information") == (
+        "skills_dir,task_context" if problem == "unbound" else None
+    )
+    assert str(root) in episode.error
+    if problem != "empty":
+        assert "guide" in episode.error
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="needs Linux procfs")
+@pytest.mark.parametrize("task_skills", [False, True])
+async def test_guarded_turn_shell_service_lifetime(tmp_path, wire, task_skills):
+    """A rollout leaves the services its shells started running for the external verifier,
+    with or without task skills: the root's shell, a child's and a skill's own."""
+    import signal
+    from contextlib import suppress
+
+    from test_work_shell import alive
+
+    guide = tmp_path / "skills" / "guide"
+    guide.mkdir(parents=True)
+    (guide / "SKILL.md").write_text("---\nname: guide\ndescription: A guide\n---\nInstructions.")
+    scripts, calls, *_ = wire
+
+    def service(shell, label):
+        return f"await {shell}.run('sleep 60 & echo $! > {tmp_path / label}')\n"
+
+    scripts.extend(
+        [
+            service("Shell()", "root-pid")
+            + "await self.jobs.launch(Subagent('worker').run('use guide'), name='worker')\n"
+            + DONE,
+            service("Shell()", "child-pid")
+            + (service("self.guide.shell", "skill-pid") if task_skills else "")
+            + DONE,
+        ]
+    )
+    context = {"skills_dir": str(guide.parent)} if task_skills else {}
+    _, inputs, output = payload(tmp_path, task_context=context)
+    paths = [tmp_path / "root-pid", tmp_path / "child-pid"]
+    if task_skills:
+        paths.append(tmp_path / "skill-pid")
+    try:
+        await main(inputs, output)
+        episode, receipt = read(output)
+        assert episode.stop_reason == "completed", episode.error
+        assert receipt["verdict"] == "pass" and len(calls) == 2
+        assert all(alive(int(path.read_text())) for path in paths)
+    finally:
+        for path in paths:
+            if path.is_file():
+                with suppress(ProcessLookupError):
+                    os.kill(int(path.read_text()), signal.SIGTERM)

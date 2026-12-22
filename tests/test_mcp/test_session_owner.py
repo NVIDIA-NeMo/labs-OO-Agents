@@ -91,7 +91,7 @@ async def test_a_forget_while_the_session_opens_leaves_no_token_write_behind():
     # and answers only then: nothing writes a token after it returned.
     writes: list[str] = []
     started, finish = _Gate(), _Gate()
-    tool = _tool(_Refused401(), refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(_Refused401())
 
     async def refresh():
         started.set()
@@ -99,7 +99,7 @@ async def test_a_forget_while_the_session_opens_leaves_no_token_write_behind():
         writes.append("token")  # what a refresh that got through would store
         return tool._client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     call = asyncio.ensure_future(tool._call_tool("bump"))
     await asyncio.wait_for(started.wait(), 5)
     await asyncio.wait_for(forget_tool(tool), 5)
@@ -159,14 +159,14 @@ async def test_a_caller_that_gives_up_while_its_call_runs_cancels_its_request():
 def test_two_event_loops_and_a_plain_thread_share_one_session_and_one_refresh():
     good = _Client()
     refreshes = []
-    tool = _tool(_Refused401(), refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(_Refused401())
 
     async def refresh():
         refreshes.append(threading.current_thread().name)
         await asyncio.sleep(0.2)  # long enough for every caller to be refused and wait for it
         return good
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     start = threading.Barrier(3)
     results: list[object] = []
 

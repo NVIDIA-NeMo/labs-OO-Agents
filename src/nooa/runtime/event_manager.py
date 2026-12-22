@@ -301,6 +301,11 @@ class EventManager:
 
         return unsubscribe
 
+    @property
+    def in_close_callback(self) -> bool:
+        """Whether this caller is inside the current cleanup drain (including child tasks)."""
+        return self._close_task is not None and self._close_task in _close_drains.get()
+
     async def aclose(self) -> None:
         """Drain background cleanup before propagating caller cancellation.
 
@@ -308,7 +313,7 @@ class EventManager:
         owner from interrupting a component while it still uses shared resources.
         This does not close storage.
         """
-        if self._close_task is not None and self._close_task in _close_drains.get():
+        if self.in_close_callback:
             return  # A cleanup callback (or its child) may close its owner recursively.
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._drain_close_callbacks())

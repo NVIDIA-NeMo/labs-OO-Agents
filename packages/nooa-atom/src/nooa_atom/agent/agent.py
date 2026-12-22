@@ -27,18 +27,21 @@ from typing import Annotated, Any, ClassVar
 # Subagent work, and Context/strategy/PredictStrategy for skill and method writing.
 from nooa import Context, hidden, strategy
 from nooa.agentdoc import doc, spec
+from nooa.config import effective
 from nooa.errors import hints as _hints
 from nooa.interactive import Done, NeedInput, Waiting
 from nooa.runtime.context_vars import capture_overflow
 from nooa.runtime.execution_namespace import ExecutionNamespace
+from nooa.snapshot import cut as _cut
+from nooa.snapshot import render_output as _render_output
 from nooa.strategies import CodeActV2, PredictStrategy  # noqa: F401
 from nooa_atom.agent.prefill import NotificationPrefill as _NotificationPrefill
 from nooa_atom.agent.work_manager import Job, JobEvent, Throttle, WorkManager
 from nooa_atom.agent.work_shell import CommandResult, Shell
 from nooa_atom.agent.work_subagent import Question, Subagent, note_running_job
+from nooa_atom.limits import AtomLimits
 from nooa_atom.session.items import TaskResult  # noqa: F401
 from nooa_atom.skills.manager import SkillManager, call_form
-from nooa_atom.tools.repo_tools import RepoTools
 from nooa_atom.tools.todo_list import Todo, TodoList  # noqa: F401
 
 with hidden:
@@ -61,10 +64,11 @@ with hidden:
     from nooa.strategies.codeact import current_cell_tag
     from nooa.strategy_validation import InvariantError
     from nooa.tools import TodoManager
+    from nooa.tools.shell_lifecycle import shell_service_scope
     from nooa.tools.shell_tools import FileWrite, Match
     from nooa_atom.agent import work_shell
     from nooa_atom.agent.base import _ATOM_VIEW, AtomAgentBase, session_title_request  # noqa: F401
-    from nooa_atom.agent.conditions import PERSON_NAMES, require_result
+    from nooa_atom.agent.conditions import PERSON_NAMES
     from nooa_atom.agent.done_reflection import (
         CurrentCallPredictView,
         DoneReflectionPlan,
@@ -73,7 +77,7 @@ with hidden:
     from nooa_atom.agent.metrics import atom_metrics
     from nooa_atom.agent.preload import Preload, normalize_preload, resolve_preload
     from nooa_atom.agent.reflection_gate import _ReflectionGate
-    from nooa_atom.agent.roles import TurnPolicy
+    from nooa_atom.agent.roles import CONTRACTS, TurnPolicy, contract_for
 
 __all__ = ["AtomAgent", "Files"]
 
@@ -95,7 +99,7 @@ class Files:
         return await self._shell.replace(path, old, new)
 
     async def replace_match(self, match: Match, new: str) -> FileWrite:
-        """Rewrite the lines a ``Match`` covers (from ``read`` or ``self.repo``)."""
+        """Rewrite the lines a ``Match`` covers (from ``read``)."""
         return await self._shell.replace(match, new)
 
     async def write_file(self, path: str, content: str) -> FileWrite:
@@ -279,11 +283,21 @@ class AtomCodeAct(CodeActV2):
             folder = owner.overflow_dir()
             if folder is not None:
                 tokens.append((capture_overflow, capture_overflow.set(folder)))
+        contract = _turn_contract(runtime.agent, call)
+        if contract is not None:
+            # A role's turns return what its contract says: a delegated role
+            # finishes with a TaskResult, so return_result validates against
+            # that union and the strategy's hints name it.
+            call.return_type = contract.return_type
         try:
             result = await super().execute(runtime, call)
         finally:
             for var, token in reversed(tokens):
                 var.reset(token)
+        if isinstance(result, TaskResult):
+            if contract is not None and contract.settle_work:
+                await owner.accept_handoff(result)
+            result = finished(result)
         if (
             call.method_name == "handle"
             and runtime.agent._done_reflection
@@ -467,13 +481,13 @@ def _check_waiting(agent: Any, result: Any, *, fix: str) -> None:
 @hidden
 def require_deliverable_wait(agent: Any, result: Any, call: Any) -> None:
     """Interactive turns: ``Waiting.on`` names only work that will deliver."""
-    _check_waiting(agent, result, fix="If the work is done, return Done; to ask, NeedInput.")
+    _check_waiting(agent, result, fix=CONTRACTS["interactive"].waiting_fix)
 
 
 @hidden
 def require_deliverable_wait_unattended(agent: Any, result: Any, call: Any) -> None:
     """Unattended turns: the same check, with the unattended fix."""
-    _check_waiting(agent, result, fix="Launch or send the work first, or finish with Done.")
+    _check_waiting(agent, result, fix=CONTRACTS["unattended"].waiting_fix)
 
 
 @hidden
@@ -481,28 +495,95 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
     """Unattended turns: ``Done`` leaves no running command, task or request behind.
 
     Idle resources (an open shell or kept subagent with nothing in flight)
-    may stay; the session closes them.
+    may stay; the session closes them. Under a host's
+    ``preserve_background_services()`` scope a ``TaskResult`` may name jobs in
+    ``leave_running``: those are accepted and left running when the session
+    closes, and the refusal of any other running job names that field and
+    says that a Shell's background processes stay up.
     """
-    if not isinstance(result, Done):
+    if not isinstance(result, (Done, TaskResult)):
         return
-    live = [job.name for job in agent.jobs.running() if _active(job)]
+    running = {job.name: job for job in agent.jobs.running() if _active(job)}
+    keeps = shell_service_scope.get() is not None  # a host that keeps a Shell's processes
+    leave = list(dict.fromkeys(getattr(result, "leave_running", None) or ()))
+    handoff = _check_leave_running(leave, running, keeps) if leave else {}
+    live = [name for name in running if name not in leave]
     if live:
         names = ", ".join(repr(name) for name in live)
-        raise InvariantError(
-            f"Done while work still runs: {names}. Await it, cancel it "
-            "(await self.jobs.get(name).cancel()), or return Waiting(on=[...]) until it "
-            "delivers. Idle shells and subagents may stay open."
+        finished = type(result).__name__
+        # Closing the session cancels a job, which stops its command. Under a service scope
+        # the agent can name the jobs to keep (their commands are left to the host), and a
+        # Shell's background processes stay up.
+        services = (
+            " To finish and leave a job running, for a server that must still answer after "
+            f"you finish, name it: TaskResult(..., leave_running=[{names}]). A Shell's "
+            "background processes stay up too: `await sh.run('cmd > cmd.log 2>&1 &')`."
+            if keeps
+            else ""
         )
+        raise InvariantError(
+            f"{finished} while work still runs: {names}. Await it, cancel it "
+            "(await self.jobs.get(name).cancel()), or return Waiting(on=[...]) until it "
+            "delivers. Idle shells and subagents may stay open." + services
+        )
+    agent._shells.propose_handoff(handoff)
+
+
+@hidden
+def _check_leave_running(
+    leave: list[str], running: dict[str, Job], keeps: bool
+) -> dict[Job, Shell]:
+    """``TaskResult.leave_running`` names running jobs whose Shell command a host can keep."""
+    shown = ", ".join(repr(name) for name in leave)
+    if not keeps:
+        raise InvariantError(
+            f"leave_running names {shown}, but nothing keeps a job running after this task "
+            "ends here: jobs stop when you finish. Cancel them or wait for them, and return "
+            "the TaskResult without leave_running."
+        )
+    unknown = [name for name in leave if name not in running]
+    if unknown:
+        raise InvariantError(
+            "leave_running names no running job: "
+            + ", ".join(repr(name) for name in unknown)
+            + ". Running jobs: "
+            + (", ".join(repr(name) for name in running) or "none")
+            + "."
+        )
+    handoff = {}
+    for name in leave:
+        job = running[name]
+        shell = _launched_shell(job._work)
+        if shell is None:
+            raise InvariantError(
+                "Only a job that runs a Shell command can be left running, as in "
+                f"self.jobs.launch(sh.run('cmd'), name=...): {name!r} is not one. "
+                "Cancel it or wait for it."
+            )
+        if shell in handoff.values():
+            raise InvariantError("Only one foreground command per Shell can be left running.")
+        handoff[job] = shell
+    return handoff
+
+
+@hidden
+def _launched_shell(work: Any) -> Shell | None:
+    """Recognize a direct Shell.run at launch, even before its task is scheduled."""
+    if not inspect.iscoroutine(work) or work.cr_code is not Shell.run.__code__:
+        return None
+    frame = work.cr_frame
+    return frame.f_locals["self"] if frame is not None else None
 
 
 _CHILD_ASKS: Annotated[str, hidden] = (
     "If you need input, return NeedInput(question=...): your parent answers with send "
     "(a one-shot task cannot ask: decide and say so in the report). If you are done, "
-    "return Done(explanation=..., result=TaskResult(...))."
+    f"return {CONTRACTS['child'].finish}."
 )
 _NO_ONE_TO_ASK: Annotated[str, hidden] = (
     "Nobody can answer questions in an unattended task: decide, state your assumptions in the "
-    "TaskResult report, and return Done (or Waiting while launched work runs)."
+    f"TaskResult report, and return {CONTRACTS['unattended'].finish_name} (or Waiting while "
+    "launched work runs)."
 )
 _ONE_TURN_METHOD: Annotated[str, hidden] = (
     "AtomAgent has one turn method, handle(); the session's turn_method selects its role "
@@ -511,28 +592,52 @@ _ONE_TURN_METHOD: Annotated[str, hidden] = (
 
 
 @hidden
+def _turn_contract(agent: Any, call: Any) -> Any:
+    """The ``TurnContract`` of a ``handle`` turn of an ``AtomAgent``; None for other calls."""
+    if call.method_name != "handle" or not isinstance(agent, AtomAgent):
+        return None
+    return contract_for(getattr(agent, "_turn_policy", "interactive"))
+
+
+@hidden
+def finished(result: TaskResult) -> Done:
+    """The ``Done`` a delegated turn's caller receives for the ``TaskResult`` it returned.
+
+    The model returns the ``TaskResult`` itself; its caller (a parent, the
+    session, a gym harness) reads ``done.result`` as before. The status line is
+    the report's first line, else the solution description's, cut to
+    ``AtomLimits.status_line_chars`` (``nooa.config.effective``) with the
+    omission notice on the same line.
+    """
+    lines = (result.report or result.solution_description).strip().splitlines()
+    status = lines[0].strip() if lines else ""
+    head = effective(AtomLimits).status_line_chars
+    status = " ".join(_render_output(_cut(status, head=head, tail=0)).splitlines())
+    return Done(explanation=status or "Task finished.", result=result)
+
+
+@hidden
 def require_role(agent: Any, result: Any, call: Any) -> None:
     """The postconditions of the agent's role (``agent._turn_policy``), set by the host.
 
+    Each role's ``TurnContract`` (``nooa_atom.agent.roles.CONTRACTS``) says
+    which checks apply:
+
     - interactive: ``Waiting.on`` names only work that will deliver.
-    - unattended, orchestrator: no ``NeedInput``; ``Done`` carries a result
-      and leaves no running work; ``Waiting`` only on work that will deliver.
-    - child: ``Done`` carries a ``TaskResult``; a one-shot child may not ask
-      (its session port says so); no running work left at ``Done``;
-      ``Waiting`` only on work that will deliver.
+    - unattended, orchestrator: no ``NeedInput``; the turn finishes with a
+      ``TaskResult`` (its return type, set by ``AtomCodeAct``) and leaves no
+      running work; ``Waiting`` only on work that will deliver.
+    - child: the same, and a one-shot child may not ask (its session port
+      says so).
     """
-    policy = getattr(agent, "_turn_policy", "interactive")
-    if policy == "interactive":
-        require_deliverable_wait(agent, result, call)
-        return
-    if policy == "child":
-        require_task_result(agent, result, call)
-    else:
-        if isinstance(result, NeedInput):
-            raise InvariantError(_NO_ONE_TO_ASK)
-        require_result(agent, result, call)
-    require_deliverable_wait_unattended(agent, result, call)
-    require_settled_work(agent, result, call)
+    contract = contract_for(getattr(agent, "_turn_policy", "interactive"))
+    if isinstance(result, NeedInput) and not contract.can_ask:
+        raise InvariantError(_NO_ONE_TO_ASK)
+    if contract.report == "task_result":
+        require_task_result(agent, result, call)  # a one-shot child may not ask
+    _check_waiting(agent, result, fix=contract.waiting_fix)
+    if contract.settle_work:
+        require_settled_work(agent, result, call)
 
 
 @hidden
@@ -652,12 +757,9 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     Make small, focused edits and preserve unrelated changes in the worktree.
     Verify with real commands before you claim anything; say what you did not
     check. Follow the newest steering from your user or parent within
-    higher-priority rules. An explicit task authorization (for example to
-    install or provision what the task needs) is approval; otherwise ask
-    before destructive or outside-the-workspace actions.
+    higher-priority rules.
 
-    ``self.files`` reads and edits files, ``self.repo`` finds definitions and
-    references, ``self.todo`` is your plan for multi-step work (activate the
+    ``self.files`` reads and edits files, ``self.todo`` is your plan for multi-step work (activate the
     item you work on, append findings and checks to its ``comments``, complete
     it), and ``self.v`` keeps
     durable facts across restarts (handle locals last this live session). Run a
@@ -767,8 +869,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
         # its timers are ``self.jobs.after/every``; tails are ``tail -F`` in a Shell.
         super().__init__(*args, producers=False, **kwargs)
         self._reflection_gate = reflection_gate
-        if policy not in ("interactive", "unattended", "orchestrator", "child"):
-            raise ValueError(f"unknown policy {policy!r}")
+        contract_for(policy)  # an unknown policy raises ValueError
         self._turn_policy = policy
         if policy == "child":
             # A parent's answer to NeedInput comes as a new turn; only notes
@@ -858,7 +959,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
             (
                 doc(doc, runtime_pprint, concise=True, inline_depth=0)
                 + "\n"
-                + doc(RepoTools, Files, TodoList, SkillManager, concise=True)
+                + doc(Files, TodoList, SkillManager, concise=True)
                 + "\n"
                 + _WORK_EXAMPLES
                 + doc(
@@ -934,13 +1035,10 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
         def shown(path: object) -> str:
             return escape(_bounded(str(path), 160), quote=False)
 
-        text = (
-            f"Workspace: {shown(self.cwd)} — files/repo/new Shells.\n"
+        return (
+            f"Workspace: {shown(self.cwd)} — files/new Shells.\n"
             "Python paths use cell cwd, not Shell cwd."
         )
-        if self.repo.root != self.cwd:
-            text += f"\nRepository root: {shown(self.repo.root)} (search boundary)."
-        return text
 
     @hidden
     @no_trace
@@ -1083,6 +1181,9 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
             raise RuntimeError("an executing turn cannot close its own agent")
         try:
             try:
+                # A selected command may itself be running on a resource job's Shell.
+                # Transfer it before ordinary resource-first cancellation closes that bash.
+                await self._shells.handoff_on_close()
                 await self.jobs.aclose()
             finally:
                 await self._shells.aclose()

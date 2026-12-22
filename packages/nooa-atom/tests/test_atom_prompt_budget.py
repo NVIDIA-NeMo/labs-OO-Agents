@@ -27,10 +27,7 @@ from nooa_atom.session.store import SessionStore
 from nooa.unifiedllm import FakeLLMClient
 
 ATOM = "nooa_atom.agent:AtomAgent"
-RESULT = (
-    "return_result(Done(explanation='x', result=TaskResult("
-    "solution_description='a', evidence='b', how_to_verify='c')))"
-)
+RESULT = "return_result(TaskResult(solution_description='a', evidence='b', how_to_verify='c'))"
 
 # (spec, turn method): (system prompt chars, all message chars)
 # Measured after PR 0, then raised on tree/4-router: the state block names the
@@ -210,11 +207,15 @@ RESULT = (
 # The handle limits raised for the interactive role's "A running cell holds back
 # new messages until it ends." bullet (2026-11-10, Shell deadline handover):
 # handle system / total 22,541 / 23,874 -> 22,597 / 23,930 (only handle's role).
+# handle_batch and handle_orchestrate system limits (and the bench ceiling) raised by
+# 100 for the turn contract (#793, 2026-12-16): delegated turns return TaskResult and
+# the role texts and end-of-turn hints come from one TurnContract. Measured system:
+# handle_batch 22,513, handle_orchestrate 22,816.
 LIMITS = {
     (ATOM, "handle"): (22_700, 24_200),
-    (ATOM, "handle_batch"): (22_500, 24_100),
+    (ATOM, "handle_batch"): (22_600, 24_100),
     (ATOM, "handle_work"): (22_700, 24_300),
-    (ATOM, "handle_orchestrate"): (22_800, 24_400),
+    (ATOM, "handle_orchestrate"): (22_900, 24_400),
 }
 # Total limits raised by 200 on 2026-11-26 for the live-context snapshot note that
 # opens the trailing <context> message under the default ``append`` policy.
@@ -224,8 +225,9 @@ LIMITS = {
 # lowered to 22,300 when self.jobs.tail was dropped (2026-10-30), then raised to
 # 22,600 for the PR512 small fixes (2026-10-30, see above; handle_orchestrate 22,098),
 # then to 22,700 for the self.skill_writing rename (2026-11-04, see above),
-# then to 22,800 for the visible rename_session (2026-11-05, see above).
-BENCH_SYSTEM_LIMIT = 22_800
+# then to 22,800 for the visible rename_session (2026-11-05, see above),
+# then to 22,900 for the turn contract (#793, 2026-12-16, see above).
+BENCH_SYSTEM_LIMIT = 22_900
 # The one line every agent (root and child) gets in python_cell_lifetime.
 LIVE_NAMES_LINE = (
     "The python_cell_state block lists up to 20 of your live Python names and "

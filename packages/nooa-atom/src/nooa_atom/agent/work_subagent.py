@@ -175,7 +175,9 @@ class Subagent:
     Awaiting a request blocks until the child ends its turn (with a
     ``TaskResult`` or a ``Question``). Cancelling a request stops the child's turn; cancelling ``rev`` closes
     it. The brief is all it sees of your task, and its ``self.message()``
-    notes arrive as job items.
+    notes arrive as job items. A child's ``leave_running`` selection is provisional
+    until the child's session closes. Receiving a child result does not establish
+    service readiness.
     """
 
     __nosnapshot__ = True  # bound to a live session once used

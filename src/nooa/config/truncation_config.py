@@ -293,6 +293,14 @@ class TruncationConfig(BaseModel):
             )
         ),
     ] = 50_000
+    setup_report_events: int = Field(
+        default=500, ge=0, description="Events retained before one cut marker"
+    )
+    setup_field_chars: int = Field(
+        default=300,
+        ge=0,
+        description="Source characters retained per setup field, excluding the cut notice",
+    )
     trace_code_preview_chars: Annotated[
         int | None,
         Field(

@@ -1762,7 +1762,8 @@ class TestCodeActStrategyEventSequence:
         last = captured[-1]
         assert last.is_final is True, f"Final AfterTurn should be is_final=True, got {last}"
         assert last.success is False
-        assert last.exception_type == "GenerationError"
+        # The event names the error's own type, a GenerationError subclass.
+        assert last.exception_type == "TextOnlyLimitExceeded"
 
     @pytest.mark.asyncio
     async def test_content_plus_tool_calls_preserves_turn_and_execution_arguments(self):

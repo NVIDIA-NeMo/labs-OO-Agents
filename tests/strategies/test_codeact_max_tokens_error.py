@@ -11,7 +11,7 @@ import pytest
 
 from nooa import Agent, return_text_as_result, strategy
 from nooa.config import CodeActConfig
-from nooa.errors import GenerationError
+from nooa.errors import GenerationError, OutputTokensExhausted
 from nooa.events import DebugTrace, Error, Feedback, PythonOutput
 from nooa.strategies import codeact as codeact_module
 from nooa.strategies.codeact import (
@@ -355,7 +355,7 @@ class TestLengthContinuation:
     async def test_bound_then_exhausted_message(self):
         llm = FakeLLMClient(scripted_responses=[_resp("seg ", finish_reason="length")] * 8)
         agent = _agent_cls(on_text_only=return_text_as_result)(llm=llm)
-        with pytest.raises(GenerationError) as exc_info:
+        with pytest.raises(OutputTokensExhausted) as exc_info:
             await agent.my_task()
         # Hosts map this exact message to stop_reason="max_tokens".
         assert str(exc_info.value) == OUTPUT_TOKENS_EXHAUSTED_MESSAGE

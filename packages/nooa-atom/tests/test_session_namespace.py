@@ -536,10 +536,10 @@ return_result(Done(explanation='isolated'))
         "kid": CellLLM(
             [
                 cell(
-                    "try:\n parent_only\nexcept NameError:\n pass\nelse:\n raise AssertionError('parent leaked')\nchild_only=22\nreturn_result(Done(explanation='child1', result=TaskResult(solution_description='s', evidence='e', how_to_verify='v', report=str(child_only))))"
+                    "try:\n parent_only\nexcept NameError:\n pass\nelse:\n raise AssertionError('parent leaked')\nchild_only=22\nreturn_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report=str(child_only)))"
                 ),
                 cell(
-                    "child_only+=1\nreturn_result(Done(explanation='child2', result=TaskResult(solution_description='s', evidence='e', how_to_verify='v', report=str(child_only))))"
+                    "child_only+=1\nreturn_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report=str(child_only)))"
                 ),
             ]
         ),
