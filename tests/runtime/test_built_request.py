@@ -14,7 +14,7 @@ from nooa.runtime.request_view import request_messages
 
 
 @pytest.mark.parametrize("middleware", [False, True])
-async def test_rebuild_after_compaction_sends_one_consistent_request(middleware):
+async def test_rebuild_after_archival_sends_one_consistent_request(middleware):
     llm = fake_llm(
         usage=LLMUsage(input_tokens=100, output_tokens=1),
         max_output_tokens=4000,
@@ -31,15 +31,6 @@ async def test_rebuild_after_compaction_sends_one_consistent_request(middleware)
     agent.context["build"] = Context(expr="self.bump()")
     for i in range(12):
         agent.event_manager.add(Message(content=f"m{i} " + "x" * 200))
-    old = [key for key, _event in agent.event_manager.items()][:-2]
-
-    class Summarizer:
-        async def compact_now(self):
-            agent.event_manager.collapse(old[0], old[-1], "summary of the older messages")
-            return True
-
-    # The overflow recovery asks the installed summarizers to compact.
-    agent._summarizers = [Summarizer()]
 
     middleware_event_ids = []
 
@@ -79,7 +70,7 @@ async def test_rebuild_after_compaction_sends_one_consistent_request(middleware)
     assert second_build in sent[1]
     assert response.dynamic_context.endswith(second_build.replace("\\n", "\n"))
     if middleware:
-        # Compaction replaced events with a summary; the middleware saw the new selection.
+        # Archival replaced events with a summary; the middleware saw the new selection.
         first, retry = middleware_event_ids
         assert retry != first
         assert retry == agent.runtime._included_event_ids()

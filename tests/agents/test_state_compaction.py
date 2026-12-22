@@ -925,9 +925,6 @@ async def test_only_summarization_errors_skip_the_request_recoveries():
     class Runtime:
         _request_recoveries = [Recovery()]
 
-        async def _compact_for_overflow(self):
-            pytest.fail("window recovery ran")
-
     async def rebuild():
         pass
 
@@ -939,14 +936,14 @@ async def test_only_summarization_errors_skip_the_request_recoveries():
         return "ok"
 
     run = ActorRuntime._call_with_recovery
-    assert await run(Runtime(), call, rebuild) == "ok"
+    assert await run(Runtime(), call, rebuild, lambda exc: True) == "ok"
     assert offered == ["Recoverable"]
 
     summary_error = SummarizationError("History summary failed")
     summary_error.__cause__ = RuntimeError("context length exceeded")
     errors[:] = [summary_error]
     with pytest.raises(SummarizationError):
-        await run(Runtime(), call, rebuild)
+        await run(Runtime(), call, rebuild, lambda exc: pytest.fail("window recovery ran"))
     assert offered == ["Recoverable"]
 
 

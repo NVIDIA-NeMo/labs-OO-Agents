@@ -68,7 +68,7 @@ async def rebuild():
 
 
 try:
-    asyncio.run(ActorRuntime._call_with_recovery(Runtime(), call, rebuild))
+    asyncio.run(ActorRuntime._call_with_recovery(Runtime(), call, rebuild, lambda exc: True))
 except nooa.errors.SummarizationError:
     print("raised", asked)
 """

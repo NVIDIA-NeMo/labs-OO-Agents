@@ -10,6 +10,7 @@ import dataclasses
 import inspect
 import io
 import logging
+import math
 import time
 import types
 import warnings
@@ -152,9 +153,47 @@ def _record_system_prompt(event_manager: Any, turns: tuple[Any, ...], generation
         )
 
 
+# ---------------------------------------------------------------------------
+# Shared collapse/archival helpers (L4 boundary + error-driven archival)
+# ---------------------------------------------------------------------------
+
+# When the LLM API returns a context-window error, archive events until utilization
+# drops to this fraction of the token budget cap. Lower = more headroom before re-triggering.
+_ARCHIVE_TARGET_UTILIZATION = 0.60
+
 # Cold-start chars→tokens ratio (~4 chars per token) used before any provider
 # response has calibrated _tokens_per_char from real usage.
 _DEFAULT_TOKENS_PER_CHAR = 0.25
+
+
+def _collapse_oldest(
+    event_manager: Any,
+    active_tags: list[str],
+    target: int,
+    summary_text: str,
+    *,
+    log_prefix: str = "collapse",
+) -> int:
+    """Collapse the *target* oldest active events in one shot.
+
+    Collapses a single contiguous range from the start of active_tags,
+    producing one summary event instead of many tiny fragments.
+
+    Returns the number of events actually archived.
+    """
+    if target <= 0:
+        return 0
+    n = min(target, len(active_tags))
+    if n <= 0:
+        return 0
+    try:
+        event_manager.collapse(active_tags[0], active_tags[n - 1], summary_text=summary_text)
+        return n
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(
+            "%s failed for %s..%s: %s", log_prefix, active_tags[0], active_tags[n - 1], exc
+        )
+        return 0
 
 
 def _strip_blocked_modules(
@@ -513,6 +552,90 @@ class ActorRuntime:
             self._generation_lock = asyncio.Lock()
             self._generation_lock_loop = loop
 
+    def _archive_on_context_error(
+        self,
+        ctx_window: int | None,
+        exc: BaseException | None = None,
+    ) -> int:
+        """Archive oldest events after a ``ContextExceeded`` error from the API.
+
+        Only called when the LLM actually rejects the request as too large.
+        Uses the last context stats to estimate how many events to shed.
+        Returns the number of events archived (0: nothing changed).
+        """
+        stats = self._last_context_stats
+        if not stats or not ctx_window:
+            return 0
+        active_tags = list(self.event_manager.keys())
+        n_active = len(active_tags)
+        if n_active == 0:
+            return 0
+        # Shed against the REAL current prompt size vs a REAL 70% budget of the
+        # USABLE window (model window minus the output-token reserve — the
+        # provider rejected prompt + completion budget, so headroom must
+        # account for the completion too).
+        # After successful calls, stats.total_tokens is provider usage. On a
+        # COLD-START context error (the first call IS the overflow, so no prior
+        # response has reported usage), stats.total_tokens is None — fall back
+        # to chars × the calibrated ratio (the same chars→tokens estimate used
+        # everywhere else) to size the shed.
+        usable_window = max(1, ctx_window - (stats.reserved_output_tokens or 0))
+        cap = int(usable_window * 0.70)
+        target_tok = int(cap * _ARCHIVE_TARGET_UTILIZATION)
+        # Char-based estimates used only when no provider token count exists.
+        events_tok = stats.events_tokens
+        if events_tok is None:
+            events_tok = round(stats.events_chars * self._tokens_per_char)
+        total_tok = stats.total_tokens
+        if total_tok is None:
+            total_tok = round(
+                (stats.context_blocks_chars + stats.events_chars) * self._tokens_per_char
+            )
+        if exc is not None and total_tok <= target_tok:
+            # The provider rejected the request, so the prompt exceeded the
+            # true window even if our estimate is still under target. Shed at
+            # least one average event instead of no-op'ing and retrying the
+            # same prompt.
+            avg_event_guess = math.ceil(max(1, events_tok) / max(1, n_active))
+            total_tok = target_tok + max(1, avg_event_guess)
+        tokens_to_shed = max(0, total_tok - target_tok)
+        if tokens_to_shed == 0:
+            return 0
+        # Only event tokens are archiveable. total_tok may include fixed
+        # tool-schema tokens, and archiving events cannot remove those; using
+        # total_tok - context_blocks here would overestimate per-event size and
+        # under-archive for tool-heavy agents. If attribution says events are
+        # zero-token but active events exist (e.g. structured ToolCallEvents
+        # rendered with content=""), fall back to a prompt-wide average so one
+        # context error does not collapse the entire active history.
+        if events_tok > 0:
+            avg_event_tok = events_tok / max(1, n_active)
+        else:
+            avg_event_tok = total_tok / max(1, n_active)
+        n_to_archive = min(
+            int(math.ceil(tokens_to_shed / max(1, avg_event_tok))),
+            n_active,
+        )
+        if n_to_archive > 0:
+            summary_text = (
+                f"context-window API error: total_tokens={total_tok:,}, "
+                f"cap={cap:,}, archiving {n_to_archive} events to reach "
+                f"{_ARCHIVE_TARGET_UTILIZATION:.0%} utilization"
+            )
+            archived = _collapse_oldest(
+                self.event_manager,
+                active_tags,
+                n_to_archive,
+                summary_text,
+                log_prefix="context-error-archival",
+            )
+            hm = get_harness_metrics()
+            if isinstance(hm, HarnessMetrics):
+                hm.context_limits_events_collapsed += n_to_archive
+                hm.context_limits_tokens_archived += int(n_to_archive * avg_event_tok)
+            return archived
+        return 0
+
     def _included_event_ids(self) -> frozenset[str] | None:
         """IDs of the events the selected view put in the last request.
 
@@ -525,27 +648,23 @@ class ActorRuntime:
         self,
         call: Callable[[], Awaitable[Any]],
         rebuild: Callable[[], Awaitable[None]],
+        recover_context_window: Callable[[BaseException], bool],
     ) -> Any:
         """``await call()``, recovering once each with the registered recoveries, then the window.
 
         The registered recoveries (:mod:`nooa.runtime.request_recovery`, e.g.
-        media's image limit) are asked in order, then the context window: on
-        ``ContextExceeded`` the agent's summarizers compact the history
-        (``_compact_for_overflow``); without one the failure propagates.
-        After a recovery the request is rebuilt and the call made again, so
-        each retry is covered by the other recoveries. A
-        ``SummarizationError`` (a failed history summary the caller asked to
-        see) is raised without recovery.
+        media's image limit) are asked in order, then the context window:
+        on ``ContextExceeded``, ``recover_context_window(exc)`` archives the
+        oldest events (False: re-raise). After a recovery the request is
+        rebuilt and the call made again, so each retry is covered by the other
+        recoveries. A ``SummarizationError`` (a failed history summary the
+        caller asked to see) is raised without recovery.
         """
 
-        async def context_window(exc: BaseException) -> bool | None:
-            if not isinstance(exc, ContextExceeded):
-                return None
-            return await self._compact_for_overflow()
+        def context_window(exc: BaseException) -> bool | None:
+            return recover_context_window(exc) if isinstance(exc, ContextExceeded) else None
 
-        handlers: list[Callable[[BaseException], Any]] = [
-            recovery.recover for recovery in self._request_recoveries
-        ]
+        handlers = [recovery.recover for recovery in self._request_recoveries]
         handlers.append(context_window)
         used = [False] * len(handlers)
         while True:
@@ -558,8 +677,6 @@ class ActorRuntime:
                     if used[index]:
                         continue
                     outcome = handler(exc)
-                    if inspect.isawaitable(outcome):
-                        outcome = await outcome
                     if outcome is None:
                         continue  # not this handler's error
                     used[index] = True
@@ -569,27 +686,6 @@ class ActorRuntime:
                 else:
                     raise
                 await rebuild()
-
-    async def _compact_for_overflow(self) -> bool:
-        """Ask the agent's summarizers to compact the history now; True if one did.
-
-        Called once per request when the model refused it as too long for its
-        context window. The agent's summarizers (``SummarizationAgent.install``)
-        compact on demand (``compact_now``): the older history is summarized at
-        once, and the request is rebuilt and sent again. Without a summarizer
-        there is no recovery and the failure propagates.
-        """
-        for summarizer in getattr(self.agent, "_summarizers", ()) or ():
-            try:
-                if await summarizer.compact_now():
-                    logger.warning(
-                        "context window exceeded: %s compacted the history; retrying once",
-                        type(summarizer).__name__,
-                    )
-                    return True
-            except Exception:
-                logger.warning("forced compaction failed; history is unchanged", exc_info=True)
-        return False
 
     @property
     def _agent_call_stack(self) -> tuple[str | None, ...]:
@@ -884,6 +980,7 @@ class ActorRuntime:
             raise RuntimeError("generate() called with no current method context")
 
         from nooa.llm.types import LLMRequest
+        from nooa.runtime.context_limits import llm_context_limits
         from nooa.runtime.media_recovery import record_unsendable_media
         from nooa.runtime.middleware import LLMCallContext
         from nooa.runtime.request_view import request_messages
@@ -896,9 +993,9 @@ class ActorRuntime:
         call_tools = tuple(tools or ())
 
         # Build the request from context + events (timers inside _build_request).
-        # No proactive clamping: recovery is error-driven. If the model refuses
-        # the request as too long, the summarizer compacts the history, the
-        # request is rebuilt and sent once more.
+        # No proactive clamping — recovery is error-driven. If the API rejects
+        # with ContextExceeded, the recovery archives events, rebuilds the
+        # request, and retries once.
         # Each build replaces the whole request: turns, event ids, trailing
         # context and stats always come from the same render.
         async def build() -> _BuiltRequest:
@@ -1018,11 +1115,26 @@ class ActorRuntime:
                 return await em.run_middleware("llm_call", ctx, _core_llm)
             return await _core_llm(ctx)
 
+        def _recover_window(_cw_exc: BaseException) -> bool:
+            # Archive the oldest events, sized for the window of the LLM the
+            # request went to (middleware may change it), then retry once.
+            client = ctx.client if ctx is not None and ctx.client is not None else llm
+            _ctx_window = llm_context_limits(client).context_window
+            archived = self._archive_on_context_error(_ctx_window, exc=_cw_exc)
+            if not archived:
+                return False
+            logger.warning(
+                "context-window recovery: archived %d events; retrying once (ctx_window=%s)",
+                archived,
+                _ctx_window,
+            )
+            return True
+
         with _gen_hm.timer("time_llm_call"):
             _llm_started_ns[0] = time.time_ns()
             em.add(LLMCallStart(**_llm_event_meta), record=False)
             try:
-                ctx = await self._call_with_recovery(_call, _rebuild)
+                ctx = await self._call_with_recovery(_call, _rebuild, _recover_window)
             except Exception as _exc:
                 _emit_llm_end(success=False, exception_type=type(_exc).__name__)
                 if isinstance(_exc, OutputLimit) and _exc.partial is not None:

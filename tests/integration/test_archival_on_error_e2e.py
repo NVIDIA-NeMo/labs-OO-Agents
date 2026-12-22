@@ -1,15 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""E2E integration test: forced compaction fires on ``ContextExceeded``.
+"""E2E integration test: archival fires on ContextWindowExceededError.
 
 Three-phase lifecycle:
 1. Call at ~95% of context window → succeeds → populates calibrated stats
-2. Call at ~105% of context window → fails → the installed summarizer compacts
-   the history (``compact_now``) → retry succeeds
-3. Verify the context is well below the window after compaction
-
-The summarizer's own token budget is set far above the window, so only the
-provider's context-window error triggers compaction, never the budget.
+2. Call at ~105% of context window → fails → archives events → retry succeeds
+3. Verify context is at ~60% after archival
 
 Uses calibrated ContextWindowStats.total_tokens to compute the event count for
 Phase 2. No hardcoded per-event estimates.
@@ -28,8 +24,6 @@ from pathlib import Path
 import pytest
 
 from nooa import Agent
-from nooa.agents import TokenBudgetSummarizer
-from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.context_blocks.events import ToolCallEvent
 from nooa.events import PythonOutput
 from nooa.llm import RetrySettings, load_llm
@@ -60,7 +54,7 @@ def _hydrate_events(agent, event_entries):
 
 @pytest.mark.integration
 class TestArchivalOnContextErrorE2E:
-    """E2E: call at 95% → calibrate → call at 105% → compact → verify reduced."""
+    """E2E: call at 95% → calibrate → call at 105% → archive → verify 60%."""
 
     @pytest.mark.asyncio
     async def test_full_archival_lifecycle(self):
@@ -92,10 +86,6 @@ class TestArchivalOnContextErrorE2E:
                 ...
 
         agent = A(llm=llm)
-        # Budget far above the window: only the context-window error compacts.
-        TokenBudgetSummarizer.install(
-            agent, config=TokenBudgetConfig(max_tokens=ctx_window * 10, preserve_recent=10)
-        )
 
         summary_events: list = []
         agent.event_manager.on("Summary", lambda ev: summary_events.append(ev))
@@ -130,7 +120,7 @@ class TestArchivalOnContextErrorE2E:
                 result1b = await agent.respond("Confirm hello.")
                 assert result1b, "Phase 1 (at 95%): should succeed"
                 assert len(summary_events) == 0, (
-                    f"Phase 1: no compaction expected, got {len(summary_events)}"
+                    f"Phase 1: no archival expected, got {len(summary_events)}"
                 )
 
                 # Update calibrated stats
@@ -138,7 +128,7 @@ class TestArchivalOnContextErrorE2E:
 
         n_at_95 = len(list(agent.event_manager.keys()))
 
-        # ── Phase 2: Call at ~105% → fail → compact → retry ────────
+        # ── Phase 2: Call at ~105% → fail → archive → retry ────────
         # Compute how many events for 105%
         tokens_per_event = stats.total_tokens / max(1, n_at_95)
         target_real_105 = int(ctx_window * 1.05)
@@ -154,27 +144,28 @@ class TestArchivalOnContextErrorE2E:
         summary_events.clear()
 
         result2 = await agent.respond("Say goodbye in one word.")
-        assert result2, "Phase 2: should succeed after compaction + retry"
+        assert result2, "Phase 2: should succeed after archival + retry"
 
-        # ── Phase 3: Verify compaction ──────────────────────────────
+        # ── Phase 3: Verify archival ────────────────────────────────
         n_events_after = len(list(agent.event_manager.keys()))
 
         assert len(summary_events) >= 1, (
-            f"Compaction should emit Summary events, got {len(summary_events)}. "
+            f"Archival should emit Summary events, got {len(summary_events)}. "
             f"Events: {n_events_before} -> {n_events_after}"
         )
         ev = summary_events[0]
-        assert ev.summary_text and ev.summary_text.strip()
+        assert "context-window API error" in ev.summary_text
         assert ev.children_tags
 
         assert n_events_after < n_events_before, (
-            f"Compaction should reduce events: {n_events_after} >= {n_events_before}"
+            f"Archival should reduce events: {n_events_after} >= {n_events_before}"
         )
 
-        # ── Phase 4: Verify reduced utilization with a real API call ──
+        # ── Phase 4: Verify ~60% utilization with a real API call ──
         # Make another call. It should succeed (context is now smaller).
+        # Use response.usage.prompt_tokens to verify actual utilization.
         result3 = await agent.respond("Confirm context was reduced.")
-        assert result3, "Phase 4: call after compaction should succeed"
+        assert result3, "Phase 4: call after archival should succeed"
 
         # Check utilization in calibrated/API-token scale
         stats_post = agent.runtime._last_context_stats
@@ -183,9 +174,10 @@ class TestArchivalOnContextErrorE2E:
         estimated_real = stats_post.total_tokens
         utilization = estimated_real / ctx_window
 
-        # Forced compaction summarizes everything but the most recent events,
-        # so the history ends far below the window.
-        assert utilization <= 0.60, (
-            f"After compaction, utilization should be well below the window: "
+        # After archival targeting 60%, utilization should be near 60%.
+        # Tolerance: archival removes whole events (can't shed fractionally),
+        # respond() calls add events, and ratio is approximate.
+        assert 0.40 <= utilization <= 0.75, (
+            f"After archival, utilization should be near 60%: "
             f"got {utilization:.1%} ({estimated_real:,.0f} est. real / {ctx_window:,} ctx_window)"
         )
