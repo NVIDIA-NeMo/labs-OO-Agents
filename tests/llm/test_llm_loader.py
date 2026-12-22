@@ -718,7 +718,9 @@ async def test_scoped_connections_close_only_the_clients_added_inside():
         assert len(_connections) == 1  # built for the block alone, not shared
     assert added["http_client"].closed == 1 and added["sync_http_client"].closed == 1
     assert host["http_client"].closed == 0 and host["sync_http_client"].closed == 0
-    assert list(_connections) == [_connection_key(_parse_entry(entry()))]
+    assert list(_connections) == [
+        (_connection_key(_parse_entry(entry())), asyncio.get_running_loop())
+    ]
 
 
 async def test_a_host_load_while_a_scope_is_open_keeps_its_clients():
@@ -737,7 +739,10 @@ async def test_a_host_load_while_a_scope_is_open_keeps_its_clients():
         added = built().options
     assert added["http_client"].closed == 1
     assert host_options["http_client"].closed == 0
-    host_key = _connection_key(_parse_entry(entry(base_url="https://host.example/v1")))
+    host_key = (
+        _connection_key(_parse_entry(entry(base_url="https://host.example/v1"))),
+        asyncio.get_running_loop(),
+    )
     assert _connections[host_key]["http_client"] is host_options["http_client"]
 
 
@@ -753,7 +758,10 @@ async def test_a_load_after_the_scope_ended_uses_the_shared_cache():
         late = asyncio.create_task(late_load())
     scope_ended.set()
     late_options = await late
-    late_key = _connection_key(_parse_entry(entry(base_url="https://late.example/v1")))
+    late_key = (
+        _connection_key(_parse_entry(entry(base_url="https://late.example/v1"))),
+        asyncio.get_running_loop(),
+    )
     # In the shared cache, so close_llm_connections closes it.
     assert _connections[late_key]["http_client"] is late_options["http_client"]
     await close_llm_connections()
@@ -778,6 +786,39 @@ def test_config_text_is_read_as_the_loader_reads_files(tmp_path):
     assert parse_config_text(text)["models"]["m"]["levels"] == ["off", "on"]  # not booleans
     assert compose_config_text(text).value[0][0].value == "models"
     assert RESERVED_KEYS == ("adapter", "capabilities")
+
+
+def test_a_load_in_another_event_loop_gets_its_own_clients():
+    """An async client belongs to its loop: two asyncio.run calls never share one."""
+
+    async def load() -> dict:
+        load_entry(entry())
+        first = built().options
+        load_entry(entry(model="m-2"))  # the same loop: shared
+        assert built().options["http_client"] is first["http_client"]
+        return first
+
+    first = asyncio.run(load())
+    second = asyncio.run(load())
+    assert second["http_client"] is not first["http_client"]
+    assert second["sync_http_client"] is not first["sync_http_client"]
+    # the first loop has closed: its clients left the cache but stay open, as
+    # an LLM loaded there may still send with its blocking client
+    assert first["sync_http_client"].closed == 0
+    assert len(_connections) == 1
+
+
+def test_close_after_several_loops_closes_only_what_can_be_closed():
+    async def load() -> dict:
+        load_entry(entry())
+        return built().options
+
+    first = asyncio.run(load())
+    second = asyncio.run(load())
+    asyncio.run(close_llm_connections())  # the loops of both loads have closed
+    assert first["http_client"].closed == 0 and second["http_client"].closed == 0
+    assert first["sync_http_client"].closed == 0 and second["sync_http_client"].closed == 0
+    assert not _connections
 
 
 async def test_close_goes_on_after_a_failing_client():

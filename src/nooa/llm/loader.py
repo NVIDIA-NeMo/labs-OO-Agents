@@ -69,8 +69,11 @@ pool connections on their own. Hosts call
 ``close_llm_connections`` at shutdown; a load after that builds new
 clients. Code that loads models for a short task inside a host (such as
 Connect's checks) wraps it in ``scoped_connections``, which closes only the
-clients its own loads built. The cached async clients belong to the event loop that first uses
-them, so a host runs its models on one loop.
+clients its own loads built. An async client belongs to the event loop
+that first uses it, so the cache never gives a load in one loop the
+clients of another: each running loop gets its own (an ``LLM`` itself
+keeps the clients it was loaded with, so it is used in the loop it was
+loaded in).
 
 Decision models are entries of the same files with a decision adapter
 (``systemone-decisions``, ``openai-decisions``)::
@@ -142,9 +145,11 @@ ConfigSource = str | os.PathLike[str] | Iterable[str | os.PathLike[str]] | Mappi
 RESERVED_KEYS: tuple[str, ...] = ("adapter", "capabilities")
 """The entry keys the loader reads itself; every other key is an adapter setting."""
 
-# Shared adapter options (HTTP clients) by _connection_key; see _shared_options.
+# Shared adapter options (HTTP clients) by _connection_key and the event loop of the load
+# (None outside one); see _shared_options.
 _ConnectionKey = tuple[str, str, tuple[tuple[str, str], ...]]
-_connections: dict[_ConnectionKey, dict[str, Any]] = {}
+_CacheKey = tuple[_ConnectionKey, asyncio.AbstractEventLoop | None]
+_connections: dict[_CacheKey, dict[str, Any]] = {}
 _connections_lock = threading.Lock()
 
 
@@ -154,7 +159,7 @@ class _Scope:
     __slots__ = ("clients", "closed")
 
     def __init__(self) -> None:
-        self.clients: dict[_ConnectionKey, dict[str, Any]] = {}
+        self.clients: dict[_CacheKey, dict[str, Any]] = {}
         self.closed = False
 
 
@@ -546,15 +551,20 @@ def _connection_key(entry: _Entry) -> _ConnectionKey:
 def _shared_options(entry: _Entry) -> dict[str, Any]:
     """The cached adapter options for ``entry``'s endpoint, built on first use; ``{}`` if none.
 
-    Inside ``scoped_connections`` a client the shared cache lacks is built
-    into that scope's own cache, which the scope closes at its end. A load
-    after the scope ended (in a task it started) uses the shared cache.
+    An async client belongs to the event loop that first uses it, so a load
+    in a running loop gets the clients of that loop only: a load in another
+    loop (a second ``asyncio.run``) builds its own. Clients of a loop that
+    has closed are dropped. Inside ``scoped_connections`` a client the
+    shared cache lacks is built into that scope's own cache, which the scope
+    closes at its end. A load after the scope ended (in a task it started)
+    uses the shared cache.
     """
     factory = load_connection_factory(entry.adapter)
     if factory is None:
         return {}
-    key = _connection_key(entry)
+    key = (_connection_key(entry), _running_loop())
     with _connections_lock:
+        _drop_closed_loops(_connections)
         scope = _scope_connections.get()
         cache = scope.clients if scope is not None and not scope.closed else None
         options = _connections.get(key)
@@ -571,6 +581,25 @@ def _shared_options(entry: _Entry) -> dict[str, Any]:
     return options
 
 
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    """The running event loop, or ``None`` outside one."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _drop_closed_loops(cache: dict[_CacheKey, dict[str, Any]]) -> None:
+    """Remove the clients of event loops that have closed from the cache; nothing is closed.
+
+    An ``LLM`` loaded in that loop keeps its clients and may still send with
+    its blocking one, so they stay open; an async client of a closed loop
+    can't be closed any more anyway. The caller holds ``_connections_lock``.
+    """
+    for key in [key for key in cache if key[1] is not None and key[1].is_closed()]:
+        del cache[key]
+
+
 async def close_llm_connections() -> None:
     """Close every cached HTTP client and empty the cache; hosts call it at shutdown.
 
@@ -579,6 +608,7 @@ async def close_llm_connections() -> None:
     cancelled; then the cancellation is raised, else the first failure.
     """
     with _connections_lock:
+        _drop_closed_loops(_connections)
         cached = list(_connections.values())
         _connections.clear()
     await _close_options(cached)
