@@ -17,7 +17,7 @@ from nooa.llm_types import (
     ToolCall,
     lenient_tool_call,
 )
-from nooa.storage.sqlite import SQLiteEventBackend, _ensure_schema
+from nooa.storage.sqlite import SQLiteEventBackend, _ensure_schema, assign_stored_call_ids
 
 # A row as the previous release stored it: the old part classes put ``native``
 # before ``id``, and usage carries ``total_tokens``.
@@ -193,7 +193,7 @@ def test_an_old_execution_without_an_id_pairs_with_its_call_when_loaded():
     assert backend.get("3").tool_call_id == "call_aaaabbbbccccdddd"
 
 
-def test_an_old_turn_with_two_calls_without_ids_is_left_out_of_replay(caplog):
+def test_an_old_turn_with_two_calls_without_ids_replays_with_paired_ids():
     from nooa.context_view import replayable
 
     call = {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
@@ -206,29 +206,71 @@ def test_an_old_turn_with_two_calls_without_ids_is_left_out_of_replay(caplog):
             "name": "run",
             "arguments": {},
             "llm_response_id": response["id"],
-            "result": {"tool_call_id": "", "content": "ok", "result_status": "complete"},
+            "result": {"tool_call_id": "", "content": f"ok {n}", "result_status": "complete"},
         }
         for n in range(2)
     ]
-    backend = _backend_with_rows([("1", response), ("2", executions[0]), ("3", executions[1])])
+    rows = [("1", response), ("2", executions[0]), ("3", executions[1])]
+    backend = _backend_with_rows(rows)
     events = [backend.get(tag) for tag in ("1", "2", "3")]
-    # The calls get distinct ids, but both executions take the first one.
-    assert [call.id for call in events[0].tool_calls] == [
-        "call_0123456789abcdef_0",
-        "call_0123456789abcdef_1",
-    ]
-    assert {event.tool_call_id for event in events[1:]} == {"call_0123456789abcdef_0"}
-    # They cannot be paired, so the turn and its results are left out with a warning.
-    with caplog.at_level("WARNING", logger="nooa.context_view"):
-        assert replayable(events) == ()
-    assert "incomplete execution batch" in caplog.text
+    ids = ["call_0123456789abcdef_0", "call_0123456789abcdef_1"]
+    # The k-th call and the k-th execution of the reply get the same id.
+    assert [call.id for call in events[0].tool_calls] == ids
+    assert [event.tool_call_id for event in events[1:]] == ids
+    assert [event.result.tool_call_id for event in events[1:]] == ids
+    # So the turn and both results replay.
+    assert replayable(events) == tuple(events)
+    # Loading again (other reads, a new backend) gives the same ids.
+    assert [event.tool_call_id for event in list(backend.all_events())[1:]] == ids
+    again = _backend_with_rows(rows)
+    assert [call.id for call in again.get_by_id(response["id"]).tool_calls] == ids
+    assert [again.get(tag).tool_call_id for tag in ("2", "3")] == ids
+
+
+def test_a_row_written_again_keeps_its_ids():
+    response = {
+        **OLD_ROW,
+        "id": "0123456789abcdef-rest",
+        "parts": [
+            {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
+        ],
+    }
+    backend = _backend_with_rows([("1", response)])
+    assert backend.update("1", metadata={"seen": True})
+    event = backend.get("1")
+    assert event.metadata["seen"] is True
+    assert event.tool_calls[0].id == "call_0123456789abcdef_0"
+
+
+def test_assign_stored_call_ids_only_changes_rows_without_ids():
+    with_ids = {
+        "event_type": "ToolCallEvent",
+        "id": "e1",
+        "tool_call_id": "c1",
+        "result": {"tool_call_id": "c1", "content": "ok"},
+    }
+    flat = {"event_type": "LLMOutput", "id": "abcd-ef", "tool_calls": [{"id": "", "name": "f"}]}
+    assert assign_stored_call_ids([with_ids, flat]) == [flat]
+    assert with_ids["tool_call_id"] == "c1"
+    assert flat["tool_calls"][0]["id"] == "call_abcdef_0"
+
+
+def test_live_events_need_tool_call_ids():
+    from nooa.context_blocks.events import ToolCallEvent
+
+    with pytest.raises(ValidationError):
+        ToolCallEvent(tool_call_id="", name="run", arguments={})
+    with pytest.raises(ValidationError):
+        LLMResponse(parts=({"kind": "tool_call", "id": "", "name": "run", "arguments": "{}"},))
 
 
 def test_lenient_tool_call_still_rejects_other_errors():
     with pytest.raises(ValidationError):
-        lenient_tool_call({"id": "", "name": "run", "arguments": 5})
+        lenient_tool_call({"id": "", "name": "", "arguments": "{}"})
     with pytest.raises(ValidationError):
-        lenient_tool_call({"id": "", "name": "run", "arguments": "{}", "surprise": 1})
+        lenient_tool_call({"id": "c", "name": "", "arguments": 5})
+    with pytest.raises(ValidationError):
+        lenient_tool_call({"id": "c", "name": "", "arguments": "{}", "surprise": 1})
     with pytest.raises(ValidationError):
         llm.ToolCall(id="", name="run", arguments="{}")
 

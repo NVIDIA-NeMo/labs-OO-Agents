@@ -22,9 +22,10 @@ from nooa.context_blocks.events import ToolCallEvent, ToolResult, stored_call_id
 from nooa.context_blocks.models import ToolCallInfo
 from nooa.context_view import Block, CacheBoundary
 from nooa.events import Message, Task
-from nooa.llm_types import LLMResponse, lenient_tool_call
+from nooa.llm_types import LLMResponse
 from nooa.media import Audio, File, Image, Video
 from nooa.runtime.media_capture import content_block_to_media, media_to_content_block
+from nooa.storage.sqlite import assign_stored_call_ids
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
@@ -230,27 +231,38 @@ def test_synthetic_assistant_turns_have_no_replay_scope():
 
 
 def test_calls_stored_without_ids_get_matching_ids():
-    # A response stored with an id-less call, and a call recorded without a response.
-    reply = LLMResponse(
-        parts=(lenient_tool_call({"id": "", "name": "run", "arguments": "{}"}),),
-        finish_reason="tool_calls",
-        tag="2",
-    )
-    linked = ToolCallEvent(
-        tool_call_id="",
-        name="run",
-        arguments={},
-        llm_response_id=reply.id,
-        result=ToolResult(tool_call_id="", content="linked result"),
-        tag="3",
-    )
-    loose = ToolCallEvent(
-        tool_call_id="",
-        name="python",
-        arguments={"code": "1"},
-        result=ToolResult(tool_call_id="", content="loose result"),
-        tag="4",
-    )
+    # Rows of an old session: a reply with an id-less call, its execution, and
+    # a call recorded without a reply. Storage gives them ids when it loads them.
+    reply_row = {
+        "event_type": "LLMResponse",
+        "id": "0123456789abcdef-reply",
+        "tag": "2",
+        "finish_reason": "tool_calls",
+        "parts": [{"kind": "tool_call", "id": "", "name": "run", "arguments": "{}"}],
+    }
+    linked_row = {
+        "event_type": "ToolCallEvent",
+        "id": "fedcba9876543210-linked",
+        "tag": "3",
+        "tool_call_id": "",
+        "name": "run",
+        "arguments": {},
+        "llm_response_id": reply_row["id"],
+        "result": {"tool_call_id": "", "content": "linked result"},
+    }
+    loose_row = {
+        "event_type": "ToolCallEvent",
+        "id": "aaaabbbbccccdddd-loose",
+        "tag": "4",
+        "tool_call_id": "",
+        "name": "python",
+        "arguments": {"code": "1"},
+        "result": {"tool_call_id": "", "content": "loose result"},
+    }
+    assign_stored_call_ids([reply_row, linked_row, loose_row])
+    reply = LLMResponse.model_validate(reply_row)
+    linked = ToolCallEvent.model_validate(linked_row)
+    loose = ToolCallEvent.model_validate(loose_row)
     linked_id = stored_call_id(reply.id, 0)
     loose_id = stored_call_id(loose.id)
     assert reply.tool_calls[0].id == linked.tool_call_id == linked.result.tool_call_id == linked_id

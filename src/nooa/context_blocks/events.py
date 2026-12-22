@@ -24,7 +24,7 @@ from enum import StrEnum
 from typing import Annotated, Any, ClassVar
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from nooa.agentdoc import spec
 from nooa.context_blocks.roles import Role
@@ -36,12 +36,14 @@ CODEACT_INLINE_RETURN = "codeact_inline_return"
 
 
 def stored_call_id(event_id: str, index: int | None = None) -> str:
-    """The id a tool call stored without one gets, made from its event's id.
+    """The id a tool call stored without one gets when its session is loaded.
 
     ``call_<first 16 hex digits of event_id>``, with ``_<index>`` for the
     ``index``-th call without an id in an ``LLMResponse`` (counted from 0).
-    The same stored event always gets the same id, so a session loaded again
-    pairs its calls and results as before.
+    Only old stored sessions hold such calls (live calls always have ids);
+    ``nooa.storage.sqlite.assign_stored_call_ids`` fills them in. The same
+    stored event always gets the same id, so a session loaded again pairs its
+    calls and results as before.
     """
     base = f"call_{event_id.replace('-', '')[:16]}"
     return base if index is None else f"{base}_{index}"
@@ -316,7 +318,9 @@ class ToolCallEvent(EventBase):
 
     _role: ClassVar[Role] = Role.ASSISTANT
 
-    tool_call_id: Annotated[str, Field(description="Unique identifier for this tool call")]
+    tool_call_id: Annotated[
+        str, Field(min_length=1, description="Unique identifier for this tool call")
+    ]
     name: Annotated[str, Field(description="Name of the tool being called")]
     arguments: Annotated[dict[str, Any], Field(description="Arguments passed to the tool")]
     llm_response_id: str | None = Field(
@@ -329,36 +333,6 @@ class ToolCallEvent(EventBase):
     result: ToolResult | None = Field(
         default=None, description="Result of the tool call, added after execution"
     )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _assign_call_id(cls, value: Any) -> Any:
-        """Give a call recorded (or stored) without an id one, and its result the same.
-
-        A call linked to an ``LLMResponse`` takes the id that response gives its
-        first call without an id (``stored_call_id(llm_response_id, 0)``). An
-        old reply with one such call pairs with its execution. An old reply
-        with two or more gives them distinct ids, but its executions all take
-        the first one, so ``replayable()`` leaves that turn out of replay with
-        a warning, as before ids were required. Any other call gets
-        ``stored_call_id`` of its own event id.
-        """
-        if not isinstance(value, dict):
-            return value
-        value = dict(value)
-        call_id = value.get("tool_call_id")
-        if not call_id:
-            if not value.get("id"):
-                value["id"] = str(uuid4())
-            response_id = value.get("llm_response_id")
-            call_id = stored_call_id(response_id, 0) if response_id else stored_call_id(value["id"])
-            value["tool_call_id"] = call_id
-        result = value.get("result")
-        if isinstance(result, ToolResult) and not result.tool_call_id:
-            value["result"] = result.model_copy(update={"tool_call_id": call_id})
-        elif isinstance(result, dict) and not result.get("tool_call_id"):
-            value["result"] = {**result, "tool_call_id": call_id}
-        return value
 
 
 # === Metadata Extension Point ===

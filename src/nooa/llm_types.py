@@ -13,7 +13,6 @@ import logging
 from collections.abc import Iterable, Mapping
 from functools import cached_property
 from typing import Annotated, Any, ClassVar, Literal, Protocol
-from uuid import uuid4
 
 from pydantic import (
     BaseModel,
@@ -27,7 +26,7 @@ from pydantic import (
 
 from nooa._immutable_json import freeze, json_containers
 from nooa.agentdoc import spec
-from nooa.context_blocks.events import EventBase, stored_call_id
+from nooa.context_blocks.events import EventBase
 from nooa.context_blocks.roles import Role
 from nooa.llm import types as llm
 from nooa.llm.types import Output, Reasoning, Text, ToolCall
@@ -126,14 +125,14 @@ stored in the turn; see ``LLMResponse.from_response``."""
 
 
 def lenient_tool_call(value: Any) -> ToolCall:
-    """A ``ToolCall`` from ``value`` (a mapping or a ``ToolCall``), also with an empty id or name.
+    """A ``ToolCall`` from ``value`` (a mapping or a ``ToolCall``), also with an empty name.
 
-    ``nooa.llm.ToolCall`` needs a non-empty id and name, but some providers
-    reply with calls without an id, and stored sessions may hold such calls.
-    They are built without validation, so the event still loads;
-    ``LLMResponse`` then gives each call without an id one when the turn is
-    recorded or loaded, and ``LLMResponse.output`` names a call without a name
-    before it goes back to a model.
+    ``nooa.llm.ToolCall`` needs a non-empty id and name. Old stored sessions
+    may hold calls without either: storage gives each such call an id when the
+    session is loaded (``nooa.storage.sqlite.assign_stored_call_ids``), but a
+    missing name stays as stored, so a call without a name is built without
+    validation and the event still loads. ``LLMResponse.output`` names it
+    before it goes back to a model. An empty id is still an error.
     """
     if isinstance(value, ToolCall):
         return value
@@ -150,55 +149,24 @@ def lenient_tool_call(value: Any) -> ToolCall:
             raise
         if value.get("kind", "tool_call") != "tool_call":
             raise
-        if fields["id"] and fields["name"]:
-            raise  # the id and name are fine, so something else is wrong
-        # Validate the rest with placeholders, then keep the stored id and name.
-        checked = ToolCall.model_validate({**value, "id": "x", "name": "x"})
+        if fields["name"]:
+            raise  # the name is fine, so something else is wrong
+        # Validate the rest with a placeholder name, then keep the stored empty name.
+        checked = ToolCall.model_validate({**value, "name": "x"})
         return ToolCall.model_construct(
             kind="tool_call",
-            id=fields["id"],
-            name=fields["name"],
+            id=checked.id,
+            name="",
             arguments=checked.arguments,
             native=checked.native,
         )
 
 
 def _stored_part(part: Any) -> Any:
-    """A stored part as a ``nooa.llm`` part; tool calls may have an empty id or name."""
+    """A stored part as a ``nooa.llm`` part; a tool call may have an empty name."""
     if isinstance(part, Mapping) and part.get("kind") == "tool_call":
         return lenient_tool_call(part)
     return part
-
-
-def _assign_call_ids(value: dict[str, Any]) -> None:
-    """Give each tool call in ``value["parts"]`` without an id one, in place.
-
-    The ``n``-th call without an id (counted from 0) gets
-    ``stored_call_id(<event id>, n)``; the event id is assigned here when
-    ``value`` has none yet, so the id is fixed when the turn is recorded and
-    the same each time a stored turn is loaded.
-    """
-    parts = value.get("parts")
-    if not isinstance(parts, tuple) or not any(
-        isinstance(part, ToolCall) and not part.id for part in parts
-    ):
-        return
-    if not value.get("id"):
-        value["id"] = str(uuid4())
-    filled: list[Any] = []
-    missing = 0
-    for part in parts:
-        if isinstance(part, ToolCall) and not part.id:
-            part = ToolCall.model_construct(
-                kind="tool_call",
-                id=stored_call_id(value["id"], missing),
-                name=part.name,
-                arguments=part.arguments,
-                native=part.native,
-            )
-            missing += 1
-        filled.append(part)
-    value["parts"] = tuple(filled)
 
 
 class LLMUsage(BaseModel):
@@ -325,8 +293,10 @@ class LLMResponse(EventBase):
 
     ``parts`` are the ``nooa.llm`` output parts (``Text``, ``ToolCall``,
     ``Reasoning``); ``output`` gives the turn as a ``nooa.llm.Output`` and
-    ``from_response`` builds the turn from a ``nooa.llm.LLMResponse``. Stored
-    tool calls without an id or a name still load (see ``lenient_tool_call``).
+    ``from_response`` builds the turn from a ``nooa.llm.LLMResponse``. Every
+    tool call needs an id; old stored calls without one get it when storage
+    loads the session. A stored call without a name still loads (see
+    ``lenient_tool_call``).
 
     The runtime builds a fresh object for every call and records it;
     renderers project its conversational fields while telemetry consumers read
@@ -447,7 +417,6 @@ class LLMResponse(EventBase):
             value["replay_scope"] = None
         elif isinstance(value["parts"], (list, tuple)):
             value["parts"] = tuple(_stored_part(part) for part in value["parts"])
-        _assign_call_ids(value)
         for field in ("content", "tool_calls", "reasoning", "llm_state"):
             value.pop(field, None)
         return value
