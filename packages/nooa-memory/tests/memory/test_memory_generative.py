@@ -295,6 +295,23 @@ def test_episode_writer_empty_transcript_skips_llm():
     assert llm.calls == []
 
 
+def test_episode_writer_counts_tokens_in_task_totals():
+    """The episode writer's LLM call adds its usage to the task's token totals."""
+    from nooa_memory.generative import llm_episode_writer
+
+    from nooa.llm import LLMUsage
+    from nooa.runtime.token_usage import get_task_tokens, start_task_tokens
+
+    llm = fake_llm(
+        json.dumps({"noteworthy": True, "episode": "Episode: fixed the bug."}),
+        usage=LLMUsage(input_tokens=120, output_tokens=30),
+    )
+    writer = llm_episode_writer(lambda: llm)
+    start_task_tokens()
+    assert writer("- [Task] fix the bug") == "Episode: fixed the bug."
+    assert get_task_tokens() == {"n_input_tokens": 120, "n_output_tokens": 30}
+
+
 def test_render_recent_events_oldest_first():
     from nooa_memory.generative import render_recent_events
 

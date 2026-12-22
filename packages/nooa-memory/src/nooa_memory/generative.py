@@ -89,11 +89,15 @@ def _extract_json(text: str) -> dict:
 
 
 def _complete(get_llm: Callable[[], LLM], prompt: str) -> str:
-    """Send ``prompt`` as one user input to the ``nooa.llm.LLM`` and return its text."""
+    """Send ``prompt`` as one user input to the ``nooa.llm.LLM`` and return its text.
+
+    The call is counted in the task's token totals, like the runtime's own calls.
+    """
     from nooa.llm import Input, LLMRequest, Text
+    from nooa.runtime.token_usage import call_counting
 
     llm = get_llm()
-    response = llm.call(LLMRequest(turns=(Input(parts=(prompt,)),)))
+    response = call_counting(llm, LLMRequest(turns=(Input(parts=(prompt,)),)))
     return "".join(part.text for part in response.output.parts if isinstance(part, Text))
 
 
