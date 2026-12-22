@@ -18,6 +18,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
+from weakref import ReferenceType
 
 from nooa.agentdoc import pformat
 from nooa.context_blocks import EventStatus
@@ -25,6 +26,13 @@ from nooa.context_blocks.models import Role
 from nooa.events import (
     EventBase,
     Summary,
+)
+from nooa.runtime._context_observation import (
+    _archive_token,
+    _new_compaction_proof,
+    _watch_event_write,
+    defer_context_exports,
+    observe_context,
 )
 from nooa.runtime.context_vars import _current_event_format_var, _generation_call_var
 from nooa.runtime.event_backend import EventBackend, InMemoryBackend
@@ -129,7 +137,11 @@ class EventManager:
         Args:
             backend: Storage backend. Defaults to InMemoryBackend.
         """
-        self._backend: EventBackend = backend if backend is not None else InMemoryBackend()
+        self._archive_state: tuple[EventBackend, object] = (
+            backend if backend is not None else InMemoryBackend(),
+            object(),
+        )
+        self._diagnostic_owner: ReferenceType[Any] | None = None
         self._handlers: dict[str, list[EventHandler]] = defaultdict(list)
         self._close_callbacks: list[Callable[[], Awaitable[None]]] = []
         self._close_task: asyncio.Task[None] | None = None
@@ -332,6 +344,20 @@ class EventManager:
                     logger.warning("Background component cleanup failed", exc_info=True)
         finally:
             _close_drains.reset(token)
+
+    @property
+    def _backend(self) -> EventBackend:
+        return self._archive_state[0]
+
+    @_backend.setter
+    def _backend(self, backend: EventBackend) -> None:
+        if backend is not self._archive_state[0]:
+            # One assignment keeps the backend and its diagnostic epoch coherent.
+            self._archive_state = (backend, object())
+
+    @property
+    def _diagnostic_archive(self) -> object:
+        return self._archive_state[1]
 
     def set_backend(self, backend: EventBackend) -> None:
         """Swap the persistence backend; handlers and middleware are preserved."""
@@ -673,6 +699,7 @@ class EventManager:
         Returns:
             The tag of the created or reused Summary (e.g., "2..40").
         """
+        archive_token = _archive_token(self)
         # Parse tag numbers for range calculation
         start_num = self._parse_tag_start(start_tag)
         end_num = self._parse_tag_end(end_tag)
@@ -709,6 +736,8 @@ class EventManager:
         # is an error that leaves history unchanged.
         if tags_to_collapse == [summary_tag]:
             existing = self._backend.get(summary_tag)
+            changed = False
+            write_confirmed = True
             if (start_num, end_num) != (actual_start, actual_end):
                 raise ValueError(
                     f"Events '{start_tag}'..'{end_tag}' are already collapsed into "
@@ -720,7 +749,29 @@ class EventManager:
                 and isinstance(existing, Summary)
                 and summary_text != existing.summary_text
             ):
-                self._backend.update(summary_tag, summary_text=summary_text)
+                backend = self._backend
+                if archive_token is None:
+                    updated = backend.update(summary_tag, summary_text=summary_text)
+                else:
+                    with _watch_event_write(
+                        backend, summary_tag, existing.id, expected_status=None
+                    ) as receipt:
+                        updated = backend.update(summary_tag, summary_text=summary_text)
+                    write_confirmed = receipt is not None and receipt.confirmed
+                if not updated:
+                    # Preserve collapse's return contract, but do not claim a
+                    # successful rewrite when storage refused the update.
+                    return summary_tag
+                changed = True
+            if isinstance(existing, Summary):
+                observe_context(
+                    self,
+                    "collapse",
+                    summary=existing,
+                    action="rewrite" if changed else "noop",
+                    archive_token=archive_token,
+                    write_confirmed=write_confirmed,
+                )
             return summary_tag
         if self._backend.get(summary_tag) is not None:
             raise ValueError(
@@ -728,23 +779,8 @@ class EventManager:
                 f"summary tag '{summary_tag}' already exists"
             )
 
-        # Archive the events and remove from active list
-        for tag in tags_to_collapse:
-            self._backend.set_status(tag, EventStatus.ARCHIVED)
-            self._backend.remove_active_tag(tag)
-
-        # Find insertion point (where first collapsed tag was)
-        first_collapsed_start = self._parse_tag_start(tags_to_collapse[0])
-        insert_idx = 0
-        active_tags = self._backend.active_tags()
-        for i, tag in enumerate(active_tags):
-            if self._parse_tag_start(tag) > first_collapsed_start:
-                insert_idx = i
-                break
-        else:
-            insert_idx = len(active_tags)
-
-        # Create the Summary
+        # Prepare diagnostic child identities before any archive updates. Slow
+        # optional storage reads must not separate a commit from notification.
         summary = Summary(
             source_call_ids=sorted(source_call_ids),
             summary_tag=summary_tag,
@@ -762,6 +798,46 @@ class EventManager:
             ),
         )
         summary.tag = summary_tag
+        confirmation = _new_compaction_proof()
+        finish = observe_context(
+            self,
+            "collapse",
+            summary=summary,
+            action="create",
+            defer_export=True,
+            archive_token=archive_token,
+            confirmation=confirmation,
+        )
+
+        # Archive the events and remove from active list
+        all_archived = True
+        for tag in tags_to_collapse:
+            backend = self._backend
+            expected_id = confirmation.expected.get(tag) if confirmation is not None else None
+            if confirmation is not None and expected_id is not None:
+                with _watch_event_write(backend, tag, expected_id) as receipt:
+                    confirmed = backend.set_status(tag, EventStatus.ARCHIVED)
+                if confirmed is True and receipt is not None and receipt.confirmed:
+                    confirmation.confirmed.add(expected_id)
+            else:
+                confirmed = backend.set_status(tag, EventStatus.ARCHIVED)
+            all_archived = all_archived and confirmed is True
+            self._backend.remove_active_tag(tag)
+        if not all_archived:
+            # Keep the existing mutation/return contract, but leave the prepared
+            # observation omitted rather than claim unconfirmed archival.
+            finish = None
+
+        # Find insertion point (where first collapsed tag was)
+        first_collapsed_start = self._parse_tag_start(tags_to_collapse[0])
+        insert_idx = 0
+        active_tags = self._backend.active_tags()
+        for i, tag in enumerate(active_tags):
+            if self._parse_tag_start(tag) > first_collapsed_start:
+                insert_idx = i
+                break
+        else:
+            insert_idx = len(active_tags)
 
         # Store via backend (this adds to events list and tag mapping)
         # But we need to insert at specific position, so use lower-level methods
@@ -774,7 +850,12 @@ class EventManager:
 
         # Emit symmetrically with add() so "Summary" subscribers actually
         # see collapses. Historically collapse() was silent.
-        self._emit(summary)
+        # This also defers diagnostic reads' exports through all nested type
+        # and wildcard handlers, without changing their order or error policy.
+        if archive_token is not None and archive_token is not self._diagnostic_archive:
+            finish = None
+        with defer_context_exports(finish):
+            self._emit(summary)
 
         return summary_tag
 

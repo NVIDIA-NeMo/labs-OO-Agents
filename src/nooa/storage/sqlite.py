@@ -472,6 +472,46 @@ class SQLiteEventBackend:
                 return None
             return self._try_deserialize(row[0], context=f"get_by_id({event_id})")
 
+    def _write_event_row(
+        self, tag: str, event: EventBase, new_data: str, receipt_status: EventStatus | None
+    ) -> None:
+        from nooa.runtime._context_observation import _event_receipt_requested, _record_event_write
+
+        update = "UPDATE events SET data = ?, status = ? WHERE tag = ?"
+        params = (new_data, event.status.value, tag)
+        recording = _event_receipt_requested(
+            self, tag, receipt_status
+        ) and sqlite3.sqlite_version_info >= (
+            3,
+            35,
+            0,
+        )
+        written = []
+        with self._conn:
+            try:
+                cursor = self._conn.execute(
+                    update + (" RETURNING event_id" if recording else ""), params
+                )
+            except sqlite3.OperationalError as exc:
+                if not (
+                    recording
+                    and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
+                    and str(exc) == 'near "RETURNING": syntax error'
+                ):
+                    raise
+                # Only a refused receipt clause may use the original SQL.
+                # Busy, integrity, I/O and commit errors retain the backend's
+                # ordinary propagation/reconnect policy without an extra write.
+                recording = False
+                cursor = self._conn.execute(update, params)
+            try:
+                if recording:
+                    written = cursor.fetchall()  # The unique tag selects at most one row.
+            finally:
+                cursor.close()
+        if written and written[0][0] == event.id:
+            _record_event_write(self, tag, event.id, receipt_status)
+
     def update(self, tag: str, **fields: object) -> bool:
         def _do_update() -> bool:
             row = self._conn.execute("SELECT data FROM events WHERE tag = ?", (tag,)).fetchone()
@@ -486,11 +526,7 @@ class SQLiteEventBackend:
                 elif hasattr(event, key):
                     setattr(event, key, value)
             new_data = self._serialize(event)
-            with self._conn:
-                self._conn.execute(
-                    "UPDATE events SET data = ?, status = ? WHERE tag = ?",
-                    (new_data, event.status.value, tag),
-                )
+            self._write_event_row(tag, event, new_data, None)
             return True
 
         return self._retry_on_io_error(_do_update)
@@ -525,11 +561,7 @@ class SQLiteEventBackend:
                 return False
             event.status = status
             new_data = self._serialize(event)
-            with self._conn:
-                self._conn.execute(
-                    "UPDATE events SET data = ?, status = ? WHERE tag = ?",
-                    (new_data, status.value, tag),
-                )
+            self._write_event_row(tag, event, new_data, status)
             return True
 
         return self._retry_on_io_error(_do_set_status)

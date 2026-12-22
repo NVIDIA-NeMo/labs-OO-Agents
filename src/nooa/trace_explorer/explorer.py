@@ -521,6 +521,13 @@ def _load_spans(trace_path: str | Path) -> list[dict[str, Any]]:
                                 for span in ss.get("spans", []):
                                     span["_resource"] = resource
                                     spans.append(_normalize_otlp_span(span))
+                    elif (
+                        isinstance(raw.get("nooaJournal"), dict)
+                        and raw["nooaJournal"].get("format") == "nooa.message_journal"
+                    ):
+                        # Portable journals mix typed message records with OTLP.
+                        # They are not spans; diagnostics use the OTLP records only.
+                        continue
                     else:
                         # Legacy flat span format
                         spans.append(_normalize_otlp_span(raw))
@@ -1940,6 +1947,24 @@ class TraceExplorer:
         # This is the unified tree structure with depth and parent-child relationships
         self._all_sessions = _get_all_sessions(sessions)
         self._session_by_id = {s.session_id: s for s in self._all_sessions}
+
+    async def get_context_diagnostics_data(self) -> dict[str, Any]:
+        """Return bounded compaction/read metadata collected by context_diagnostics().
+
+        Reuses the loaded trace records. Missing metadata, usage or call links
+        remain unknown; public API returns do not establish model evidence use.
+        Coverage is local to explicit captures, not a completeness guarantee for
+        the file or every evidence path. No prompt or response bodies are returned.
+        """
+        from nooa.trace_explorer.context_diagnostics import build_context_diagnostics
+
+        return build_context_diagnostics(self._raw_spans)
+
+    async def get_context_diagnostics(self) -> str:
+        """Describe captured compactions, public reads and subsequent logical calls."""
+        from nooa.trace_explorer.context_diagnostics import format_context_diagnostics
+
+        return format_context_diagnostics(await self.get_context_diagnostics_data())
 
     def _find_session(self, session_id: str) -> AgentSession | None:
         """Find a session by ID (supports both short 6-char and full IDs)."""
@@ -6052,6 +6077,11 @@ Examples (experiment mode):
     parser.add_argument("--search", metavar="PATTERN", help="Search for regex pattern")
     parser.add_argument("--diff", metavar="OTHER", help="Compare with another trace file")
     parser.add_argument("--timeline", action="store_true", help="Show chronological event timeline")
+    parser.add_argument(
+        "--context-diagnostics",
+        action="store_true",
+        help="Show opt-in compaction and archived-read metadata (with --json for structured output)",
+    )
     parser.add_argument("--first-error", action="store_true", help="Jump to the first error")
     parser.add_argument("--raw", metavar="SPAN_ID", help="Show raw span data for given span ID")
     parser.add_argument("--api-help", action="store_true", help="Show API guide")
@@ -6074,6 +6104,28 @@ Examples (experiment mode):
     )
 
     args = parser.parse_args()
+
+    if args.context_diagnostics and any(
+        (
+            args.session,
+            args.turn is not None,
+            args.errors,
+            args.failures,
+            args.eval,
+            args.search,
+            args.diff,
+            args.timeline,
+            args.first_error,
+            args.raw,
+            args.harness,
+            args.root_generation is not None,
+            args.span_id,
+            args.experiment,
+            args.install_skill,
+            args.api_help,
+        )
+    ):
+        parser.error("--context-diagnostics cannot be combined with another report or selection")
 
     # Handle --api-help and --install-skill without requiring trace file
     if args.api_help:
@@ -6132,6 +6184,7 @@ Examples (experiment mode):
                 and not args.diff
                 and not args.raw
                 and not args.harness
+                and not args.context_diagnostics
                 and not args.root_generation
             ):
                 trace = await _try_thin_client(args.viewer, args.session_id)
@@ -6159,6 +6212,17 @@ Examples (experiment mode):
     # Handle commands
     def _print_json(data: Any) -> None:
         print(json.dumps(data, indent=2, default=str))
+
+    if args.context_diagnostics:
+        try:
+            if args.json:
+                _print_json(await trace.get_context_diagnostics_data())
+            else:
+                print(await trace.get_context_diagnostics())
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        return
 
     # --span-id takes priority: jump directly to that span
     if args.span_id:
