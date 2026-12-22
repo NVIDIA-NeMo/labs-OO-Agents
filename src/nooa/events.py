@@ -94,12 +94,32 @@ class Reasoning(EventBase):  # type: ignore[misc]
     content: Annotated[str, Field(description="Chain-of-thought reasoning content")]
 
 
+def _bound_trace_text(text: str) -> str:
+    """Shorten ``text`` for a trace span event to ``TruncationConfig.trace_event_text_chars``."""
+    from nooa._bounded_text import cut_text
+    from nooa.config import TruncationConfig, effective
+
+    limit = effective(TruncationConfig).trace_event_text_chars
+    return text if limit is None else cut_text(text, limit)
+
+
+def _trace_content(name: str, content: str) -> tuple[str, dict[str, Any]]:
+    """Return a trace event of ``name`` with a bounded ``content`` attribute."""
+    return name, {
+        "nooa.event.content": _bound_trace_text(content),
+        "nooa.event.content_chars": len(content),
+    }
+
+
 class Error(EventBase):  # type: ignore[misc]
     """Error for LLM retry."""
 
     _role: ClassVar[Role] = Role.USER
 
     content: Annotated[str, Field(description="Error message for LLM retry")]
+
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        return _trace_content("nooa.error", self.content)
 
 
 class DebugTrace(EventBase):  # type: ignore[misc]
@@ -113,6 +133,9 @@ class DebugTrace(EventBase):  # type: ignore[misc]
 
     content: Annotated[str, Field(description="Debug information for trace inspection")]
 
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        return _trace_content("nooa.debug", self.content)
+
 
 class Feedback(EventBase):  # type: ignore[misc]
     """Execution feedback when target method not yet defined."""
@@ -120,6 +143,9 @@ class Feedback(EventBase):  # type: ignore[misc]
     _role: ClassVar[Role] = Role.USER
 
     content: Annotated[str, Field(description="Execution feedback content")]
+
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        return _trace_content("nooa.feedback", self.content)
 
 
 class TextOnlyReply(EventBase):  # type: ignore[misc]
@@ -660,6 +686,103 @@ class Summary(EventBase):  # type: ignore[misc]
     )
     doc: str = Field(default="", description="Usage hint for accessing collapsed events")
 
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        return "nooa.compaction.applied", {
+            "nooa.compaction.summary_tag": self.summary_tag,
+            "nooa.compaction.collapsed_count": len(self.children_tags),
+            "nooa.compaction.has_summary": self.summary_text is not None,
+            "nooa.compaction.summary_chars": len(self.summary_text or ""),
+        }
+
+
+class SummaryFailed(EventBase):  # type: ignore[misc]
+    """Durable record of one failed automatic summary attempt.
+
+    Recorded in the summarized agent's history by ``TokenBudgetSummarizer``
+    whenever a summary attempt leaves history unchanged, so the reason
+    survives in snapshots, session storage and traces. ``Role.METADATA``: it
+    is stored but never rendered into a model prompt.
+
+    ``reason`` is one of ``length`` (the reply hit its token limit), ``error``
+    (the provider reported ``finish_reason="error"``), ``exception`` (the
+    request or its processing raised), ``tool_call`` (the reply only called
+    tools), ``empty`` (no usable text), ``stale`` (the source events changed
+    before the summary could be applied) or ``other``.
+    """
+
+    _role: ClassVar[Role] = Role.METADATA
+
+    start_tag: Annotated[str, Field(description="First tag of the range to summarize")] = ""
+    end_tag: Annotated[str, Field(description="Last tag of the range to summarize")] = ""
+    path: Annotated[
+        str,
+        Field(description="'cached' (reused the parent request) or 'state' (dedicated request)"),
+    ] = ""
+    reason: Annotated[
+        str,
+        Field(description="length | error | exception | tool_call | empty | stale | other"),
+    ] = "other"
+    message: Annotated[str, Field(description="Human-readable failure message")] = ""
+    finish_reason: Annotated[
+        str | None, Field(description="finish_reason of the last summary response, if any")
+    ] = None
+    input_tokens: Annotated[
+        int | None, Field(description="Input tokens of the last summary response, if known")
+    ] = None
+    output_tokens: Annotated[
+        int | None, Field(description="Output tokens of the last summary response, if known")
+    ] = None
+    content_chars: Annotated[
+        int | None, Field(description="Length of the last response's text content, if any")
+    ] = None
+    tool_calls: list[dict[str, str]] = Field(
+        default_factory=list,
+        description=(
+            "Tool calls of the last response: name and code/arguments bounded by "
+            "TruncationConfig.summary_failure_argument_chars"
+        ),
+    )
+    retried: Annotated[bool, Field(description="Whether the tool_choice='none' retry ran")] = False
+    first_reason: Annotated[
+        str | None, Field(description="Why the first answer was unusable, when the retry ran")
+    ] = None
+    retry_outcome: Annotated[
+        str | None, Field(description="The retry's outcome (a reason, or 'ok'), when it ran")
+    ] = None
+    consecutive_failures: Annotated[
+        int, Field(description="Consecutive failed summaries, including this one")
+    ] = 0
+    pause_calls: Annotated[
+        int, Field(description="Eligible calls summarization now skips (0: no pause)")
+    ] = 0
+    exception_type: Annotated[
+        str | None, Field(description="Qualified type of the underlying exception, if any")
+    ] = None
+    exception_message: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Message of the underlying exception, bounded by "
+                "TruncationConfig.summary_failure_message_chars"
+            )
+        ),
+    ] = None
+
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        prefix = "nooa.compaction."
+        fields = self.model_dump(
+            mode="json", exclude={"id", "tag", "timestamp", "status", "metadata", "event_type"}
+        )
+        calls = fields.pop("tool_calls", None) or []
+        attrs = {prefix + key: value for key, value in fields.items() if value is not None}
+        attrs[prefix + "tool_calls.names"] = [str(call.get("name", "")) for call in calls]
+        attrs[prefix + "message"] = _bound_trace_text(self.message)
+        attrs[prefix + "message_chars"] = len(self.message)
+        if isinstance(self.exception_message, str):
+            attrs[prefix + "exception_message"] = _bound_trace_text(self.exception_message)
+            attrs[prefix + "exception_message_chars"] = len(self.exception_message)
+        return "nooa.compaction.failed", attrs
+
 
 class SystemPrompt(EventBase):  # type: ignore[misc]
     """Snapshot of the static SYSTEM-role content for an LLM call.
@@ -716,6 +839,7 @@ Event = (
     | PythonOutput
     | Notification
     | Summary
+    | SummaryFailed
     | BeforeTurn
     | AfterTurn
     | SessionResumed

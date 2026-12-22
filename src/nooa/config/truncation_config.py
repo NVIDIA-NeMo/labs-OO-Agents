@@ -26,10 +26,13 @@ Two layers of bounds:
      handles overflow at the assembly step.
    - ``state_format`` (``FormatConfig``): the agent's ``state`` context block
      (its field values, every turn).
-3. **Char budgets of other model-visible text** (top level):
+3. **Char budgets of other model- or reader-visible text** (top level):
    ``placeholder_chars`` (one docstring ``{expr}``),
-   ``trace_code_preview_chars`` (code in trace previews); in ``capture``:
-   ``max_shell_output`` (shell command results).
+   ``trace_code_preview_chars`` (code in trace previews),
+   ``trace_event_text_chars`` (event text in trace span events),
+   ``summary_failure_argument_chars`` and ``summary_failure_message_chars``
+   (tool arguments and exception/failure messages in ``SummaryFailed`` records);
+   in ``capture``: ``max_shell_output`` (shell command results).
 
 Read the config in force with ``nooa.config.effective(TruncationConfig)``, when
 the limit is applied. Limits of a package (job tails, repository
@@ -308,6 +311,36 @@ class TruncationConfig(BaseModel):
             )
         ),
     ] = 10_000
+    trace_event_text_chars: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Most characters of an event's text (Error, DebugTrace, Feedback, "
+                "SummaryFailed messages) kept in its trace span event attribute; longer "
+                "text keeps its head and tail around a cut line. None: whole."
+            )
+        ),
+    ] = 1_000
+    summary_failure_argument_chars: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Most characters of each tool call's code or arguments kept in a "
+                "SummaryFailed record; longer text keeps its head and tail around a "
+                "cut line. None: whole."
+            )
+        ),
+    ] = 200
+    summary_failure_message_chars: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Most characters of a failure or exception message kept in a "
+                "SummaryFailed record; longer text keeps its head and tail around a "
+                "cut line. None: whole."
+            )
+        ),
+    ] = 2_000
     capture: CaptureConfig = CaptureConfig()
     media_capture: MediaCaptureConfig = MediaCaptureConfig()
     # Generous: rendered every turn, especially PythonOutput.value (the LLM
@@ -332,12 +365,16 @@ class TruncationConfig(BaseModel):
             v = getattr(self, name)
             if v is not None and v <= 0:
                 errors.append(f"{name} must be > 0 or None, got {v}")
-        if self.placeholder_chars is not None and self.placeholder_chars <= 0:
-            errors.append(f"placeholder_chars must be > 0 or None, got {self.placeholder_chars}")
-        if self.trace_code_preview_chars is not None and self.trace_code_preview_chars <= 0:
-            errors.append(
-                f"trace_code_preview_chars must be > 0 or None, got {self.trace_code_preview_chars}"
-            )
+        for name in (
+            "placeholder_chars",
+            "trace_code_preview_chars",
+            "trace_event_text_chars",
+            "summary_failure_argument_chars",
+            "summary_failure_message_chars",
+        ):
+            v = getattr(self, name)
+            if v is not None and v <= 0:
+                errors.append(f"{name} must be > 0 or None, got {v}")
         if errors:
             raise ValueError("Invalid TruncationConfig:\n" + "\n".join(f"  - {e}" for e in errors))
         return self

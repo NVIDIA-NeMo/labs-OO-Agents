@@ -1113,6 +1113,37 @@ class OpenInferenceHooks:
             span.set_status(Status(StatusCode.OK))
         span.end(end_time=end_time_ns)
 
+    def on_trace_event(
+        self,
+        name: str,
+        attributes: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Add a recorded event (summary, failure, debug note) to the innermost active span.
+
+        Span events carry the event's structured attributes, so a trace shows
+        when history was compacted or a turn went wrong, next to the spans of
+        that turn. With no active span (nothing traced), the event is skipped.
+        """
+        spans = _get_active_spans()
+        span = next(reversed(spans.values()), None) if spans else None
+        if span is None:
+            return
+        clean: dict[str, Any] = {}
+        for key, value in (attributes or {}).items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                value = [
+                    str(item) if not isinstance(item, (bool, int, float, str)) else item
+                    for item in value
+                ]
+            elif not isinstance(value, (bool, int, float, str)):
+                value = str(value)
+            clean[key] = value
+        with contextlib.suppress(Exception):
+            span.add_event(name, attributes=clean, timestamp=time.time_ns())
+
     def _find_current_call_id(self) -> str | None:
         """Find the current agent call_id from active spans."""
         active = _get_active_spans()
@@ -1171,6 +1202,9 @@ def _llm_call_attributes(
     turn_number: int | None = None,
     strategy: str | None = None,
     llm_client: Any = None,
+    purpose: str | None = None,
+    retry: bool | None = None,
+    tool_choice: str | None = None,
     **_: Any,
 ) -> dict[str, Any]:
     """Attributes of an ``llm_call`` span: OpenInference/GenAI names, no message text."""
@@ -1191,6 +1225,12 @@ def _llm_call_attributes(
         attrs["nooa.llm.turn_index"] = turn_number
     if strategy:
         attrs["generation.strategy"] = strategy
+    # "compaction" for a summarizer's call; agent turns carry "policy".
+    attrs["nooa.llm.purpose"] = purpose or "policy"
+    if retry is not None:
+        attrs["nooa.llm.retry"] = bool(retry)
+    if tool_choice:
+        attrs["nooa.llm.tool_choice"] = str(tool_choice)
 
     model = getattr(llm_client, "model", None) or getattr(response, "model_name", None)
     if model:
@@ -1199,6 +1239,11 @@ def _llm_call_attributes(
     raw_model = getattr(getattr(response, "raw_response", None), "model", None)
     if isinstance(raw_model, str) and raw_model:
         attrs["gen_ai.response.model"] = raw_model
+    raw = getattr(response, "raw_response", None)
+    raw_id = raw.get("id") if isinstance(raw, dict) else getattr(raw, "id", None)
+    if isinstance(raw_id, str) and raw_id:
+        # The served response id: joins this span to provider and Gym records.
+        attrs["gen_ai.response.id"] = raw_id
 
     level = getattr(llm_client, "reasoning_level", None)
     attrs["nooa.llm.reasoning.level"] = str(level) if level is not None else "default"

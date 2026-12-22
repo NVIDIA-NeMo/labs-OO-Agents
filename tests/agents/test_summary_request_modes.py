@@ -8,7 +8,7 @@ from nooa import Agent
 from nooa.agents import TokenBudgetSummarizer
 from nooa.agents.summarization import copy_request_structure, summary_fork_active
 from nooa.config.summarizer_config import TokenBudgetConfig
-from nooa.events import Message
+from nooa.events import Message, SummaryFailed
 from nooa.runtime.middleware import LLMCallContext
 from nooa.unifiedllm import CacheBoundary, FakeLLMClient, LLMResponse, LLMUsage, ToolCall
 
@@ -156,7 +156,12 @@ async def test_cached_summary_never_executes_tools_or_collapses_on_tool_reply():
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
         summarizer._apply_pending_summary()
-        assert agent.event_manager.keys() == ["1", "2", "3"]
+        [tag] = [t for t, e in agent.event_manager.items() if isinstance(e, SummaryFailed)]
+        assert agent.event_manager.keys() == ["1", "2", "3", tag]
+        failure = agent.event_manager[tag]
+        # The request offered no tools, so the tool_choice "none" retry could not help.
+        assert (failure.reason, failure.path, failure.retried) == ("tool_call", "cached", False)
+        assert failure.tool_calls == [{"name": "execute_python", "arguments": "raise Exception()"}]
     finally:
         await agent.aclose()
 
@@ -228,6 +233,31 @@ def test_recorded_assign_then_return_cells_give_the_assigned_summary():
         summary = ast.literal_eval(ast.parse(cell["code"]).body[0].value)
         assert len(summary) > 1000
         assert _final_text_from_tool_calls([python_cell(cell["code"])]) == summary
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        # nano35-sft's first summary answer in SWE-bench Pro capture run 24454176.
+        (
+            "# Let me write the context checkpoint as plain text\n"
+            'checkpoint = """CONTEXT CHECKPOINT (events 1-638) TASK: fix"""',
+            "CONTEXT CHECKPOINT (events 1-638) TASK: fix",
+        ),
+        ("checkpoint = 'text'", "text"),
+        ("checkpoint = 'a'\ns = 'b'", None),
+        ("checkpoint = 'a'\nprint(checkpoint)", None),
+        ("checkpoint = f'{x}'", None),
+        ("checkpoint: str = 'a'", None),
+        ("a = b = 'x'", None),
+        ("x.checkpoint = 'a'", None),
+        ("checkpoint = 1", None),
+    ],
+)
+def test_codeact_v2_lone_string_assignment_is_the_answer(code, expected):
+    from nooa.agents.summarization import _final_text_from_tool_calls
+
+    assert _final_text_from_tool_calls([python_cell(code)]) == expected
 
 
 def test_only_code_tools_and_single_calls_carry_a_final_answer():

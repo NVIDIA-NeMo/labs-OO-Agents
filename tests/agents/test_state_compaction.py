@@ -16,7 +16,7 @@ from nooa.context_blocks import ScopedContext
 from nooa.context_blocks.events import ToolCallEvent, ToolResult
 from nooa.default_context_view import PredictView
 from nooa.errors import SummarizationError
-from nooa.events import Message
+from nooa.events import Message, SummaryFailed
 from nooa.runtime.harness_metrics import HarnessMetrics, harness_metrics_session
 from nooa.runtime.middleware import LLMCallContext
 from nooa.strategies import CodeActStrategy, PredictStrategy
@@ -59,6 +59,18 @@ async def dispatch(ctx, tokens=1000):
 
 async def trigger(agent, ctx):
     return await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+
+
+def history(agent):
+    """Tags of the stored history, without SummaryFailed records (metadata, never shown)."""
+    return [
+        tag for tag, event in agent.event_manager.items() if not isinstance(event, SummaryFailed)
+    ]
+
+
+def failures(agent):
+    """The SummaryFailed records in the agent's history, oldest first."""
+    return [event for event in agent.event_manager.values() if isinstance(event, SummaryFailed)]
 
 
 async def test_under_budget_does_not_prepare_summary_source(monkeypatch):
@@ -244,7 +256,9 @@ async def test_collapsed_source_never_replaces_history():
     agent.event_manager.collapse("2", "3", "other")
     before = agent.event_manager.keys()
     summarizer._apply_pending_summary()
-    assert agent.event_manager.keys() == before
+    assert history(agent) == before
+    [failure] = failures(agent)
+    assert (failure.reason, failure.path, failure.consecutive_failures) == ("stale", "state", 0)
     await agent.aclose()
 
 
@@ -310,7 +324,7 @@ async def test_summary_overflow_cannot_retry_without_its_source_task(caplog):
     await summarizer._pending_task
     summarizer._apply_pending_summary()
     assert ctx.client.acall.await_count == 1
-    assert agent.event_manager.keys() == ["1", "2", "3", "4"]
+    assert history(agent) == ["1", "2", "3", "4"]
     assert summarizer._pending_summary is None
     assert "Summary source task is no longer active" in caplog.text
     await agent.aclose()
@@ -356,7 +370,9 @@ async def test_bad_summary_preserves_history(bad):
     await trigger(agent, ctx)
     await summarizer._pending_task
     summarizer._apply_pending_summary()
-    assert agent.event_manager.keys() == ["1", "2", "3", "4"]
+    assert history(agent) == ["1", "2", "3", "4"]
+    [failure] = failures(agent)
+    assert failure.reason == ("exception" if isinstance(bad, Exception) else "empty")
     await agent.aclose()
 
 
@@ -434,7 +450,9 @@ async def test_truncated_valid_json_summary_preserves_history(finish):
     assert summarizer._pending_summary is None
     assert agent.llm.acall.await_count == 1
     summarizer._apply_pending_summary()
-    assert agent.event_manager.keys() == ["1", "2", "3", "4"]
+    assert history(agent) == ["1", "2", "3", "4"]
+    [failure] = failures(agent)
+    assert (failure.reason, failure.path, failure.finish_reason) == (finish, "state", finish)
     await agent.aclose()
 
 
@@ -784,6 +802,16 @@ async def test_a_long_failure_detail_keeps_its_root_cause(caplog):
     await agent.aclose()
 
 
+def history_keys(agent):
+    """Event keys without SummaryFailed records, which #805 adds on every failure."""
+    return [k for k, e in agent.event_manager.items() if not isinstance(e, SummaryFailed)]
+
+
+def failure_events(agent):
+    """SummaryFailed events in the agent's history."""
+    return [e for e in agent.event_manager.values() if isinstance(e, SummaryFailed)]
+
+
 @pytest.mark.parametrize("on_failure", ["warn", "raise"])
 async def test_a_failed_tools_off_retry_is_one_failure_with_its_own_cause(on_failure):
     """A cached summary retried with tool_choice "none" fails once, with the retry's error."""
@@ -824,7 +852,8 @@ async def test_a_failed_tools_off_retry_is_one_failure_with_its_own_cause(on_fai
         assert metrics.summary_failures == 1
         assert metrics.summary_failure_errors == ["TimeoutError: retry timed out"]
         assert summarizer._pending_summary is None
-        assert agent.event_manager.keys() == ["1", "2", "3"]
+        assert history_keys(agent) == ["1", "2", "3"]
+        assert len(failure_events(agent)) == 1
     finally:
         await agent.aclose()
 
@@ -854,7 +883,12 @@ async def test_a_recovered_summary_overflow_names_the_provider_error(caplog, on_
     (detail,) = metrics.summary_failure_errors
     assert "Summary source task is no longer active" in detail
     assert "maximum context length is 10000 tokens" in detail
-    assert agent.event_manager.keys() == ["1", "2", "3", "4"]
+    assert history_keys(agent) == ["1", "2", "3", "4"]
+    [failure] = failure_events(agent)
+    assert "Summary source task is no longer active" in failure.message
+    assert "maximum context length is 10000 tokens" in failure.message
+    assert failure.exception_type == "builtins.RuntimeError"
+    assert "maximum context length is 10000 tokens" in (failure.exception_message or "")
     await agent.aclose()
 
 
@@ -933,7 +967,8 @@ async def test_raise_mode_ends_the_request_with_a_summarization_error():
         await trigger(agent, ctx)
     assert isinstance(raised.value.__cause__, RuntimeError)
     summarizer._apply_pending_summary()
-    assert agent.event_manager.keys() == ["1", "2", "3", "4"]
+    assert history_keys(agent) == ["1", "2", "3", "4"]
+    assert len(failure_events(agent)) == 1
     await agent.aclose()
 
 
