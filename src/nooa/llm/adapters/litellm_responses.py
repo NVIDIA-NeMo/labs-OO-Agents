@@ -395,11 +395,11 @@ class LiteLLMResponsesAdapter(LLMAdapterBase):
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
-        return self._rejected.send(request, self._send_once)
+        return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
-        return await self._rejected.asend(request, self._asend_once)
+        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one ``litellm.responses`` call."""

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import threading
 from typing import Any, ClassVar
 
@@ -33,6 +34,7 @@ from nooa.llm.estimate import (
     DEFAULT_TOKENS_PER_CHAR,
     MEDIA_CHARS,
     REASONING_CHARS,
+    calibrated,
     default_estimate,
     estimate_text_tokens,
 )
@@ -63,11 +65,14 @@ class ScriptedAdapter(LLMAdapterBase):
         return LLMResponse(output=Output(parts=(Text(text="ok"),)), usage=usage, model_name="m")
 
     def send(self, request: LLMRequest) -> LLMResponse:
-        return self._reply()
+        return self._calibrating(lambda sent: self._reply())(request)
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
-        await asyncio.sleep(0)
-        return self._reply()
+        async def once(sent: LLMRequest) -> LLMResponse:
+            await asyncio.sleep(0)
+            return self._reply()
+
+        return await self._acalibrating(once)(request)
 
 
 def _request(text: str) -> LLMRequest:
@@ -98,7 +103,7 @@ def test_default_estimate_of_turns_counts_every_part():
     assert default_estimate(turns, 1.0) == 40 + 120 + 8 + 12 + len("look") + len('{"q": 1}')
     llm = fake_llm()
     expected = sum(
-        round(default_estimate((turn,), 1.0) * DEFAULT_TOKENS_PER_CHAR) for turn in turns
+        math.ceil(default_estimate((turn,), 1.0) * DEFAULT_TOKENS_PER_CHAR) for turn in turns
     )
     assert llm.estimate_tokens(turns) == expected
 
@@ -131,7 +136,7 @@ def test_default_estimate_of_a_request_adds_tools_and_output_type():
     extra = len("weather") + len("Weather in a city.") + 2 * _schema_chars(Args)
     assert default_estimate(request, 1.0) == 400 + extra
     llm = LLM(ScriptedAdapter(None), model="m")
-    assert llm.estimate_tokens(request) == llm.estimate_tokens(turns) + round(
+    assert llm.estimate_tokens(request) == llm.estimate_tokens(turns) + math.ceil(
         extra * DEFAULT_TOKENS_PER_CHAR
     )
 
@@ -147,8 +152,35 @@ def test_media_and_opaque_reasoning_count_an_allowance():
 
 def test_estimate_text_tokens_without_a_model_uses_the_default_ratio():
     assert estimate_text_tokens(None, "") == 0
-    assert estimate_text_tokens(object(), "x" * 100) == 25
+    assert estimate_text_tokens(None, "x" * 100) == 25
     assert estimate_text_tokens(fake_llm(), "x" * 100) == 25
+
+
+def test_tiny_parts_round_up_per_item_and_stay_additive():
+    llm = fake_llm()
+    parts = ["x"] * 100
+    assert llm.estimate_tokens(parts) == 100  # each non-empty part is at least one token
+    assert llm.estimate_tokens(["x" * 6]) == 2
+    assert llm.estimate_tokens([""]) == 0
+    # rounding is per item: one turn holding both parts rounds once
+    assert llm.estimate_tokens([Input(parts=("x", "x"))]) == 1
+    assert llm.estimate_tokens(["x", "x"]) == 2
+
+
+def test_apply_context_budget_without_a_counter_uses_the_default_estimate():
+    from types import SimpleNamespace
+
+    from nooa.context_view import Block, apply_context_budget
+
+    old, new = Block(key="old", content="a" * 100), Block(key="new", content="b" * 100)
+    # 25 + 25 default tokens: a budget of 50 keeps both, one of 49 evicts the old block
+    for budget, evicted in ((50, False), (49, True)):
+        call = SimpleNamespace(context_budget=budget, context_token_counter=None)
+        result = apply_context_budget([old, new], call=call, evictable=[old])  # type: ignore[arg-type]
+        assert result[1] is new
+        assert (result[0] is not old) is evicted
+        if evicted:
+            assert result[0].content == "EVICTED: over context budget (block_tokens=25)"
 
 
 # ---- calibration ----
@@ -161,10 +193,79 @@ async def test_a_reply_calibrates_the_adapter_ratio():
     assert llm.estimate_tokens(request) == 250  # the default before any reply
     await llm.acall(request)
     assert llm.estimate_tokens(request) == 600
-    # later replies move the ratio halfway towards theirs
+    # a later reply adds to the decayed sums: (600 * 0.8 + 200) / (1000 * 0.8 + 1000)
     adapter.input_tokens = 200
+    await llm.acall(request)
+    assert llm.estimate_tokens(request) == math.ceil(1_000 * 680 / 1_800)
+
+
+def test_a_sync_call_calibrates_the_adapter_ratio():
+    llm = LLM(ScriptedAdapter(input_tokens=600), model="m")
+    request = _request("x" * 1_000)
     llm.call(request)
-    assert llm.estimate_tokens(request) == 400
+    assert llm.estimate_tokens(request) == 600
+
+
+async def test_a_tiny_reply_barely_moves_the_ratio_of_large_requests():
+    adapter = ScriptedAdapter(input_tokens=10_000)
+    llm = LLM(adapter, model="m")
+    big = _request("x" * 40_000)
+    await llm.acall(big)
+    assert llm.estimate_tokens(big) == 10_000
+    # a short call whose fixed overhead makes its own tokens per character huge
+    adapter.input_tokens = 60
+    await llm.acall(_request("x" * 8))
+    assert llm.estimate_tokens(big) <= 1.5 * 10_000
+    assert llm.estimate_tokens(big) >= 10_000 / 1.5
+
+
+async def test_retries_calibrate_from_the_final_successful_send():
+    from nooa.llm import Transient
+
+    class Flaky(ScriptedAdapter):
+        def __init__(self) -> None:
+            super().__init__(input_tokens=300)
+            self.failures = 2
+
+        def send(self, request: LLMRequest) -> LLMResponse:
+            def once(sent: LLMRequest) -> LLMResponse:
+                if self.failures:
+                    self.failures -= 1
+                    raise Transient("try again")
+                return self._reply()
+
+            return self._calibrating(once)(request)
+
+    async def no_wait(_: float) -> None:
+        return None
+
+    adapter = Flaky()
+    llm = LLM(adapter, model="m", sleep=no_wait, sleep_sync=lambda _: None)
+    request = _request("x" * 1_000)
+    llm.call(request)
+    assert adapter.failures == 0
+    # one sample, from the reply: the failed attempts reported nothing
+    assert adapter._calibration == calibrated(None, request, LLMUsage(input_tokens=300))
+    assert llm.estimate_tokens(request) == 300
+
+
+async def test_a_partial_reply_calibrates_the_ratio():
+    from nooa.llm import OutputLimit
+
+    class CutOff(ScriptedAdapter):
+        async def asend(self, request: LLMRequest) -> LLMResponse:
+            async def once(sent: LLMRequest) -> LLMResponse:
+                raise OutputLimit("cut off", partial=self._reply())
+
+            return await self._acalibrating(once)(request)
+
+    llm = LLM(CutOff(input_tokens=700), model="m")
+    request = _request("x" * 1_000)
+    try:
+        await llm.acall(request)
+    except OutputLimit:
+        pass
+    assert llm.estimate_tokens(request) == 700
 
 
 async def test_a_reply_without_input_tokens_leaves_the_ratio():
@@ -206,7 +307,7 @@ def test_updates_from_threads_keep_the_ratio_in_range():
 
     def observe(tokens: int) -> None:
         for _ in range(200):
-            adapter.observe_usage(request, LLMUsage(input_tokens=tokens))
+            adapter._calibrate(request, LLMUsage(input_tokens=tokens))
 
     threads = [threading.Thread(target=observe, args=(t,)) for t in (20, 40, 60, 80)]
     for thread in threads:

@@ -21,6 +21,7 @@ from nooa.llm import (
     Input,
     InvalidOutput,
     LLMAdapter,
+    LLMAdapterBase,
     LLMRequest,
     LLMResponse,
     LLMUsage,
@@ -62,7 +63,7 @@ def lookup() -> Tool:
     return Tool(name="lookup", description="Look up", parameters_model=Args)
 
 
-class Scripted:
+class Scripted(LLMAdapterBase):
     """Adapter that plays a script: each item is a response to return or an exception to raise."""
 
     def __init__(

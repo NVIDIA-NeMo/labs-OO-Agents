@@ -7,7 +7,8 @@
 request the tools and the output type's schema) and multiplies them by a
 tokens-per-character ratio. Media, files and reasoning without readable text
 count a fixed allowance each, since their real size is known only to the
-provider. ``calibrated`` moves the ratio towards what a reply reported.
+provider. ``calibrated`` folds a reply's reported input tokens into a
+``Calibration``, whose ``ratio`` the estimate then uses.
 
 Everything here is local and synchronous: no network call, no I/O.
 """
@@ -16,8 +17,9 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, NamedTuple
 
 from pydantic import BaseModel
 
@@ -37,13 +39,19 @@ from nooa.llm.types import (
 )
 from nooa.media import Audio, File, Image, Video
 
+if TYPE_CHECKING:
+    from nooa.llm.llm import LLM
+
 __all__ = [
+    "CALIBRATION_DECAY",
     "DEFAULT_TOKENS_PER_CHAR",
     "MEDIA_CHARS",
     "REASONING_CHARS",
+    "Calibration",
     "Part",
     "calibrated",
     "default_estimate",
+    "default_text_estimate",
     "estimate_text_tokens",
 ]
 
@@ -59,8 +67,34 @@ MEDIA_CHARS = 4_000
 REASONING_CHARS = 1_000
 """What one reasoning part without readable text (encrypted or opaque) counts as."""
 
-SMOOTHING = 0.5
-"""Weight of a new reply's ratio against the current one, after the first reply."""
+CALIBRATION_DECAY = 0.8
+"""How much of the earlier replies' sums each new reply keeps.
+
+At 0.8 a reply's weight halves after about three more replies, so the ratio
+follows a change of model or content within a few calls, while each reply
+counts in proportion to its size (see ``Calibration``).
+"""
+
+
+class Calibration(NamedTuple):
+    """Decayed sums of reported input tokens and of the estimated characters they were for.
+
+    ``ratio`` is ``tokens / chars``: each reply weighs as much as its request
+    is large, so a small call (whose fixed overhead makes its own
+    tokens-per-character high) barely moves the ratio of large requests.
+    The tuple is immutable: an owner keeps one and replaces it in one
+    assignment, so concurrent updates never mix two states; when two land
+    at once, the last writer wins (one reply's sample is lost, the ratio
+    stays a valid one).
+    """
+
+    tokens: float
+    chars: float
+
+    @property
+    def ratio(self) -> float:
+        """Tokens per character."""
+        return self.tokens / self.chars
 
 
 def default_estimate(
@@ -68,59 +102,80 @@ def default_estimate(
 ) -> int:
     """The estimated input tokens of ``items``: characters times ``tokens_per_char``.
 
-    Turns and parts are additive: each item is estimated (and rounded) on
-    its own and the results are summed, with no per-message overhead, so
+    Turns and parts are additive: each item of ``items`` is estimated on its
+    own and rounded up to a whole token, then the results are summed, with
+    no per-message overhead, so
     ``default_estimate([a, b]) == default_estimate([a]) + default_estimate([b])``.
-    A request is its turns plus its tools and output type. A bare string
-    counts as one text part.
+    Rounding is per item of the sequence: ``[Input(parts=(a, b))]`` rounds
+    once, ``[a, b]`` twice, so a non-empty item is never 0 tokens and the
+    sum is over by less than one token per item. A request is its turns plus
+    its tools and output type (rounded up once). A bare string counts as
+    one text part.
     """
     if isinstance(items, LLMRequest):
-        extra = sum(
-            len(tool.name) + len(tool.description) + _schema_chars(tool.parameters_model)
-            for tool in items.tools
-        )
-        if items.output_type is not None:
-            extra += _schema_chars(items.output_type)
-        return default_estimate(items.turns, tokens_per_char) + round(extra * tokens_per_char)
+        extra = _request_chars(items)
+        return default_estimate(items.turns, tokens_per_char) + math.ceil(extra * tokens_per_char)
     if isinstance(items, str):
         items = (items,)
-    return sum(round(_item_chars(item) * tokens_per_char) for item in items)
+    return sum(math.ceil(_item_chars(item) * tokens_per_char) for item in items)
+
+
+def default_text_estimate(text: str) -> int:
+    """The default estimate of ``text`` as one text part, with no model to calibrate it."""
+    return default_estimate((text,))
 
 
 def calibrated(
-    tokens_per_char: float | None, request: LLMRequest, usage: LLMUsage | None
-) -> float | None:
-    """The ratio after a reply to ``request`` reported ``usage``.
+    calibration: Calibration | None, request: LLMRequest, usage: LLMUsage | None
+) -> Calibration | None:
+    """``calibration`` after a reply to ``request`` reported ``usage``.
 
-    ``tokens_per_char`` is the current ratio, ``None`` before any reply. The
-    first reported ``input_tokens`` sets the ratio to that reply's (tokens
-    over the request's characters); later ones move it halfway
-    (``SMOOTHING``) towards theirs. No reported count, or a request without
-    characters, keeps the current ratio.
+    ``None`` is the state before any reply. Both sums are multiplied by
+    ``CALIBRATION_DECAY`` and the reply's reported ``input_tokens`` and the
+    request's characters are added. No reported count, or a request without
+    characters, keeps ``calibration``.
     """
     if usage is None or not usage.input_tokens:
-        return tokens_per_char
-    chars = default_estimate(request, 1.0)
+        return calibration
+    chars = _chars(request)
     if chars <= 0:
-        return tokens_per_char
-    sample = usage.input_tokens / chars
-    if tokens_per_char is None:
-        return sample
-    return tokens_per_char + SMOOTHING * (sample - tokens_per_char)
+        return calibration
+    if calibration is None:
+        return Calibration(float(usage.input_tokens), float(chars))
+    return Calibration(
+        calibration.tokens * CALIBRATION_DECAY + usage.input_tokens,
+        calibration.chars * CALIBRATION_DECAY + chars,
+    )
 
 
-def estimate_text_tokens(llm: Any, text: str) -> int:
+def estimate_text_tokens(llm: LLM | None, text: str) -> int:
     """The estimated tokens of ``text`` as one input part, by ``llm.estimate_tokens``.
 
-    For a client without that method (no model, or a decision model) the
-    text is counted at ``DEFAULT_TOKENS_PER_CHAR``. Empty text is 0 tokens.
+    Without a model (``None``: an agent with only a decision model, or no
+    model yet) the text is counted by ``default_text_estimate``. Empty text
+    is 0 tokens.
     """
     if not text:
         return 0
-    estimate = getattr(llm, "estimate_tokens", None)
-    if estimate is None:
-        return default_estimate((text,))
-    return estimate((text,))
+    if llm is None:
+        return default_text_estimate(text)
+    return llm.estimate_tokens((text,))
+
+
+def _chars(request: LLMRequest) -> int:
+    """All the characters ``request`` sends, without rounding."""
+    return sum(_item_chars(turn) for turn in request.turns) + _request_chars(request)
+
+
+def _request_chars(request: LLMRequest) -> int:
+    """The characters of ``request``'s tools and output type."""
+    chars = sum(
+        len(tool.name) + len(tool.description) + _schema_chars(tool.parameters_model)
+        for tool in request.tools
+    )
+    if request.output_type is not None:
+        chars += _schema_chars(request.output_type)
+    return chars
 
 
 def _item_chars(item: object) -> int:

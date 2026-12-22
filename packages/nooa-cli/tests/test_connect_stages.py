@@ -13,7 +13,7 @@ from click.testing import CliRunner
 from nooa_cli.commands.connect import command
 from pydantic import BaseModel, ConfigDict, Field
 
-from nooa.llm import load_llm
+from nooa.llm import LLMAdapterBase, load_llm
 from tests.llm.connect.chat_server import chat_endpoint, chat_handler
 
 KEY = "sk-stage-secret-123456"
@@ -761,7 +761,7 @@ class _TokenSettings(BaseModel):
     access_token_env: str | None = None
 
 
-class _TokenAdapter:
+class _TokenAdapter(LLMAdapterBase):
     """Refuses every call, echoing the token its access_token_env names."""
 
     connection_settings: ClassVar[tuple[str, ...]] = ("api_key_env", "access_token_env")

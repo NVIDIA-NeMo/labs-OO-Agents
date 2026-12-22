@@ -9,7 +9,15 @@ from typing import Any, ClassVar
 
 from pydantic import ConfigDict, Field
 
-from nooa.llm import LLM, Capabilities, ConfigError, LLMRequest, LLMResponse, load_llm
+from nooa.llm import (
+    LLM,
+    Capabilities,
+    ConfigError,
+    LLMAdapterBase,
+    LLMRequest,
+    LLMResponse,
+    load_llm,
+)
 from nooa.llm.adapters._shared import StandardSettings, check_standard_settings
 from nooa.llm.registry import _ADAPTERS
 
@@ -40,7 +48,7 @@ class FakeSettings(StandardSettings):
     reasoning_settings: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
-class FakeAdapter:
+class FakeAdapter(LLMAdapterBase):
     """Keeps what it was built with; checks the standard settings and rejects audio."""
 
     built: list[FakeAdapter] = []
