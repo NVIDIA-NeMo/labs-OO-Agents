@@ -4,7 +4,8 @@
 
 Checks, after the detect check (``text``): tools, the ``response_format``
 setting for structured output (``json_object`` and ``json_schema``, each
-on its own; ``json_schema`` is written when it works), both instruction
+on its own; ``json_schema`` is written when it works, ``None`` when
+neither does), both instruction
 roles, media inline per kind and MIME type (images, PDF, WAV and MP3
 audio, MP4 video; the kinds the metadata advertises, else all), and the
 reasoning levels: the metadata's levels, else ``low``, ``medium`` and
@@ -96,7 +97,10 @@ class OpenAIChatConnect:
         ]
 
     def settings(self, endpoint: Endpoint, answers: Mapping[str, Any]) -> dict[str, Any]:
-        return _common.base_settings(endpoint, answers)
+        result = _common.base_settings(endpoint, answers)
+        # written as None (the schema in an instruction) unless a format check passes
+        result.setdefault("response_format", None)
+        return result
 
     def known_capabilities(
         self, endpoint: Endpoint, settings: Mapping[str, Any]

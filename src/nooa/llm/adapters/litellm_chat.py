@@ -74,6 +74,7 @@ from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
+    add_user_text,
     call_ids,
     check_extra_fields,
     check_standard_settings,
@@ -308,9 +309,9 @@ class LiteLLMChatSettings(StandardSettings, LiteLLMChatRequestFields):
         "None: a random key per adapter",
     )
     response_format: Literal["json_schema", "json_object"] | None = Field(
-        default=None,
+        default="json_schema",
         description="How an output type is asked for: a strict json_schema response format, "
-        "json_object plus the schema in an instruction, or None for the instruction only",
+        "json_object plus the schema in the last user message, or None for that instruction only",
     )
     cache_marks: bool = Field(
         default=True,
@@ -476,9 +477,7 @@ class LiteLLMChatAdapter(LLMAdapterBase):
             return
         if response_format == "json_object":
             kwargs["response_format"] = {"type": "json_object"}
-        kwargs["messages"].append(
-            {"role": self.settings.instruction_role, "content": json_instruction(schema)}
-        )
+        add_user_text(kwargs["messages"], json_instruction(schema))
 
     # ---- response ----
 

@@ -767,7 +767,32 @@ async def test_json_object_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     response = await wire.adapter.asend(request(output_type=Answer))
     assert response.parsed == Answer(city="P", population=1)
     assert wire.body["response_format"] == {"type": "json_object"}
-    assert "population" in wire.body["messages"][-1]["content"]
+    # the schema joins the last user message: no system message after the start
+    last = wire.body["messages"][-1]
+    assert last["role"] == "user" and "population" in json.dumps(last["content"])
+    assert all(message["role"] != "system" for message in wire.body["messages"])
+
+
+async def test_json_schema_is_the_default_response_format(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert LiteLLMChatSettings(model=OPENAI).response_format == "json_schema"
+    answer = completion(json.dumps({"city": "P", "population": 1}))
+    wire = Wire(monkeypatch, OPENAI, [answer])
+    await wire.adapter.asend(request(output_type=Answer))
+    assert wire.body["response_format"]["type"] == "json_schema"
+
+
+async def test_the_schema_instruction_follows_an_answer_as_user_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = completion(json.dumps({"city": "P", "population": 1}))
+    wire = Wire(monkeypatch, OPENAI, [answer], response_format=None)
+    turns = (Instructions(text="Be brief."), ask(), Output(parts=(Text(text="Thinking aloud."),)))
+    await wire.adapter.asend(request(*turns, output_type=Answer))
+    messages = wire.body["messages"]
+    assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
+    assert "population" in messages[-1]["content"]
 
 
 async def test_schema_in_instructions_without_formats(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -778,7 +803,10 @@ async def test_schema_in_instructions_without_formats(monkeypatch: pytest.Monkey
     response = await wire.adapter.asend(request(output_type=Answer))
     assert response.parsed == Answer(city="P", population=1)
     assert "output_format" not in wire.body
-    assert "population" in json.dumps(wire.body["system"])
+    # in the last user message: Anthropic would take a system message only at the start
+    assert wire.body["messages"][-1]["role"] == "user"
+    assert "population" in json.dumps(wire.body["messages"][-1]["content"])
+    assert "population" not in json.dumps(wire.body.get("system"))
 
 
 # ---- response mapping ----

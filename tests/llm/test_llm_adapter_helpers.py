@@ -26,6 +26,7 @@ from nooa.llm import (
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
+    add_user_text,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
@@ -76,6 +77,21 @@ def test_keep_last_breakpoints_keeps_the_last_ones_up_to_the_limit():
     assert [m["n"] for m in marks if "mark" in m] == [2, 3, 4, 5]
     keep_last_breakpoints(marks, "mark", 1)
     assert [m["n"] for m in marks if "mark" in m] == [5]
+
+
+def test_add_user_text_joins_a_last_user_message_or_adds_one():
+    messages: list[dict] = [{"role": "system", "content": "S"}]
+    add_user_text(messages, "A")
+    assert messages[-1] == {"role": "user", "content": "A"}
+    add_user_text(messages, "B")
+    assert messages[-1] == {"role": "user", "content": "A\n\nB"}
+    messages.append({"role": "user", "content": [{"type": "text", "text": "Q"}]})
+    add_user_text(messages, "C")
+    assert messages[-1]["content"][-1] == {"type": "text", "text": "C"}
+    messages.append({"role": "tool", "tool_call_id": "1", "content": "r"})
+    add_user_text(messages, "D")
+    assert messages[-1] == {"role": "user", "content": "D"}
+    assert [m["role"] for m in messages] == ["system", "user", "user", "tool", "user"]
 
 
 def test_json_instruction():

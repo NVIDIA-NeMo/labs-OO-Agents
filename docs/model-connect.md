@@ -82,7 +82,7 @@ uv run nooa connect Qwen/Qwen3-32B --as qwen3 \
 |---|---|---|
 | `text` | the model answers a short prompt; every other check needs it | the entry itself |
 | `tools` | the model calls a given tool | `capabilities.tools: true` |
-| `structured_output:json_object`, `structured_output:json_schema` | the answer parses as the requested type with the adapter's structured-output setting (`response_format` or `text_format`) set to that format; each is checked on its own | the setting: `json_schema` when it passed, else `json_object`; with neither the adapter asks for the type in an instruction |
+| `structured_output:json_object`, `structured_output:json_schema` | the answer parses as the requested type with the adapter's structured-output setting (`response_format` or `text_format`) set to that format; each is checked on its own | the setting: `json_schema` when it passed, else `json_object`; with neither the adapter asks for the type in an instruction (`response_format: null` is written) |
 | `structured_output:structured_outputs` (Anthropic) | the answer parses as the requested type with the API's structured outputs | `structured_outputs: true` |
 | `instruction_role:developer`, `instruction_role:system` | instructions in that role are followed | `instruction_role`, only when the adapter's default role failed |
 | `media:<type>` (for example `media:image/png`, `media:application/pdf`, `media:audio/wav`) | the model answers what a small generated file shows (its colour, its word, the number of tones); an MP3 clip passes when it is accepted and answered, its content is not checked; an answer that misses is *unclear* | the MIME type as a key of `capabilities.media_input` (`image/png: {inline: true, url: false}`) |

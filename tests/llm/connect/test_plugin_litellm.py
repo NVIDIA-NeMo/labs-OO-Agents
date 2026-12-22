@@ -126,6 +126,7 @@ def test_settings_pass_the_schema():
         "max_output_tokens": 4096,
         "litellm_params": {"vertex_project": "p"},
         "cache_marks": False,  # LiteLLM routes it to Vertex AI
+        "response_format": None,  # until a format check passes
     }
     LiteLLMChatSettings(**settings)
     assert [q.key for q in CHAT.questions(GATEWAY)] == [

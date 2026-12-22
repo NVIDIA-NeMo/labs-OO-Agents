@@ -12,7 +12,8 @@ level applied (``effective_settings``); the request fields an entry sets
 (``request_fields``, ``merge_fields``); the API key read from its variable
 (``read_api_key``); tool names (``check_tool_name``, OpenAI's function-name
 rule); tool parameter schemas without Pydantic's titles (``tool_schema``);
-the instruction that asks for a JSON answer (``json_instruction``); usage
+the instruction that asks for a JSON answer (``json_instruction``) and
+user text put at the end of Chat Completions messages (``add_user_text``); usage
 counts read from a reply (``usage_count``); the failure for an answer
 that does not fit the output type (``invalid_output``); extra
 request fields that would replace one the adapter sets
@@ -77,6 +78,7 @@ from nooa.snapshot import cut, render_output
 __all__ = [
     "RejectedMedia",
     "StandardSettings",
+    "add_user_text",
     "check_extra_fields",
     "check_standard_settings",
     "check_tool_name",
@@ -358,6 +360,26 @@ def json_instruction(schema: Mapping[str, Any]) -> str:
         "Answer with only one JSON value that fits this JSON schema, "
         "with no other text:\n" + json.dumps(schema)
     )
+
+
+def add_user_text(messages: list[dict[str, Any]], text: str) -> None:
+    """Put ``text`` at the end of Chat Completions ``messages``, as user content.
+
+    It joins the last message when that is a user message, else it is a new
+    user message. A trailing system message is not an option: many servers
+    and chat templates take system messages only at the start.
+    """
+    last = messages[-1] if messages else None
+    if last is None or last.get("role") != "user":
+        messages.append({"role": "user", "content": text})
+        return
+    content = last.get("content")
+    if isinstance(content, list):
+        content.append({"type": "text", "text": text})
+    elif content:
+        last["content"] = f"{content}\n\n{text}"
+    else:
+        last["content"] = text
 
 
 # ---- response helpers ----

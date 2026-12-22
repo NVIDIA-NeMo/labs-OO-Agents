@@ -55,8 +55,9 @@ models:
 - A typed answer works on every model; how the adapter asks for it is a
   setting: `response_format` (`openai-chat`, `litellm-chat`) or
   `text_format` (`openai-responses`, `litellm-responses`): `json_schema` or
-  `json_object`; `structured_outputs: true` for `anthropic-messages`. Unset,
-  the adapter asks in an instruction.
+  `json_object`; `structured_outputs: true` for `anthropic-messages`.
+  `response_format` defaults to `json_schema`; `null` there (or the other
+  settings unset) asks in an instruction.
 - Commented lines are optional preferences; each loads as written once its
   `#` is removed.
 - Keys stay in environment variables: `api_key_env` names the variable;

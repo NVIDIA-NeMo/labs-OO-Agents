@@ -137,6 +137,7 @@ def test_a_chat_only_server_speaks_openai_chat():
         "model": "qwen3",
         "base_url": "https://vllm.example/v1",
         "api_key_env": "SERVER_KEY",
+        "response_format": None,
     }
 
 

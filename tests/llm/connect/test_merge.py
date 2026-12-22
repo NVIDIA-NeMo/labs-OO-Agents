@@ -68,12 +68,12 @@ def test_a_later_passed_setting_wins():
         SETTINGS,
         {},
         [
-            result("passed", settings={"response_format": "json_object"}),
             result("passed", settings={"response_format": "json_schema"}),
-            result("failed", settings={"response_format": "json_object"}),
+            result("passed", settings={"response_format": "json_object"}),
+            result("failed", settings={"response_format": "json_schema"}),
         ],
     )
-    assert entry["response_format"] == "json_schema"
+    assert entry["response_format"] == "json_object"
 
 
 def test_found_settings_are_written_only_when_not_the_default():

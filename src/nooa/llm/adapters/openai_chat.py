@@ -26,8 +26,11 @@ How turns map onto Chat Completions:
 - ``CacheBoundary`` sends nothing, unless ``prompt_cache_options`` asks for
   ``explicit`` mode: then the content part before each of the last four
   boundaries gets a ``prompt_cache_breakpoint``.
-- An ``output_type`` is asked for as ``response_format`` says (``json_schema``,
-  ``json_object``, or unset: only an instruction with the schema).
+- An ``output_type`` is asked for as ``response_format`` says: ``json_schema``
+  (the default), ``json_object`` plus an instruction with the schema, or
+  ``None`` for the instruction only. The instruction goes at the end of the
+  last user message (or in a new one), never in a trailing system message:
+  many servers take system messages only at the start.
 - ``reasoning_level`` is sent as ``reasoning_effort``, unless
   ``reasoning_settings`` has request fields for that level.
 - ``max_output_tokens`` is sent as ``max_completion_tokens`` only;
@@ -71,6 +74,7 @@ from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
+    add_user_text,
     call_ids,
     check_extra_fields,
     check_standard_settings,
@@ -257,8 +261,9 @@ class OpenAIChatSettings(StandardSettings, ChatRequestFields):
     instruction_role: Literal["system", "developer"] = "system"
     parallel_tool_calls: bool | None = None
     response_format: Literal["json_schema", "json_object"] | None = Field(
-        default=None,
-        description="How an output type is asked for; unset: only an instruction with the schema",
+        default="json_schema",
+        description="How an output type is asked for: a json_schema response format, "
+        "json_object plus the schema in the last user message, or None for that instruction only",
     )
     prompt_cache_key: str | None = Field(
         default=None,
@@ -469,9 +474,7 @@ class OpenAIChatAdapter(LLMAdapterBase):
             return wrapped is not None
         if response_format == "json_object":
             body["response_format"] = {"type": "json_object"}
-        body["messages"].append(
-            {"role": self.settings.instruction_role, "content": json_instruction(schema)}
-        )
+        add_user_text(body["messages"], json_instruction(schema))
         return wrapped is not None
 
     # ---- response ----

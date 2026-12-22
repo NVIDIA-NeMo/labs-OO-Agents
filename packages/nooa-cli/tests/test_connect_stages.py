@@ -89,6 +89,7 @@ def test_plan_sends_nothing_and_lists_questions_and_checks():
         "base_url": "https://vllm.example/v1",
         "api_key_env": "SERVER_KEY",
         "max_output_tokens": 4096,
+        "response_format": None,
     }
     names = [check["name"] for check in data["checks"]]
     assert names[0] == "text"

@@ -510,9 +510,33 @@ def test_structured_output_json_object_and_no_format() -> None:
         assert response.parsed == Answer(city="Paris", population=2102650)
         body = replay.bodies[0]
         assert body.get("response_format") == expected
-        last = body["messages"][-1]
-        assert last["role"] == "system" and "JSON schema" in last["content"]
-        assert '"population"' in last["content"]
+        # the schema joins the last user message: no system message after the start
+        assert [message["role"] for message in body["messages"]] == ["user"]
+        last = body["messages"][-1]["content"]
+        assert last[0] == {"type": "text", "text": "Q"}
+        assert "JSON schema" in last[-1]["text"] and '"population"' in last[-1]["text"]
+
+
+def test_json_schema_is_the_default_response_format() -> None:
+    assert OpenAIChatSettings(model=MODEL).response_format == "json_schema"
+    adapter, replay = make(completion(ANSWER))
+    adapter.send(LLMRequest(turns=[Input(parts=["Q"])], output_type=Answer))
+    body = replay.bodies[0]
+    assert body["response_format"]["type"] == "json_schema"
+    assert [message["role"] for message in body["messages"]] == ["user"]
+
+
+def test_the_schema_instruction_is_a_new_user_message_after_an_answer() -> None:
+    adapter, replay = make(completion(ANSWER), response_format=None)
+    turns = [
+        Instructions(text="Be brief."),
+        Input(parts=["Q"]),
+        Output(parts=(Text(text="Thinking aloud."),)),
+    ]
+    adapter.send(LLMRequest(turns=turns, output_type=Answer))
+    messages = replay.bodies[0]["messages"]
+    assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
+    assert '"population"' in messages[-1]["content"]
 
 
 def test_structured_output_failures() -> None:
@@ -1344,16 +1368,17 @@ def test_a_non_object_output_type_is_asked_for_inside_an_object(response_format:
         assert sent["strict"] is True
         schema = sent["schema"]
     else:
-        schema = json.loads(body["messages"][-1]["content"].split("\n", 1)[1])
+        schema = json.loads(body["messages"][-1]["content"][-1]["text"].split("\n", 1)[1])
     assert schema["type"] == "object" and schema["required"] == ["value"]
     assert schema["properties"]["value"]["type"] == "array"
 
 
 def test_a_non_object_output_type_without_a_format_is_not_wrapped() -> None:
-    adapter, replay = make(completion('["Paris"]'))
+    adapter, replay = make(completion('["Paris"]'), response_format=None)
     response = adapter.send(LLMRequest(turns=[Input(parts=["Q"])], output_type=_Names))
     assert response.parsed == _Names(["Paris"])
-    schema = json.loads(replay.bodies[0]["messages"][-1]["content"].split("\n", 1)[1])
+    last = replay.bodies[0]["messages"][-1]["content"][-1]["text"]
+    schema = json.loads(last.split("\n", 1)[1])
     assert schema["type"] == "array"
 
 

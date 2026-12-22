@@ -156,6 +156,7 @@ def test_settings_pass_the_schema():
         "base_url": "https://vllm.example/v1",
         "api_key_env": None,
         "max_output_tokens": 4096,
+        "response_format": None,  # until a format check passes
     }
     OpenAIChatSettings(**settings)
     assert [q.key for q in PLUGIN.questions(VLLM)] == ["max_output_tokens"]
@@ -326,7 +327,8 @@ def test_json_object_is_written_when_json_schema_fails():
     assert found["structured_output:json_schema"] == "failed"
     assert entry["response_format"] == "json_object"
     _, entry, _ = checked(OPENAI, server(formats=()))
-    assert "response_format" not in entry  # the output type is asked for in an instruction
+    # written as None, since the default json_schema failed: the type is asked for in an instruction
+    assert entry["response_format"] is None
 
 
 def test_an_accepted_level_without_reasoning_is_unclear():

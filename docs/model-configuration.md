@@ -96,8 +96,10 @@ capability. How the adapter asks for it is one of its settings:
 `response_format` (`openai-chat`, `litellm-chat`) or `text_format`
 (`openai-responses`, `litellm-responses`) set to `json_schema` or
 `json_object`, or `structured_outputs: true` for `anthropic-messages`.
-Left unset, the adapter asks for the answer in a last instruction.
-Connect checks each way and writes the one that works.
+`response_format` defaults to `json_schema`; `response_format: null`, and
+the other adapters' settings left unset, ask for the answer in an
+instruction instead (the chat adapters put it at the end of the last user
+message). Connect checks each way and writes the one that works.
 
 ## Loading a model
 
