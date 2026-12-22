@@ -3,8 +3,8 @@
 """Tests for the typed file-config API under ``nooa.config``.
 
 ``resolved_config()`` / ``Secrets`` are the typed boundary over the layered
-YAML files (the programmatic ``nooa config show``); model entries are kept as
-written in ``model_config.yaml``.
+YAML files (the programmatic ``nooa config show``); model entries are split
+into adapter, capabilities and the adapter's settings as written.
 """
 
 from __future__ import annotations
@@ -12,7 +12,8 @@ from __future__ import annotations
 import pytest
 import yaml
 
-from nooa.config import ResolvedConfig, Secrets, resolved_config
+from nooa.config import ModelEntry, ResolvedConfig, Secrets, resolved_config
+from nooa.llm import Capabilities
 
 
 @pytest.fixture(autouse=True)
@@ -52,17 +53,49 @@ class TestResolvedConfig:
         rc = resolved_config()
         assert rc.settings == {"atom": {"default_model": "foo"}}
 
-    def test_models_are_the_entries_as_written(self, _isolate):
+    def test_models_are_typed_entries(self, _isolate):
         entry = {
             "adapter": "openai-chat",
             "model": "gpt-x",
             "api_key_env": "OPENAI_API_KEY",
-            "capabilities": {"tools": True},
+            "reasoning_settings": {"off": {"extra_body": {"x": 1}}},
+            "capabilities": {"tools": True, "reasoning_levels": ["off"]},
         }
         (_isolate / "model_config.yaml").write_text(yaml.safe_dump({"models": {"m1": entry}}))
         rc = resolved_config()
-        assert rc.models == {"m1": entry}
+        assert rc.models == {
+            "m1": ModelEntry(
+                adapter="openai-chat",
+                capabilities=Capabilities(tools=True, reasoning_levels=("off",)),
+                settings={
+                    "model": "gpt-x",
+                    "api_key_env": "OPENAI_API_KEY",
+                    "reasoning_settings": {"off": {"extra_body": {"x": 1}}},
+                },
+            )
+        }
         assert rc.sources["model_config"] == [str((_isolate / "model_config.yaml").resolve())]
+
+    def test_entry_without_capabilities_supports_nothing(self, _isolate):
+        entry = {"adapter": "openai-chat", "model": "gpt-x"}
+        (_isolate / "model_config.yaml").write_text(yaml.safe_dump({"models": {"m1": entry}}))
+        rc = resolved_config()
+        assert rc.models["m1"].capabilities == Capabilities()
+        assert rc.models["m1"].settings == {"model": "gpt-x"}
+
+    def test_unknown_adapter_settings_are_kept_not_validated(self, _isolate):
+        entry = {"adapter": "no-such-adapter", "made_up": 1}
+        (_isolate / "model_config.yaml").write_text(yaml.safe_dump({"models": {"m1": entry}}))
+        assert resolved_config().models["m1"].settings == {"made_up": 1}
+
+    @pytest.mark.parametrize(
+        "entry",
+        [{"model": "gpt-x"}, {"adapter": "openai-chat", "capabilities": {"context_window": 0}}],
+    )
+    def test_an_invalid_entry_names_its_alias(self, _isolate, entry):
+        (_isolate / "model_config.yaml").write_text(yaml.safe_dump({"models": {"bad": entry}}))
+        with pytest.raises(ValueError, match="'bad'"):
+            resolved_config()
 
     def test_an_old_llm_config_file_is_not_read(self, _isolate):
         (_isolate / "llm_config.yaml").write_text("models:\n  old:\n    model_name: openai/x\n")
@@ -92,4 +125,7 @@ def test_model_layers_replace_whole_alias(_isolate, tmp_path, monkeypatch, upper
     if upper is None:
         assert "shared" not in resolved.models
     else:
-        assert resolved.models["shared"] == upper  # nothing of the lower entry stays
+        # nothing of the lower entry stays
+        assert resolved.models["shared"] == ModelEntry(
+            adapter="openai-chat", settings={"model": "new"}
+        )

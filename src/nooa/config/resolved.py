@@ -18,7 +18,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+
+from nooa.llm.capabilities import Capabilities
 
 # (filename, env-var) for each layered config file.
 _SETTINGS = ("settings.yaml", "NEMO_OO_SETTINGS")
@@ -44,12 +46,44 @@ class Secrets(BaseModel):
     env: dict[str, SecretStr] = Field(default_factory=dict)
 
 
+class ModelEntry(BaseModel):
+    """One ``model_config.yaml`` entry, split into its three parts.
+
+    - ``adapter`` — the adapter name (``adapter:``);
+    - ``capabilities`` — the ``capabilities:`` block as
+      :class:`nooa.llm.Capabilities` (an entry without one supports nothing);
+    - ``settings`` — every other key, the adapter's settings, kept as written.
+
+    Only the parts every entry shares are checked here; the adapter's
+    settings are validated by ``nooa.llm.load_llm`` when it loads the entry.
+    """
+
+    model_config = ConfigDict(frozen=True)
+    adapter: str
+    capabilities: Capabilities = Field(default_factory=Capabilities)
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+    @classmethod
+    def from_entry(cls, alias: str, entry: dict[str, Any]) -> ModelEntry:
+        """Split an entry as written into a ``ModelEntry``; a bad entry is a ``ValueError`` naming ``alias``."""
+        block = entry.get("capabilities")
+        try:
+            return cls(
+                adapter=entry.get("adapter"),
+                capabilities=Capabilities() if block is None else block,
+                settings={k: v for k, v in entry.items() if k not in ("adapter", "capabilities")},
+            )
+        except ValidationError as exc:
+            raise ValueError(f"model config entry {alias!r} is invalid: {exc}") from exc
+
+
 class ResolvedConfig(BaseModel):
     """Everything the three config files resolve to, as typed objects.
 
-    - ``models`` — alias → entry, as written in the ``model_config.yaml``
-      layers (merged, a later file replacing whole entries; not validated:
-      ``nooa.llm.load_llm`` checks an entry when it loads it).
+    - ``models`` — alias → :class:`ModelEntry`, from the ``model_config.yaml``
+      layers (merged, a later file replacing whole entries). The adapter's
+      settings are not validated: ``nooa.llm.load_llm`` checks them when it
+      loads the entry.
     - ``secrets`` — :class:`Secrets`; values are ``SecretStr`` (masked on
       print/dump; ``.get_secret_value()`` for plaintext).
     - ``settings`` — merged ``settings.yaml`` mapping. Left as a dict because
@@ -60,7 +94,7 @@ class ResolvedConfig(BaseModel):
     """
 
     model_config = ConfigDict(frozen=True)
-    models: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    models: dict[str, ModelEntry] = Field(default_factory=dict)
     secrets: Secrets = Field(default_factory=Secrets)
     settings: dict[str, Any] = Field(default_factory=dict)
     sources: dict[str, list[str]] = Field(default_factory=dict)
@@ -86,7 +120,7 @@ def resolved_config() -> ResolvedConfig:
     )
 
     models = {
-        str(alias): dict(entry)
+        str(alias): ModelEntry.from_entry(str(alias), dict(entry))
         for alias, entry in read_llm_config().items()
         if isinstance(entry, dict)
     }
@@ -103,4 +137,4 @@ def resolved_config() -> ResolvedConfig:
     )
 
 
-__all__ = ["Secrets", "ResolvedConfig", "resolved_config"]
+__all__ = ["ModelEntry", "Secrets", "ResolvedConfig", "resolved_config"]
