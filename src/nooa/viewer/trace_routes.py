@@ -875,7 +875,7 @@ def _add_input(turns: list[Any], part: Any) -> None:
 def _playground_entry(request: InferenceRequest) -> dict[str, Any]:
     """The ``litellm-chat`` model entry the playground calls ``request.model`` with.
 
-    The playground therefore needs LiteLLM installed: ``pip install 'nooa[litellm]'``.
+    The playground therefore needs LiteLLM installed: ``uv add 'nooa[litellm]'``.
 
     A model configured for the viewer (or added as a custom model) brings
     its endpoint, sent as an OpenAI-compatible one, and its key variable.
@@ -886,13 +886,17 @@ def _playground_entry(request: InferenceRequest) -> dict[str, Any]:
         "adapter": "litellm-chat",
         "model": request.model,
         "temperature": request.temperature,
-        # The endpoint decides whether it takes the media: a refusal comes
-        # back as the provider's error, shown in the playground.
+        # Everything litellm-chat can send; the endpoint decides whether it
+        # takes the media: a refusal comes back as the provider's error,
+        # shown in the playground.
         "capabilities": {
             "tools": True,
             "media_input": {
-                kind: {"inline": True, "url": True}
-                for kind in ("image/*", "audio/*", "video/*", "application/pdf")
+                "image/*": {"inline": True, "url": True},
+                "video/*": {"inline": True, "url": True},
+                "audio/wav": {"inline": True, "url": False},
+                "audio/mpeg": {"inline": True, "url": False},
+                "application/pdf": {"inline": True, "url": False},
             },
         },
     }
