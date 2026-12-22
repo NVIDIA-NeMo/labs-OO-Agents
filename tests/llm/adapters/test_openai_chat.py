@@ -1659,3 +1659,16 @@ def test_image_output_needs_image_in_modalities() -> None:
         make(capabilities=Capabilities(media_output=("image/*",)))
     with pytest.raises(ConfigError, match="video"):
         make(capabilities=Capabilities(media_output=("video/*",)), modalities=("text",))
+
+
+def test_the_requests_cache_key_is_the_prompt_cache_key_of_any_adapter() -> None:
+    """One conversation keeps its key across adapter instances (a reloaded session)."""
+    keys = []
+    for _ in range(2):
+        adapter, replay = make(completion())
+        adapter.send(LLMRequest(turns=[Input(parts=["Hi"])], cache_key="conversation-7"))
+        keys.append(replay.bodies[0]["prompt_cache_key"])
+    assert keys == ["conversation-7", "conversation-7"]
+    adapter, replay = make(completion(), prompt_cache_key="llm-1")
+    adapter.send(LLMRequest(turns=[Input(parts=["Hi"])]))
+    assert replay.bodies[0]["prompt_cache_key"] == "llm-1"  # no cache_key: the setting

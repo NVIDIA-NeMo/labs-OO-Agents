@@ -1054,6 +1054,7 @@ class ActorRuntime:
                 turns=request.turns,
                 tools=call_tools,
                 output_type=output_model,
+                cache_key=getattr(self.agent, "_conversation_key", None),
             )
 
         async def _core_llm(ctx: LLMCallContext) -> LLMCallContext:

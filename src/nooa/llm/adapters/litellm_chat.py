@@ -24,7 +24,8 @@ the code does not show:
   ``gemini/`` and ``vertex_ai/`` models LiteLLM turns them into billed
   context caching, so entries for those models set ``cache_marks`` false.
   ``prompt_cache_key`` is sent only where LiteLLM's route takes it (other
-  providers would fail); unset, each adapter makes a random one.
+  providers would fail): the request's ``cache_key``, else the setting,
+  else a random key per adapter.
 - LiteLLM reports many provider failures as ``stop``, so a reply with no
   text, tool call or media is ``BadRequest``. ``length`` raises
   ``OutputLimit``; ``content_filter``, a refusal or a content-policy error
@@ -306,8 +307,8 @@ class LiteLLMChatSettings(StandardSettings, LiteLLMChatRequestFields):
     prompt_cache_key: str | None = Field(
         default=None,
         min_length=1,
-        description="Groups requests for prompt caching where the provider takes it; "
-        "None: a random key per adapter",
+        description="Groups requests for prompt caching where the provider takes it, when "
+        "the request has no cache_key; None: a random key per adapter",
     )
     response_format: Literal["json_schema", "json_object"] | None = Field(
         default="json_schema",
@@ -376,6 +377,12 @@ class LiteLLMChatAdapter(LLMAdapterBase):
         self._prompt_cache_key: str | None = settings.prompt_cache_key or uuid.uuid4().hex
         if not _takes_prompt_cache_key(route):
             self._prompt_cache_key = None
+
+    def _cache_key(self, request: LLMRequest) -> str | None:
+        """The prompt cache key, where the route takes one: the request's, else the adapter's."""
+        if self._prompt_cache_key is None:
+            return None
+        return request.cache_key or self._prompt_cache_key
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
@@ -454,7 +461,7 @@ class LiteLLMChatAdapter(LLMAdapterBase):
                 **request_fields(settings, LiteLLMChatRequestFields),
                 "reasoning_effort": None if level in settings.reasoning_settings else level,
                 "max_tokens": settings.max_output_tokens,
-                "prompt_cache_key": self._prompt_cache_key,
+                "prompt_cache_key": self._cache_key(request),
                 "api_key": self._api_key,
             },
         )

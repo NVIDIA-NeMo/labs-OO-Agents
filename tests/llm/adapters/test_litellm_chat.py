@@ -1514,3 +1514,18 @@ def test_tool_schema_without_titles_stays_strict():
 
     schema = tool_schema(Tool(name="t", description="x", parameters_model=Lookup))
     assert _strict_schema(schema) == {**schema, "additionalProperties": False}
+
+
+async def test_the_requests_cache_key_is_the_prompt_cache_key_of_any_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = []
+    for _ in range(2):
+        wire = Wire(monkeypatch, OPENAI, [completion()])
+        await wire.adapter.asend(request(cache_key="conversation-7"))
+        keys.append(wire.body["prompt_cache_key"])
+    assert keys == ["conversation-7", "conversation-7"]
+    # where LiteLLM's route rejects the key, the request's is left out too
+    wire = Wire(monkeypatch, ANTHROPIC, [message()])
+    await wire.adapter.asend(request(cache_key="conversation-7"))
+    assert "conversation-7" not in json.dumps(wire.body)

@@ -328,8 +328,8 @@ class LiteLLMResponsesSettings(StandardSettings, LiteLLMResponsesRequestFields):
     prompt_cache_key: str | None = Field(
         default=None,
         min_length=1,
-        description="Groups requests for prompt caching where the route takes it; "
-        "None: each adapter makes its own random key",
+        description="Groups requests for prompt caching where the route takes it, when the "
+        "request has no cache_key; None: each adapter makes its own random key",
     )
     text_format: Literal["json_schema", "json_object"] | None = Field(
         default=None,
@@ -393,6 +393,12 @@ class LiteLLMResponsesAdapter(LLMAdapterBase):
         if not _takes_prompt_cache_key(settings, route):
             self._prompt_cache_key = None
         self._cache_marks = self._bridged and settings.cache_marks
+
+    def _cache_key(self, request: LLMRequest) -> str | None:
+        """The prompt cache key, where the route takes one: the request's, else the adapter's."""
+        if self._prompt_cache_key is None:
+            return None
+        return request.cache_key or self._prompt_cache_key
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
@@ -478,7 +484,7 @@ class LiteLLMResponsesAdapter(LLMAdapterBase):
                 "reasoning": {"effort": effort} if effort else None,
                 "max_output_tokens": settings.max_output_tokens,
                 "include": [_ENCRYPTED_REASONING] if encrypted else None,
-                "prompt_cache_key": self._prompt_cache_key,
+                "prompt_cache_key": self._cache_key(request),
                 "api_key": self._api_key,
                 "api_base": settings.api_base,
                 "api_version": settings.api_version,

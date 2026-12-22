@@ -57,8 +57,8 @@ adapter reads only those settings.
 The client: SDK retries are off (the ``LLM`` class is the only retry owner);
 HTTP clients passed in are borrowed and never closed, so adapters can share a
 connection pool (``connection_options`` builds the SDK's default pair).
-``prompt_cache_key`` goes with every request: the setting, else a random key
-per adapter instance. ``cost_usd`` is read from the usage path
+``prompt_cache_key`` goes with every request: the request's ``cache_key``
+(its conversation), else the setting, else a random key per adapter instance. ``cost_usd`` is read from the usage path
 ``cost_field`` names; unset, the cost is unknown.
 """
 
@@ -285,7 +285,8 @@ class OpenAIResponsesSettings(StandardSettings, ResponsesRequestFields):
     prompt_cache_key: str | None = Field(
         default=None,
         min_length=1,
-        description="Groups requests for prompt caching; unset, each adapter makes its own",
+        description="Groups requests for prompt caching when the request has no cache_key; "
+        "unset, each adapter makes its own",
     )
     text_format: Literal["json_schema", "json_object"] | None = Field(
         default=None, description="How an output type is asked for; unset, by instruction only"
@@ -368,6 +369,10 @@ class OpenAIResponsesAdapter(LLMAdapterBase):
         self._client, self._sync_client = _sdk_clients(settings, http_client, sync_http_client)
         self._prompt_cache_key = settings.prompt_cache_key or uuid.uuid4().hex
 
+    def _cache_key(self, request: LLMRequest) -> str:
+        """The prompt cache key: the request's conversation, else the setting or a random key."""
+        return request.cache_key or self._prompt_cache_key
+
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
         return self._rejected.send(request, self._calibrating(self._send_once))
@@ -440,10 +445,10 @@ class OpenAIResponsesAdapter(LLMAdapterBase):
                 "reasoning": {"effort": effort} if effort is not None else None,
                 "max_output_tokens": settings.max_output_tokens,
                 "include": [_ENCRYPTED_REASONING] if encrypted else None,
-                "prompt_cache_key": self._prompt_cache_key,
+                "prompt_cache_key": self._cache_key(request),
             },
         )
-        if headers := _request_headers(settings, self._prompt_cache_key):
+        if headers := _request_headers(settings, self._cache_key(request)):
             body["extra_headers"] = headers
         return body, wrapped
 

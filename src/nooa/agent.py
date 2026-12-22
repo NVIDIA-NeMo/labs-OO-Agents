@@ -3,6 +3,7 @@
 """Agent base class."""
 
 import logging
+import uuid
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
@@ -128,6 +129,9 @@ class Agent(metaclass=AgentMeta):
     _truncation: Annotated["TruncationConfig", hidden, nosnapshot]
     # Resolved configs=[...] of other config models, by type (nooa.config.effective).
     _configs: Annotated["dict[type[BaseModel], BaseModel]", hidden, nosnapshot]
+    # Names this agent's conversation in its model requests (LLMRequest.cache_key), so
+    # they share the provider's prompt cache; snapshotted, so a resumed agent keeps it.
+    _conversation_key: Annotated[str, hidden]
     context: Annotated["ContextApi", hidden, nosnapshot]
     events: Annotated["EventsApi", hidden, nosnapshot]
 
@@ -332,6 +336,8 @@ class Agent(metaclass=AgentMeta):
 
         self.context = ContextApi(self)
         self.events = EventsApi(self)
+
+        self._conversation_key = uuid.uuid4().hex
 
         # Create runtime (manages execution, caching, signals)
         self.runtime = ActorRuntime(self)

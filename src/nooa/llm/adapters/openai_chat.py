@@ -269,7 +269,8 @@ class OpenAIChatSettings(StandardSettings, ChatRequestFields):
     prompt_cache_key: str | None = Field(
         default=None,
         min_length=1,
-        description="Groups requests for prompt caching; unset: a new random key per adapter",
+        description="Groups requests for prompt caching when the request has no cache_key; "
+        "unset: a new random key per adapter",
     )
 
     @field_validator("base_url")
@@ -372,6 +373,10 @@ class OpenAIChatAdapter(LLMAdapterBase):
         self._client = openai.AsyncOpenAI(**options, http_client=http_client)
         self._sync_client = openai.OpenAI(**options, http_client=sync_http_client)
 
+    def _cache_key(self, request: LLMRequest) -> str:
+        """The prompt cache key: the request's conversation, else the setting or a random key."""
+        return request.cache_key or self._prompt_cache_key
+
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
         return self._rejected.send(request, self._calibrating(self._send_once))
@@ -437,7 +442,7 @@ class OpenAIChatAdapter(LLMAdapterBase):
             {
                 "reasoning_effort": None if level in settings.reasoning_settings else level,
                 "max_completion_tokens": settings.max_output_tokens,
-                "prompt_cache_key": self._prompt_cache_key,
+                "prompt_cache_key": self._cache_key(request),
             },
         )
         if request.tools:
@@ -452,7 +457,7 @@ class OpenAIChatAdapter(LLMAdapterBase):
         if header is not None and header.lower() not in {
             name.lower() for name in settings.default_headers
         }:
-            body["extra_headers"] = {header: self._prompt_cache_key}
+            body["extra_headers"] = {header: self._cache_key(request)}
         return body, wrapped
 
     def _structured_output(self, output_type: type[BaseModel], body: dict[str, Any]) -> bool:

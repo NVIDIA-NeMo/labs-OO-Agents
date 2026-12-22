@@ -1471,3 +1471,14 @@ def test_the_timeout_defaults_to_600_seconds(monkeypatch: pytest.MonkeyPatch) ->
     assert OpenAIResponsesAdapter(settings, Capabilities())._client.timeout == 600.0
     custom = OpenAIResponsesSettings(model="m", timeout=30)
     assert OpenAIResponsesAdapter(custom, Capabilities())._client.timeout == 30
+
+
+def test_the_requests_cache_key_is_the_prompt_cache_key_of_any_adapter() -> None:
+    """One conversation keeps its key across adapter instances (a reloaded session)."""
+    keys = []
+    for _ in range(2):
+        adapter, replay = make(answer(), prompt_cache_key="llm-1", cache_key_header="X-Affinity")
+        adapter.send(LLMRequest(turns=[Input(parts=["Hi"])], cache_key="conversation-7"))
+        keys.append(replay.bodies[0]["prompt_cache_key"])
+        assert replay.requests[0].headers["X-Affinity"] == "conversation-7"
+    assert keys == ["conversation-7", "conversation-7"]
