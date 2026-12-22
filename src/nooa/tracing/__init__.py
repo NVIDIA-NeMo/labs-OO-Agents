@@ -614,8 +614,9 @@ def _instrument_litellm(tracer_provider: TracerProvider) -> None:
         from openinference.instrumentation.litellm import LiteLLMInstrumentor
     except ImportError:
         logger.warning(
-            "LiteLLM calls are traced without message content: "
-            "openinference-instrumentation-litellm is not installed. "
+            "openinference-instrumentation-litellm is not installed: LiteLLM "
+            "calls get no provider span, so traces keep only NOOA's call "
+            "metadata (no message content, and the viewer can't show those calls). "
             'Install it with `uv add "nooa[litellm]"`.'
         )
         return
