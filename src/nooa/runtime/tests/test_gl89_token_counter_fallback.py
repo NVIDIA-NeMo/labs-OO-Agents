@@ -55,40 +55,6 @@ class TestCalibratedFallback:
         assert not hasattr(actor_mod, "_get_token_counter")
 
     @pytest.mark.asyncio
-    async def test_actor_sizes_blocks_with_the_llm_estimate(self):
-        """The old RuntimeError demanding an LLM count_tokens is gone; the
-        runtime sizes each block with the LLM's estimate_tokens instead."""
-        from nooa import Agent
-        from nooa.llm import Capabilities
-        from nooa.llm.testing import fake_llm
-        from nooa.runtime.actor import _current_llm_var
-
-        llm = fake_llm(capabilities=Capabilities(tools=True, context_window=200_000))
-        calls = []
-        original = llm.estimate_tokens
-
-        def recording(items):
-            calls.append(items)
-            return original(items)
-
-        llm.estimate_tokens = recording
-
-        class A(Agent, llm=llm):
-            async def respond(self, prompt: str) -> str:
-                """Respond to {prompt}."""
-                ...
-
-        agent = A()
-        token = _current_llm_var.set(llm)
-        try:
-            await agent.runtime._build_messages(type(agent).respond, call_args=(agent, "hi"))
-        finally:
-            _current_llm_var.reset(token)
-        # every block counted as one text part, then the whole request once
-        assert any(len(items) == 1 and isinstance(items[0], str) for items in calls[:-1])
-        assert agent.runtime.estimated_prompt_tokens == original(calls[-1])
-
-    @pytest.mark.asyncio
     async def test_build_messages_without_llm_counter_does_not_raise(self):
         """An LLM that exposes a context_window but no usable token counter
         still builds messages — eviction uses the calibrated ratio."""

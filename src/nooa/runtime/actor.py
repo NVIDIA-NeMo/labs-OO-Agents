@@ -994,6 +994,7 @@ class ActorRuntime:
                 llm_client=llm,
                 tools=call_tools,
                 output_type=output_model,
+                record_estimate=True,
             )
 
         built = await build()
@@ -2888,12 +2889,16 @@ class ActorRuntime:
         llm_client: Any = None,
         tools: tuple[Any, ...] = (),
         output_type: type | None = None,
+        record_estimate: bool = False,
     ) -> _BuiltRequest:
         """Build one LLM request: its turns and what they were built from.
 
         ``tools`` and ``output_type`` are what the request will be sent with;
         they count in the estimate of the whole request
         (``estimated_prompt_tokens``, the shed sizing of a context error).
+        ``record_estimate`` is set only by ``generate()``, for the request it
+        sends: that estimate is stored and the last provider count cleared. A
+        preview (``_build_messages``) leaves both as they are.
 
         Calls _prepare_context() to gather and resolve all blocks, then
         render_context() to format them with the agent's block formatter;
@@ -3003,14 +3008,15 @@ class ActorRuntime:
         # Mirrors of the latest request for agent.context_stats and recoveries.
         self._last_context_event_ids = request.event_ids
         self._last_context_stats = request.stats
-        # The estimate of the whole request as it will be sent: turns, tools
-        # and output type (per-block counts above are of the blocks alone).
-        self._last_estimated_prompt_tokens = (
-            llm_client.estimate_tokens(
-                LLMRequest(turns=request.turns, tools=tools, output_type=output_type)
+        if record_estimate:
+            # The estimate of the whole request as it is sent: turns, tools and
+            # output type (per-block counts above are of the blocks alone).
+            self._last_estimated_prompt_tokens = (
+                llm_client.estimate_tokens(
+                    LLMRequest(turns=request.turns, tools=tools, output_type=output_type)
+                )
+                if llm_client is not None
+                else None
             )
-            if llm_client is not None
-            else None
-        )
-        self._last_prompt_tokens_actual = None
+            self._last_prompt_tokens_actual = None
         return request

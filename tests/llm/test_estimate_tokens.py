@@ -359,14 +359,51 @@ async def test_the_runtime_budgets_blocks_with_the_llm_estimate():
     agent = A()
     token = _current_llm_var.set(llm)
     try:
-        await agent.runtime._build_messages(type(agent).respond, call_args=(agent, "hi"))
+        await agent.runtime._build_request(
+            type(agent).respond, call_args=(agent, "hi"), record_estimate=True
+        )
     finally:
         _current_llm_var.reset(token)
     blocks = seen[:-1]
     assert blocks  # each budgeted block was counted as one text part
     assert all(len(items) == 1 and isinstance(items[0], str) for items in blocks)
     # the estimate of the request's turns stands in before usage is reported
+    assert isinstance(seen[-1], LLMRequest)
     assert agent.runtime.estimated_prompt_tokens == original(seen[-1])
+
+
+async def test_a_preview_keeps_the_estimate_of_the_sent_request():
+    """``_build_messages`` (the prompt preview) builds without tools; it must not
+    replace the estimate of the request generate() sent, tools included."""
+    from nooa import Agent
+    from nooa.runtime.actor import _current_llm_var
+
+    llm = fake_llm(capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": 8192}))
+
+    class A(Agent, llm=llm):
+        async def respond(self, prompt: str) -> str:
+            """Respond."""
+            ...
+
+    tool = Tool(name="weather", description="Weather in a city.", parameters_model=Args)
+    agent = A()
+    method = type(agent).respond
+    token = _current_llm_var.set(llm)
+    try:
+        built = await agent.runtime._build_request(
+            method,
+            call_args=(agent, "hi"),
+            tools=(tool,),
+            output_type=Args,
+            record_estimate=True,
+        )
+        sent_estimate = agent.runtime.estimated_prompt_tokens
+        await agent.runtime._build_messages(method, call_args=(agent, "hi"))
+    finally:
+        _current_llm_var.reset(token)
+    # the sent request's tools and output type are part of its estimate
+    assert sent_estimate > llm.estimate_tokens(built.turns)
+    assert agent.runtime._last_estimated_prompt_tokens == sent_estimate
 
 
 def test_the_summarizer_caps_its_input_with_the_summary_llm_estimate():
@@ -375,14 +412,6 @@ def test_the_summarizer_caps_its_input_with_the_summary_llm_estimate():
     from nooa.events import Message
 
     llm = fake_llm(capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": 2000}))
-    counted: list[object] = []
-    original = llm.estimate_tokens
-
-    def counting(items):
-        counted.append(items)
-        return original(items)
-
-    llm.estimate_tokens = counting  # type: ignore[method-assign]
 
     class A(Agent, llm=llm):
         async def chat(self, m: str) -> str:
@@ -393,6 +422,12 @@ def test_the_summarizer_caps_its_input_with_the_summary_llm_estimate():
     for i in range(10):
         agent.event_manager.add(Message(content=f"event {i}"))
     summarizer = SummarizationAgent(agent)
+    budget = summarizer._input_token_budget()
+    assert budget is not None
+    # every event costs a third of the budget: only the newest two fit
+    llm.estimate_tokens = lambda items: budget // 3  # type: ignore[method-assign]
     tags = agent.event_manager.keys()
-    summarizer._render_range_to_markdown(tags[0], tags[-1])
-    assert len(counted) == 10
+    markdown = summarizer._render_range_to_markdown(tags[0], tags[-1])
+    assert markdown.startswith("[... 8 older event(s) omitted")
+    assert "event 9" in markdown and "event 8" in markdown
+    assert not any(f"event {i}" in markdown for i in range(8))
