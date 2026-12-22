@@ -1424,8 +1424,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
     @no_trace
     def _record_summary_failure(
         self,
-        path: str = "",
-        exc: BaseException | None = None,
+        path: str,
+        exc: BaseException,
         retry: dict[str, Any] | None = None,
     ) -> str:
         """Count the failure (metrics, SummaryFailed event), pause after two in a row; return its reason."""
@@ -1435,7 +1435,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
         self._pending_retry = None
         self._pending_response = None
         self._failed_summaries += 1
-        reason = _failure_reason(exc) if exc is not None else "unknown summary failure"
+        reason = _failure_reason(exc)
         metrics = get_harness_metrics()
         metrics.summary_failure(reason)
         if self._failed_summaries >= 2:
