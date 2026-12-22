@@ -17,6 +17,7 @@ from nooa.llm import (
     LLMResponse,
     LLMUsage,
     Output,
+    Reasoning,
     Text,
     Tool,
     ToolCall,
@@ -565,14 +566,34 @@ def test_final_answer_too_deep_to_parse_is_not_a_literal(code):
     assert _literal_final_text(code) is None
 
 
-async def test_no_retry_when_the_first_request_already_disabled_tool_calls():
-    agent, summarizer, ctx = cached_setup([reply(" "), reply("unused")])
-    ctx.request = ctx.request.model_copy(update={"tool_use": "must_not"})
+@pytest.mark.parametrize("starts_with_tools", [True, False])
+@pytest.mark.parametrize("final_text", ["recovered checkpoint", " "])
+async def test_blank_tools_off_reply_gets_one_explicit_plain_text_retry(
+    starts_with_tools, final_text
+):
+    replies = [reply(calls=[python_cell("print(1)")])] if starts_with_tools else []
+    # A response with reasoning but no visible text is still blank. Never archive
+    # that reasoning as a checkpoint; ask the model for a final answer instead.
+    replies.extend([reply(calls=[Reasoning(text="private draft")]), reply(final_text)])
+    agent, summarizer, ctx = cached_setup(replies)
+    if not starts_with_tools:
+        ctx.request = ctx.request.model_copy(update={"tool_use": "must_not"})
     try:
+        original_events = tuple(agent.event_manager.values())
         await agent.event_manager.run_middleware("llm_call", ctx, parent_dispatch)
-        assert sent_tool_uses(ctx) == ["must_not"]
-        assert summarizer._pending_summary is None
-        assert summarizer._failed_summaries == 1
+        assert sent_tool_uses(ctx) == (["may"] if starts_with_tools else []) + [
+            "must_not",
+            "must_not",
+        ]
+        *_, blank, retry = sent(ctx)
+        assert retry.turns[:-1] == blank.turns
+        assert isinstance(retry.turns[-1], Input)
+        assert "plain text only" in retry.turns[-1].parts[0]
+        assert "private draft" not in str(retry.turns)
+        assert retry.tools == blank.tools
+        assert summarizer._pending_summary == (final_text if final_text.strip() else None)
+        assert summarizer._failed_summaries == (0 if final_text.strip() else 1)
+        assert tuple(agent.event_manager.values()) == original_events
     finally:
         await agent.aclose()
 

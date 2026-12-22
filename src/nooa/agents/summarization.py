@@ -1162,6 +1162,21 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 response, offered_tools = await ask(attempt({"tool_use": "must_not"}))
                 self._note_tools_off_cache(response)
                 text = answer(response, offered_tools)
+            if not offered_tools and not reply_calls(response) and not text.strip():
+                # A reasoning-only response is blank too. Ask for a visible checkpoint
+                # once, without replaying the unusable response or accepting its reasoning.
+                reminder = Input(
+                    parts=(
+                        "Write the complete checkpoint in your final answer, as plain text only. "
+                        "Do not put it in reasoning or a tool call.",
+                    )
+                )
+                logger.info("Summary reply was blank; retrying with a plain-text reminder")
+                response, offered_tools = await ask(
+                    attempt({"tool_use": "must_not", "turns": (*request.turns, reminder)})
+                )
+                # Cache learning uses the unmodified prompt, not this reminder.
+                text = answer(response, offered_tools)
             if text is None and reply_calls(response):
                 raise ValueError("Summary requested executable tools")
             if not isinstance(text, str) or not text.strip():
