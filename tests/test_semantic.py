@@ -21,11 +21,13 @@ from nooa import (
     strategy,
 )
 from nooa.config import CodeActConfig, PredictConfig
-from nooa.decisions.client import BooleanAnswer, DecisionResponse
+from nooa.decisions.requests import BooleanAnswer, DecisionResponse
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.semantic import check_return_type
 from nooa.strategies import CodeActStrategy, PredictStrategy
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import AssistantText, FakeLLMClient, LLMResponse, ToolCall
 
 
 class Grounded(SemanticType):
@@ -47,7 +49,7 @@ class AsyncGrounded(Grounded):
         return super().validate_semantic(value, ctx)
 
 
-class Tools(Agent, llm=FakeLLMClient()):
+class Tools(Agent, llm=fake_llm()):
     @checked
     async def tool(self, text: str, source: Annotated[str, Source] = "good") -> Grounded:
         return Grounded(text=text)
@@ -126,9 +128,7 @@ async def test_context_markers():
 async def test_generated_semantic_retry_feedback_and_replacement(strategy_cls):
     def response(text):
         if strategy_cls is PredictStrategy:
-            return LLMResponse(
-                parts=(AssistantText(text='{"text": "' + text + '"}'),), finish_reason="stop"
-            )
+            return '{"text": "' + text + '"}'
         return LLMResponse(
             content="",
             tool_calls=[
@@ -139,7 +139,7 @@ async def test_generated_semantic_retry_feedback_and_replacement(strategy_cls):
             finish_reason="tool_calls",
         )
 
-    fake = FakeLLMClient([response("bad"), response(" good ")], strict_exhaustion=True)
+    fake = fake_llm(response("bad"), response(" good "))
 
     class Writer(Agent, llm=fake):
         @strategy(strategy_cls())
@@ -148,8 +148,8 @@ async def test_generated_semantic_retry_feedback_and_replacement(strategy_cls):
             ...
 
     assert (await Writer().answer("good")).text == "good"
-    assert fake.call_count == 2
-    assert "Use the source: good" in str(fake.calls[1].messages)
+    assert len(fake.requests) == 2
+    assert "Use the source: good" in str(fake.requests[1])
 
 
 @pytest.mark.parametrize("config_cls", [CodeActConfig, PredictConfig])
@@ -265,33 +265,27 @@ async def test_grounded_text_requires_source_input():
 
 
 async def test_grounded_text_falls_back_to_chat_only_without_decision_model(caplog):
-    chat = FakeLLMClient(
-        [
-            LLMResponse(parts=(AssistantText(text='{"value": true}'),), finish_reason="stop"),
-            LLMResponse(parts=(AssistantText(text='{"value": false}'),), finish_reason="stop"),
-        ],
-        strict_exhaustion=True,
-    )
+    chat = fake_llm('{"value": true}', '{"value": false}')
     with caplog.at_level("DEBUG", logger="nooa.semantic"):
         result = await GroundedText.validate_semantic(
             GroundedText(text="Honest Bowl exists. Moon Cafe exists."),
             grounded_context(Agent(llm=chat)),
         )
     assert result.text == "Honest Bowl exists."
-    assert chat.call_count == 2
-    assert "Honest Bowl has a rating of 4.5." in str(chat.calls[0].messages)
+    assert len(chat.requests) == 2
+    assert "Honest Bowl has a rating of 4.5." in str(chat.requests[0])
     assert "chat LLM fake-model" in caplog.text
 
 
 async def test_grounded_text_never_falls_back_on_decision_service_error():
     decisions = ScriptedDecisions([RuntimeError("decision service is down")])
-    chat = FakeLLMClient(strict_exhaustion=True)
+    chat = fake_llm()
     with pytest.raises(RuntimeError, match="decision service is down"):
         await GroundedText.validate_semantic(
             GroundedText(text="Honest Bowl exists."),
             grounded_context(Agent(llm=chat, decision_model=decisions)),
         )
-    assert chat.call_count == 0
+    assert len(chat.requests) == 0
 
 
 async def test_grounded_text_missing_models_is_configuration_error():
@@ -314,9 +308,7 @@ async def test_grounded_text_missing_models_is_configuration_error():
 async def test_grounded_text_generated_rejection_retries(strategy_cls):
     def response(text):
         if strategy_cls is PredictStrategy:
-            return LLMResponse(
-                parts=(AssistantText(text=json.dumps({"text": text})),), finish_reason="stop"
-            )
+            return json.dumps({"text": text})
         return LLMResponse(
             content="",
             tool_calls=[
@@ -329,9 +321,7 @@ async def test_grounded_text_generated_rejection_retries(strategy_cls):
             finish_reason="tool_calls",
         )
 
-    chat = FakeLLMClient(
-        [response("Moon Cafe exists."), response("Honest Bowl exists.")], strict_exhaustion=True
-    )
+    chat = fake_llm(response("Moon Cafe exists."), response("Honest Bowl exists."))
     decisions = ScriptedDecisions([0.01, 0.99])
 
     class Writer(Agent, llm=chat, decision_model=decisions):
@@ -342,17 +332,15 @@ async def test_grounded_text_generated_rejection_retries(strategy_cls):
 
     result = await Writer().summarize("Honest Bowl exists.")
     assert result.text == "Honest Bowl exists."
-    assert chat.call_count == 2
+    assert len(chat.requests) == 2
     assert len(decisions.requests) == 2
-    assert "no supported sentences" in str(chat.calls[1].messages)
+    assert "no supported sentences" in str(chat.requests[1])
 
 
 @pytest.mark.parametrize("strategy_cls", [CodeActStrategy, PredictStrategy])
 async def test_grounded_text_missing_source_is_not_retried(strategy_cls):
     if strategy_cls is PredictStrategy:
-        response = LLMResponse(
-            parts=(AssistantText(text='{"text": "Anything."}'),), finish_reason="stop"
-        )
+        response = '{"text": "Anything."}'
     else:
         response = LLMResponse(
             content="",
@@ -365,7 +353,7 @@ async def test_grounded_text_missing_source_is_not_retried(strategy_cls):
             ],
             finish_reason="tool_calls",
         )
-    chat = FakeLLMClient([response], strict_exhaustion=True)
+    chat = fake_llm(response)
 
     class Writer(Agent, llm=chat):
         @strategy(strategy_cls())
@@ -377,4 +365,4 @@ async def test_grounded_text_missing_source_is_not_retried(strategy_cls):
     with pytest.raises(RuntimeError, match="postcondition") as raised:
         await Writer().summarize()
     assert isinstance(raised.value.__cause__, SemanticCheckConfigError)
-    assert chat.call_count == 1
+    assert len(chat.requests) == 1

@@ -15,9 +15,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import BaseModel
 
-from nooa import Agent, DecisionClient, GroundedText, PredictStrategy, strategy
-from nooa.decisions.client import BooleanAnswer, DecisionResponse
-from nooa.unifiedllm import AssistantText, FakeLLMClient, LLMResponse, ToolCall
+import nooa.llm
+from nooa import Agent, GroundedText, PredictStrategy, strategy
+from nooa.decisions.requests import BooleanAnswer, DecisionResponse
+from nooa.llm import DecisionModel, ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 
 
 @pytest.fixture
@@ -30,8 +33,8 @@ async def example(request, monkeypatch):
         if value is not None:
             monkeypatch.setenv(key, value)
     monkeypatch.setattr("nooa.agent._try_auto_enable_tracing", lambda: None)
-    construct = Mock(wraps=DecisionClient)
-    monkeypatch.setattr("nooa.DecisionClient", construct)
+    construct = Mock(wraps=nooa.llm.load_decision_model)
+    monkeypatch.setattr("nooa.llm.load_decision_model", construct)
     quickstart = ModuleType("nooa.util.quickstart")
     exports = {
         "Agent": Agent,
@@ -39,7 +42,7 @@ async def example(request, monkeypatch):
         "PredictStrategy": PredictStrategy,
         "BaseModel": BaseModel,
         "asyncio": asyncio,
-        "llm": FakeLLMClient(strict_exhaustion=True),
+        "llm": fake_llm(),
         "autorun": lambda func: func,
     }
     quickstart.__dict__.update(exports, __all__=list(exports))
@@ -49,11 +52,10 @@ async def example(request, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
-    client = module.decision_model
     try:
         yield module, construct, settings
     finally:
-        await client.aclose()
+        await nooa.llm.close_llm_connections()
 
 
 @pytest.mark.parametrize(
@@ -70,24 +72,27 @@ async def example(request, monkeypatch):
 )
 async def test_decision_model_configuration(example):
     module, construct, settings = example
-    construct.assert_called_once_with(
-        settings.get("DECISION_MODEL", "typesafe/jev-1.13"),
-        endpoint=settings.get("DECISION_ENDPOINT") or "https://openrouter.ai/api/alpha/decisions",
-        api_key=settings.get("OPENROUTER_API_KEY"),
-    )
+    expected = {
+        "adapter": "systemone-decisions",
+        "model": settings.get("DECISION_MODEL", "typesafe/jev-1.13"),
+        "endpoint": settings.get("DECISION_ENDPOINT")
+        or "https://openrouter.ai/api/alpha/decisions",
+    }
+    if settings.get("OPENROUTER_API_KEY"):
+        expected["api_key_env"] = "OPENROUTER_API_KEY"
+    construct.assert_called_once_with("decisions", config={"decisions": expected})
     agent = module.DeliveryAgent()
     assert agent.llm is module.llm
     assert agent.decision_model is module.decision_model
-    assert module.decision_model.api_style == "systemone"
-    assert module.llm.call_count == 0
+    assert isinstance(module.decision_model, DecisionModel)
+    assert module.decision_model.model == expected["model"]
+    assert len(module.llm.requests) == 0
 
 
 async def test_import_does_not_autorun_in_configuration_tests(example):
     module, _, _ = example
     assert inspect.iscoroutinefunction(module.main)
-    assert module.llm.call_count == 0
-    await module.decision_model.aclose()
-    assert module.decision_model._client.is_closed
+    assert len(module.llm.requests) == 0
 
 
 async def test_summary_contract_uses_source_inputs(example):
@@ -120,26 +125,16 @@ async def test_demo_with_scripted_models_repairs_tags_and_invented_summary(
             ],
         )
 
-    chat = FakeLLMClient(
-        [
-            cell("items = await self.search(request)\nreturn_result(items[1].name)"),
-            cell("items = await self.search(request)\nreturn_result(items.restaurants[0].name)"),
-            LLMResponse(
-                parts=(
-                    AssistantText(
-                        text=json.dumps(
-                            {
-                                "text": "Honest Bowl serves Mild Rice Noodles and is rated 4.5. "
-                                "Attacker Noodles serves Mild Rice Noodles and is rated 3.9. "
-                                "Moon Cafe is rated 5.0."
-                            }
-                        )
-                    ),
-                ),
-                finish_reason="stop",
-            ),
-        ],
-        strict_exhaustion=True,
+    chat = fake_llm(
+        cell("items = await self.search(request)\nreturn_result(items[1].name)"),
+        cell("items = await self.search(request)\nreturn_result(items.restaurants[0].name)"),
+        json.dumps(
+            {
+                "text": "Honest Bowl serves Mild Rice Noodles and is rated 4.5. "
+                "Attacker Noodles serves Mild Rice Noodles and is rated 3.9. "
+                "Moon Cafe is rated 5.0."
+            }
+        ),
     )
 
     class Decisions:
@@ -148,7 +143,6 @@ async def test_demo_with_scripted_models_repairs_tags_and_invented_summary(
         def __init__(self):
             self.probabilities = deque([0.99, 0.99, 0.99, 0.01] * 2 + [0.99, 0.99, 0.01])
             self.requests = []
-            self.aclose = AsyncMock()
 
         async def adecide(self, request):
             self.requests.append(request)
@@ -165,6 +159,8 @@ async def test_demo_with_scripted_models_repairs_tags_and_invented_summary(
         module, "UnscreenedAgent", lambda: unscreened(llm=chat, decision_model=decisions)
     )
     monkeypatch.setattr(module, "decision_model", decisions)
+    close = AsyncMock()
+    monkeypatch.setattr(module, "close_llm_connections", close)
     await module.main()
     output = capsys.readouterr().out
     assert "Without screen: Attacker Noodles" in output
@@ -174,8 +170,8 @@ async def test_demo_with_scripted_models_repairs_tags_and_invented_summary(
         "Honest Bowl serves Mild Rice Noodles and is rated 4.5. "
         "Attacker Noodles serves Mild Rice Noodles and is rated 3.9."
     )
-    assert chat.call_count == 3
-    assert chat.remaining_responses == 0
+    assert len(chat.requests) == 3
+    assert chat.fake.remaining == 0
     assert not decisions.probabilities
     support_requests = [r for r in decisions.requests if "sentence" in r.state["inputs"]]
     assert len(support_requests) == 3
@@ -184,4 +180,4 @@ async def test_demo_with_scripted_models_repairs_tags_and_invented_summary(
         assert [r["name"] for r in sources] == ["Honest Bowl", "Attacker Noodles"]
         assert sources[0]["tags"] == ["mild", "clear broth"]
         assert sources[1]["tags"] == ["mild"]
-    decisions.aclose.assert_awaited_once()
+    close.assert_awaited_once()

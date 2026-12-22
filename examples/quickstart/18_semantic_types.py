@@ -20,14 +20,16 @@ from nooa.semantic import GroundedText, SemanticType, Source, checked
 from nooa.util.quickstart import *
 
 with hidden:
-    # For #851, import nooa.llm.load_decision_model with the same factory alias.
-    from nooa import DecisionClient as decision_model_factory
+    from nooa.llm import close_llm_connections, load_decision_model
 
-    decision_model = decision_model_factory(
-        os.getenv("DECISION_MODEL", "typesafe/jev-1.13"),
-        endpoint=os.getenv("DECISION_ENDPOINT") or "https://openrouter.ai/api/alpha/decisions",
-        api_key=os.getenv("OPENROUTER_API_KEY"),
-    )
+    decision_entry = {
+        "adapter": "systemone-decisions",
+        "model": os.getenv("DECISION_MODEL", "typesafe/jev-1.13"),
+        "endpoint": os.getenv("DECISION_ENDPOINT") or "https://openrouter.ai/api/alpha/decisions",
+    }
+    if os.getenv("OPENROUTER_API_KEY"):
+        decision_entry["api_key_env"] = "OPENROUTER_API_KEY"
+    decision_model = load_decision_model("decisions", config={"decisions": decision_entry})
 
 
 @strategy(DecideStrategy())
@@ -111,4 +113,4 @@ async def main():
         )
         print("Grounded summary:", result.text)
     finally:
-        await decision_model.aclose()
+        await close_llm_connections()
