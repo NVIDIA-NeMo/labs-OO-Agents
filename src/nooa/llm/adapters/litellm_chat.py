@@ -74,6 +74,7 @@ from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
+    call_ids,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
@@ -83,6 +84,7 @@ from nooa.llm.adapters._shared import (
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
+    new_call_id,
     read_api_key,
     request_fields,
     retry_after,
@@ -497,11 +499,13 @@ class LiteLLMChatAdapter(LLMAdapterBase):
             parts.append(Text(text=refusal))
         parts.extend(_image_parts(getattr(message, "images", None)))
         parts.extend(self._audio_parts(getattr(message, "audio", None)))
-        for call in message.tool_calls or []:
+        calls = message.tool_calls or []
+        taken = call_ids(request) | {call.id for call in calls if call.id}
+        for i, call in enumerate(calls):
             fields = _without_nulls(getattr(call, "provider_specific_fields", None))
             parts.append(
                 ToolCall(
-                    id=call.id,
+                    id=call.id or new_call_id(i, taken),
                     name=call.function.name,
                     arguments=call.function.arguments,
                     native={"provider_specific_fields": fields} if fields else None,

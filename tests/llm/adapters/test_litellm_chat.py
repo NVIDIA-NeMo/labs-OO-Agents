@@ -558,6 +558,24 @@ async def test_unsafe_tool_call_ids_stay_distinct(monkeypatch: pytest.MonkeyPatc
     assert uses == answered == [hashed("call.1"), "call_1"]
 
 
+async def test_a_reply_call_without_an_id_gets_a_unique_stand_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty id becomes ``call_<i>``, never one the reply or the history already uses."""
+    recording = openai_lookup(call_id="")
+    calls = recording["json"]["choices"][0]["message"]["tool_calls"]
+    calls.append({**calls[0], "id": "call_0"})
+    history = (
+        ask("Look it up."),
+        Output(parts=(ToolCall(id="call_0_1", name="lookup", arguments="{}"),)),
+        Input(parts=[ToolResult(tool_call_id="call_0_1", content="done")]),
+    )
+    wire = Wire(monkeypatch, OPENAI, [recording])
+    response = await wire.adapter.asend(request(*history, tools=[LOOKUP]))
+    ids = [p.id for p in response.output.parts if isinstance(p, ToolCall)]
+    assert ids == ["call_0_2", "call_0"]
+
+
 async def test_reasoning_content_goes_back(monkeypatch: pytest.MonkeyPatch) -> None:
     earlier = Output(
         parts=(

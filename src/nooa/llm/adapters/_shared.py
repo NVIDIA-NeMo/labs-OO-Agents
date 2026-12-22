@@ -60,7 +60,17 @@ from nooa.llm.errors import (
     RateLimited,
     Transient,
 )
-from nooa.llm.types import Content, Input, LLMRequest, LLMResponse, Tool, ToolResult, Turn
+from nooa.llm.types import (
+    Content,
+    Input,
+    LLMRequest,
+    LLMResponse,
+    Output,
+    Tool,
+    ToolCall,
+    ToolResult,
+    Turn,
+)
 from nooa.media import Media
 from nooa.snapshot import cut, render_output
 
@@ -234,6 +244,33 @@ def check_extra_fields(
 
 
 # ---- request helpers ----
+
+
+def call_ids(request: LLMRequest) -> set[str]:
+    """The ids of the tool calls and tool results already in the request's history."""
+    ids: set[str] = set()
+    for turn in request.turns:
+        if isinstance(turn, (Input, Output)):
+            for part in turn.parts:
+                if isinstance(part, ToolCall):
+                    ids.add(part.id)
+                elif isinstance(part, ToolResult):
+                    ids.add(part.tool_call_id)
+    return ids
+
+
+def new_call_id(position: int, taken: set[str]) -> str:
+    """A stand-in id for a reply's tool call that came without one.
+
+    ``call_<position>``, or ``call_<position>_<k>`` if that is taken; added to ``taken``.
+    """
+    new_id = f"call_{position}"
+    k = 1
+    while new_id in taken:
+        new_id = f"call_{position}_{k}"
+        k += 1
+    taken.add(new_id)
+    return new_id
 
 
 def check_tool_name(adapter: str, name: str) -> None:
