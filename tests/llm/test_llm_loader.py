@@ -510,7 +510,7 @@ def project_and_user(tmp_path, monkeypatch) -> None:
     )
 
 
-def test_old_llm_config_files_are_not_read_and_the_error_says_to_rename(tmp_path, monkeypatch):
+def test_old_llm_config_files_are_not_read_and_the_error_says_to_reconnect(tmp_path, monkeypatch):
     user = tmp_path / "user"
     project = tmp_path / "project"
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(user))
@@ -520,12 +520,37 @@ def test_old_llm_config_files_are_not_read_and_the_error_says_to_rename(tmp_path
     assert read_llm_config() == {}
     message = failure(load_llm, "m").message
     assert "configured models: none" in message
-    assert str(old) in message and "rename the file to model_config.yaml" in message
+    assert str(old) in message and "set them up again with `nooa connect`" in message
+    assert "rename" not in message  # the formats differ: renaming would not work
     # an untrusted workspace's project file is not mentioned
-    assert "rename" not in failure(load_llm, "m", trust_project_config=False).message
+    assert "nooa connect" not in failure(load_llm, "m", trust_project_config=False).message
     # once a model_config.yaml configures models, the old file is not mentioned
     write(user / "model_config.yaml", "models:\n  other:\n    adapter: fake\n    model: x\n")
-    assert "rename" not in failure(load_llm, "m").message
+    assert "nooa connect" not in failure(load_llm, "m").message
+
+
+def test_only_the_old_config_variable_set_logs_a_warning_once(tmp_path, monkeypatch, caplog):
+    from nooa.llm import loader
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path / "project"))
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
+    monkeypatch.setattr(loader, "_warned_old_env", set())
+    old = write(tmp_path / "old.yaml", "models:\n  m:\n    adapter: fake\n    model: old\n")
+    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", str(old))
+    with caplog.at_level("WARNING", logger="nooa.llm.loader"):
+        assert read_llm_config() == {}
+        read_llm_config()
+    warnings = [r.getMessage() for r in caplog.records if "NEMO_OO_LLM_CONFIG" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "no longer read" in warnings[0] and "NOOA_MODEL_CONFIG" in warnings[0]
+    assert "nooa connect" in warnings[0]
+    caplog.clear()
+    monkeypatch.setattr(loader, "_warned_old_env", set())
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(old))  # the new variable is set: no warning
+    with caplog.at_level("WARNING", logger="nooa.llm.loader"):
+        read_llm_config()
+    assert not [r for r in caplog.records if "NEMO_OO_LLM_CONFIG" in r.getMessage()]
 
 
 def test_untrusted_workspace_ignores_the_project_file(tmp_path, monkeypatch):

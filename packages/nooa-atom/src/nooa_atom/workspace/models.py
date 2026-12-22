@@ -214,7 +214,8 @@ def load_workspace_llm(
     that is not an alias there, or an entry ``load_llm`` rejects, is a
     ``nooa.llm.ConfigError`` naming it; when no model is configured and an
     old ``llm_config.yaml`` sits where a ``model_config.yaml`` would be read,
-    the error says to rename it. Loading never contacts the endpoint.
+    the error says to set the models up again with ``nooa connect``.
+    Loading never contacts the endpoint.
     """
     from nooa.llm import ConfigError, load_llm
 

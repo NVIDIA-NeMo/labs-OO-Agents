@@ -46,7 +46,10 @@ file (``~/.config/nooa/model_config.yaml``), then the project's
 (comma-separated); a later file replaces whole entries of an earlier one, and
 a ``null`` entry removes the alias. The old stack's ``llm_config.yaml`` is not
 read; when no model is configured and one sits where ``model_config.yaml``
-would be, the error says to rename it. API keys are read by the adapter from the environment variable
+would be, the error says to set the models up again with ``nooa connect``
+(the formats differ). The old ``NEMO_OO_LLM_CONFIG`` variable is not read
+either; when it is set and ``NOOA_MODEL_CONFIG`` is not, reading the
+standard files logs a warning once. API keys are read by the adapter from the environment variable
 its settings name (``api_key_env``); hosts load ``secrets.yaml`` into the
 environment at startup, as before.
 
@@ -89,6 +92,7 @@ import contextlib
 import contextvars
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -129,6 +133,8 @@ MODEL_CONFIG_FILE = "model_config.yaml"
 MODEL_CONFIG_ENV = "NOOA_MODEL_CONFIG"
 """The environment variable with more model config files (comma-separated, highest priority)."""
 _OLD_CONFIG_FILE = "llm_config.yaml"
+
+logger = logging.getLogger(__name__)
 
 ConfigSource = str | os.PathLike[str] | Iterable[str | os.PathLike[str]] | Mapping[str, Any]
 """Where ``load_llm`` reads entries: a file, several files (lowest priority first) or a mapping."""
@@ -290,7 +296,7 @@ def model_config_files(
 
 
 def old_config_hint(*, trust_project_config: bool = True, project_dir: Path | None = None) -> str:
-    """A sentence naming old ``llm_config.yaml`` files to rename, or ``""`` when there are none.
+    """A sentence naming old ``llm_config.yaml`` files that are not read, or ``""`` when none.
 
     Only the places a ``model_config.yaml`` would be read from are looked at
     (the user directory and, if ``trust_project_config``, the project's).
@@ -308,9 +314,27 @@ def old_config_hint(*, trust_project_config: bool = True, project_dir: Path | No
     if not found:
         return ""
     return (
-        f"found {', '.join(found)}: models are now read from {MODEL_CONFIG_FILE}, "
-        f"so rename the file to {MODEL_CONFIG_FILE} (and use {MODEL_CONFIG_ENV} "
-        "instead of NEMO_OO_LLM_CONFIG)"
+        f"found {', '.join(found)}, which is no longer read: models are now read from "
+        f"{MODEL_CONFIG_FILE}, in another format, so set them up again with `nooa connect`"
+    )
+
+
+_OLD_CONFIG_ENV = "NEMO_OO_LLM_CONFIG"
+_warned_old_env: set[str] = set()
+
+
+def _warn_old_config_env() -> None:
+    """Log once per value when only the old ``NEMO_OO_LLM_CONFIG`` variable is set."""
+    value = os.environ.get(_OLD_CONFIG_ENV)
+    if not value or os.environ.get(MODEL_CONFIG_ENV) or value in _warned_old_env:
+        return
+    _warned_old_env.add(value)
+    logger.warning(
+        "%s is set but no longer read; models are read from %s files: set %s to them "
+        "(comma-separated), or set the models up again with `nooa connect`",
+        _OLD_CONFIG_ENV,
+        MODEL_CONFIG_FILE,
+        MODEL_CONFIG_ENV,
     )
 
 
@@ -328,6 +352,7 @@ def read_llm_config(
     that can't be read or parsed is a ``ConfigError`` naming it.
     """
     if config is None:
+        _warn_old_config_env()
         files = model_config_files(trust_project_config=trust_project_config)
     elif isinstance(config, (str, os.PathLike)):
         files = [Path(config)]

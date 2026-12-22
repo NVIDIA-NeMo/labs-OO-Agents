@@ -183,10 +183,10 @@ async def test_a_headless_registry_builds_a_workspace_only_alias(workspace, tmp_
         await registry.close_all()
 
 
-def test_an_old_llm_config_file_is_not_read_and_the_error_says_to_rename(workspace):
+def test_an_old_llm_config_file_is_not_read_and_the_error_says_to_reconnect(workspace):
     old = write_models(workspace / ".nooa" / "llm_config.yaml", mine="openai/mine-model")
     assert workspace_models(workspace) == {}
-    with pytest.raises(ConfigError, match=r"rename the file to model_config\.yaml") as info:
+    with pytest.raises(ConfigError, match=r"set them up again with `nooa connect`") as info:
         load_workspace_llm("mine", workspace)
     assert str(old) in str(info.value)
 
