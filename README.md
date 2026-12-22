@@ -80,6 +80,8 @@ cd my-agent-project
 uv add nooa
 ```
 
+The core package has no model provider SDK: add the extra of each adapter you use, `uv add "nooa[openai]"`, `uv add "nooa[anthropic]"` or `uv add "nooa[litellm]"` (`nooa-cli` and `nooa-atom` install them all).
+
 > **Windows:** use [WSL 2](https://learn.microsoft.com/windows/wsl/install). Native Windows is not supported: `import nooa` and the `nooa` command stop with an error that points to WSL 2. Setting `NOOA_SKIP_PLATFORM_CHECK=1` skips that check. The pure-Python core (agents, PredictStrategy, in-process CodeAct, in-memory storage) and `nooa connect` are tested on native Windows. Other features may work but are unsupported; those that need POSIX (shell tools, file-backed SQLite storage, `monitor()`) stop with a `PosixOnlyFeatureError`.
 
 <details>
@@ -97,8 +99,6 @@ uv add nooa-memory              # or: uv add "nooa[memory]"
 uv add nooa-bench               # or: uv add "nooa[bench]"
 
 uv add "nooa[cli,memory]"       # several at once
-
-uv add "nooa[anthropic]"        # the Anthropic SDK, for models on the Anthropic Messages API
 ```
 
 | Package | Extra | What it adds |
@@ -148,30 +148,31 @@ uv run nooa connect
 ```
 
 Choose your provider or endpoint, API key, exact model, and an alias such as
-`my-model`. Connect helps your agents run smoothly: it suggests and saves a
-reply/output token limit, records the context window when known (you can supply
-it), and lists your chosen media formats. It also tests the configured route,
-tools, reasoning, and caching. The checks send real requests and may incur
-provider charges. The wizard asks before checks and saving. Keep keys in
+`my-model`. Connect finds which API the endpoint speaks, checks what the
+model supports (tools, answer formats, media, reasoning levels) and saves an
+entry in `model_config.yaml`. The checks send real requests and may incur
+provider charges; Connect asks before checks and before saving. Keep keys in
 environment variables or NOOA's secrets file, not in model configuration or
 committed code.
 
 Use the saved alias in Python:
 
 ```python
-from nooa.unifiedllm import get_llm_client
+from nooa.llm import load_llm
 
-llm = get_llm_client("my-model")
+llm = load_llm("my-model")
 ```
 
 See [Connect setup](https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/main/docs/model-connect.md)
-for providers, model settings, editing, and diagnostic stages.
+for providers, options, editing, and step-by-step stages.
 
-NOOA uses LiteLLM as its provider abstraction layer, allowing agents to use
-supported models and endpoints without changing agent code. You can also
-construct clients directly using
-[LiteLLM-supported model names](https://docs.litellm.ai/), with your endpoint
-and credentials. See [Model configuration](https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/main/docs/model-configuration.md).
+Each entry names an *adapter*, one per provider API: `openai-chat` (OpenAI
+Chat Completions and compatible servers such as vLLM, SGLang and Ollama),
+`openai-responses`, `anthropic-messages`, and `litellm-chat` /
+`litellm-responses` for endpoints only LiteLLM can reach. The entry's
+`capabilities:` say what the model supports; an agent states what it needs
+(`load_llm("my-model", require=Need.TOOLS)`) and a model without it fails at
+load. See [Model configuration](https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/main/docs/model-configuration.md).
 
 ### 2. Your first agent
 
@@ -181,6 +182,7 @@ and credentials. See [Model configuration](https://github.com/NVIDIA-NeMo/labs-O
 import asyncio
 
 from nooa import Agent
+from nooa.llm import close_llm_connections
 
 
 class FeedbackAgent(Agent, llm=llm):
@@ -197,7 +199,7 @@ async def main():
         result = await agent.analyze_feedback("Great product, but shipping was slow")
         print(result)
     finally:
-        await llm.aclose()
+        await close_llm_connections()
 
 
 asyncio.run(main())
@@ -205,15 +207,20 @@ asyncio.run(main())
 
 Save the model-selection and agent snippets together as `first_agent.py`, then
 run `uv run python first_agent.py` in your project. After your final call,
-`await llm.aclose()` releases client resources.
+`await close_llm_connections()` closes the HTTP connections loaded models share.
 
 The [checked-in first example](https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/main/examples/quickstart/01_first_generation_method.py)
-is a separate source-checkout example: it chooses its own client from environment
-credentials and does not automatically use your `my-model` alias. With
-`NVIDIA_API_KEY` set, it uses the public NVIDIA endpoint at
-`integrate.api.nvidia.com` and model `nvidia/nemotron-3.5-super-vl-120b-a12b`.
-Otherwise it selects OpenAI, then the internal NVIDIA inference gateway,
-according to the available credentials.
+is a separate source-checkout example: it loads the alias `quickstart`, not
+your `my-model` alias. The examples ship a small
+[`examples/quickstart/model_config.yaml`](https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/main/examples/quickstart/model_config.yaml)
+with that entry; it uses the NVIDIA inference gateway and needs
+`NVIDIA_INFERENCE_API_KEY`. Everyone has access to different models, so edit
+the entry for a model you can use, then point NOOA at the file:
+
+```bash
+export NOOA_MODEL_CONFIG=examples/quickstart/model_config.yaml
+uv run python examples/quickstart/01_first_generation_method.py
+```
 
 Rename `analyze_feedback` to `analyze_feedback_briefly` and the output changes — your method name, parameters, and docstring *are* the prompt.
 
@@ -237,19 +244,18 @@ If the viewer isn't running, tracing is silently disabled — no configuration n
 Pass `Image`, `Audio`, `Video`, or PDF `File` objects as method arguments.
 CodeAct can also use `show()` to see media created while it runs.
 
-NOOA assumes models are text-only until configured. Set `media_inputs`, such
-as `[image, pdf]`, in the model entry. Connect lets you choose formats manually
-or test them with generated samples. If you enable a format the provider does
-not accept, requests may fail.
+NOOA assumes models are text-only until configured. The model entry's
+`capabilities.media_input` lists the media it takes; Connect checks each format with
+a small generated sample and writes the ones that pass.
 
 ```python
 from nooa import Agent, PredictStrategy, strategy
+from nooa.llm import Need, load_llm
 from nooa.media import Image
-from nooa.unifiedllm import get_llm_client
 
-# This alias must allow image input and use an endpoint that accepts it.
-# Create it with `uv run nooa connect` (alias `vision`, image input enabled).
-vision = get_llm_client("vision")
+# The alias must list an image type under capabilities.media_input.
+# Create it with `uv run nooa connect` (alias `vision`).
+vision = load_llm("vision", require=Need.IMAGES)
 
 class PhotoReader(Agent, llm=vision):
     @strategy(PredictStrategy())
@@ -259,12 +265,12 @@ class PhotoReader(Agent, llm=vision):
 
 # In your async application, with permission to send the photo:
 # result = await PhotoReader().describe(Image.from_file("photo.png"))
-# await vision.aclose()
 ```
 
 Load media with `from_file`, `from_bytes(..., media_type=...)`, or `from_url`.
-URL support depends on the provider. `File` supports PDFs. Formats left out of
-`media_inputs` are replaced with text notices when sending a request.
+URL support depends on the provider. `File` supports PDFs. Media the model
+can't take is replaced by a short note in the request; the stored history
+keeps it.
 
 See the [media API guide](https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/main/docs/media.md)
 for a complete example, CodeAct `show()`, audio/video/PDF inputs, and limits.

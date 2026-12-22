@@ -23,8 +23,11 @@ import pytest
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks import ScopedContext
+from nooa.llm import LLMRequest, ToolCall
+from nooa.llm.testing import FakeAdapter, FakeLLM
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import CodeActStrategy, PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # --- Helpers ---
 
@@ -58,28 +61,22 @@ def _resp(content: str = "", tool_calls: list | None = None) -> LLMResponse:
     )
 
 
-class RecordingFakeLLM(FakeLLMClient):
-    """FakeLLMClient that records ALL calls (not just the last one)."""
+class RecordingFakeLLM(FakeLLM):
+    """fake_llm that records ALL calls (not just the last one)."""
 
-    def __init__(self, *args: Any, **kwargs: Any):
-        super().__init__(*args, **kwargs)
+    def __init__(self, scripted_responses: list[LLMResponse]):
+        super().__init__(FakeAdapter(*scripted_responses, strict=False))
         self.all_calls: list[dict[str, Any]] = []
 
-    async def acall(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        output_model: Any = None,
-        **kwargs: Any,
-    ) -> LLMResponse:
+    async def acall(self, request: LLMRequest) -> Any:
         self.all_calls.append(
             {
-                "messages": [dict(m) for m in messages],
-                "tools": tools,
-                "output_model": output_model,
+                "messages": request_messages(request.turns),
+                "tools": request.tools,
+                "output_model": request.output_type,
             }
         )
-        return await super().acall(messages, tools, output_model, **kwargs)
+        return await super().acall(request)
 
 
 # Unique marker that user-supplied blocks add to the prompt.

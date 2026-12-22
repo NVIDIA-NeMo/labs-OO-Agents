@@ -23,29 +23,12 @@ classifiers = [
 ]
 dependencies = [
     "pydantic>=2.14.2",
-    # context_blocks + unifiedllm now ship as nooa.context_blocks /
-    # nooa.unifiedllm subpackages — pull their formerly-external deps in.
-    # >=1.97.0: routes GPT-5.4 tool calls through Responses and replays reasoning_items;
-    # also stays past CVE-2026-49468 and the yanked 1.82.7/1.82.8 backdoor.
-    # These released versions import optional MCP dependencies for ordinary tool calls.
-    # Exclude reproduced failures individually so future patch/security fixes stay eligible.
-    # Fixed upstream by https://github.com/BerriAI/litellm/pull/45961.
-    # >=1.100.4 and the 1.101-1.103 exclusions: CVE-2026-114612 (GHSA-7hp6-4w63-5g45).
-    """litellm>=1.100.4,\
-        !=1.101.0rc2,!=1.101.0,!=1.101.1,!=1.101.2,\
-        !=1.102.0rc2,!=1.102.0,!=1.102.1,\
-        !=1.103.0rc1,!=1.103.0,!=1.104.0rc1,\
-        !=1.106.0.dev2,!=1.106.0.dev3,!=1.106.0rc1,!=1.106.0rc2,\
-        !=1.106.0rc3,!=1.106.0rc4,!=1.106.0,!=1.106.1,\
-        !=1.106.2,!=1.106.3,!=1.106.4,!=1.106.5,\
-        !=1.106.6,!=1.106.7,!=1.107.0.dev1,!=1.107.0.dev2,\
-        !=1.107.0.dev3,!=1.107.0rc1,!=1.107.0rc2,!=1.107.0rc3,\
-        !=1.108.0rc1,!=1.108.0,!=1.108.1""",
     # from mcp-nemo-oo-agents (now internal)
     "httpx>=0.27.0",
-    # the OpenAI adapters of nooa.llm call the OpenAI SDK directly
-    # 2.45.0 is the version NeMo Gym pins; the adapters' tests pass on it.
-    "openai>=2.45.0",
+    # Model config, skills and workspace files are YAML; nooa.util.quickstart reads .env.
+    # LiteLLM used to bring both in.
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0.0",
     "openinference-instrumentation-litellm>=0.1.30",
     # `nooa connect` locks its registry with fcntl on POSIX and with filelock on
     # native Windows (no fcntl there). Only filelock's Windows lock is used, so
@@ -115,6 +98,38 @@ members = [
 
 
 [project.optional-dependencies]
+# The provider SDKs are extras, not requirements: each adapter of nooa.llm needs only its own,
+# and without it the adapter refuses to load with the command that installs it. nooa-atom and
+# nooa-cli install them all.
+# The openai-chat and openai-responses adapters call the OpenAI SDK directly; openai-decisions
+# calls its API with httpx and needs no extra.
+# 2.45.0 is the version NeMo Gym pins.
+openai = ["openai>=2.45.0"]
+# The anthropic-messages adapter calls the Anthropic SDK directly. A host that brings its own
+# model server (NeMo Gym) never loads that adapter and pins an older SDK.
+anthropic = ["anthropic>=2.8.0"]
+# LiteLLM backs the litellm-chat and litellm-responses adapters, which also use the OpenAI SDK's
+# types and errors directly.
+# >=1.97.0: routes GPT-5.4 tool calls through Responses and replays reasoning_items;
+# also stays past CVE-2026-49468 and the yanked 1.82.7/1.82.8 backdoor.
+# These released versions import optional MCP dependencies for ordinary tool calls.
+# Exclude reproduced failures individually so future patch/security fixes stay eligible.
+# Fixed upstream by https://github.com/BerriAI/litellm/pull/45961.
+# >=1.100.4 and the 1.101-1.103 exclusions: CVE-2026-114612 (GHSA-7hp6-4w63-5g45).
+litellm = [
+    """litellm>=1.100.4,\
+        !=1.101.0rc2,!=1.101.0,!=1.101.1,!=1.101.2,\
+        !=1.102.0rc2,!=1.102.0,!=1.102.1,\
+        !=1.103.0rc1,!=1.103.0,!=1.104.0rc1,\
+        !=1.106.0.dev2,!=1.106.0.dev3,!=1.106.0rc1,!=1.106.0rc2,\
+        !=1.106.0rc3,!=1.106.0rc4,!=1.106.0,!=1.106.1,\
+        !=1.106.2,!=1.106.3,!=1.106.4,!=1.106.5,\
+        !=1.106.6,!=1.106.7,!=1.107.0.dev1,!=1.107.0.dev2,\
+        !=1.107.0.dev3,!=1.107.0rc1,!=1.107.0rc2,!=1.107.0rc3,\
+        !=1.108.0rc1,!=1.108.0,!=1.108.1""",
+    "openai>=2.45.0",
+]
+
 # Convenience aliases for the sibling distributions, so `uv add
 # nooa[cli]` does what a user reasonably expects. Without these, that command
 # *succeeds* with only a warning and silently installs no CLI.
@@ -124,10 +139,6 @@ members = [
 # core/plugin distribution. No version floor, matching the existing policy in
 # packages/*/pyproject.toml: published wheels declare what they actually need
 # rather than being locked to their co-released version.
-# The anthropic-messages adapter of nooa.llm calls the Anthropic SDK directly. It is an
-# extra, not a requirement: a host that brings its own model server (NeMo Gym) never loads
-# that adapter and pins an older SDK. Without it the adapter refuses to load and says so.
-anthropic = ["anthropic>=2.8.0"]
 cli = ["nooa-cli"]
 memory = ["nooa-memory"]
 bench = ["nooa-bench"]
@@ -267,7 +278,6 @@ testpaths = [
     "tests/agentdoc",
     "tests/viewer",
     "tests/context_blocks",
-    "tests/unifiedllm",
     "tests/tracing",
     "tests/test_mcp",
     "packages/nooa-cli/tests",
@@ -278,14 +288,18 @@ testpaths = [
     "tests/trace_explorer",
 ]
 pythonpath = [
+    # The repository root: tests import `tests.*` helpers and `examples.*`. Importing
+    # LiteLLM used to put the working directory on sys.path; nooa.llm loads it lazily.
+    ".",
     "src",
     "packages/nooa-cli/src",
     "packages/nooa-atom/src",
     "packages/nooa-atom/tests",
 ]
-addopts = "-v --tb=short --import-mode=importlib -m 'not integration and not stress'"
+addopts = "-v --tb=short --import-mode=importlib -m 'not integration and not stress and not live'"
 markers = [
     "integration: marks tests as integration tests that make real API calls (run with '-m integration')",
+    "live: opt-in live tests against real model endpoints; cost money (run with '-m live' and NOOA_LIVE_TESTS=1)",
     "provider_compat_ollama: marks live Ollama provider compatibility tests",
     "provider_compat_vllm: marks live vLLM provider compatibility tests",
     "stress: marks tests as stress/load tests that simulate high concurrency (run with '-m stress')",
@@ -366,8 +380,19 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "*.ipynb" = ["E402"]  # Notebooks often have config before imports
-# These test modules skip as a whole when the optional Anthropic SDK is not installed, so
-# pytest.importorskip has to run before their imports of the adapter.
+# These test modules skip as a whole when their optional provider SDK (nooa[openai],
+# nooa[anthropic] or nooa[litellm]) is not installed, so pytest.importorskip has to run
+# before their imports.
+"tests/llm/adapters/test_openai_chat.py" = ["E402"]
+"tests/llm/adapters/test_openai_chat_contract.py" = ["E402"]
+"tests/llm/adapters/test_openai_responses.py" = ["E402"]
+"tests/llm/adapters/test_openai_responses_contract.py" = ["E402"]
+"tests/llm/adapters/test_litellm_chat.py" = ["E402"]
+"tests/llm/adapters/test_litellm_chat_contract.py" = ["E402"]
+"tests/llm/adapters/test_litellm_responses.py" = ["E402"]
+"tests/llm/adapters/test_litellm_responses_contract.py" = ["E402"]
+"tests/llm/connect/test_plugin_litellm.py" = ["E402"]
+"packages/nooa-bench/tests/test_gym_adapter.py" = ["E402"]
 "tests/llm/adapters/test_anthropic_messages.py" = ["E402"]
 "tests/llm/adapters/test_anthropic_messages_contract.py" = ["E402"]
 # Tests intentionally use legacy typing syntax (Optional[X], Union[X,Y], Generic[T])

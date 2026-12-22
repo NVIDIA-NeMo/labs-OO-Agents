@@ -21,10 +21,12 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def _tool_call(code: str, call_id: str = "call_1") -> ToolCall:
@@ -78,22 +80,20 @@ async def test_dynamic_structured_output_in_codeact_loop():
     """
     texts = ["Great product!", "Terrible service.", "It's okay."]
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # 1. CodeAct: execute_python with classify_one definition + loop
-            _resp(tool_calls=[_tool_call(CLASSIFY_BATCH_CODE)]),
-            # 2-4. Predict calls for each text (value-wrapped basic type)
-            _resp('{"value": "positive"}'),
-            _resp('{"value": "negative"}'),
-            _resp('{"value": "neutral"}'),
-        ]
+    scripted_llm = fake_llm(
+        # 1. CodeAct: execute_python with classify_one definition + loop
+        _resp(tool_calls=[_tool_call(CLASSIFY_BATCH_CODE)]),
+        # 2-4. Predict calls for each text (value-wrapped basic type)
+        _resp('{"value": "positive"}'),
+        _resp('{"value": "negative"}'),
+        _resp('{"value": "neutral"}'),
     )
 
-    agent = SentimentAgent(llm=fake_llm)
+    agent = SentimentAgent(llm=scripted_llm)
     result = await agent.classify(texts)
 
     assert result == ["positive", "negative", "neutral"]
-    assert fake_llm.call_count == 4  # 1 CodeAct + 3 Predict
+    assert len(scripted_llm.requests) == 4  # 1 CodeAct + 3 Predict
 
 
 @pytest.mark.asyncio
@@ -101,18 +101,16 @@ async def test_dynamic_structured_output_single_item():
     """Same pattern but with a single item — minimal case."""
     texts = ["Amazing!"]
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(tool_calls=[_tool_call(CLASSIFY_BATCH_CODE)]),
-            _resp('{"value": "positive"}'),
-        ]
+    scripted_llm = fake_llm(
+        _resp(tool_calls=[_tool_call(CLASSIFY_BATCH_CODE)]),
+        _resp('{"value": "positive"}'),
     )
 
-    agent = SentimentAgent(llm=fake_llm)
+    agent = SentimentAgent(llm=scripted_llm)
     result = await agent.classify(texts)
 
     assert result == ["positive"]
-    assert fake_llm.call_count == 2
+    assert len(scripted_llm.requests) == 2
 
 
 @pytest.mark.asyncio
@@ -124,14 +122,12 @@ async def test_dynamic_helper_is_not_bound_to_instance():
     """
     texts = ["Test"]
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(tool_calls=[_tool_call(CLASSIFY_BATCH_CODE)]),
-            _resp('{"value": "neutral"}'),
-        ]
+    scripted_llm = fake_llm(
+        _resp(tool_calls=[_tool_call(CLASSIFY_BATCH_CODE)]),
+        _resp('{"value": "neutral"}'),
     )
 
-    agent = SentimentAgent(llm=fake_llm)
+    agent = SentimentAgent(llm=scripted_llm)
     await agent.classify(texts)
 
     assert not hasattr(agent, "classify_one"), "classify_one must NOT be on the agent instance"
@@ -163,14 +159,12 @@ async def test_from_typing_import_is_allowed():
     """
     texts = ["Nice!"]
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(tool_calls=[_tool_call(CLASSIFY_BATCH_CODE_WITH_IMPORT)]),
-            _resp('{"value": "positive"}'),
-        ]
+    scripted_llm = fake_llm(
+        _resp(tool_calls=[_tool_call(CLASSIFY_BATCH_CODE_WITH_IMPORT)]),
+        _resp('{"value": "positive"}'),
     )
 
-    agent = SentimentAgent(llm=fake_llm)
+    agent = SentimentAgent(llm=scripted_llm)
     result = await agent.classify(texts)
 
     assert result == ["positive"]
@@ -201,14 +195,12 @@ async def test_redundant_imports_stripped_silently():
     """
     texts = ["Wonderful!"]
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(tool_calls=[_tool_call(CLASSIFY_BATCH_CODE_WITH_BOGUS_IMPORTS)]),
-            _resp('{"value": "positive"}'),
-        ]
+    scripted_llm = fake_llm(
+        _resp(tool_calls=[_tool_call(CLASSIFY_BATCH_CODE_WITH_BOGUS_IMPORTS)]),
+        _resp('{"value": "positive"}'),
     )
 
-    agent = SentimentAgent(llm=fake_llm)
+    agent = SentimentAgent(llm=scripted_llm)
     result = await agent.classify(texts)
 
     assert result == ["positive"]

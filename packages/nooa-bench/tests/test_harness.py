@@ -10,6 +10,7 @@ from nooa_bench.harness import (
     DefaultHarness,
     Harness,
     TaskSetup,
+    TaskTool,
     check_harness,
     is_harness,
     unused_task_parts,
@@ -17,7 +18,6 @@ from nooa_bench.harness import (
 
 from nooa.setup_log import collect_setup
 from nooa.skill import Skill
-from nooa.unifiedllm import Tool
 
 
 class Plain:
@@ -65,7 +65,7 @@ def _tools(calls=None):
         calls.append(key)
         return f"found:{key}"
 
-    return (Tool(name="lookup", description="Look a key up.", callable=lookup),)
+    return (TaskTool(name="lookup", description="Look a key up.", callable=lookup),)
 
 
 class Server:
@@ -346,7 +346,7 @@ def test_a_tool_without_a_parameter_model_shows_the_parameters_of_its_callable()
     async def search(query: str, limit: int = 5) -> str:
         return f"{query}:{limit}"
 
-    tool = Tool(name="search", description="Search the notes.", callable=search)
+    tool = TaskTool(name="search", description="Search the notes.", callable=search)
     method = type(TaskSetup(workdir="/w", tools=[tool]).tools_skill()).search
     parameters = inspect.signature(method).parameters
     assert list(parameters) == ["self", "query", "limit"]
@@ -430,7 +430,7 @@ def test_a_tool_name_that_the_skill_itself_uses_is_refused_by_name():
     for name in ("__init__", "attach", "_private"):
         with pytest.raises(ValueError, match="names are reserved"):
             TaskSetup(
-                workdir="/w", tools=[Tool(name=name, description="d", callable=call)]
+                workdir="/w", tools=[TaskTool(name=name, description="d", callable=call)]
             ).tools_skill()
 
 

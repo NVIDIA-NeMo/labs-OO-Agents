@@ -9,8 +9,9 @@ import json  # noqa: F401 — for LLM exec_globals (visible by default)
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -24,7 +25,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class ImportTestAgent(Agent, llm=_TEST_LLM):
@@ -43,11 +44,9 @@ class ImportTestAgent(Agent, llm=_TEST_LLM):
 @pytest.mark.asyncio
 async def test_module_imports_available():
     """Test that imports from agent's module are available in generated code."""
-    # Use FakeLLMClient to generate code that uses json module
-    llm_client = FakeLLMClient(
-        scripted_responses=[
-            _resp('self.result = json.loads(\'{"key": "value"}\')\nreturn self.result')
-        ]
+    # Use fake_llm to generate code that uses json module
+    llm_client = fake_llm(
+        _resp('self.result = json.loads(\'{"key": "value"}\')\nreturn self.result'),
     )
 
     agent_inst = ImportTestAgent(llm=llm_client)

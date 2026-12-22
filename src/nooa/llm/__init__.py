@@ -7,11 +7,10 @@
 of chat turns), and ``close_llm_connections`` closes the HTTP clients loads
 share; the loader's
 helpers live in ``nooa.llm.loader`` and the adapter table in
-``nooa.llm.registry``. It replaces ``nooa.unifiedllm`` and
-``nooa.llm_types``.
+``nooa.llm.registry``.
 """
 
-from nooa.llm.adapter import DecisionAdapter, LLMAdapter
+from nooa.llm.adapter import DecisionAdapter, LLMAdapter, LLMAdapterBase
 from nooa.llm.capabilities import Capabilities, MediaSupport
 from nooa.llm.decision_model import DecisionModel
 from nooa.llm.errors import (
@@ -20,6 +19,7 @@ from nooa.llm.errors import (
     CallTimeout,
     ConfigError,
     ContextExceeded,
+    InvalidOutput,
     MediaLimit,
     MediaRejected,
     ModelError,
@@ -53,6 +53,7 @@ from nooa.llm.types import (
 __all__ = [
     "LLM",
     "LLMAdapter",
+    "LLMAdapterBase",
     "AuthError",
     "BadRequest",
     "CacheBoundary",
@@ -66,6 +67,7 @@ __all__ = [
     "DecisionModel",
     "Input",
     "Instructions",
+    "InvalidOutput",
     "LLMRequest",
     "LLMResponse",
     "LLMUsage",

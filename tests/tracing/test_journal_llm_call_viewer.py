@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""End to end: a non-LiteLLM UnifiedLLM journals its calls; the viewer shows them."""
+"""End to end: a client that talks to its own server journals its calls; the viewer shows them."""
 
 from __future__ import annotations
 
@@ -12,23 +12,23 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from nooa.llm_types import AssistantText, LLMResponse
-from nooa.unifiedllm import UnifiedLLM
+from nooa.llm import Text
+from nooa.llm_types import LLMResponse
 
 JOURNAL_KEY = "nooaJournal"
 
 
-class FakeGymLLM(UnifiedLLM):
-    """Talks to its own server (no LiteLLM), like Gym's GymResponsesLLM."""
+class FakeGymLLM:
+    """Talks to its own server (no LiteLLM, no tracing of its own), like Gym's policy client."""
 
-    def _call_once(self, messages, tools=None, output_model=None, **kwargs):
-        raise NotImplementedError
+    def __init__(self, model: str) -> None:
+        self.model = model
 
-    async def _acall_once(self, messages, tools=None, output_model=None, **kwargs):
+    async def acall(self, messages):
         from nooa.tracing import journal_llm_call
 
         response = LLMResponse(
-            parts=(AssistantText(text=f"POLICY REPLY {len(messages)}"),),
+            parts=(Text(text=f"POLICY REPLY {len(messages)}"),),
             usage={"input_tokens": 12, "output_tokens": 2},
             model_name=self.model,
         )

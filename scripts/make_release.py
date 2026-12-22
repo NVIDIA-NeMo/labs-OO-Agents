@@ -9,9 +9,9 @@ no publication operation: a reviewer publishes only in the GitHub UI.
     uv run python scripts/make_release.py v0.0.9
 
 Strict ``--ci`` mode is noninteractive, freezes an explicit candidate SHA,
-requires an explicit model-alias wheel, writes private evidence/manifests, and
-creates a draft only after deterministic, infrastructure, and hard capability
-gates pass. Advisory capability findings remain visible for human review.
+requires an explicit model config file (``--model-config``) with every gate
+alias, writes private evidence/manifests, and creates a draft only after
+deterministic, infrastructure, and hard capability gates pass. Advisory capability findings remain visible for human review.
 
 The capability step has one hard gate and everything else advisory. The gate is
 an absolute *floor* on the stable tier, not a delta threshold: LLM pass rates
@@ -550,13 +550,15 @@ def fresh_wheel_quickstarts(wheel: Path, manifest: ReleaseManifest | None = None
                 PYTHON_DOTENV_DISABLED="1",
                 PYTHONNOUSERSITE="1",
             )
+            # Only the example runs get the key and the examples' model config.
+            live_env = {"NVIDIA_INFERENCE_API_KEY": key}
 
             def command(
                 cmd: list[str], log: str, timeout: int, *, live: bool = False
             ) -> subprocess.CompletedProcess:
                 """Run a bounded smoke command and retain redacted failure output."""
                 try:
-                    child_env = env | {"NVIDIA_INFERENCE_API_KEY": key} if live else env
+                    child_env = env | live_env if live else env
                     proc = run(cmd, cwd=work, env=child_env, check=False, timeout=timeout)
                 except ReleaseError as exc:
                     output = str(exc).replace(key, "[REDACTED]")
@@ -584,7 +586,8 @@ def fresh_wheel_quickstarts(wheel: Path, manifest: ReleaseManifest | None = None
                     str(python),
                     "--index-url",
                     "https://pypi.org/simple",
-                    str(wheel.resolve()),
+                    # The quickstart model config uses openai-chat, which needs the SDK.
+                    f"{wheel.resolve()}[openai]",
                 ],
                 "install.log",
                 300,
@@ -609,6 +612,12 @@ def fresh_wheel_quickstarts(wheel: Path, manifest: ReleaseManifest | None = None
             validator = work / validator_source.name
             shutil.copy2(validator_source, validator)
             result["validator_sha256"] = sha256(validator_source)
+            # The examples load their model from the config file that ships
+            # with them, as a user of a checkout would.
+            model_config_source = REPO / "examples" / "quickstart" / "model_config.yaml"
+            model_config = work / model_config_source.name
+            shutil.copy2(model_config_source, model_config)
+            live_env.update(NOOA_MODEL_CONFIG=str(model_config))
             record()
             for case in result["examples"]:
                 name = case["example"]
@@ -811,12 +820,13 @@ def parse_results(path: Path, label: str) -> ArmResults:
 def env_extras() -> list[str]:
     """Install specs present in this venv but absent from `uv.lock`.
 
-    The NVIDIA model aliases the gate resolves through (`claude-haiku`,
-    `nemotron3-nano-30b`, …) ship in `nemo-oo-agents-nvidia`, which is installed
-    from a local path and deliberately not in the lock. A freshly synced
-    worktree would not have it, so those models would fail to resolve on the
-    baseline arm and the two sides would not be comparable. Mirroring whatever
-    the current env carries keeps both arms resolving the same aliases.
+    The model aliases the gate uses (`claude-haiku`, `nemotron3-nano-30b`, …)
+    come from the model_config.yaml chain, not from an installed package. A
+    package installed in this venv but not in the lock (for example from a
+    local path) would be missing from a freshly synced worktree, so the
+    baseline arm could run with different code than the current one.
+    Mirroring whatever the current env carries keeps both arms on the same
+    packages.
     """
     locked = {
         name.lower()
@@ -866,6 +876,106 @@ def newest_eval(out_dir: Path) -> Path | None:
     return found[-1] if found else None
 
 
+MODEL_CONFIG_ENV = "NOOA_MODEL_CONFIG"
+"""The variable naming the model config files nooa reads last (highest priority)."""
+
+LEGACY_MODEL_CONFIG_ENV = "NEMO_OO_LLM_CONFIG"
+"""The same variable for releases before ``nooa.llm``, which read ``llm_config.yaml``."""
+
+
+def uses_legacy_model_config(tree: Path) -> bool:
+    """True when the checkout at ``tree`` predates ``nooa.llm`` and reads ``llm_config.yaml``.
+
+    Such a release has ``nooa.unifiedllm`` and no ``nooa.llm.loader``; it
+    reads its models from ``NEMO_OO_LLM_CONFIG`` in the old entry format
+    (``model_name:``, ``api_base:``), not from ``NOOA_MODEL_CONFIG``.
+    """
+    src = tree / "src" / "nooa"
+    return (src / "unifiedllm" / "registry.py").is_file() and not (
+        src / "llm" / "loader.py"
+    ).is_file()
+
+
+def check_model_config(
+    model_config: Path, models: list[str], *, python: Path, cwd: Path, legacy: bool = False
+) -> None:
+    """Fail unless every alias in ``models`` has an entry in ``model_config`` itself.
+
+    Strict CI reads the gate's aliases only from the file CI provides, so the
+    other model config files (user, project) are not consulted here. Run with
+    ``python`` (an arm's interpreter, so its own nooa reads the file); nothing
+    is sent, and no endpoint or secret is printed. ``legacy``: the arm
+    predates ``nooa.llm``, so its own old registry reads the file and every
+    alias must be an old-format entry (with ``model_name``).
+    """
+    if legacy:
+        alias_check = (
+            "import sys; from pathlib import Path; "
+            "from nooa.unifiedllm.registry import load_model_entries; "
+            f"names={models!r}; entries=load_model_entries(Path(sys.argv[1])); "
+            "missing=[n for n in names if not entries.get(n)]; "
+            "assert not missing, 'missing model aliases: '+','.join(missing); "
+            "wrong=[n for n in names if 'model_name' not in entries[n]]; "
+            "assert not wrong, 'not in the llm_config.yaml format (no model_name): '"
+            "+','.join(wrong)"
+        )
+    else:
+        alias_check = (
+            "import sys; from nooa.llm.loader import read_llm_config; "
+            f"names={models!r}; entries=read_llm_config(sys.argv[1]); "
+            "missing=[n for n in names if not entries.get(n)]; "
+            "assert not missing, 'missing model aliases: '+','.join(missing)"
+        )
+    run([str(python), "-c", alias_check, str(model_config)], cwd=cwd)
+
+
+def baseline_model_config(
+    tree: Path, label: str, model_config: Path | None, legacy_model_config: Path | None
+) -> tuple[Path | None, bool]:
+    """The baseline arm's model config file and whether it is in the old format.
+
+    A baseline that predates ``nooa.llm`` needs the gate's aliases in its own
+    ``llm_config.yaml`` format (``--baseline-model-config``); a newer one
+    reads the same file as the candidate.
+    """
+    if not uses_legacy_model_config(tree):
+        if legacy_model_config is not None:
+            warn(f"{label} reads {MODEL_CONFIG_ENV}; --baseline-model-config is not used")
+        return model_config, False
+    if legacy_model_config is None:
+        die(
+            f"{label} predates nooa.llm and reads llm_config.yaml: pass "
+            "--baseline-model-config with the gate's aliases in that format"
+        )
+    return legacy_model_config, True
+
+
+def prepare_strict_arm(
+    tree: Path,
+    label: str,
+    models: list[str],
+    model_config: Path | None,
+    *,
+    legacy: bool = False,
+) -> None:
+    """Sync a strict-CI arm's locked environment and check its model config; nothing is paid.
+
+    ``legacy``: the arm predates ``nooa.llm``; its old registry checks the file.
+    """
+    if model_config is None:
+        die(f"{label}: strict CI requires an explicit model config file")
+    print(f"  {DIM}syncing a fresh locked environment for {label}...{RESET}")
+    run(
+        ["uv", "sync", "--frozen", "--all-extras", "--no-extra", "sandbox"],
+        cwd=tree,
+    )
+    venv_python = tree / ".venv" / "bin" / "python"
+    # This arm's own nooa must find every alias in the CI's file; this
+    # fails before the arm's first paid call.
+    check_model_config(model_config, models, python=venv_python, cwd=tree, legacy=legacy)
+    ok(f"{label}: all model aliases resolved from the CI model config")
+
+
 def run_capability_arm(
     tree: Path,
     label: str,
@@ -875,13 +985,19 @@ def run_capability_arm(
     limit: int | None,
     *,
     strict_ci: bool = False,
-    internal_wheel: Path | None = None,
+    model_config: Path | None = None,
     output_root: Path | None = None,
     sample_timeout: float | None = None,
     hang_timeout: float | None = None,
     overall_timeout: float | None = None,
+    prepared: bool = False,
+    legacy: bool = False,
 ) -> ArmResults:
     """Run the capability suite in `tree`, with cache only for local fallback.
+
+    ``prepared``: strict CI already ran ``prepare_strict_arm`` for this tree.
+    ``legacy``: the arm predates ``nooa.llm``; ``model_config`` is in the old
+    ``llm_config.yaml`` format and is given as ``NEMO_OO_LLM_CONFIG``.
 
     Local review can reuse a paid run after aborting at its prompt. Strict CI
     always runs fresh. The signature covers models/runs/limit so a cheap smoke
@@ -906,35 +1022,8 @@ def run_capability_arm(
     print(f"  {DIM}{label}: full suite × {scope}{RESET}")
 
     if strict_ci:
-        if internal_wheel is None:
-            die(f"{label}: strict CI requires an explicit internal model wheel")
-        print(f"  {DIM}syncing a fresh locked environment for {label}...{RESET}")
-        run(
-            ["uv", "sync", "--frozen", "--all-extras", "--no-extra", "sandbox"],
-            cwd=tree,
-        )
-        venv_python = tree / ".venv" / "bin" / "python"
-        run(
-            [
-                "uv",
-                "pip",
-                "install",
-                "--python",
-                str(venv_python),
-                "--no-deps",
-                str(internal_wheel),
-            ],
-            cwd=tree,
-        )
-        # Resolve every alias through the entry-point registry. This fails
-        # before any paid call and does not print model endpoints or secrets.
-        alias_check = (
-            "from nooa.unifiedllm.registry import get_registry_config; "
-            f"names={models!r}; missing=[n for n in names if not get_registry_config(n)]; "
-            "assert not missing, 'missing model aliases: '+','.join(missing)"
-        )
-        run([str(venv_python), "-c", alias_check], cwd=tree)
-        ok(f"{label}: explicit internal wheel installed and all model aliases resolved")
+        if not prepared:
+            prepare_strict_arm(tree, label, models, model_config, legacy=legacy)
     elif tree != REPO:
         # A worktree is a clean git checkout, so gitignored local config does
         # not come with it. Without .env the baseline arm has no credentials and
@@ -1014,6 +1103,12 @@ def run_capability_arm(
         # The evaluator always starts its own headless backend. Prevent an
         # inherited endpoint from duplicating private traces externally.
         child_env.pop("OTLP_ENDPOINT", None)
+        # The CI's file is the last (highest-priority) model config file, so
+        # the gate's aliases are read from it; the arm gets it in the
+        # variable and format its own release reads, and never the other.
+        child_env.pop(MODEL_CONFIG_ENV, None)
+        child_env.pop(LEGACY_MODEL_CONFIG_ENV, None)
+        child_env[LEGACY_MODEL_CONFIG_ENV if legacy else MODEL_CONFIG_ENV] = str(model_config)
     run(
         cmd,
         cwd=tree,
@@ -1374,12 +1469,18 @@ def capability_diff(
     limit: int | None,
     *,
     strict_ci: bool = False,
-    internal_wheel: Path | None = None,
+    model_config: Path | None = None,
+    legacy_model_config: Path | None = None,
     artifact_dir: Path | None = None,
     sample_timeout: float | None = None,
     hang_timeout: float | None = None,
     overall_timeout: float | None = None,
 ) -> tuple[Diff, ArmResults, ArmResults]:
+    """Run both arms and compare them.
+
+    ``legacy_model_config``: the gate's aliases in the old ``llm_config.yaml``
+    format, for a baseline release that predates ``nooa.llm``.
+    """
     step(f"Capability diff vs {prev_tag} (both arms run fresh)")
     # The cache key carries the scope, so a `--limit 1` smoke run and a real
     # gate run never share a directory.
@@ -1387,7 +1488,6 @@ def capability_diff(
     output_root = (artifact_dir / "capability") if artifact_dir else None
     common = {
         "strict_ci": strict_ci,
-        "internal_wheel": internal_wheel,
         "output_root": output_root,
         "sample_timeout": sample_timeout,
         "hang_timeout": hang_timeout,
@@ -1396,17 +1496,27 @@ def capability_diff(
     if strict_ci:
         # Run both sides from disposable worktrees so neither arm can inherit a
         # project environment. They receive the same explicit adapter wheel.
-        with worktree_at(sha) as head_tree:
+        # Both arms are synced and their model config checked, each with its
+        # own release's loader, before the first paid run, so a broken
+        # baseline fails before any money is spent.
+        with worktree_at(sha) as head_tree, worktree_at(prev_tag) as base_tree:
+            head_label = f"candidate ({sha[:8]})"
+            base_config, base_legacy = baseline_model_config(
+                base_tree, prev_tag, model_config, legacy_model_config
+            )
+            prepare_strict_arm(head_tree, head_label, models, model_config)
+            prepare_strict_arm(base_tree, prev_tag, models, base_config, legacy=base_legacy)
             head_arm = run_capability_arm(
                 head_tree,
-                f"candidate ({sha[:8]})",
+                head_label,
                 f"candidate-{sha[:12]}-{scope}",
                 models,
                 runs,
                 limit,
+                prepared=True,
+                model_config=model_config,
                 **common,
             )
-        with worktree_at(prev_tag) as base_tree:
             base_arm = run_capability_arm(
                 base_tree,
                 prev_tag,
@@ -1414,6 +1524,9 @@ def capability_diff(
                 models,
                 runs,
                 limit,
+                prepared=True,
+                model_config=base_config,
+                legacy=base_legacy,
                 **common,
             )
     else:
@@ -1598,8 +1711,20 @@ def _parser() -> argparse.ArgumentParser:
         default="",
         help="canonical refs/pull/<number>/head ref authenticated by the private controller",
     )
-    parser.add_argument("--internal-wheel", type=Path, help="explicit internal model-alias wheel")
-    parser.add_argument("--controller-sha", help="exact nooa-dev commit that built the wheel")
+    parser.add_argument(
+        "--model-config",
+        type=Path,
+        help="model_config.yaml with every gate alias; set as NOOA_MODEL_CONFIG for both arms",
+    )
+    parser.add_argument(
+        "--baseline-model-config",
+        type=Path,
+        help=(
+            "llm_config.yaml with every gate alias in the old format, for a previous "
+            "release before nooa.llm; set as NEMO_OO_LLM_CONFIG for the baseline arm"
+        ),
+    )
+    parser.add_argument("--controller-sha", help="exact commit of the private CI controller")
     parser.add_argument("--artifact-dir", type=Path, help="private CI evidence output directory")
     parser.add_argument(
         "--create-draft",
@@ -1663,11 +1788,14 @@ def ci_main(args: argparse.Namespace) -> int:
         die("--ci requires --candidate-sha and --controller-sha")
     candidate_sha = validate_candidate_sha(args.candidate_sha)
     controller_sha = validate_candidate_sha(args.controller_sha)
-    if args.internal_wheel is None or not args.internal_wheel.is_file():
-        die("--ci requires an existing --internal-wheel")
-    internal_wheel = args.internal_wheel.resolve()
-    if internal_wheel.suffix != ".whl" or "nemo_oo_agents_nvidia" not in internal_wheel.name:
-        die("--internal-wheel must be the nemo-oo-agents-nvidia wheel")
+    if args.model_config is None or not args.model_config.is_file():
+        die("--ci requires an existing --model-config file")
+    model_config = args.model_config.resolve()
+    legacy_model_config = None
+    if args.baseline_model_config is not None:
+        if not args.baseline_model_config.is_file():
+            die("--baseline-model-config must be an existing file")
+        legacy_model_config = args.baseline_model_config.resolve()
     if args.artifact_dir is None:
         die("--ci requires --artifact-dir")
     candidate_ref = validate_candidate_ref(args.candidate_ref) if args.candidate_ref else None
@@ -1716,10 +1844,18 @@ def ci_main(args: argparse.Namespace) -> int:
                 "canonical_github_pull_ref" if unmerged_candidate else "github_main"
             ),
             "nooa_dev_sha": controller_sha,
-            "internal_model_wheel": {
-                "filename": internal_wheel.name,
-                "sha256": sha256(internal_wheel),
+            "model_config": {
+                "filename": model_config.name,
+                "sha256": sha256(model_config),
             },
+            "baseline_model_config": (
+                {
+                    "filename": legacy_model_config.name,
+                    "sha256": sha256(legacy_model_config),
+                }
+                if legacy_model_config
+                else None
+            ),
             "pipeline_url": args.pipeline_url,
             "job_url": args.job_url,
             "environment": {"runner_image": args.image_digest},
@@ -1730,6 +1866,9 @@ def ci_main(args: argparse.Namespace) -> int:
     )
     manifest.write()
     try:
+        # Every gate alias must be in the CI's model config before anything
+        # else runs, so a missing alias never costs a paid call.
+        check_model_config(model_config, models, python=Path(sys.executable), cwd=REPO)
         manifest.update(environment=tool_versions(args.image_digest))
         head_sha, prev_tag, prev_sha, existing = preflight(
             args.tag,
@@ -1770,7 +1909,8 @@ def ci_main(args: argparse.Namespace) -> int:
                 args.runs,
                 args.limit,
                 strict_ci=True,
-                internal_wheel=internal_wheel,
+                model_config=model_config,
+                legacy_model_config=legacy_model_config,
                 artifact_dir=artifact_dir,
                 sample_timeout=args.sample_timeout,
                 hang_timeout=args.hang_timeout,
@@ -1849,7 +1989,8 @@ def local_main(args: argparse.Namespace) -> int:
         args.create_draft
         or args.candidate_sha
         or args.candidate_ref
-        or args.internal_wheel
+        or args.model_config
+        or args.baseline_model_config
         or args.artifact_dir
     ):
         die("CI-only arguments require --ci")

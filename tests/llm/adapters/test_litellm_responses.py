@@ -16,8 +16,10 @@ import sys
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
-import litellm
 import pytest
+
+# The LiteLLM SDK is an optional extra (nooa[litellm]); without it these tests do not apply.
+litellm = pytest.importorskip("litellm")
 from litellm.types.router import RetryPolicy
 from pydantic import BaseModel, Field, RootModel, ValidationError
 
@@ -34,6 +36,7 @@ from nooa.llm import (
     LLMResponse,
     LLMUsage,
     MediaLimit,
+    MediaRejected,
     MediaSupport,
     ModelError,
     Output,
@@ -880,15 +883,27 @@ async def test_usage_through_the_bridge(monkeypatch: pytest.MonkeyPatch) -> None
     assert reply.model_name == ANTHROPIC_MODEL
 
 
-def test_cost_reads_litellms_response_cost_first() -> None:
+def test_cost_reads_litellms_response_cost_first(monkeypatch: pytest.MonkeyPatch) -> None:
     class Priced:
         _hidden_params = {"response_cost": 0.25}
 
-    assert _cost(Priced()) == 0.25
+    assert _cost(Priced(), "openai/my-local-model") == 0.25
     Priced._hidden_params = {"response_cost": None}
-    assert _cost(Priced()) is None  # no price LiteLLM knows for the plain object
+    # no price LiteLLM knows for the plain object
+    assert _cost(Priced(), "openai/my-local-model") is None
     Priced._hidden_params = {"response_cost": 0}
-    assert _cost(Priced()) == 0.0  # a free call is 0, not unknown
+    # LiteLLM's price table is stubbed: the real one may change or be fetched
+    table = {"free/model": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}}
+
+    def model_info(model: str) -> dict:
+        if model not in table:
+            raise Exception("model isn't mapped yet")  # what LiteLLM raises
+        return table[model]
+
+    monkeypatch.setattr(litellm, "get_model_info", model_info)
+    assert _cost(Priced(), "free/model") == 0.0  # priced at 0 in the table: free
+    # 0 for a model LiteLLM has no price for: unknown, not free
+    assert _cost(Priced(), "openai/my-local-model") is None
 
 
 async def test_unknown_cost_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1141,6 +1156,8 @@ async def test_failed_response(
             {**openai_error(503, "Unavailable"), "headers": {"x-should-retry": "false"}},
             BadRequest,
         ),
+        (OPENAI, openai_error(400, "Failed to load image: cannot identify image"), MediaRejected),
+        (OPENAI, openai_error(400, "cannot identify image file <_io.BytesIO>"), MediaRejected),
         (ANTHROPIC, anthropic_error(529, "overloaded_error", "Overloaded"), Transient),
     ],
 )
@@ -1588,3 +1605,32 @@ def test_tool_schema_without_titles_stays_strict() -> None:
 
     schema = tool_schema(Tool(name="t", description="x", parameters_model=Lookup))
     assert _strict_schema(schema) == {**schema, "additionalProperties": False}
+
+
+async def test_the_requests_cache_key_is_the_prompt_cache_key_of_any_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = []
+    for _ in range(2):
+        wire = Wire(monkeypatch, OPENAI, [response()])
+        await wire.adapter.asend(request(cache_key="conversation-7"))
+        keys.append(wire.body["prompt_cache_key"])
+    assert keys == ["conversation-7", "conversation-7"]
+    # where LiteLLM's route rejects the key, the request's is left out too
+    wire = Wire(monkeypatch, ANTHROPIC, [message()])
+    await wire.adapter.asend(request(cache_key="conversation-7"))
+    assert "conversation-7" not in json.dumps(wire.body)
+
+
+async def test_context_overflow_carries_the_stated_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    overflow = openai_error(
+        400,
+        "This model's maximum context length is 262144 tokens. However, your request has "
+        "270000 input tokens. Please reduce the length of the input messages.",
+        code="context_length_exceeded",
+    )
+    wire = Wire(monkeypatch, OPENAI, [overflow])
+    failure = await fail(wire.adapter, request())
+    assert type(failure) is ContextExceeded
+    assert failure.prompt_tokens == 270_000
+    assert failure.context_window == 262_144

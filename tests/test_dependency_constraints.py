@@ -28,6 +28,8 @@ from packaging.requirements import Requirement
 def test_litellm_excludes_known_regression_and_allows_future_fixes(version, allowed):
     """Exclude measured regressions without placing a ceiling on future fixes."""
     project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
-    requirements = [Requirement(value) for value in project["project"]["dependencies"]]
+    # LiteLLM is the optional extra nooa[litellm].
+    extra = project["project"]["optional-dependencies"]["litellm"]
+    requirements = [Requirement(value) for value in extra]
     requirement = next(value for value in requirements if value.name == "litellm")
     assert requirement.specifier.contains(version, prereleases=True) is allowed

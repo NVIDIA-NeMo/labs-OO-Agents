@@ -46,7 +46,10 @@ file (``~/.config/nooa/model_config.yaml``), then the project's
 (comma-separated); a later file replaces whole entries of an earlier one, and
 a ``null`` entry removes the alias. The old stack's ``llm_config.yaml`` is not
 read; when no model is configured and one sits where ``model_config.yaml``
-would be, the error says to rename it. API keys are read by the adapter from the environment variable
+would be, the error says to set the models up again with ``nooa connect``
+(the formats differ). The old ``NEMO_OO_LLM_CONFIG`` variable is not read
+either; when it is set and ``NOOA_MODEL_CONFIG`` is not, reading the
+standard files logs a warning once. API keys are read by the adapter from the environment variable
 its settings name (``api_key_env``); hosts load ``secrets.yaml`` into the
 environment at startup, as before.
 
@@ -64,8 +67,13 @@ and values of the settings the adapter class names in
 built by the adapter table's ``connections`` function; LiteLLM adapters
 pool connections on their own. Hosts call
 ``close_llm_connections`` at shutdown; a load after that builds new
-clients. The cached async clients belong to the event loop that first uses
-them, so a host runs its models on one loop.
+clients. Code that loads models for a short task inside a host (such as
+Connect's checks) wraps it in ``scoped_connections``, which closes only the
+clients its own loads built. An async client belongs to the event loop
+that first uses it, so the cache never gives a load in one loop the
+clients of another: each running loop gets its own (an ``LLM`` itself
+keeps the clients it was loaded with, so it is used in the loop it was
+loaded in).
 
 Decision models are entries of the same files with a decision adapter
 (``systemone-decisions``, ``openai-decisions``)::
@@ -83,12 +91,15 @@ Loading records nothing in traces; tracing is the runtime's job.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -126,15 +137,36 @@ MODEL_CONFIG_ENV = "NOOA_MODEL_CONFIG"
 """The environment variable with more model config files (comma-separated, highest priority)."""
 _OLD_CONFIG_FILE = "llm_config.yaml"
 
+logger = logging.getLogger(__name__)
+
 ConfigSource = str | os.PathLike[str] | Iterable[str | os.PathLike[str]] | Mapping[str, Any]
 """Where ``load_llm`` reads entries: a file, several files (lowest priority first) or a mapping."""
 
-_RESERVED = ("adapter", "capabilities")
+RESERVED_KEYS: tuple[str, ...] = ("adapter", "capabilities")
+"""The entry keys the loader reads itself; every other key is an adapter setting."""
 
-# Shared adapter options (HTTP clients) by _connection_key; see _shared_options.
+# Shared adapter options (HTTP clients) by _connection_key and the event loop of the load
+# (None outside one); see _shared_options.
 _ConnectionKey = tuple[str, str, tuple[tuple[str, str], ...]]
-_connections: dict[_ConnectionKey, dict[str, Any]] = {}
+_CacheKey = tuple[_ConnectionKey, asyncio.AbstractEventLoop | None]
+_connections: dict[_CacheKey, dict[str, Any]] = {}
 _connections_lock = threading.Lock()
+
+
+class _Scope:
+    """The clients one ``scoped_connections`` block built; ``closed`` once the block ended."""
+
+    __slots__ = ("clients", "closed")
+
+    def __init__(self) -> None:
+        self.clients: dict[_CacheKey, dict[str, Any]] = {}
+        self.closed = False
+
+
+# Inside scoped_connections: that block's own clients (not shared).
+_scope_connections: contextvars.ContextVar[_Scope | None] = contextvars.ContextVar(
+    "scope_connections", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -212,9 +244,23 @@ _ConfigLoader.add_implicit_resolver(
 )
 
 
+def parse_config_text(text: str) -> Any:
+    """``text`` parsed as model config YAML, the way the loader reads its files.
+
+    Only ``true`` and ``false`` are booleans (``off``/``on`` stay names);
+    raises ``yaml.YAMLError`` for text that is not valid YAML.
+    """
+    return yaml.load(text, Loader=_ConfigLoader)
+
+
+def compose_config_text(text: str) -> yaml.Node | None:
+    """The YAML node tree of ``text``, read as ``parse_config_text`` reads it (anchors kept)."""
+    return yaml.compose(text, Loader=_ConfigLoader)
+
+
 def _read_file(path: Path) -> dict[str, Any]:
     try:
-        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_ConfigLoader)
+        data = parse_config_text(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise ConfigError(f"can't read model config {path}: {exc}") from exc
     except UnicodeError as exc:
@@ -255,7 +301,7 @@ def model_config_files(
 
 
 def old_config_hint(*, trust_project_config: bool = True, project_dir: Path | None = None) -> str:
-    """A sentence naming old ``llm_config.yaml`` files to rename, or ``""`` when there are none.
+    """A sentence naming old ``llm_config.yaml`` files that are not read, or ``""`` when none.
 
     Only the places a ``model_config.yaml`` would be read from are looked at
     (the user directory and, if ``trust_project_config``, the project's).
@@ -273,9 +319,27 @@ def old_config_hint(*, trust_project_config: bool = True, project_dir: Path | No
     if not found:
         return ""
     return (
-        f"found {', '.join(found)}: models are now read from {MODEL_CONFIG_FILE}, "
-        f"so rename the file to {MODEL_CONFIG_FILE} (and use {MODEL_CONFIG_ENV} "
-        "instead of NEMO_OO_LLM_CONFIG)"
+        f"found {', '.join(found)}, which is no longer read: models are now read from "
+        f"{MODEL_CONFIG_FILE}, in another format, so set them up again with `nooa connect`"
+    )
+
+
+_OLD_CONFIG_ENV = "NEMO_OO_LLM_CONFIG"
+_warned_old_env: set[str] = set()
+
+
+def _warn_old_config_env() -> None:
+    """Log once per value when only the old ``NEMO_OO_LLM_CONFIG`` variable is set."""
+    value = os.environ.get(_OLD_CONFIG_ENV)
+    if not value or os.environ.get(MODEL_CONFIG_ENV) or value in _warned_old_env:
+        return
+    _warned_old_env.add(value)
+    logger.warning(
+        "%s is set but no longer read; models are read from %s files: set %s to them "
+        "(comma-separated), or set the models up again with `nooa connect`",
+        _OLD_CONFIG_ENV,
+        MODEL_CONFIG_FILE,
+        MODEL_CONFIG_ENV,
     )
 
 
@@ -293,6 +357,7 @@ def read_llm_config(
     that can't be read or parsed is a ``ConfigError`` naming it.
     """
     if config is None:
+        _warn_old_config_env()
         files = model_config_files(trust_project_config=trust_project_config)
     elif isinstance(config, (str, os.PathLike)):
         files = [Path(config)]
@@ -410,7 +475,7 @@ def _parse_entry(
         message = _validation_message(exc, Capabilities)
         raise _fail(alias, f"invalid capabilities: {message}") from exc
 
-    raw = {key: value for key, value in entry.items() if key not in _RESERVED}
+    raw = {key: value for key, value in entry.items() if key not in RESERVED_KEYS}
     try:
         settings = settings_model.model_validate({**raw, **(overrides or {})})
     except ValidationError as exc:
@@ -484,13 +549,27 @@ def _connection_key(entry: _Entry) -> _ConnectionKey:
 
 
 def _shared_options(entry: _Entry) -> dict[str, Any]:
-    """The cached adapter options for ``entry``'s endpoint, built on first use; ``{}`` if none."""
+    """The cached adapter options for ``entry``'s endpoint, built on first use; ``{}`` if none.
+
+    An async client belongs to the event loop that first uses it, so a load
+    in a running loop gets the clients of that loop only: a load in another
+    loop (a second ``asyncio.run``) builds its own. Clients of a loop that
+    has closed are dropped. Inside ``scoped_connections`` a client the
+    shared cache lacks is built into that scope's own cache, which the scope
+    closes at its end. A load after the scope ended (in a task it started)
+    uses the shared cache.
+    """
     factory = load_connection_factory(entry.adapter)
     if factory is None:
         return {}
-    key = _connection_key(entry)
+    key = (_connection_key(entry), _running_loop())
     with _connections_lock:
+        _drop_closed_loops(_connections)
+        scope = _scope_connections.get()
+        cache = scope.clients if scope is not None and not scope.closed else None
         options = _connections.get(key)
+        if options is None and cache is not None:
+            options = cache.get(key)
         if options is None:
             try:
                 options = dict(factory())
@@ -498,8 +577,27 @@ def _shared_options(entry: _Entry) -> dict[str, Any]:
                 raise _fail(
                     entry.alias, f"adapter {entry.adapter} could not build its HTTP clients: {exc}"
                 ) from exc
-            _connections[key] = options
+            (cache if cache is not None else _connections)[key] = options
     return options
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    """The running event loop, or ``None`` outside one."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _drop_closed_loops(cache: dict[_CacheKey, dict[str, Any]]) -> None:
+    """Remove the clients of event loops that have closed from the cache; nothing is closed.
+
+    An ``LLM`` loaded in that loop keeps its clients and may still send with
+    its blocking one, so they stay open; an async client of a closed loop
+    can't be closed any more anyway. The caller holds ``_connections_lock``.
+    """
+    for key in [key for key in cache if key[1] is not None and key[1].is_closed()]:
+        del cache[key]
 
 
 async def close_llm_connections() -> None:
@@ -510,8 +608,39 @@ async def close_llm_connections() -> None:
     cancelled; then the cancellation is raised, else the first failure.
     """
     with _connections_lock:
+        _drop_closed_loops(_connections)
         cached = list(_connections.values())
         _connections.clear()
+    await _close_options(cached)
+
+
+@contextlib.asynccontextmanager
+async def scoped_connections() -> AsyncIterator[None]:
+    """Close, on exit, only the HTTP clients that loads inside the block built.
+
+    Loads inside the block (and in tasks it starts) reuse the shared
+    clients, which stay open and cached; a client the shared cache lacks
+    is built for the block alone and closed at its end. Loads elsewhere
+    (a host's other tasks) don't see the block and use the shared cache.
+    A load that a task started in the block makes after the block ended
+    uses the shared cache. For a caller that loads models for a short task
+    in a process that may host other models, such as Connect's checks.
+    """
+    scope = _Scope()
+    token = _scope_connections.set(scope)
+    try:
+        yield
+    finally:
+        _scope_connections.reset(token)
+        with _connections_lock:
+            scope.closed = True
+            cached = list(scope.clients.values())
+            scope.clients.clear()
+        await _close_options(cached)
+
+
+async def _close_options(cached: list[dict[str, Any]]) -> None:
+    """Close the clients of each cached options mapping; then raise a cancellation, else the first failure."""
     first: BaseException | None = None
     cancelled: asyncio.CancelledError | None = None
     for options in cached:

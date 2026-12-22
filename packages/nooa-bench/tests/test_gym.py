@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shlex
 import signal
 import socket
@@ -24,6 +25,7 @@ from nooa_bench.gym import (
     OutputTokenLimitExceeded,
     PolicyCallBudgetExceeded,
     ShellAgent,
+    TaskTool,
     ToolCallRecord,
     ToolLoopStrategy,
     _classify,
@@ -47,8 +49,19 @@ from nooa.errors import (
     RetryLimitExceeded,
     TextOnlyLimitExceeded,
 )
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
-from nooa.unifiedllm.cache_policy import CacheBoundary
+from nooa.llm import (
+    CacheBoundary,
+    Capabilities,
+    Input,
+    Instructions,
+    LLMRequest,
+    MediaSupport,
+    ToolCall,
+)
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.media import Image
+from nooa.runtime.request_view import request_messages
 
 TRAIN = {"prompt_token_ids": [1, 2], "generation_token_ids": [3], "generation_log_probs": [-0.5]}
 
@@ -99,12 +112,10 @@ def _tool_turn(name: str, **arguments) -> LLMResponse:
 
 
 async def test_tool_loop_executes_tools_then_returns_text():
-    llm = FakeLLMClient(
-        [
-            _tool_turn("shell", command="ls"),
-            _tool_turn("shell", command="boom"),
-            LLMResponse(content="done"),
-        ]
+    llm = fake_llm(
+        _tool_turn("shell", command="ls"),
+        _tool_turn("shell", command="boom"),
+        LLMResponse(content="done"),
     )
     agent = Counter(llm=llm)
     assert await agent.solve("task") == "done"
@@ -117,7 +128,7 @@ async def test_tool_loop_executes_tools_then_returns_text():
 async def test_tool_loop_tells_the_model_its_task():
     # Without this the model is asked nothing: it sees the tools and no instruction.
     long_task = "Create /workspace/hello.txt. " + "Keep every line of this instruction. " * 400
-    agent = Counter(llm=FakeLLMClient([LLMResponse(content="done")]))
+    agent = Counter(llm=fake_llm("done"))
     assert await agent.solve(long_task) == "done"
     [task] = list(agent.events.query(type="Task"))
     assert "Do the task." in task.prompt  # the method's own instructions
@@ -125,13 +136,13 @@ async def test_tool_loop_tells_the_model_its_task():
 
 
 async def test_tool_loop_stops_at_iteration_limit():
-    llm = FakeLLMClient([_tool_turn("shell", command="ls")] * 4)
+    llm = fake_llm(*[_tool_turn("shell", command="ls")] * 4)
     with pytest.raises(IterationLimitExceeded):
         await Counter(llm=llm).solve("task")
 
 
 async def test_unknown_tool_is_reported_to_the_model_not_raised():
-    llm = FakeLLMClient([_tool_turn("rm_rf"), LLMResponse(content="ok")])
+    llm = fake_llm(_tool_turn("rm_rf"), LLMResponse(content="ok"))
     agent = Counter(llm=llm)
     assert await agent.solve("task") == "ok"
     event = agent.events.query(type="ToolCallEvent")[0]
@@ -358,7 +369,8 @@ def test_resource_tools_build_schema_and_validate(monkeypatch):
         headers={"x-grant": "1"},
         cookies=cookies,
     )
-    assert tool.get_parameter_schema()["properties"]["by"]["type"] == "integer"
+    schema = tool.llm_tool().parameters_model.model_json_schema()
+    assert schema["properties"]["by"]["type"] == "integer"
     assert asyncio.run(tool.callable(by="three")) == {
         "error": "Invalid arguments for increment: 'three' is not of type 'integer'"
     }
@@ -369,8 +381,6 @@ def test_resource_tools_build_schema_and_validate(monkeypatch):
 
 def _two_tools(calls: list[tuple[str, dict]]):
     from pydantic import BaseModel, Field
-
-    from nooa.unifiedllm import Tool
 
     class ReadArgs(BaseModel):
         path: str = Field(description="File to read")
@@ -385,13 +395,13 @@ def _two_tools(calls: list[tuple[str, dict]]):
         return "pong"
 
     return [
-        Tool(
+        TaskTool(
             name="read_file",
             description="Read a file from the task.",
             callable=read_file,
             parameters_model=ReadArgs,
         ),
-        Tool(name="ping", description="Check the environment.", callable=ping),
+        TaskTool(name="ping", description="Check the environment.", callable=ping),
     ]
 
 
@@ -411,7 +421,7 @@ async def test_gym_tools_skill_documents_and_calls_each_tool():
 async def test_bind_gym_tools_attaches_a_skill_and_extends_function_tools():
     from nooa.agentdoc import doc
 
-    agent = FakeShell(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
+    agent = FakeShell(llm=fake_llm(), run_command=lambda c: asyncio.sleep(0, result="x"))
     tools = _two_tools([])
     bind_gym_tools(agent, tools)
     assert "task_tools: TaskTools" in doc(agent)  # a CodeAct cell discovers it through doc(self)
@@ -423,14 +433,14 @@ async def test_bind_gym_tools_attaches_a_skill_and_extends_function_tools():
 
 
 def test_bind_gym_tools_refuses_to_shadow_an_agent_attribute():
-    agent = FakeShell(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
+    agent = FakeShell(llm=fake_llm(), run_command=lambda c: asyncio.sleep(0, result="x"))
     agent.task_tools = "mine"
     with pytest.raises(ValueError, match="already defines"):
         bind_gym_tools(agent, _two_tools([]))
 
 
 def test_bind_gym_tools_with_no_tools_changes_nothing():
-    agent = FakeShell(llm=FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
+    agent = FakeShell(llm=fake_llm(), run_command=lambda c: asyncio.sleep(0, result="x"))
     bind_gym_tools(agent, [])
     assert not hasattr(agent, "task_tools") and agent.extra_tools == []
 
@@ -621,28 +631,28 @@ async def test_no_sampling_field_is_sent_unless_declared_and_unknown_ones_are_re
 
 
 def test_recording_client_keeps_openai_explicit_cache_off():
-    client = _RecordingClient(
-        "gym-policy", max_policy_calls=None, records=[], api_base="http://127.0.0.1:1/v1"
-    )
-    assert client.cache_breakpoint is None
-    history = [
-        {"role": "system", "content": "stable"},
-        CacheBoundary(),
-        {"role": "user", "content": "task"},
-    ]
-    _messages, _instructions, openai_explicit = client._prepare_cache_boundary(
-        history, responses=True
-    )
-    assert openai_explicit is False
+    def body(**options):
+        client = _RecordingClient(
+            "gym-policy",
+            base_url="http://127.0.0.1:1/v1",
+            max_policy_calls=None,
+            records=[],
+            **options,
+        )
+        request = LLMRequest(
+            turns=[Instructions(text="stable"), CacheBoundary(), Input(parts=["task"])]
+        )
+        return json.dumps(client._adapter._body(request))
+
+    # No breakpoint is marked and the option is not sent: the request has the old shape
+    # (its only prompt-cache field is the key).
+    default = body()
+    assert "prompt_cache_options" not in default and "prompt_cache_breakpoint" not in default
+    assert '"prompt_cache_key": "nooa-' in default
     # Still an opt-in for providers that support it.
-    explicit = _RecordingClient(
-        "gym-policy",
-        max_policy_calls=None,
-        records=[],
-        api_base="http://127.0.0.1:1/v1",
-        cache_breakpoint="openai",
-    )
-    assert explicit.cache_breakpoint == "openai"
+    explicit = body(prompt_cache_options={"mode": "explicit"})
+    assert '"prompt_cache_breakpoint": {"mode": "explicit"}' in explicit
+    assert '"prompt_cache_options": {"mode": "explicit"}' in explicit
 
 
 async def test_run_gym_episode_policy_budget_is_a_gradable_stop():
@@ -664,6 +674,10 @@ async def test_run_gym_episode_policy_budget_is_a_gradable_stop():
     assert len(log) == 1
 
 
+def _ask(text: str) -> LLMRequest:
+    return LLMRequest(turns=[Input(parts=[text])])
+
+
 async def test_compaction_calls_do_not_spend_the_policy_call_budget(monkeypatch):
     """A summary call is recorded with purpose "compaction" and is not a policy turn: it is sent
     even at the limit, and a policy call after it still has its budget."""
@@ -674,19 +688,18 @@ async def test_compaction_calls_do_not_spend_the_policy_call_budget(monkeypatch)
     try:
         records: list = []
         client = _RecordingClient(
-            "openai/gym-policy",
-            api_base=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
-            api_key="nemo-gym",
+            "gym-policy",
+            base_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             max_policy_calls=1,
             records=records,
         )
         monkeypatch.setattr(gym_module, "summary_fork_active", lambda: True)
-        await client.acall([{"role": "user", "content": "summarise"}])
-        await client.acall([{"role": "user", "content": "summarise again"}])
+        await client.acall(_ask("summarise"))
+        await client.acall(_ask("summarise again"))
         monkeypatch.setattr(gym_module, "summary_fork_active", lambda: False)
-        await client.acall([{"role": "user", "content": "the one policy call"}])
+        await client.acall(_ask("the one policy call"))
         with pytest.raises(PolicyCallBudgetExceeded):
-            await client.acall([{"role": "user", "content": "over the limit"}])
+            await client.acall(_ask("over the limit"))
     finally:
         server.should_exit = True
         await task
@@ -701,15 +714,14 @@ async def test_recording_client_budget_counts_calls_in_flight():
     try:
         records: list = []
         client = _RecordingClient(
-            "openai/gym-policy",
-            api_base=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
-            api_key="nemo-gym",
+            "gym-policy",
+            base_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
             max_policy_calls=1,
             records=records,
         )
         outcomes = await asyncio.gather(
-            client.acall([{"role": "user", "content": "root"}]),
-            client.acall([{"role": "user", "content": "child"}]),
+            client.acall(_ask("root")),
+            client.acall(_ask("child")),
             return_exceptions=True,
         )
         refused = [o for o in outcomes if isinstance(o, PolicyCallBudgetExceeded)]
@@ -719,10 +731,193 @@ async def test_recording_client_budget_counts_calls_in_flight():
         assert len(log) == 1 and len(records) == 1 and records[0].status_code == 200
         assert not client._slots and not client._slot_of
         with pytest.raises(PolicyCallBudgetExceeded):
-            await client.acall([{"role": "user", "content": "again"}])
+            await client.acall(_ask("again"))
     finally:
         server.should_exit = True
         await task
+
+
+def _scripted_app(log: list[dict], replies: list[tuple[int, dict]]) -> FastAPI:
+    """Answer each request with the next (status, body) of ``replies``."""
+    app = FastAPI()
+
+    @app.post("/ng-rollout/{rollout_id}/v1/responses")
+    async def responses(rollout_id: str, request: Request):
+        log.append({"headers": dict(request.headers), "body": await request.json()})
+        status, body = replies.pop(0)
+        return JSONResponse(body, status_code=status)
+
+    return app
+
+
+def _shell_call_response(**fields) -> dict:
+    return {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "error": None,
+        "incomplete_details": None,
+        "model": "gym-policy",
+        "output": [
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "shell",
+                "status": "completed",
+                "arguments": json.dumps({"command": "echo hi"}),
+            }
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        **fields,
+    }
+
+
+async def test_a_tool_call_cut_off_at_the_output_limit_is_not_executed():
+    log: list[dict] = []
+    cut_off = _shell_call_response(
+        status="incomplete", incomplete_details={"reason": "max_output_tokens"}
+    )
+    server, task, port = await _serve(_scripted_app(log, [(200, cut_off)]))
+    commands: list[str] = []
+
+    async def run_command(command: str) -> str:
+        commands.append(command)
+        return "hi"
+
+    try:
+        episode = await run_gym_episode(
+            lambda llm, tools: FakeShell(llm=llm, run_command=run_command),
+            lambda agent: agent.solve("say hi"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            max_policy_calls=5,
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "max_output_tokens_exceeded", episode.error
+    assert commands == [] and episode.tool_calls == [] and len(log) == 1
+
+
+async def test_a_failed_attempt_is_retried_recorded_and_not_counted():
+    """The LLM class retries a server error; each attempt is recorded, only the answer counts."""
+    log: list[dict] = []
+    error = {"error": {"message": "overloaded", "type": "server_error"}}
+    replies = [(500, error), (200, _shell_call_response())]
+    server, task, port = await _serve(_scripted_app(log, replies))
+    records: list = []
+    client = _RecordingClient(
+        "gym-policy",
+        base_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+        max_policy_calls=1,
+        records=records,
+    )
+    try:
+        response = await client.acall(_ask("go"))
+        with pytest.raises(PolicyCallBudgetExceeded):
+            await client.acall(_ask("again"))
+    finally:
+        await client.aclose()
+        server.should_exit = True
+        await task
+    assert any(isinstance(part, ToolCall) for part in response.output.parts)
+    assert [r.status_code for r in records] == [500, 200] and len(log) == 2
+    assert all(entry["headers"]["x-session-id"] == "root" for entry in log)
+
+
+_CACHE_KEY = re.compile(r"nooa-[0-9a-f]{32}")
+
+
+async def test_every_request_of_a_rollout_carries_the_clients_one_cache_key():
+    """Body key and x-session-affinity header: one value for every request of the rollout."""
+    log: list[dict] = []
+    server, task, port = await _serve(_responses_app(log))
+    try:
+        episode = await run_gym_episode(
+            lambda llm, tools: FakeShell(
+                llm=llm, run_command=lambda c: asyncio.sleep(0, result="ok")
+            ),
+            lambda agent: agent.solve("task"),
+            model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+        )
+    finally:
+        server.should_exit = True
+        await task
+    assert episode.stop_reason == "completed", episode.error
+    assert len(log) == 2
+    [key] = {entry["body"]["prompt_cache_key"] for entry in log}
+    assert _CACHE_KEY.fullmatch(key)
+    assert all(entry["headers"]["x-session-affinity"] == key for entry in log)
+
+
+async def test_root_and_child_calls_share_the_key_each_client_has_its_own_and_gyms_header_wins():
+    from nooa_bench import gym as gym_module
+
+    log: list[dict] = []
+    replies = [(200, _shell_call_response()) for _ in range(4)]
+    server, task, port = await _serve(_scripted_app(log, replies))
+    shared, other, routed = (
+        _RecordingClient(
+            "gym-policy",
+            base_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
+            max_policy_calls=None,
+            records=[],
+            headers=headers,
+        )
+        for headers in ({}, {}, {"X-Session-Affinity": "gym-route"})
+    )
+    try:
+        await shared.acall(_ask("root"))
+        # A child session's call: same client, its own invocation.
+        context = gym_module._current_invocation.set("child-call")
+        try:
+            await shared.acall(_ask("child"))
+        finally:
+            gym_module._current_invocation.reset(context)
+        await other.acall(_ask("another rollout"))
+        await routed.acall(_ask("routed by Gym"))
+    finally:
+        for client in (shared, other, routed):
+            await client.aclose()
+        server.should_exit = True
+        await task
+    root, child, second, gym_routed = log
+    assert [root["headers"]["x-session-id"], child["headers"]["x-session-id"]] == [
+        "root",
+        "child-call",
+    ]
+    key = root["body"]["prompt_cache_key"]
+    assert _CACHE_KEY.fullmatch(key)
+    for entry in (root, child):
+        assert entry["body"]["prompt_cache_key"] == entry["headers"]["x-session-affinity"] == key
+    other_key = second["body"]["prompt_cache_key"]
+    assert _CACHE_KEY.fullmatch(other_key) and other_key != key
+    assert second["headers"]["x-session-affinity"] == other_key
+    assert _CACHE_KEY.fullmatch(gym_routed["body"]["prompt_cache_key"])
+    assert gym_routed["headers"]["x-session-affinity"] == "gym-route"
+
+
+def test_the_policy_model_declares_its_window_and_media():
+    def client(**options):
+        return _RecordingClient(
+            "gym-policy",
+            base_url="http://127.0.0.1:1/v1",
+            max_policy_calls=None,
+            records=[],
+            **options,
+        )
+
+    capabilities = client(context_window=32_000, media_inputs=("image",)).capabilities
+    assert capabilities.context_window == 32_000 and capabilities.tools
+    assert set(capabilities.media_input) == {"image/*"}
+    text_only = client().capabilities
+    assert text_only.context_window is None and not text_only.media_input
+    # The Responses API takes no audio or video: refused, not silently dropped.
+    with pytest.raises(ValueError, match="media_inputs"):
+        client(media_inputs=("audio",))
+    with pytest.raises(ValueError, match="unknown reasoning fields"):
+        client(sampling={"reasoning": {"effort": "high", "budget": 3}})
 
 
 def _reasoning_app(log: list[dict]) -> FastAPI:
@@ -803,7 +998,7 @@ async def _second_request_types(replay_reasoning: bool) -> tuple[list[str], GymE
 
 
 async def test_prior_reasoning_is_not_replayed_by_default():
-    # The Gym route looks like OpenAI, so ResponsesClient would otherwise replay the reasoning
+    # The Gym route looks like OpenAI, so the openai-responses adapter would otherwise replay the reasoning
     # summary every turn; the thick nooa_agent never does, and chat-backed Gym servers would
     # render it back to the policy as <think> text.
     types, episode = await _second_request_types(replay_reasoning=False)
@@ -857,20 +1052,8 @@ class _ImageAgent:
         self.llm = llm
 
     async def solve(self, task: str):
-        return await self.llm.acall(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": task},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
-                        },
-                    ],
-                }
-            ]
-        )
+        image = Image(data_url="data:image/png;base64,iVBORw0KGgo=", media_type="image/png")
+        return await self.llm.acall(LLMRequest(turns=[Input(parts=[task, image])]))
 
 
 async def _image_request_content(media_inputs: tuple[str, ...]) -> list[dict]:
@@ -1019,8 +1202,6 @@ async def test_an_interrupted_episode_propagates_the_cancellation_by_default():
 async def test_the_episode_is_checkpointed_after_every_task_tool_call():
     """A tool can change the Resources server's cookies. The checkpoint taken when the call ends
     holds them, so a worker killed during the next model request still leaves them behind."""
-    from nooa.unifiedllm import Tool
-
     cookies = {"sid": "start"}
 
     async def login() -> str:
@@ -1031,7 +1212,7 @@ async def test_the_episode_is_checkpointed_after_every_task_tool_call():
         cookies["sid"] = "after-broken"
         raise RuntimeError("tool failed")
 
-    bound: list[Tool] = []
+    bound: list[TaskTool] = []
     seen: list[dict[str, str]] = []
 
     async def turn(agent):
@@ -1054,8 +1235,8 @@ async def test_the_episode_is_checkpointed_after_every_task_tool_call():
         model_url="http://127.0.0.1:1/v1",
         resource_cookies=cookies,
         tools=[
-            Tool(name="login", description="Log in.", callable=login),
-            Tool(name="broken", description="Fail.", callable=broken),
+            TaskTool(name="login", description="Log in.", callable=login),
+            TaskTool(name="broken", description="Fail.", callable=broken),
         ],
         checkpoint=failing_checkpoint,
     )
@@ -1858,15 +2039,11 @@ def test_model_call_settings_come_from_the_payload():
     from nooa_bench.gym_worker import _model_call_settings
 
     assert _model_call_settings({}) == (None, None)
-    http_config, retry_config = _model_call_settings(
-        {"model_call": {"read_timeout_seconds": 7200, "retries": 0}}
+    assert _model_call_settings({"model_call": {"read_timeout_seconds": 7200, "retries": 0}}) == (
+        7200.0,
+        0,
     )
-    # The request is not streamed, so the read timeout is the whole generation's limit, and no
-    # other ceiling cuts it short.
-    assert http_config.read_timeout == 7200.0 and http_config.request_timeout is None
-    # 0 stops re-sends after timeouts and server errors; a rate limit is still waited out.
-    assert retry_config.max_retries == 0 and retry_config.rate_limit_extra_retries > 0
-    assert _model_call_settings({"model_call": {"retries": 2}})[0] is None
+    assert _model_call_settings({"model_call": {"retries": 2}}) == (None, 2)
 
 
 @pytest.mark.parametrize(
@@ -1889,8 +2066,6 @@ def test_model_call_settings_that_cannot_be_applied_are_refused(settings):
 
 
 async def test_the_episode_client_gets_the_callers_retry_and_timeout_settings():
-    from nooa.unifiedllm import HttpConfig, RetryConfig
-
     log: list[dict] = []
     server, task, port = await _serve(_responses_app(log))
     clients = []
@@ -1902,15 +2077,18 @@ async def test_the_episode_client_gets_the_callers_retry_and_timeout_settings():
             ),
             lambda agent: agent.solve("say hi"),
             model_url=f"http://127.0.0.1:{port}/ng-rollout/r1/v1",
-            http_config=HttpConfig(read_timeout=7200, request_timeout=None),
-            retry_config=RetryConfig(max_retries=0),
+            timeout=7200,
+            max_retries=0,
         )
     finally:
         server.should_exit = True
         await task
     assert episode.stop_reason == "completed", episode.error
-    assert clients[0].retry_config.max_retries == 0
-    assert clients[0]._http_config.read_timeout == 7200
+    # The request is not streamed, so the read timeout is the whole generation's limit.
+    assert clients[0]._http.timeout.read == 7200
+    # 0 stops re-sends after timeouts and server errors; a rate limit is still waited out.
+    retry = clients[0]._llm._retry
+    assert retry.max_retries == 0 and retry.rate_limit_extra_retries > 0
 
 
 def test_checkpoint_then_cancel_cancels_even_when_the_write_fails(capsys):
@@ -2159,12 +2337,10 @@ async def test_a_command_cancelled_while_it_starts_is_stopped_too(tmp_path, monk
 
 async def test_shell_agent_runs_commands_in_a_shell_of_its_own_in_the_workdir(tmp_path):
     """No shell is handed in: the agent opens its own where the task lives."""
-    llm = FakeLLMClient(
-        [
-            _tool_turn("shell", command="pwd; echo made > note.txt"),
-            _tool_turn("shell", command="sleep 30"),
-            LLMResponse(content="done"),
-        ]
+    llm = fake_llm(
+        _tool_turn("shell", command="pwd; echo made > note.txt"),
+        _tool_turn("shell", command="sleep 30"),
+        LLMResponse(content="done"),
     )
     agent = ShellAgent(llm, workdir=str(tmp_path), command_timeout_seconds=0.5)
     assert await agent.solve("task") == "done"
@@ -2202,7 +2378,7 @@ def _watched_agent(model_calls: list[ModelCallRecord] | None = None):
 
     from nooa.events import Task
 
-    agent = Counter(llm=FakeLLMClient([]))
+    agent = Counter(llm=fake_llm())
     for index in range(3):
         agent.event_manager.add(Task(prompt=f"step {index}"))
     hooks = _ToolHooks([], model_calls=model_calls)
@@ -2527,7 +2703,7 @@ def test_episode_json_round_trip_keeps_compactions():
 
 
 async def test_tool_loop_announces_each_turn():
-    llm = FakeLLMClient([_tool_turn("shell", command="ls"), LLMResponse(content="done")])
+    llm = fake_llm(_tool_turn("shell", command="ls"), "done")
     agent = Counter(llm=llm)
     turns: list[int] = []
     agent.event_manager.on("BeforeTurn", lambda event: turns.append(event.turn_number))
@@ -2732,7 +2908,7 @@ def mcp_urls(tmp_path, monkeypatch):
 
 
 def _shell_agent(llm=None) -> ShellAgent:
-    return FakeShell(llm=llm or FakeLLMClient(), run_command=lambda c: asyncio.sleep(0, result="x"))
+    return FakeShell(llm=llm or fake_llm(), run_command=lambda c: asyncio.sleep(0, result="x"))
 
 
 def _text(reply) -> str:
@@ -2772,7 +2948,7 @@ async def test_a_granted_mcp_server_never_falls_back_to_this_process_s_oauth_cac
 
 
 async def test_a_tool_loop_calls_a_granted_mcp_tool(mcp_urls):
-    llm = FakeLLMClient([_tool_turn("mcp__docs__lookup", key="spec"), LLMResponse(content="done")])
+    llm = fake_llm(_tool_turn("mcp__docs__lookup", key="spec"), "done")
     agent = _shell_agent(llm)
     bind_mcp_servers(agent, await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}}))
     assert await agent.solve("task") == "done"
@@ -2792,10 +2968,10 @@ async def test_bench_agent_gets_granted_mcp_servers_on_the_agent_that_runs_the_c
         mcp_servers={"docs": {"url": mcp_urls["docs"]}},
         _connect=connect_mcp_servers,
     )
-    harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), setup)
+    harness = BenchAgentHarness(fake_llm(), setup)
     try:
         assert setup.connected_mcp_servers == {}  # connected when the turn starts
-        with pytest.raises(Exception, match="no scripted response"):
+        with pytest.raises(Exception, match="no scripted reply"):
             await harness.solve("anything")
         servers = setup.connected_mcp_servers
         # The model's code runs on the inner agent, so the server has to be there.
@@ -2852,12 +3028,10 @@ async def test_an_in_process_episode_does_not_turn_on_process_wide_exports(tmp_p
 async def test_a_name_shared_by_an_mcp_tool_and_a_task_tool_is_refused(mcp_urls):
     from nooa_bench.gym import bind_gym_tools
 
-    from nooa.unifiedllm import Tool
-
     servers = await connect_mcp_servers({"docs": {"url": mcp_urls["docs"]}})
 
-    def clash() -> Tool:
-        return Tool(name="mcp__docs__lookup", description="same name", callable=lambda: "x")
+    def clash() -> TaskTool:
+        return TaskTool(name="mcp__docs__lookup", description="same name", callable=lambda: "x")
 
     # The worker's order: the task's tools first, then the MCP grants.
     agent = _shell_agent()
@@ -3462,13 +3636,21 @@ async def test_bench_agent_harness_returns_the_structured_result_with_its_exact_
         "evidence='both tables agree', how_to_verify='recompute from table 3', "
         "value='<FINAL_ANSWER>42</FINAL_ANSWER>'))"
     )
-    llm = FakeLLMClient([_tool_turn("python_cell", code=code)])
+    llm = fake_llm(_tool_turn("python_cell", code=code))
     harness = BenchAgentHarness(llm, TaskSetup(workdir=str(tmp_path)))
     result = await harness.solve("What is 12 + 30? Finish with <FINAL_ANSWER>value</FINAL_ANSWER>.")
     assert result.value == "<FINAL_ANSWER>42</FINAL_ANSWER>"
     assert result.solution_description == "added the two figures"
     # The task reached the model, whole.
-    assert "What is 12 + 30?" in str(llm.calls[0].messages)
+    assert "What is 12 + 30?" in str(request_messages(llm.requests[0].turns))
+
+
+def _content_parts(message: dict) -> list[dict]:
+    """A message's content as parts: a text-only message has one string."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return list(content or ())
 
 
 @pytest.mark.parametrize("media_inputs", [("image",), ()], ids=["model-takes-images", "text-only"])
@@ -3479,25 +3661,28 @@ async def test_bench_agent_harness_shows_the_tasks_images_with_the_task(tmp_path
         "return_result(TaskResult(solution_description='read it', evidence='the picture', "
         "how_to_verify='look again', value='KIWI'))"
     )
-    llm = FakeLLMClient([_tool_turn("python_cell", code=code)], media_inputs=media_inputs)
+    media = {"image/*": MediaSupport(url=True)} if "image" in media_inputs else {}
+    llm = fake_llm(
+        _tool_turn("python_cell", code=code),
+        capabilities=Capabilities(tools=True, media_input=media),
+    )
     harness = BenchAgentHarness(llm, TaskSetup(workdir=str(tmp_path)))
     images = load_task_media([_task_image(tmp_path)])
     result = await harness.solve("What does the picture say?", attachments=images)
     assert result.value == "KIWI"
     # The first cell prints the inputs and shows the image: one message holds its output.
     shown = [
-        message
-        for message in llm.calls[0].messages
-        if isinstance(message.get("content"), (list, tuple))
-        and any("supplied_context" in part.get("text", "") for part in message["content"])
+        _content_parts(message)
+        for message in request_messages(llm.requests[0].turns)
+        if any("supplied_context" in part.get("text", "") for part in _content_parts(message))
     ]
-    kinds = [part.get("type") for message in shown for part in message["content"]]
-    text = " ".join(part.get("text", "") for message in shown for part in message["content"])
-    assert "What does the picture say?" in str(llm.calls[0].messages)
+    kinds = [part.get("type") for parts in shown for part in parts]
+    text = " ".join(part.get("text", "") for parts in shown for part in parts)
+    assert "What does the picture say?" in str(request_messages(llm.requests[0].turns))
     if media_inputs:
         assert kinds.count("image_url") == 1
     else:
-        assert "image_url" not in kinds and "image was removed" in text
+        assert "image_url" not in kinds and "image/png not shown" in text
 
 
 def test_bench_agent_without_images_gets_the_same_first_cell_as_before():
@@ -3517,10 +3702,8 @@ def test_bench_agent_without_images_gets_the_same_first_cell_as_before():
 async def test_bench_agent_harness_lets_a_model_failure_through(tmp_path):
     from nooa_bench.gym import BenchAgentHarness
 
-    harness = BenchAgentHarness(
-        FakeLLMClient([], strict_exhaustion=True), TaskSetup(workdir=str(tmp_path))
-    )
-    with pytest.raises(Exception, match="no scripted response"):
+    harness = BenchAgentHarness(fake_llm(), TaskSetup(workdir=str(tmp_path)))
+    with pytest.raises(Exception, match="no scripted reply"):
         await harness.solve("anything")
 
 
@@ -3782,7 +3965,7 @@ async def test_bench_agent_harness_puts_the_tasks_skills_on_the_agent(tmp_path):
     _skill_folder(skills, "pdf-forms", "Fill in PDF forms.", body="Use the fill tool.")
     _skill_folder(skills, "charts", "Draw charts.")
     (skills / "notes").mkdir()  # no SKILL.md: not a skill
-    llm = FakeLLMClient([], strict_exhaustion=True)
+    llm = fake_llm()
     setup = TaskSetup(workdir=str(tmp_path), skills_dir=str(skills))
     harness = BenchAgentHarness(llm, setup)
     agent = harness.agent
@@ -3799,10 +3982,10 @@ async def test_bench_agent_harness_puts_the_tasks_skills_on_the_agent(tmp_path):
     text = block.value if hasattr(block, "value") else str(block)
     assert "- self.pdf_forms: Fill in PDF forms." in text
     assert "- self.charts: Draw charts." in text
-    with pytest.raises(Exception, match="no scripted response"):
+    with pytest.raises(Exception, match="no scripted reply"):
         await harness.solve("anything")  # the skills' shells are closed when the task ends
     # The model is shown the skills in its first request.
-    assert "- self.pdf_forms: Fill in PDF forms." in str(llm.calls[0].messages)
+    assert "- self.pdf_forms: Fill in PDF forms." in str(request_messages(llm.requests[0].turns))
 
 
 @pytest.mark.parametrize("make", ["missing", "empty"])
@@ -3814,7 +3997,7 @@ def test_bench_agent_harness_refuses_a_skills_dir_it_cannot_load(tmp_path, make)
         skills.mkdir()
     with pytest.raises(ValueError, match="skills_dir"):
         BenchAgentHarness(
-            FakeLLMClient([], strict_exhaustion=True),
+            fake_llm(),
             TaskSetup(workdir=str(tmp_path), skills_dir=str(skills)),
         )
 
@@ -3826,7 +4009,7 @@ async def test_every_task_skill_is_closed_when_closing_one_fails(tmp_path):
     _skill_folder(skills, "alpha", "First.")
     _skill_folder(skills, "beta", "Second.")
     harness = BenchAgentHarness(
-        FakeLLMClient([], strict_exhaustion=True),
+        fake_llm(),
         TaskSetup(workdir=str(tmp_path), skills_dir=str(skills)),
     )
     closed: list[str] = []
@@ -3843,7 +4026,7 @@ async def test_every_task_skill_is_closed_when_closing_one_fails(tmp_path):
     harness._task_skills["beta"].detach = recording_detach
     # The turn fails too (the model has no response): its error is the one raised, and the
     # failed close is logged beside it. Both skills are closed all the same.
-    with pytest.raises(Exception, match="no scripted response"):
+    with pytest.raises(Exception, match="no scripted reply"):
         await harness.solve("anything")
     assert closed == ["alpha", "beta"]
     await harness.close()  # the turn closed them: nothing is closed twice
@@ -3942,7 +4125,7 @@ async def test_a_bench_agent_harness_whose_turn_never_ran_is_closed_by_close(tmp
     skills = tmp_path / "skills"
     _skill_folder(skills, "alpha", "First.")
     harness = BenchAgentHarness(
-        FakeLLMClient([], strict_exhaustion=True),
+        fake_llm(),
         TaskSetup(workdir=str(tmp_path), skills_dir=str(skills)),
     )
     closed: list[str] = []
@@ -3998,8 +4181,8 @@ async def test_a_task_skill_gives_its_name_to_a_tool_gym_grants_under_the_same_n
         mcp_servers={"docs": {"url": "http://docs.invalid/mcp"}},
         _connect=_granting({"docs": server}),
     )
-    harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), setup)
-    with pytest.raises(Exception, match="no scripted response"):
+    harness = BenchAgentHarness(fake_llm(), setup)
+    with pytest.raises(Exception, match="no scripted reply"):
         await harness.solve("anything")  # the servers are connected when the turn starts
     assert await harness.agent.task_tools.ping() == "pong"
     assert isinstance(harness.agent.skill_task_tools, TextSkill)
@@ -4031,11 +4214,11 @@ async def test_a_task_skill_moves_to_a_name_no_grant_holds_whatever_the_order(tm
         mcp_servers={name: {"url": f"http://{name}.invalid/mcp"} for name in order},
         _connect=_granting(servers),
     )
-    harness = BenchAgentHarness(FakeLLMClient([], strict_exhaustion=True), setup)
+    harness = BenchAgentHarness(fake_llm(), setup)
     harness._prepare()  # the turn's first step: what the task brings is bound
     assert isinstance(harness.agent.skill_docs_2, TextSkill)
     assert list(harness._task_skills) == ["skill_docs_2"]
-    with pytest.raises(Exception, match="no scripted response"):
+    with pytest.raises(Exception, match="no scripted reply"):
         await harness.solve("anything")
     assert harness.agent.docs is servers["docs"]
     assert harness.agent.skill_docs is servers["skill_docs"]

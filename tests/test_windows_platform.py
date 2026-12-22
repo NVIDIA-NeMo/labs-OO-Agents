@@ -141,7 +141,14 @@ def test_every_module_imports_under_windows_simulation() -> None:
     result = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "winsim.py"), "-c", _IMPORT_ALL],
         cwd=REPO,
-        env={**os.environ, "NOOA_SKIP_PLATFORM_CHECK": "1"},
+        env={
+            **os.environ,
+            "NOOA_SKIP_PLATFORM_CHECK": "1",
+            # nooa.util.quickstart loads its model from the examples' config
+            # at import; a fake key lets it load offline.
+            "NOOA_MODEL_CONFIG": str(REPO / "examples" / "quickstart" / "model_config.yaml"),
+            "NVIDIA_INFERENCE_API_KEY": "fake-key",
+        },
         capture_output=True,
         text=True,
         timeout=600,

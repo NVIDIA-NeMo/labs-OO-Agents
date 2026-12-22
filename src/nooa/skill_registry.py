@@ -61,7 +61,6 @@ _RESERVED_ATTRS = frozenset(
         "context_manager",
         "_storage",
         "_llm",
-        "_agent_id",
         "render_config",
     }
 )

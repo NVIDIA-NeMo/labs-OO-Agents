@@ -12,15 +12,22 @@ level applied (``effective_settings``); the request fields an entry sets
 (``request_fields``, ``merge_fields``); the API key read from its variable
 (``read_api_key``); tool names (``check_tool_name``, OpenAI's function-name
 rule); tool parameter schemas without Pydantic's titles (``tool_schema``);
-the instruction that asks for a JSON answer (``json_instruction``); usage
-counts read from a reply (``usage_count``); extra
+the instruction that asks for a JSON answer (``json_instruction``) and
+user text put at the end of Chat Completions messages (``add_user_text``); usage
+counts read from a reply (``usage_count``); the failure for an answer
+that does not fit the output type (``invalid_output``); extra
 request fields that would replace one the adapter sets
 (``check_extra_fields``); answers in a Markdown fence (``strip_fence``);
 cache marks (``keep_last_breakpoints``, with the limit of the adapter's
 API) and what an HTTP error says (``retry_after`` with OpenAI's
 ``retry-after-ms``, ``should_not_retry`` with the OpenAI and Anthropic
-SDKs' ``x-should-retry``, ``has_media``, and ``stated_media_limit``, the
-image count an error message states). For adapters that call an HTTP API
+SDKs' ``x-should-retry``, ``has_media``, ``stated_media_limit``, the
+image count an error message states, ``context_exceeded`` with the prompt
+size and window an overflow message states (``stated_prompt_tokens``,
+``stated_context_window``), and ``image_error``, the failure an
+error message about an image stands for); the attachments a provider refused,
+masked in later requests and retried once without them (``RejectedMedia``,
+``healed_media_rejections`` to see such a retry). For adapters that call an HTTP API
 with ``httpx`` directly: the error for a failed status
 (``raise_for_http_status``) or a failure without a response
 (``http_transport_failure``), the JSON body of a reply (``json_body``) and a
@@ -29,11 +36,14 @@ number in a reply (``real_number``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -41,30 +51,48 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
-from nooa.llm.capabilities import Capabilities
+from nooa.llm.capabilities import Capabilities, normalized_mime
 from nooa.llm.errors import (
     AuthError,
     BadRequest,
     CallTimeout,
     ConfigError,
+    ContextExceeded,
+    InvalidOutput,
     MediaLimit,
     MediaRejected,
     ModelError,
     RateLimited,
     Transient,
 )
-from nooa.llm.types import Input, LLMRequest, Tool, ToolResult
+from nooa.llm.types import (
+    Content,
+    Input,
+    LLMRequest,
+    LLMResponse,
+    Output,
+    Tool,
+    ToolCall,
+    ToolResult,
+    Turn,
+)
 from nooa.media import Media
 from nooa.snapshot import cut, render_output
 
 __all__ = [
+    "RejectedMedia",
     "StandardSettings",
+    "add_user_text",
     "check_extra_fields",
     "check_standard_settings",
+    "context_exceeded",
     "check_tool_name",
     "effective_settings",
     "has_media",
+    "healed_media_rejections",
+    "image_error",
     "http_transport_failure",
+    "invalid_output",
     "json_body",
     "json_instruction",
     "keep_last_breakpoints",
@@ -75,7 +103,9 @@ __all__ = [
     "request_fields",
     "retry_after",
     "should_not_retry",
+    "stated_context_window",
     "stated_media_limit",
+    "stated_prompt_tokens",
     "strip_fence",
     "tool_schema",
     "usage_count",
@@ -226,6 +256,33 @@ def check_extra_fields(
 # ---- request helpers ----
 
 
+def call_ids(request: LLMRequest) -> set[str]:
+    """The ids of the tool calls and tool results already in the request's history."""
+    ids: set[str] = set()
+    for turn in request.turns:
+        if isinstance(turn, (Input, Output)):
+            for part in turn.parts:
+                if isinstance(part, ToolCall):
+                    ids.add(part.id)
+                elif isinstance(part, ToolResult):
+                    ids.add(part.tool_call_id)
+    return ids
+
+
+def new_call_id(position: int, taken: set[str]) -> str:
+    """A stand-in id for a reply's tool call that came without one.
+
+    ``call_<position>``, or ``call_<position>_<k>`` if that is taken; added to ``taken``.
+    """
+    new_id = f"call_{position}"
+    k = 1
+    while new_id in taken:
+        new_id = f"call_{position}_{k}"
+        k += 1
+    taken.add(new_id)
+    return new_id
+
+
 def check_tool_name(adapter: str, name: str) -> None:
     """Raise ``BadRequest`` unless ``name`` is 1-64 letters, digits, ``_`` or ``-``.
 
@@ -313,6 +370,26 @@ def json_instruction(schema: Mapping[str, Any]) -> str:
     )
 
 
+def add_user_text(messages: list[dict[str, Any]], text: str) -> None:
+    """Put ``text`` at the end of Chat Completions ``messages``, as user content.
+
+    It joins the last message when that is a user message, else it is a new
+    user message. A trailing system message is not an option: many servers
+    and chat templates take system messages only at the start.
+    """
+    last = messages[-1] if messages else None
+    if last is None or last.get("role") != "user":
+        messages.append({"role": "user", "content": text})
+        return
+    content = last.get("content")
+    if isinstance(content, list):
+        content.append({"type": "text", "text": text})
+    elif content:
+        last["content"] = f"{content}\n\n{text}"
+    else:
+        last["content"] = text
+
+
 # ---- response helpers ----
 
 
@@ -320,6 +397,22 @@ def strip_fence(text: str) -> str:
     """The JSON inside a Markdown code fence, for answers without a response format."""
     match = re.fullmatch(r"\s*```(?:json)?\s*\n(.*)\n\s*```\s*", text, re.DOTALL)
     return match.group(1) if match else text
+
+
+def invalid_output(
+    adapter: str, output_type: type[BaseModel], exc: ValidationError, response: LLMResponse
+) -> InvalidOutput:
+    """``InvalidOutput`` for a reply whose answer does not fit ``output_type``.
+
+    It carries ``response`` (the reply and its usage) and the validation
+    message; raise it ``from exc``.
+    """
+    return InvalidOutput(
+        f"{adapter}: the answer does not fit {output_type.__name__}: "
+        f"{exc.error_count()} validation error(s)",
+        partial=response,
+        validation_error=str(exc),
+    )
 
 
 def usage_count(value: object) -> int | None:
@@ -362,6 +455,156 @@ def has_media(request: LLMRequest) -> bool:
     return False
 
 
+class RejectedMedia:
+    """The attachments a provider refused, left out of every later request.
+
+    One per adapter instance, so one per loaded LLM: a model switch starts
+    with none and a restart forgets them. An attachment is known by the
+    SHA-256 of its ``data_url`` (inline bytes or a link). Only the request
+    changes; the stored history keeps the attachment.
+
+    ``send``/``asend`` are what an adapter's ``send``/``asend`` call with
+    their one-call function: the request goes out masked; on
+    ``MediaRejected`` the attachments it still held are remembered and it is
+    sent once more without them; a second failure propagates. A request
+    without attachments re-raises at once.
+    """
+
+    def __init__(self) -> None:
+        self._keys: set[str] = set()
+
+    @staticmethod
+    def key(media: Media) -> str:
+        """The SHA-256 of ``media.data_url``: the same bytes or link, the same key."""
+        return hashlib.sha256(media.data_url.encode()).hexdigest()
+
+    def mask(self, request: LLMRequest) -> LLMRequest:
+        """``request`` with each remembered attachment replaced by a note."""
+        if not self._keys:
+            return request
+        turns = tuple(self._mask_turn(turn) for turn in request.turns)
+        if all(new is old for new, old in zip(turns, request.turns, strict=True)):
+            return request
+        return request.model_copy(update={"turns": turns})
+
+    def remember(self, request: LLMRequest) -> bool:
+        """Remember every attachment of ``request``; False if it has none."""
+        found = [self.key(item) for item in _attachments(request)]
+        self._keys.update(found)
+        return bool(found)
+
+    def send[T](self, request: LLMRequest, send_once: Callable[[LLMRequest], T]) -> T:
+        """``send_once(request)`` masked, retried once without the attachments it refused."""
+        request = self.mask(request)
+        try:
+            return send_once(request)
+        except MediaRejected as exc:
+            if not self.remember(request):
+                raise
+            _healed(exc)
+        return send_once(self.mask(request))
+
+    async def asend[T](
+        self, request: LLMRequest, send_once: Callable[[LLMRequest], Awaitable[T]]
+    ) -> T:
+        """Async twin of ``send``."""
+        request = self.mask(request)
+        try:
+            return await send_once(request)
+        except MediaRejected as exc:
+            if not self.remember(request):
+                raise
+            _healed(exc)
+        return await send_once(self.mask(request))
+
+    def _note(self, item: Content) -> Content:
+        if isinstance(item, Media) and self.key(item) in self._keys:
+            label = normalized_mime(item.media_type) or item.modality
+            return f"[{label} not shown: the provider could not read it earlier]"
+        return item
+
+    def _mask_turn(self, turn: Turn) -> Turn:
+        if not isinstance(turn, Input):
+            return turn
+        parts: list[Content | ToolResult] = []
+        for part in turn.parts:
+            if isinstance(part, ToolResult) and not isinstance(part.content, str):
+                content = tuple(self._note(item) for item in part.content)
+                if not all(new is old for new, old in zip(content, part.content, strict=True)):
+                    part = part.model_copy(update={"content": content})
+                parts.append(part)
+            elif isinstance(part, ToolResult):
+                parts.append(part)
+            else:
+                parts.append(self._note(part))
+        if all(new is old for new, old in zip(parts, turn.parts, strict=True)):
+            return turn
+        return turn.model_copy(update={"parts": tuple(parts)})
+
+
+_HEALED: ContextVar[list[MediaRejected] | None] = ContextVar("nooa_healed_media", default=None)
+
+
+@contextmanager
+def healed_media_rejections() -> Iterator[list[MediaRejected]]:
+    """The ``MediaRejected`` failures ``RejectedMedia`` answered with a retry in this block.
+
+    The list fills while the block runs, in this context and the tasks
+    started from it. Connect uses it: a check whose media were refused must
+    not pass on the retry's answer, which never saw them.
+    """
+    found: list[MediaRejected] = []
+    token = _HEALED.set(found)
+    try:
+        yield found
+    finally:
+        _HEALED.reset(token)
+
+
+def _healed(exc: MediaRejected) -> None:
+    found = _HEALED.get()
+    if found is not None:
+        found.append(exc)
+
+
+def _attachments(request: LLMRequest) -> Iterator[Media]:
+    """Every media item in the inputs of ``request``, in its parts and tool results."""
+    for turn in request.turns:
+        if not isinstance(turn, Input):
+            continue
+        for part in turn.parts:
+            content = part.content if isinstance(part, ToolResult) else (part,)
+            if isinstance(content, tuple):
+                yield from (item for item in content if isinstance(item, Media))
+
+
+_IMAGE_LIMIT_WORDS = ("too large", "too many", "exceed")
+_IMAGE_REJECTED_WORDS = (
+    "invalid",
+    "unsupported",
+    "could not",
+    "failed to load",  # vLLM: "Failed to load image: ..."
+    "cannot identify",  # PIL through vLLM: "cannot identify image file ..."
+)
+
+
+def image_error(text: str) -> type[MediaLimit] | type[MediaRejected] | None:
+    """The failure an error message about an image stands for, else ``None``.
+
+    ``text`` is the lowercased message of a 400 reply. A message naming an
+    image is ``MediaLimit`` when it says the image is too large or there
+    are too many, ``MediaRejected`` when it says the image was invalid or
+    could not be loaded (OpenAI, vLLM).
+    """
+    if "image" not in text:
+        return None
+    if any(word in text for word in _IMAGE_LIMIT_WORDS):
+        return MediaLimit
+    if any(word in text for word in _IMAGE_REJECTED_WORDS):
+        return MediaRejected
+    return None
+
+
 # Phrasings of a per-request image count limit, such as "Too many images: 7
 # (max 5)", "too many images: 101 > 100", "at most 5 images", "image limit is 5", "exceeds the maximum of 5
 # images" and "Exceeded maximum number of images (50) allowed". The number
@@ -402,6 +645,88 @@ def stated_media_limit(*texts: str | None) -> int | None:
                 if not _SIZE_UNIT.match(lowered, match.end(1)):
                     return int(match.group(1))
     return None
+
+
+# Phrasings of the prompt size in a context overflow message; the first
+# pattern that matches wins, so the more precise ones come first:
+#   OpenAI / vLLM: "you requested 33000 tokens (32000 in the messages, 1000
+#     in the completion)" gives 32000 (the requested total counts the reply);
+#   OpenAI: "your messages resulted in 130000 tokens";
+#   vLLM: "your request has 270000 input tokens", "your prompt (270000
+#     tokens)", "the decoder prompt (length 270000)";
+#   Anthropic: "prompt is too long: 210000 tokens > 200000 maximum";
+#   others: "prompt contains at least 5000 tokens", "input token count
+#     (1200000) exceeds", "you requested 140000 tokens".
+_NUMBER = r"(\d[\d,]*)"
+_PROMPT_TOKENS_PHRASES = (
+    re.compile(_NUMBER + r"\s+(?:tokens?\s+)?in\s+the\s+(?:messages|prompt|input)"),
+    re.compile(r"resulted\s+in\s+" + _NUMBER + r"\s+tokens"),
+    re.compile(
+        r"(?:prompt|request|input|messages)\b[^0-9.]{0,40}?"
+        r"(?:contains?|has|have|is\s+too\s+long\s*:?)\s+(?:at\s+least\s+)?"
+        + _NUMBER
+        + r"\s*(?:input\s+)?tokens"
+    ),
+    re.compile(r"prompt\s*\(\s*(?:length\s+)?" + _NUMBER + r"(?:\s*tokens?)?\s*\)"),
+    re.compile(r"input\s+token\s+count\s*(?:\(|of|is|:)?\s*" + _NUMBER),
+    re.compile(_NUMBER + r"\s+tokens\s*>\s*\d[\d,]*\s+maximum"),
+    re.compile(r"requested\s+" + _NUMBER + r"\s+tokens"),
+)
+# Phrasings of the model's window in a context overflow message:
+# "maximum context length is 128000 tokens", "context window of 128000
+# tokens", "210000 tokens > 200000 maximum", "maximum model length of 262144".
+_CONTEXT_WINDOW_PHRASES = (
+    re.compile(r"maximum\s+context\s+length\s+(?:is|of)\s+" + _NUMBER),
+    re.compile(r"context\s+window\s+(?:of|is)\s+(?:this\s+model\s+is\s+)?" + _NUMBER),
+    re.compile(r"\d[\d,]*\s+tokens\s*>\s*" + _NUMBER + r"\s+maximum"),
+    re.compile(r"maximum\s+model\s+length\s+(?:is|of)\s+" + _NUMBER),
+)
+
+
+def _first_number(
+    patterns: tuple[re.Pattern[str], ...], texts: tuple[str | None, ...]
+) -> int | None:
+    for text in texts:
+        lowered = (text or "").lower()
+        for pattern in patterns:
+            match = pattern.search(lowered)
+            if match:
+                return int(match.group(1).replace(",", ""))
+    return None
+
+
+def stated_prompt_tokens(*texts: str | None) -> int | None:
+    """The prompt size in tokens a context overflow message states, else ``None``.
+
+    For ``ContextExceeded.prompt_tokens``. No API reports it in a structured
+    field, so this is phrase matching over the provider's error texts:
+    ``"However, your messages resulted in 130000 tokens"`` gives 130000,
+    ``"prompt is too long: 210000 tokens > 200000 maximum"`` 210000. The
+    first text that states it wins.
+    """
+    return _first_number(_PROMPT_TOKENS_PHRASES, texts)
+
+
+def stated_context_window(*texts: str | None) -> int | None:
+    """The model's context window a context overflow message states, else ``None``.
+
+    For ``ContextExceeded.context_window``: ``"maximum context length is
+    128000 tokens"`` gives 128000, ``"210000 tokens > 200000 maximum"``
+    200000.
+    """
+    return _first_number(_CONTEXT_WINDOW_PHRASES, texts)
+
+
+def context_exceeded(
+    text: str, *details: str | None, retry_after: float | None = None
+) -> ContextExceeded:
+    """``ContextExceeded`` with message ``text`` and the sizes the provider's ``details`` state."""
+    return ContextExceeded(
+        text,
+        prompt_tokens=stated_prompt_tokens(*details),
+        context_window=stated_context_window(*details),
+        retry_after=retry_after,
+    )
 
 
 def retry_after(headers: Mapping[str, str]) -> float | None:
@@ -539,3 +864,21 @@ def real_number(adapter: str, value: Any, field: str) -> float:
     if number is None or not math.isfinite(number):
         raise BadRequest(f"{adapter}: invalid reply: {field} must be a real number, got {value!r}")
     return number
+
+
+THOUGHT_SEPARATOR = "__thought__"
+
+
+def plain_call_id(call_id: str | None) -> str | None:
+    """``call_id`` without a Gemini thought signature that a proxy appended to it.
+
+    LiteLLM-based proxies return Gemini tool calls with ids like
+    ``call_1__thought__<signature>``. The signature is the model's private
+    state: kept in the id, it would go to any other model the turn is sent
+    to. The signature itself also comes in the call's own fields, which are
+    kept as ``native`` data, so the id is not needed to send it back.
+    """
+    if call_id is None:
+        return None
+    plain, separator, _ = call_id.partition(THOUGHT_SEPARATOR)
+    return plain if separator and plain else call_id

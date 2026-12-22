@@ -38,7 +38,8 @@ the top-level ``instructions`` field can't keep instructions in place):
 What fails: content the API can't take is ``BadRequest`` before sending. A
 reply cut off at ``max_output_tokens`` raises ``OutputLimit``; a
 ``content_filter`` stop or a refusal raises ``Refused``, both with the partial
-response; another incomplete reply is ``BadRequest``. A reply that is not a
+response; another incomplete reply is ``BadRequest``. An answer that does not
+fit the ``output_type`` raises ``InvalidOutput`` with the response. A reply that is not a
 response (a body that is not JSON, or JSON that is not an object) is
 ``BadRequest``. A ``failed`` response and SDK and HTTP errors map to
 ``ModelError`` subclasses. Other exceptions are bugs and propagate.
@@ -56,8 +57,8 @@ adapter reads only those settings.
 The client: SDK retries are off (the ``LLM`` class is the only retry owner);
 HTTP clients passed in are borrowed and never closed, so adapters can share a
 connection pool (``connection_options`` builds the SDK's default pair).
-``prompt_cache_key`` goes with every request: the setting, else a random key
-per adapter instance. ``cost_usd`` is read from the usage path
+``prompt_cache_key`` goes with every request: the request's ``cache_key``
+(its conversation), else the setting, else a random key per adapter instance. ``cost_usd`` is read from the usage path
 ``cost_field`` names; unset, the cost is unknown.
 """
 
@@ -76,16 +77,22 @@ from openai.types.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
+    RejectedMedia,
     StandardSettings,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
+    context_exceeded,
     effective_settings,
     has_media,
+    image_error,
+    invalid_output,
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
+    plain_call_id,
     read_api_key,
     request_fields,
     retry_after,
@@ -238,7 +245,7 @@ class OpenAIResponsesSettings(StandardSettings, ResponsesRequestFields):
     ``organization``, ``project``, ``timeout``, ``default_headers``,
     ``cache_key_header``) are not request fields, so a reasoning level can't
     change them. Without ``api_key_env`` the SDK gets a fixed placeholder
-    key; ``timeout`` unset is the SDK's default. ``cost_field`` is the dotted
+    key; ``timeout`` defaults to 600 seconds. ``cost_field`` is the dotted
     path of the cost in the reply's usage; unset, the cost is unknown.
     """
 
@@ -252,9 +259,7 @@ class OpenAIResponsesSettings(StandardSettings, ResponsesRequestFields):
     )
     organization: str | None = None
     project: str | None = None
-    timeout: float | None = Field(
-        default=None, gt=0, description="Seconds per request; None: the SDK's default"
-    )
+    timeout: float = Field(default=600.0, gt=0, description="Seconds per request")
     default_headers: dict[str, str] = Field(default_factory=dict)
     cache_key_header: str | None = Field(
         default=None,
@@ -282,7 +287,8 @@ class OpenAIResponsesSettings(StandardSettings, ResponsesRequestFields):
     prompt_cache_key: str | None = Field(
         default=None,
         min_length=1,
-        description="Groups requests for prompt caching; unset, each adapter makes its own",
+        description="Groups requests for prompt caching when the request has no cache_key; "
+        "unset, each adapter makes its own",
     )
     text_format: Literal["json_schema", "json_object"] | None = Field(
         default=None, description="How an output type is asked for; unset, by instruction only"
@@ -326,7 +332,7 @@ conversation it sends (``instructions``, ``previous_response_id``,
 name them."""
 
 
-class OpenAIResponsesAdapter:
+class OpenAIResponsesAdapter(LLMAdapterBase):
     """Adapter for the OpenAI Responses API; see the module docstring.
 
     Building it reads the API key and checks the capabilities: what this
@@ -360,19 +366,32 @@ class OpenAIResponsesAdapter:
             check_extra_fields(ADAPTER_NAME, "extra_body", fields.extra_body or {}, _OWNED_FIELDS)
         self.settings = settings
         self.capabilities = capabilities
+        self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens = settings.max_output_tokens  # the ceiling sent, as it is
         self._client, self._sync_client = _sdk_clients(settings, http_client, sync_http_client)
         self._prompt_cache_key = settings.prompt_cache_key or uuid.uuid4().hex
 
+    def _cache_key(self, request: LLMRequest) -> str:
+        """The prompt cache key: the request's conversation, else the setting or a random key."""
+        return request.cache_key or self._prompt_cache_key
+
     def send(self, request: LLMRequest) -> LLMResponse:
+        """Send ``request``; a refused attachment is left out and the call made once more."""
+        return self._rejected.send(request, self._calibrating(self._send_once))
+
+    async def asend(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``send``."""
+        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
+
+    def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one Responses API call."""
         body, wrapped = self._body(request)
         with _sdk_errors(request):
             response = self._sync_client.responses.create(**body)
         return self._response(request, response, wrapped)
 
-    async def asend(self, request: LLMRequest) -> LLMResponse:
-        """Async twin of ``send``."""
+    async def _asend_once(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``_send_once``."""
         body, wrapped = self._body(request)
         with _sdk_errors(request):
             response = await self._client.responses.create(**body)
@@ -387,11 +406,12 @@ class OpenAIResponsesAdapter:
         options = settings.prompt_cache_options
         explicit_cache = options is not None and options.mode == "explicit"
         marks: list[dict[str, Any]] = []
+        wire_ids = _wire_call_ids(request)
         for turn in request.turns:
             if isinstance(turn, Instructions):
                 items.append(_message(settings.instruction_role, turn.text))
             elif isinstance(turn, Input):
-                items.extend(_input_items(turn))
+                items.extend(_input_items(turn, wire_ids))
             elif isinstance(turn, Output):
                 items.extend(_output_items(turn, settings.store))
             elif isinstance(turn, CacheBoundary) and explicit_cache:
@@ -428,10 +448,10 @@ class OpenAIResponsesAdapter:
                 "reasoning": {"effort": effort} if effort is not None else None,
                 "max_output_tokens": settings.max_output_tokens,
                 "include": [_ENCRYPTED_REASONING] if encrypted else None,
-                "prompt_cache_key": self._prompt_cache_key,
+                "prompt_cache_key": self._cache_key(request),
             },
         )
-        if headers := _request_headers(settings, self._prompt_cache_key):
+        if headers := _request_headers(settings, self._cache_key(request)):
             body["extra_headers"] = headers
         return body, wrapped
 
@@ -485,7 +505,8 @@ class OpenAIResponsesAdapter:
             elif kind == "function_call":
                 parts.append(
                     ToolCall(
-                        id=item.call_id,
+                        # the full id stays in ``native`` for this model's replay
+                        id=plain_call_id(item.call_id) or item.call_id,
                         name=item.name,
                         arguments=item.arguments,
                         native=_native(item),
@@ -559,8 +580,7 @@ def _sdk_clients(
         "max_retries": 0,
         "default_headers": settings.default_headers or None,
     }
-    # an unset timeout is left out: the SDK takes timeout=None as no timeout at all
-    merge_fields(options, {"timeout": settings.timeout})
+    options["timeout"] = settings.timeout
     return (
         openai.AsyncOpenAI(**options, http_client=http_client),
         openai.OpenAI(**options, http_client=sync_http_client),
@@ -632,7 +652,26 @@ def _message(role: str, text: str) -> dict[str, Any]:
     return {"type": "message", "role": role, "content": text}
 
 
-def _input_items(turn: Input) -> list[dict[str, Any]]:
+def _wire_call_ids(request: LLMRequest) -> dict[str, str]:
+    """The ``call_id`` each earlier call went out with, where it differs from the call's id.
+
+    A call keeps its own item in ``native``; that item can hold the id as the
+    server wrote it (a Gemini signature appended by a proxy, see
+    ``plain_call_id``). The call's output must name the same ``call_id``.
+    """
+    wire_ids: dict[str, str] = {}
+    for turn in request.turns:
+        if not isinstance(turn, Output):
+            continue
+        for part in turn.parts:
+            if isinstance(part, ToolCall) and isinstance(part.native, Mapping):
+                call_id = part.native.get("call_id")
+                if isinstance(call_id, str) and call_id != part.id:
+                    wire_ids[part.id] = call_id
+    return wire_ids
+
+
+def _input_items(turn: Input, wire_ids: Mapping[str, str]) -> list[dict[str, Any]]:
     """Items for an input, in order: tool outputs, and user messages for the rest."""
     items: list[dict[str, Any]] = []
     user: list[dict[str, Any]] = []
@@ -650,7 +689,11 @@ def _input_items(turn: Input) -> list[dict[str, Any]]:
             else:
                 output = [_content_part(item) for item in output]
         items.append(
-            {"type": "function_call_output", "call_id": part.tool_call_id, "output": output}
+            {
+                "type": "function_call_output",
+                "call_id": wire_ids.get(part.tool_call_id, part.tool_call_id),
+                "output": output,
+            }
         )
     if user:
         items.append({"type": "message", "role": "user", "content": user})
@@ -846,6 +889,8 @@ class _NotStrict(Exception):
     """The schema can't be sent in strict mode."""
 
 
+# A strict schema needs one of these: a type, or what stands for one.
+_TYPED_KEYWORDS = frozenset({"type", "anyOf", "$ref", "enum", "const"})
 _UNWALKED_KEYWORDS = frozenset(
     {
         "oneOf",
@@ -886,7 +931,7 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
     visit (``oneOf`` and ``discriminator`` of a discriminated union,
     ``prefixItems`` of a tuple, ``not``, ``if``/``then``/``else``,
     ``patternProperties`` and the like), since its subschemas would stay
-    unchecked. So is a schema whose root is not an object (a list or a
+    unchecked. So is a schema with a node that has no type (an ``Any`` field gives ``{}``). So is a schema whose root is not an object (a list or a
     union), an ``allOf`` with more than one schema, and a one-schema ``allOf``
     whose keys differ from the same keys beside it (merging them would drop a
     constraint). Plain ``$ref`` nodes are kept, so recursive models stay strict.
@@ -901,7 +946,10 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
     return strict
 
 
-def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) -> dict[str, Any]:
+def _strict_node(
+    node: Any, root: dict[str, Any], expanding: tuple[str, ...], typed: bool = True
+) -> dict[str, Any]:
+    # ``typed=False``: an ``allOf`` branch, merged into a node that has the type.
     if not isinstance(node, dict):
         raise _NotStrict("a schema that is not an object")
     unwalked = _UNWALKED_KEYWORDS.intersection(node)
@@ -920,7 +968,7 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
         rest = {key: value for key, value in node.items() if key != "$ref"}
         node.clear()
         node.update({**target, **rest})  # the node's own keys win
-        return _strict_node(node, root, (*expanding, ref))
+        return _strict_node(node, root, (*expanding, ref), typed)
     if node.get("type") == "object":
         properties = node.get("properties", {})
         if not isinstance(properties, dict):
@@ -937,12 +985,16 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
     items = node.get("items")
     if isinstance(items, dict):
         node["items"] = _strict_node(items, root, expanding)
+    elif items is True:
+        raise _NotStrict("unconstrained items")  # like ``items: {}``, no type
     elif items is not None and not isinstance(items, bool):
         raise _NotStrict("items that are not one schema")
     for keyword in ("anyOf", "allOf"):
         variants = node.get(keyword)
         if isinstance(variants, list):
-            node[keyword] = [_strict_node(sub, root, expanding) for sub in variants]
+            node[keyword] = [
+                _strict_node(sub, root, expanding, typed=keyword == "anyOf") for sub in variants
+            ]
     all_of = node.pop("allOf", None)
     if all_of is not None:
         if not isinstance(all_of, list) or len(all_of) != 1:
@@ -951,6 +1003,10 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
         if any(key in node and node[key] != value for key, value in branch.items()):
             raise _NotStrict("an allOf that adds to a constraint beside it")
         node.update(branch)
+    if typed and not _TYPED_KEYWORDS.intersection(node):
+        # An unconstrained schema (``{}``, from an ``Any`` field) has no type,
+        # which strict mode requires of every schema.
+        raise _NotStrict("a schema without a type")
     if "default" in node and node["default"] is None:
         node.pop("default")
     return node
@@ -1008,14 +1064,17 @@ def _finish(
         return response
     if has_calls and (request.tool_use != "must_not" or not answer):
         return response
-    parsed = _parse_answer(request.output_type, answer, wrapped=wrapped)
+    parsed = _parse_answer(request.output_type, answer, response, wrapped=wrapped)
     return response.model_copy(update={"parsed": parsed})
 
 
-def _parse_answer(output_type: type[BaseModel], text: str, *, wrapped: bool) -> BaseModel:
-    """The answer validated into ``output_type``; ``BadRequest`` when it does not fit.
+def _parse_answer(
+    output_type: type[BaseModel], text: str, response: LLMResponse, *, wrapped: bool
+) -> BaseModel:
+    """The answer validated into ``output_type``; ``InvalidOutput`` when it does not fit.
 
     ``wrapped``: the answer was asked for inside an object (``_output_schema``).
+    ``response`` is the reply, carried by ``InvalidOutput``.
     """
     answer = strip_fence(text)
     if wrapped:
@@ -1023,10 +1082,7 @@ def _parse_answer(output_type: type[BaseModel], text: str, *, wrapped: bool) -> 
     try:
         return output_type.model_validate_json(answer)
     except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
+        raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
 def _native(item: Any) -> dict[str, Any]:
@@ -1165,6 +1221,8 @@ def _response_failure(error: Any) -> ModelError:
     text = f"{ADAPTER_NAME}: the response failed{f' ({code})' if code else ''}{detail}"
     if cls is MediaLimit:
         return _media_failure(text, message)
+    if cls is ContextExceeded:
+        return context_exceeded(text, message)
     return cls(text)
 
 
@@ -1200,6 +1258,8 @@ def _failure(exc: openai.OpenAIError | httpx.HTTPError, request: LLMRequest) -> 
         wait = retry_after(exc.response.headers)
         if cls is MediaLimit:
             return _media_failure(text, message, retry_after=wait)
+        if cls is ContextExceeded:
+            return context_exceeded(text, message, retry_after=wait)
         return cls(text, retry_after=wait)
     if isinstance(exc, (openai.APITimeoutError, httpx.TimeoutException)):
         return CallTimeout(f"{ADAPTER_NAME}: the request timed out")
@@ -1246,11 +1306,9 @@ def _status_failure(status: int, code: str, message: str, request: LLMRequest) -
         return ConfigError  # the reply ceiling set at load is above what the model allows
     if any(phrase in text for phrase in _CONTEXT_PHRASES):
         return ContextExceeded
-    if "image" in text:
-        if "too large" in text or "too many" in text or "exceed" in text:
-            return MediaLimit
-        if "invalid" in text or "unsupported" in text or "could not" in text:
-            return MediaRejected
+    media_error = image_error(text)
+    if media_error is not None:
+        return media_error
     return BadRequest
 
 

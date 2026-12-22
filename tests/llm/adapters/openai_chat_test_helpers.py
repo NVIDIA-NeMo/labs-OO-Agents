@@ -29,7 +29,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.llm_suite import error_case
+from tests.llm.contract.llm_suite import error_case, media_rejected_recordings
 
 MODEL = "gpt-4.1-mini-2025-04-14"
 
@@ -228,6 +228,7 @@ RECORDINGS: dict[str, list[dict[str, Any]]] = {
     "error_connection": [{"raise": "connection"}, completion()],
     "error_transport_timeout": [{"raise": "timeout"}, completion()],
     **{error_case(cls): [recording, completion()] for cls, recording in ERRORS.items()},
+    "media_rejected": media_rejected_recordings(ERRORS[MediaRejected], completion()),
 }
 
 

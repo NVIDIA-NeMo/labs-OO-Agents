@@ -45,7 +45,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.llm_suite import error_case
+from tests.llm.contract.llm_suite import error_case, media_rejected_recordings
 
 # ---- replaying transport ----
 
@@ -347,6 +347,7 @@ OPENAI_RECORDINGS: dict[str, list[dict[str, Any]]] = {
     "error_connection": [{"raise": "connection"}, {"raise": "connection"}, response()],
     "error_transport_timeout": [{"raise": "timeout"}, response()],
     **{error_case(cls): [recording, response()] for cls, recording in OPENAI_ERRORS.items()},
+    "media_rejected": media_rejected_recordings(OPENAI_ERRORS[MediaRejected], response()),
 }
 
 
@@ -528,4 +529,5 @@ ANTHROPIC_RECORDINGS: dict[str, list[dict[str, Any]]] = {
     "error_connection": [{"raise": "connection"}, {"raise": "connection"}, message()],
     "error_transport_timeout": [{"raise": "timeout"}, message()],
     **{error_case(cls): [recording, message()] for cls, recording in ANTHROPIC_ERRORS.items()},
+    "media_rejected": media_rejected_recordings(ANTHROPIC_ERRORS[MediaRejected], message()),
 }

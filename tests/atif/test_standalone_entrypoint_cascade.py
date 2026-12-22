@@ -9,7 +9,7 @@ entry and no standalone file of its own, because the standalone-cascade
 ContextVar was armed only while an agent *generation turn* was open.
 
 These tests pin the three orderings from the issue, all under one
-``enable_atif()`` and deterministic via ``FakeLLMClient``:
+``enable_atif()`` and deterministic via ``fake_llm``:
 
 - **A** — standalone called from *inside* a generation method (turn open).
 - **B** — standalone called *first*, from a pure-Python orchestrator.
@@ -34,14 +34,16 @@ import pytest
 from nooa import Agent, strategy
 from nooa.atif import Trajectory, enable_atif
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.standalone import _atif_exporter_var
 from nooa.strategies import CodeActStrategy, PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 from tests.atif.normative import assert_atif_normative
 
 Category = Literal["bug", "feature", "question"]
 
-_DEFAULT = FakeLLMClient()
+_DEFAULT = fake_llm()
 
 
 # ---------------------------------------------------------------------------
@@ -129,16 +131,14 @@ async def test_case_a_standalone_inside_generation_method(
     output_dir = tmp_path / "atif-a"
     enable_atif(output_dir=output_dir)
 
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                tool_calls=[
-                    _exec("c = await categorize_ticket('crash on save')", call_id="a_exec"),
-                    _ret("category=bug", call_id="a_ret"),
-                ]
-            ),
-            _resp(content='{"value": "bug"}'),  # standalone PredictStrategy result
-        ]
+    fake = fake_llm(
+        _resp(
+            tool_calls=[
+                _exec("c = await categorize_ticket('crash on save')", call_id="a_exec"),
+                _ret("category=bug", call_id="a_ret"),
+            ]
+        ),
+        _resp(content='{"value": "bug"}'),  # standalone PredictStrategy result
     )
     agent = _CaseAAgent(llm=fake)
     assert await agent.triage("crash on save") == "category=bug"
@@ -178,11 +178,9 @@ async def test_case_b_standalone_first_from_orchestrator(
     output_dir = tmp_path / "atif-b"
     enable_atif(output_dir=output_dir)
 
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(content='{"value": "bug"}'),  # categorize_ticket (FIRST)
-            _resp(content='{"value": "note: a bug report"}'),  # summarize (SECOND)
-        ]
+    fake = fake_llm(
+        _resp(content='{"value": "bug"}'),  # categorize_ticket (FIRST)
+        _resp(content='{"value": "note: a bug report"}'),  # summarize (SECOND)
     )
     agent = _CaseBAgent(llm=fake)
     assert await agent.run("crash on save") == "note: a bug report"
@@ -225,11 +223,9 @@ async def test_case_c_standalone_after_method_from_orchestrator(
     output_dir = tmp_path / "atif-c"
     enable_atif(output_dir=output_dir)
 
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(content='{"value": "note"}'),  # summarize (FIRST)
-            _resp(content='{"value": "bug"}'),  # categorize_ticket (AFTER)
-        ]
+    fake = fake_llm(
+        _resp(content='{"value": "note"}'),  # summarize (FIRST)
+        _resp(content='{"value": "bug"}'),  # categorize_ticket (AFTER)
     )
     agent = _CaseCAgent(llm=fake)
     assert await agent.run("crash on save") == "note|bug"
@@ -263,7 +259,7 @@ async def test_crash_releases_contextvar(tmp_path: Path, _isolated_agent_init) -
     finally / AfterAgentCall)."""
     enable_atif(output_dir=tmp_path / "atif-crash")
 
-    fake = FakeLLMClient(scripted_responses=[_resp(content='{"value": "bug"}')])
+    fake = fake_llm(_resp(content='{"value": "bug"}'))
     agent = _CrashAgent(llm=fake)
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -310,11 +306,9 @@ async def test_concurrent_top_level_runs_do_not_cross_contaminate(
     n = 4
     agents = []
     for i in range(n):
-        fake = FakeLLMClient(
-            scripted_responses=[
-                _resp(content='{"value": "bug"}'),  # categorize_ticket
-                _resp(content=f'{{"value": "note-{i}"}}'),  # summarize
-            ]
+        fake = fake_llm(
+            _resp(content='{"value": "bug"}'),  # categorize_ticket
+            _resp(content=f'{{"value": "note-{i}"}}'),  # summarize
         )
         agents.append(_ConcurrentAgent(llm=fake))
 
@@ -378,11 +372,9 @@ async def test_agent_call_events_do_not_become_trajectory_steps(
     output_dir = tmp_path / "atif-noleak"
     enable_atif(output_dir=output_dir)
 
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(content='{"value": "bug"}'),
-            _resp(content='{"value": "note"}'),
-        ]
+    fake = fake_llm(
+        _resp(content='{"value": "bug"}'),
+        _resp(content='{"value": "note"}'),
     )
     agent = _CaseBAgent(llm=fake)
 
@@ -440,11 +432,9 @@ async def test_case_b_standalone_first_is_referenced_before_task(
     output_dir = tmp_path / "atif-b-ref"
     enable_atif(output_dir=output_dir)
 
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(content='{"value": "bug"}'),  # categorize_ticket (FIRST)
-            _resp(content='{"value": "note: a bug report"}'),  # summarize (SECOND)
-        ]
+    fake = fake_llm(
+        _resp(content='{"value": "bug"}'),  # categorize_ticket (FIRST)
+        _resp(content='{"value": "note: a bug report"}'),  # summarize (SECOND)
     )
     agent = _CaseBAgent(llm=fake)
     assert await agent.run("crash on save") == "note: a bug report"
@@ -481,11 +471,9 @@ async def test_case_c_standalone_after_is_referenced_after_turn(
     output_dir = tmp_path / "atif-c-ref"
     enable_atif(output_dir=output_dir)
 
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(content='{"value": "note"}'),  # summarize (FIRST)
-            _resp(content='{"value": "bug"}'),  # categorize_ticket (AFTER)
-        ]
+    fake = fake_llm(
+        _resp(content='{"value": "note"}'),  # summarize (FIRST)
+        _resp(content='{"value": "bug"}'),  # categorize_ticket (AFTER)
     )
     agent = _CaseCAgent(llm=fake)
     assert await agent.run("crash on save") == "note|bug"

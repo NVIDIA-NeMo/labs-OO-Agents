@@ -24,6 +24,7 @@ __all__ = [
     "CallTimeout",
     "ConfigError",
     "ContextExceeded",
+    "InvalidOutput",
     "MediaLimit",
     "MediaRejected",
     "ModelError",
@@ -84,7 +85,45 @@ class CallTimeout(ModelError):
 
 
 class ContextExceeded(ModelError):
-    """The request is longer than the model's context window."""
+    """The request is longer than the model's context window.
+
+    ``prompt_tokens`` is the size of the request in tokens and
+    ``context_window`` the model's window, when the provider stated them in
+    its error (``None`` when it did not).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        prompt_tokens: int | None = None,
+        context_window: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, retry_after=retry_after)
+        if prompt_tokens is not None and prompt_tokens < 0:
+            raise ValueError("prompt_tokens must not be negative")
+        if context_window is not None and context_window < 0:
+            raise ValueError("context_window must not be negative")
+        self.prompt_tokens = prompt_tokens
+        self.context_window = context_window
+
+    def __reduce__(self) -> _Reduced:
+        state = {
+            "prompt_tokens": self.prompt_tokens,
+            "context_window": self.context_window,
+            "retry_after": self.retry_after,
+        }
+        return (_rebuild_with, (type(self), self.message, state))
+
+    def __repr__(self) -> str:
+        text = super().__repr__()
+        extra = ""
+        if self.prompt_tokens is not None:
+            extra += f", prompt_tokens={self.prompt_tokens}"
+        if self.context_window is not None:
+            extra += f", context_window={self.context_window}"
+        return f"{text[:-1]}{extra})" if extra else text
 
 
 class MediaLimit(ModelError):
@@ -170,6 +209,40 @@ class Refused(ModelError):
         return (_rebuild_with, (type(self), self.message, {**_state(self), "reason": self.reason}))
 
 
+class InvalidOutput(ModelError):
+    """The reply came back, but its answer does not fit the request's ``output_type``.
+
+    ``partial`` is the whole response (its text, and its usage: the reply was
+    paid for), without ``parsed``. ``validation_error`` is the validation
+    message, which says what did not fit, so a caller can ask the model to
+    repair its answer; the ``pydantic.ValidationError`` itself, when there is
+    one, is the ``__cause__``. Not retried by the ``LLM``: whether to ask
+    again, and with what feedback, is the caller's choice.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial: LLMResponse | None = None,
+        validation_error: str = "",
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, retry_after=retry_after)
+        self.partial = partial
+        self.validation_error = validation_error
+
+    def __reduce__(self) -> _Reduced:
+        return (
+            _rebuild_with,
+            (
+                type(self),
+                self.message,
+                {**_state(self), "validation_error": self.validation_error},
+            ),
+        )
+
+
 class BadRequest(ModelError):
     """The provider rejected the request, or the call failed in an unexpected way."""
 
@@ -182,7 +255,7 @@ class ConfigError(ModelError):
     """The model is configured wrongly or can't be used as configured."""
 
 
-def _state(error: OutputLimit | Refused) -> dict[str, object]:
+def _state(error: OutputLimit | Refused | InvalidOutput) -> dict[str, object]:
     partial = error.partial
     if partial is not None:  # live objects: the provider reply, and a parsed model of any class
         partial = partial.model_copy(update={"raw_response": None, "parsed": None})

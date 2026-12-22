@@ -6,8 +6,9 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.errors import GenerationError
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -21,7 +22,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class TestAwaitDetection:
@@ -81,9 +82,9 @@ class TestPurePythonIntegration:
         # Need enough responses for max_turns (default 10)
         # Note: PURE_PYTHON expects raw Python (no fences)
         fake_responses = [_resp(f"print('Turn {i}')") for i in range(15)]
-        fake_llm = FakeLLMClient(scripted_responses=fake_responses)
+        scripted_llm = fake_llm(*fake_responses)
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         with pytest.raises(GenerationError) as exc_info:
             await agent_instance.compute()
@@ -107,23 +108,21 @@ class TestPurePythonIntegration:
 
         # First response has syntax error, second response fixes it
         # Note: PURE_PYTHON expects raw Python (no fences)
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Turn 1: Syntax error (missing colon)
-                _resp("return f'Hello {name}"),  # Missing closing quote
-                # Turn 2: Fixed syntax, returns result
-                _resp("return f'Hello, {name}!'"),
-            ]
+        scripted_llm = fake_llm(
+            # Turn 1: Syntax error (missing colon)
+            _resp("return f'Hello {name}"),  # Missing closing quote
+            # Turn 2: Fixed syntax, returns result
+            _resp("return f'Hello, {name}!'"),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         result = await agent_instance.greet("World")
 
         # Should succeed after retry
         assert result == "Hello, World!"
         # LLM should have been called twice (error + retry)
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2
 
     @pytest.mark.asyncio
     async def test_runtime_error_in_exploration_allows_retry(self):
@@ -142,22 +141,20 @@ class TestPurePythonIntegration:
         # First response has runtime error in exploration code,
         # second response returns the correct result
         # Note: PURE_PYTHON expects raw Python (no fences)
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Turn 1: Runtime error in exploration code
-                _resp("# Let me check the data first\nprint(self.data[100])  # This will fail"),
-                # Turn 2: Fixed - return the result
-                _resp("return sum(self.data)"),
-            ]
+        scripted_llm = fake_llm(
+            # Turn 1: Runtime error in exploration code
+            _resp("# Let me check the data first\nprint(self.data[100])  # This will fail"),
+            # Turn 2: Fixed - return the result
+            _resp("return sum(self.data)"),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         result = await agent_instance.sum_data()
 
         # Should succeed after retry
         assert result == 6  # sum([1, 2, 3])
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2
 
     @pytest.mark.asyncio
     async def test_empty_response_feedback(self):
@@ -174,21 +171,19 @@ class TestPurePythonIntegration:
 
         # First response is empty, second has proper code
         # Note: PURE_PYTHON expects raw Python (no fences)
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Turn 1: Empty response
-                _resp(""),
-                # Turn 2: Proper raw Python code - just return
-                _resp("return 'Hello!'"),
-            ]
+        scripted_llm = fake_llm(
+            # Turn 1: Empty response
+            _resp(""),
+            # Turn 2: Proper raw Python code - just return
+            _resp("return 'Hello!'"),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         result = await agent_instance.say_hello()
 
         assert result == "Hello!"
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2
 
     @pytest.mark.asyncio
     async def test_message_builtin(self):
@@ -204,18 +199,16 @@ class TestPurePythonIntegration:
                 ...
 
         # Response uses the message() builtin
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp('message("Generating greeting...")\nreturn f"Hello, {name}!"'),
-            ]
+        scripted_llm = fake_llm(
+            _resp('message("Generating greeting...")\nreturn f"Hello, {name}!"'),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         result = await agent_instance.greet("World")
 
         assert result == "Hello, World!"
-        assert fake_llm.call_count == 1
+        assert len(scripted_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_method_arguments_available_in_scope(self):
@@ -232,20 +225,18 @@ class TestPurePythonIntegration:
                 ...
 
         # LLM generates code that uses the 'value' parameter
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("self.count = value * 2\nreturn None"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("self.count = value * 2\nreturn None"),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         # Call with value=21
         await agent_instance.double_value(21)
 
         # Should have doubled 21 to 42
         assert agent_instance.count == 42
-        assert fake_llm.call_count == 1
+        assert len(scripted_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_argument_named_like_a_runtime_name_wins(self):
@@ -257,8 +248,8 @@ class TestPurePythonIntegration:
                 """Report the show flag."""
                 ...
 
-        fake_llm = FakeLLMClient(scripted_responses=[_resp("return repr(show)")])
-        agent_instance = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp("return repr(show)"))
+        agent_instance = TestAgent(llm=scripted_llm)
 
         assert await agent_instance.render(show=False) == "False"
 
@@ -277,8 +268,8 @@ class TestPurePythonIntegration:
             "try:\n    show\n    gone = False\nexcept NameError:\n    gone = True\n"
             "return repr(flipped) + ' ' + repr(gone)"
         )
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(code)])
-        agent_instance = TestAgent(llm=fake_llm)
+        scripted_llm = fake_llm(_resp(code))
+        agent_instance = TestAgent(llm=scripted_llm)
 
         assert await agent_instance.flip(show=False) == "True True"
 
@@ -296,18 +287,16 @@ class TestPurePythonIntegration:
                 ...
 
         # LLM generates code that just passes (or returns None implicitly)
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("pass"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("pass"),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         # Should succeed without error
         result = await agent_instance.acknowledge()
         assert result is None
-        assert fake_llm.call_count == 1
+        assert len(scripted_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_multi_turn_generation(self):
@@ -325,19 +314,17 @@ class TestPurePythonIntegration:
 
         # First turn: exploration (no return statement)
         # Second turn: return the result
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Turn 1: Exploration only, no return
-                _resp("# Let me think about this\nprint('Planning...')"),
-                # Turn 2: Now return the result
-                _resp("return text.upper()"),
-            ]
+        scripted_llm = fake_llm(
+            # Turn 1: Exploration only, no return
+            _resp("# Let me think about this\nprint('Planning...')"),
+            # Turn 2: Now return the result
+            _resp("return text.upper()"),
         )
 
-        agent_instance = TestAgent(llm=fake_llm)
+        agent_instance = TestAgent(llm=scripted_llm)
 
         result = await agent_instance.process("hello")
 
         # Should complete after 2 turns
         assert result == "HELLO"
-        assert fake_llm.call_count == 2
+        assert len(scripted_llm.requests) == 2

@@ -372,6 +372,12 @@ class LLMRequest(BaseModel):
     tools is allowed. Model,
     address, key and model settings (sampling, reasoning level, reply ceiling)
     are never part of a request; they belong to the loaded LLM.
+
+    ``cache_key`` names the conversation the request belongs to, so that its
+    requests share the provider's prompt cache: an adapter whose API takes a
+    cache key sends it, else it ignores it. The same conversation sends the
+    same key, also after it is reloaded; ``None`` leaves the key to the
+    adapter's setting or its own random key.
     """
 
     model_config = _FROZEN_MEDIA
@@ -380,6 +386,7 @@ class LLMRequest(BaseModel):
     tools: tuple[Tool, ...] = ()
     tool_use: Literal["may", "must_not"] = "may"
     output_type: type[BaseModel] | None = None
+    cache_key: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _check_tools(self) -> LLMRequest:

@@ -31,12 +31,23 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any
 
-from litellm.integrations.custom_logger import CustomLogger
 from opentelemetry import trace as otel_trace
 
 from nooa.tracing._journal_builder import _encode_image
 from nooa.tracing._secret_scrubber import scrub_value
 from nooa.tracing._session import get_session
+
+try:
+    from litellm.integrations.custom_logger import CustomLogger
+except ImportError:  # LiteLLM is the optional extra nooa[litellm]
+
+    class CustomLogger:  # type: ignore[no-redef]
+        """Base class when LiteLLM is not installed. The journal callbacks then receive
+        calls only through :func:`nooa.tracing.journal_llm_call`."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
 
 log = logging.getLogger(__name__)
 
@@ -292,6 +303,34 @@ def _post_json(
 # one -- the per-Destination refcount only converges shared state when
 # both exporters land on the *same* callback object.
 _INSTALL_LOCK = threading.Lock()
+
+# Where the journal callbacks live when LiteLLM is not installed, so that
+# ``journal_llm_call`` still finds them.
+_CALLBACKS_WITHOUT_LITELLM: list[Any] = []
+
+
+def _journal_callbacks() -> list[Any]:
+    """The list the journal callbacks are installed in.
+
+    ``litellm.callbacks`` when LiteLLM (the optional extra ``nooa[litellm]``)
+    is installed, else a list of this module's own. Callers hold
+    ``_INSTALL_LOCK`` while they change it.
+    """
+    try:
+        import litellm
+    except ImportError:
+        return _CALLBACKS_WITHOUT_LITELLM
+    return litellm.callbacks
+
+
+def _remove_journal_callback(callback: Any) -> None:
+    """Drop ``callback`` from :func:`_journal_callbacks`; callers hold ``_INSTALL_LOCK``."""
+    try:
+        import litellm
+    except ImportError:
+        _CALLBACKS_WITHOUT_LITELLM[:] = [c for c in _CALLBACKS_WITHOUT_LITELLM if c is not callback]
+        return
+    litellm.callbacks = [c for c in litellm.callbacks if c is not callback]
 
 
 # In-flight journal POST threads.  ``flush_pending`` waits on them so

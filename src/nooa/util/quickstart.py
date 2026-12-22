@@ -5,7 +5,6 @@ Provides some quickstart settings to get you started with some reasonable defaul
 """
 
 import asyncio
-import os
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -13,42 +12,28 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from nooa import Agent, hidden, strategy
+from nooa.llm import ConfigError, load_llm
 from nooa.strategies import CodeActStrategy, PredictStrategy
-from nooa.unifiedllm.registry import get_llm_client
 
 # Load environment variables
 load_dotenv(override=True)
 
-# The examples run against any litellm-supported provider. By default they pick
-# whichever credential you have set (see the README's "API Keys"):
-#   * NVIDIA_API_KEY           -> NVIDIA build.nvidia.com NIM (public), served at
-#                                 integrate.api.nvidia.com (litellm `nvidia_nim/`)
-#   * OPENAI_API_KEY           -> OpenAI (public)
-#   * NVIDIA_INFERENCE_API_KEY -> NVIDIA internal inference gateway
-#                                 (inference-api.nvidia.com; NVIDIA employees)
-# To use a specific model, set MODEL to any litellm name and provide its key,
-# e.g. MODEL = "claude-haiku-4-5" with ANTHROPIC_API_KEY.
-_internal_key = os.getenv("NVIDIA_INFERENCE_API_KEY") or os.getenv("NVIDIA_INTERNAL_API_KEY")
-if os.getenv("NVIDIA_API_KEY"):
-    # build.nvidia.com NIM. litellm routes `nvidia_nim/*` to
-    # integrate.api.nvidia.com; it reads the key from NVIDIA_NIM_API_KEY, so
-    # pass NVIDIA_API_KEY (the build.nvidia.com convention) explicitly.
-    MODEL = "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b"
-    llm = get_llm_client(MODEL, api_key=os.environ["NVIDIA_API_KEY"])
-elif os.getenv("OPENAI_API_KEY"):
-    MODEL = "gpt-5-mini"
-    llm = get_llm_client(MODEL)
-elif _internal_key:
-    # NVIDIA-internal inference gateway (OpenAI-compatible).
-    MODEL = "openai/azure/openai/gpt-5-mini"
-    llm = get_llm_client(
-        MODEL, api_base="https://inference-api.nvidia.com/v1", api_key=_internal_key
-    )
-else:
-    # No key set — default to OpenAI so the examples raise a clear
-    # missing-OPENAI_API_KEY error rather than a confusing one.
-    MODEL = "gpt-5-mini"
-    llm = get_llm_client(MODEL)
+# The examples load the model alias `quickstart` from the model config files.
+# examples/quickstart/model_config.yaml ships an entry for it (the NVIDIA
+# inference gateway, NVIDIA_INFERENCE_API_KEY); edit it for a model you can use
+# and point NOOA at it with NOOA_MODEL_CONFIG, or add a `quickstart` entry to
+# your own model_config.yaml.
+QUICKSTART_ALIAS = "quickstart"
+
+try:
+    llm = load_llm(QUICKSTART_ALIAS)
+except ConfigError as exc:
+    raise ConfigError(
+        f"{exc}\n\nThe quickstart examples need a model config entry named "
+        f"{QUICKSTART_ALIAS!r}. Edit examples/quickstart/model_config.yaml for a model "
+        "you can use (the shipped entry needs NVIDIA_INFERENCE_API_KEY), then run "
+        "`export NOOA_MODEL_CONFIG=examples/quickstart/model_config.yaml`."
+    ) from exc
 
 
 # Decorator for running example entry points
@@ -124,7 +109,6 @@ class Collectible:
 __all__ = [
     # LLM
     "llm",
-    "MODEL",
     # Core
     "Agent",
     "strategy",

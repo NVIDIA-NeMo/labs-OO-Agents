@@ -17,8 +17,11 @@ from nooa_bench.bench_agent import BenchAgent, TaskResult
 from nooa_bench.rlm_bench_agent import RLMBenchAgent
 
 from nooa.agentdoc import doc
+from nooa.llm import Reasoning, Text, ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.event_manager import EventManager
-from nooa.unifiedllm import AssistantReasoning, AssistantText, FakeLLMClient, LLMResponse, ToolCall
+from nooa.runtime.request_view import request_messages
 
 
 class _FakeShell:
@@ -47,7 +50,7 @@ class _FakeShell:
 @pytest.mark.parametrize("agent_type", [BenchAgent, RLMBenchAgent])
 async def test_working_directory_context_is_untraced(agent_type, monkeypatch, tmp_path):
     monkeypatch.setattr(bench_agent_module, "ShellTools", _FakeShell)
-    agent = agent_type(llm=FakeLLMClient(), working_dir=str(tmp_path))
+    agent = agent_type(llm=fake_llm(), working_dir=str(tmp_path))
     try:
         assert getattr(agent_type._working_directory_context, "_no_trace", False)
         before = list(agent.event_manager.all_events())
@@ -60,10 +63,8 @@ async def test_working_directory_context_is_untraced(agent_type, monkeypatch, tm
 def test_trajectory_excludes_opaque_provider_state(monkeypatch, tmp_path):
     response = LLMResponse(
         parts=(
-            AssistantText(text="public answer"),
-            AssistantReasoning(
-                text="portable reasoning", native={"encrypted_content": "provider-secret"}
-            ),
+            Text(text="public answer"),
+            Reasoning(text="portable reasoning", native={"encrypted_content": "provider-secret"}),
         ),
     )
     manager = EventManager()
@@ -88,15 +89,13 @@ async def test_delegate_uses_framework_value_formatting(agent_type, monkeypatch,
         "return_result(TaskResult(solution_description=description, "
         "evidence=supplied_context['password'], how_to_verify='check'))"
     )
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                tool_calls=[
-                    ToolCall(id="cell", name="python_cell", arguments=json.dumps({"code": code}))
-                ],
-                finish_reason="tool_calls",
-            )
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            tool_calls=[
+                ToolCall(id="cell", name="python_cell", arguments=json.dumps({"code": code}))
+            ],
+            finish_reason="tool_calls",
+        ),
     )
     agent = agent_type(llm=llm, working_dir=str(tmp_path))
     try:
@@ -104,7 +103,7 @@ async def test_delegate_uses_framework_value_formatting(agent_type, monkeypatch,
         result = await agent.delegate("inspect", value)
         assert result.solution_description == "inspect"
         assert result.evidence == "synthetic-example"
-        rendered = str(llm.last_messages)
+        rendered = str(request_messages(llm.requests[-1].turns))
         assert "supplied_context" in rendered
         assert "synthetic-example" in rendered
         assert "[REDACTED]" not in rendered
@@ -146,10 +145,8 @@ def test_trajectory_preserves_nested_json_without_private_state(monkeypatch, tmp
 
     response = LLMResponse(
         parts=(
-            AssistantText(text="public answer"),
-            AssistantReasoning(
-                text="readable thought", native={"encrypted_content": "provider-secret"}
-            ),
+            Text(text="public answer"),
+            Reasoning(text="readable thought", native={"encrypted_content": "provider-secret"}),
         )
     )
     call = ToolCallEvent(
@@ -197,7 +194,7 @@ def test_bench_agent_class_exists():
 
 
 def test_bench_agent_close_is_hidden_from_model_docs():
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
 
     assert "def close(" not in doc(agent)
 
@@ -208,7 +205,7 @@ async def test_bench_agent_exposes_no_todo_interface(agent_class):
     """The todo tool is absent from attributes, prompts, live context and cell context."""
     from nooa.strategies import CodeActV2
 
-    agent = agent_class(llm=FakeLLMClient())
+    agent = agent_class(llm=fake_llm())
     runtime = type("Runtime", (), {"agent": agent})()
     try:
         assert not hasattr(agent, "todo")
@@ -225,7 +222,7 @@ async def test_bench_agent_exposes_no_todo_interface(agent_class):
 @pytest.mark.parametrize("agent_type", [BenchAgent, RLMBenchAgent])
 def test_bench_agent_context_is_minimal_and_automatic(agent_type):
     """Only actionable live context is exposed; compaction is automatic."""
-    agent = agent_type(llm=FakeLLMClient())
+    agent = agent_type(llm=fake_llm())
 
     keys = list(agent.context_manager.keys())
 
@@ -237,14 +234,14 @@ def test_bench_agent_context_is_minimal_and_automatic(agent_type):
 
 def test_task_text_is_not_retained_in_agent_state():
     """The method argument is the sole task copy; state must not duplicate it."""
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
 
     assert not hasattr(agent, "problem_statement")
 
 
 def test_bench_agent_hides_manual_context_maintenance_apis():
     """The model should solve the task, not manually rewrite its prompt history."""
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
 
     agent_doc = doc(agent)
 
@@ -256,7 +253,7 @@ def test_bench_agent_hides_manual_context_maintenance_apis():
 @pytest.mark.parametrize("value", ["plain answer", None, 42])
 async def test_run_evaluation_handles_non_task_result(monkeypatch, tmp_path, value):
     monkeypatch.setattr(bench_agent_module, "ShellTools", _FakeShell)
-    agent = BenchAgent(llm=FakeLLMClient(), working_dir=str(tmp_path))
+    agent = BenchAgent(llm=fake_llm(), working_dir=str(tmp_path))
 
     async def solve(_description):
         return value
@@ -296,7 +293,7 @@ async def test_run_evaluation_returns_structured_task_result(monkeypatch, tmp_pa
         )
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", fake_make_shell)
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
     monkeypatch.setattr(agent, "_solve_task", fake_solve_task)
 
     result = await agent._run_evaluation(
@@ -331,7 +328,7 @@ async def test_run_evaluation_returns_exact_value_as_answer(monkeypatch, tmp_pat
         )
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", lambda cwd, **kwargs: _FakeShell(cwd))
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
     monkeypatch.setattr(agent, "_solve_task", fake_solve_task)
 
     result = await agent._run_evaluation(
@@ -364,7 +361,7 @@ async def test_run_evaluation_returns_failure_on_exception(monkeypatch, tmp_path
         raise RuntimeError("boom")
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", fake_make_shell)
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
     monkeypatch.setattr(agent, "_solve_task", fake_solve_task)
 
     result = await agent._run_evaluation(
@@ -387,7 +384,7 @@ async def test_run_evaluation_clears_optional_context_between_tasks(monkeypatch,
         )
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", fake_make_shell)
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
     monkeypatch.setattr(agent, "_solve_task", fake_solve_task)
 
     await agent._run_evaluation(
@@ -412,7 +409,7 @@ async def test_run_evaluation_requires_problem_statement(monkeypatch, tmp_path):
         return _FakeShell(cwd)
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", fake_make_shell)
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
 
     with pytest.raises(ValueError, match="user_message, problem_statement, or task_description"):
         await agent._run_evaluation({"working_dir": str(tmp_path)})
@@ -420,7 +417,7 @@ async def test_run_evaluation_requires_problem_statement(monkeypatch, tmp_path):
 
 def test_bench_agent_python_tools_follow_agent_attribute_order():
     """Python tool docs follow the model-facing shell, method-writing order."""
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
 
     keys = list(agent.context_manager.keys())
     assert "python_cell_tools" in keys
@@ -441,7 +438,7 @@ def test_bench_agent_python_tools_follow_agent_attribute_order():
 def test_bench_agent_has_no_repo_tools():
     """BenchAgent searches with the shell; it has no ``self.repo``."""
 
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
 
     assert not hasattr(agent, "repo")
 
@@ -449,7 +446,7 @@ def test_bench_agent_has_no_repo_tools():
 def test_bench_agent_shell_keeps_background_jobs_on_close():
     """Servers the agent backgrounds must outlive it for the task verifier."""
 
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
 
     assert agent.shell.session.keep_background_on_close is True
 
@@ -457,7 +454,7 @@ def test_bench_agent_shell_keeps_background_jobs_on_close():
 def test_tool_repr_shows_state():
     """pprint()/repr expose held tool state instead of object addresses."""
 
-    agent = BenchAgent(llm=FakeLLMClient())
+    agent = BenchAgent(llm=fake_llm())
 
     assert repr(agent.shell) == (
         f"ShellTools(cwd={agent.shell.cwd!s}, default_timeout={agent.shell.default_timeout!r})"
@@ -476,7 +473,7 @@ def test_solve_task_prompt_is_compact_and_non_ritualized():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("agent_type", [BenchAgent, RLMBenchAgent])
 async def test_bench_workers_start_with_task_local_state(agent_type, tmp_path):
-    worker = agent_type(llm=FakeLLMClient(), working_dir=str(tmp_path), delegation_depth=1)
+    worker = agent_type(llm=fake_llm(), working_dir=str(tmp_path), delegation_depth=1)
     try:
         assert not hasattr(worker, "v")
         assert worker._delegation_depth == 1
@@ -519,7 +516,7 @@ async def test_delegate_input_failure_closes_worker(agent_type, monkeypatch, tmp
 
     monkeypatch.setattr(bench_agent_module, "ShellTools", CountingShell)
     monkeypatch.setattr(agent_type, "_solve_task", fail_solve)
-    agent = agent_type(llm=FakeLLMClient(), working_dir=str(tmp_path))
+    agent = agent_type(llm=fake_llm(), working_dir=str(tmp_path))
     try:
         with pytest.raises(ValueError, match="invalid supplied context"):
             await agent.delegate("inspect", {"reference": "data"})
@@ -558,7 +555,7 @@ async def test_delegate_launches_isolated_subagent_of_same_type(agent_type, monk
     monkeypatch.setattr(bench_agent_module, "ShellTools", _FakeShell)
     monkeypatch.setattr(agent_type, "_solve_task", fake_solve)
     monkeypatch.setattr(_FakeShell, "close", fake_close, raising=False)
-    llm = FakeLLMClient()
+    llm = fake_llm()
     from nooa.interactive import SummarizationConfig
 
     config = SummarizationConfig(policy="none")
@@ -589,7 +586,7 @@ async def test_delegate_rejects_unbounded_recursion(
 ):
     monkeypatch.setattr(bench_agent_module, "ShellTools", _FakeShell)
     agent = agent_type(
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         working_dir=str(tmp_path),
         delegation_depth=depth,
         **({"max_delegation_depth": limit} if limit is not None else {}),
@@ -631,23 +628,21 @@ async def test_solve_task_uses_v2_single_tool_contract(agent_type, tmp_path):
         "return_result(TaskResult(solution_description='done', evidence='ran true', "
         "how_to_verify='true'))"
     )
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                raw_response=None,
-                content="",
-                tool_calls=[
-                    ToolCall(id="call_1", name="python_cell", arguments=json.dumps({"code": code}))
-                ],
-                finish_reason="tool_calls",
-                assistant_message={"role": "assistant", "content": ""},
-            )
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            raw_response=None,
+            content="",
+            tool_calls=[
+                ToolCall(id="call_1", name="python_cell", arguments=json.dumps({"code": code}))
+            ],
+            finish_reason="tool_calls",
+            assistant_message={"role": "assistant", "content": ""},
+        ),
+        max_output_tokens=8000,
     )
     agent = agent_type(llm=llm, working_dir=str(tmp_path))
     from nooa.context_blocks.models import ContextWindowStats
 
-    llm.config["max_tokens"] = 8000
     agent.runtime._last_context_stats = ContextWindowStats(
         context_blocks_count=5,
         events_count=12,
@@ -661,16 +656,18 @@ async def test_solve_task_uses_v2_single_tool_contract(agent_type, tmp_path):
         result = await agent._solve_task("solve the supplied task")
         assert result.solution_description == "done"
 
-        assert [tool.name for tool in llm.last_tools or []] == ["python_cell"]
-        assert "doc(self.delegate)" in llm.last_tools[0].description
-        assert "asyncio.gather" in llm.last_tools[0].description
-        assert "PredictStrategy" in llm.last_tools[0].description
+        assert [tool.name for tool in llm.requests[-1].tools or []] == ["python_cell"]
+        assert "doc(self.delegate)" in llm.requests[-1].tools[0].description
+        assert "asyncio.gather" in llm.requests[-1].tools[0].description
+        assert "PredictStrategy" in llm.requests[-1].tools[0].description
         system_prompt = "\n".join(
             str(message.get("content", ""))
-            for message in llm.last_messages
+            for message in request_messages(llm.requests[-1].turns)
             if message.get("role") == "system"
         )
-        rendered = "\n".join(str(m.get("content", "")) for m in llm.last_messages)
+        rendered = "\n".join(
+            str(m.get("content", "")) for m in request_messages(llm.requests[-1].turns)
+        )
 
         assert "<state" not in system_prompt
         assert "<execution_context" not in rendered
@@ -726,13 +723,20 @@ assert not [m for m in sys.modules if m.startswith('nooa_atom') and m not in plu
 @pytest.mark.asyncio
 @pytest.mark.parametrize("agent_type", [BenchAgent, RLMBenchAgent])
 async def test_original_task_remains_after_prefill_compaction(agent_type, tmp_path):
-    class CompactingLLM(FakeLLMClient):
-        async def acall(self, messages, **kwargs):
-            if not self.compacted:
+    compacted = False
+
+    def compacting(item):
+        """Collapse the whole history during the first call, then reply ``item``."""
+
+        def reply(request):
+            nonlocal compacted
+            if not compacted:
                 tags = list(agent.event_manager.keys())
                 agent.event_manager.collapse(tags[0], tags[-1], summary_text="no task text here")
-                self.compacted = True
-            return await super().acall(messages, **kwargs)
+                compacted = True
+            return item
+
+        return reply
 
     def response(code, call_id):
         return LLMResponse(
@@ -740,17 +744,14 @@ async def test_original_task_remains_after_prefill_compaction(agent_type, tmp_pa
             finish_reason="tool_calls",
         )
 
-    llm = CompactingLLM(
-        scripted_responses=[
-            response("pass", "one"),
-            response(
-                "assert ShellTools is not None and MethodWriting is not None\n"
-                "return_result(TaskResult(solution_description='done', evidence='ok', how_to_verify='true'))",
-                "two",
-            ),
-        ]
+    llm = fake_llm(
+        compacting(response("pass", "one")),
+        response(
+            "assert ShellTools is not None and MethodWriting is not None\n"
+            "return_result(TaskResult(solution_description='done', evidence='ok', how_to_verify='true'))",
+            "two",
+        ),
     )
-    llm.compacted = False
     agent = agent_type(llm=llm, working_dir=str(tmp_path))
     try:
         description = (
@@ -760,18 +761,22 @@ async def test_original_task_remains_after_prefill_compaction(agent_type, tmp_pa
         assert (
             await agent._solve_task(description, supplied_context=supplied_context)
         ).solution_description == "done"
-        assert llm.compacted
-        rendered = str(llm.last_messages)
-        assert len(llm.calls) == 2
+        assert compacted
+        rendered = str(request_messages(llm.requests[-1].turns))
+        assert len(llm.requests) == 2
         # The first model request includes the input prefill; the second must
         # retain the full task after that prefill has been summarized away.
-        for call in llm.calls:
-            messages = str(call.messages)
+        for request in llm.requests:
+            messages = str(request_messages(request.turns))
             assert "MIDDLE-TASK-INSTRUCTIONS" in messages
             assert "MIDDLE-SUPPLIED-CONTEXT" not in messages
-        initial_prefill = str([m for m in llm.calls[0].messages if m["role"] != "system"])
+        initial_prefill = str(
+            [m for m in request_messages(llm.requests[0].turns) if m["role"] != "system"]
+        )
         assert "MIDDLE-TASK-INSTRUCTIONS" in initial_prefill
-        persistent_context = str([m for m in llm.calls[1].messages if m["role"] == "system"])
+        persistent_context = str(
+            [m for m in request_messages(llm.requests[1].turns) if m["role"] == "system"]
+        )
         assert "MIDDLE-TASK-INSTRUCTIONS" in persistent_context
         assert "MIDDLE-SUPPLIED-CONTEXT" not in persistent_context
         assert "MIDDLE-TASK-INSTRUCTIONS" in rendered
@@ -817,7 +822,7 @@ async def test_delegate_preserves_legacy_constructor(tmp_path):
             return self._delegation_depth
 
     agent = LegacyAgent(
-        FakeLLMClient(),
+        fake_llm(),
         working_dir=str(tmp_path),
         delegation_depth=0,
         max_delegation_depth=1,
@@ -838,7 +843,7 @@ async def test_reentrant_close_leaves_storage_open_for_cleanup(
 
     from nooa.storage import SQLiteStorageManager
 
-    agent = BenchAgent(llm=FakeLLMClient(), sessions_dir=tmp_path)
+    agent = BenchAgent(llm=fake_llm(), sessions_dir=tmp_path)
     storage = agent._session_storage
     close = Mock(wraps=storage.close)
     monkeypatch.setattr(storage, "close", close)
@@ -876,18 +881,13 @@ async def test_sessions_dir_keeps_the_event_history_in_a_database_file(tmp_path,
         "return_result(TaskResult(solution_description='done', evidence='ran true', "
         "how_to_verify='true'))"
     )
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                raw_response=None,
-                content="",
-                tool_calls=[
-                    ToolCall(id="call_1", name="python_cell", arguments=json.dumps({"code": code}))
-                ],
-                finish_reason="tool_calls",
-                assistant_message={"role": "assistant", "content": ""},
-            )
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            tool_calls=[
+                ToolCall(id="call_1", name="python_cell", arguments=json.dumps({"code": code}))
+            ],
+            finish_reason="tool_calls",
+        ),
     )
     sessions = tmp_path / "sessions"
     elsewhere = tmp_path / "elsewhere"
@@ -920,7 +920,7 @@ async def test_relative_sessions_dir_reconnects_to_original_database(tmp_path, m
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.chdir(tmp_path)
-    agent = BenchAgent(working_dir=str(tmp_path), sessions_dir="sessions")
+    agent = BenchAgent(llm=fake_llm(), working_dir=str(tmp_path), sessions_dir="sessions")
     try:
         storage = agent._session_storage
         snapshot = storage.save_snapshot_json("{}")
@@ -948,10 +948,13 @@ def test_new_recording_permissions_with_permissive_umask(tmp_path, existing):
         from pathlib import Path
         from unittest.mock import patch
         from nooa_bench.bench_agent import BenchAgent
+        from nooa.llm.testing import fake_llm
 
         folder = Path(sys.argv[1])
         with patch("nooa.agent._try_auto_enable_tracing"):
-            agent = BenchAgent(working_dir=str(folder.parent), sessions_dir=folder)
+            agent = BenchAgent(
+                llm=fake_llm(), working_dir=str(folder.parent), sessions_dir=folder
+            )
         try:
             db = agent._session_storage.path
             agent._session_storage._conn.execute("CREATE TABLE scratch (n INTEGER)")
@@ -971,7 +974,7 @@ def test_sessions_dir_and_storage_together_are_refused(tmp_path):
 
     with pytest.raises(ValueError, match="sessions_dir or storage"):
         BenchAgent(
-            llm=FakeLLMClient(),
+            llm=fake_llm(),
             working_dir=str(tmp_path),
             sessions_dir=tmp_path / "sessions",
             storage=InMemoryStorageManager(),
@@ -994,7 +997,7 @@ def test_constructor_failure_releases_session_storage(tmp_path, monkeypatch, fai
         monkeypatch.setattr(bench_agent_module, "install_summarizer", fail)
         error = pytest.raises(RuntimeError, match="cannot install summarizer")
     with error:
-        BenchAgent(sessions_dir=tmp_path, **kwargs)
+        BenchAgent(llm=fake_llm(), sessions_dir=tmp_path, **kwargs)
 
     (database,) = tmp_path.glob("*.db")
     with SQLiteStorageManager(database, must_exist=True):
@@ -1091,9 +1094,7 @@ async def test_caller_storage_survives_failure_and_close(tmp_path):
     with SQLiteStorageManager(tmp_path / "caller.db") as storage:
         with pytest.raises(TypeError, match="unknown_argument"):
             BenchAgent(storage=storage, unknown_argument=True)
-        harness = BenchAgentHarness(
-            FakeLLMClient(), TaskSetup(workdir=str(tmp_path)), storage=storage
-        )
+        harness = BenchAgentHarness(fake_llm(), TaskSetup(workdir=str(tmp_path)), storage=storage)
         await harness.close()
         await harness.close()
         assert storage.get_latest_snapshot_id() is None
@@ -1107,7 +1108,7 @@ async def test_close_after_solve_does_not_close_storage_twice(tmp_path, monkeypa
     from nooa_bench.harness import TaskSetup
 
     harness = BenchAgentHarness(
-        FakeLLMClient(), TaskSetup(workdir=str(tmp_path), sessions_dir=str(tmp_path / "s"))
+        fake_llm(), TaskSetup(workdir=str(tmp_path), sessions_dir=str(tmp_path / "s"))
     )
     storage = harness.agent._session_storage
     close = Mock(wraps=storage.close)
@@ -1134,18 +1135,13 @@ async def test_the_first_context_snapshot_is_not_blank(agent_type, tmp_path):
         "return_result(TaskResult(solution_description='done', evidence='ran true', "
         "how_to_verify='true'))"
     )
-    llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                raw_response=None,
-                content="",
-                tool_calls=[
-                    ToolCall(id="call_1", name="python_cell", arguments=json.dumps({"code": code}))
-                ],
-                finish_reason="tool_calls",
-                assistant_message={"role": "assistant", "content": ""},
-            )
-        ]
+    llm = fake_llm(
+        LLMResponse(
+            tool_calls=[
+                ToolCall(id="call_1", name="python_cell", arguments=json.dumps({"code": code}))
+            ],
+            finish_reason="tool_calls",
+        ),
     )
     agent = agent_type(llm=llm, working_dir=str(tmp_path))
     try:
@@ -1154,7 +1150,9 @@ async def test_the_first_context_snapshot_is_not_blank(agent_type, tmp_path):
         assert first.startswith("Context: awaiting first model response")
         assert "self.events.collapse" in first and "doc(self.context)" in first
         await agent._solve_task("solve the supplied task")
-        rendered = "\n".join(str(m.get("content", "")) for m in llm.last_messages)
+        rendered = "\n".join(
+            str(m.get("content", "")) for m in request_messages(llm.requests[0].turns)
+        )
         assert "Context: awaiting first model response" in rendered  # the first request
         from nooa.context_blocks.models import ContextWindowStats
 

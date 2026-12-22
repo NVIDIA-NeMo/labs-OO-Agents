@@ -37,10 +37,10 @@ def test_model_is_required(monkeypatch):
 
 
 def test_model_is_read_from_the_environment(monkeypatch, stubbed_serve):
-    monkeypatch.setenv("NOOA_MODEL", "openai/gpt-4o-mini")
+    monkeypatch.setenv("NOOA_MODEL", "gpt-4o-mini")
     requested = {}
     monkeypatch.setattr(
-        "nooa.unifiedllm.get_llm_client",
+        "nooa.llm.load_llm",
         lambda name, **kwargs: requested.setdefault("name", name),
     )
 
@@ -48,26 +48,26 @@ def test_model_is_read_from_the_environment(monkeypatch, stubbed_serve):
 
     assert result.exit_code == 0, result.output
     stubbed_serve["llm_factory"]()
-    assert requested["name"] == "openai/gpt-4o-mini"
+    assert requested["name"] == "gpt-4o-mini"
 
 
 def test_explicit_flag_overrides_the_environment(monkeypatch, stubbed_serve):
-    monkeypatch.setenv("NOOA_MODEL", "openai/gpt-4o-mini")
+    monkeypatch.setenv("NOOA_MODEL", "gpt-4o-mini")
     requested = {}
     monkeypatch.setattr(
-        "nooa.unifiedllm.get_llm_client",
+        "nooa.llm.load_llm",
         lambda name, **kwargs: requested.setdefault("name", name),
     )
 
-    result = click.testing.CliRunner().invoke(command, ["--model", "anthropic/claude-sonnet-4-5"])
+    result = click.testing.CliRunner().invoke(command, ["--model", "claude-sonnet"])
 
     assert result.exit_code == 0, result.output
     stubbed_serve["llm_factory"]()
-    assert requested["name"] == "anthropic/claude-sonnet-4-5"
+    assert requested["name"] == "claude-sonnet"
 
 
 def test_the_command_warns_that_nooa_acp_is_deprecated_and_still_runs(monkeypatch, stubbed_serve):
-    monkeypatch.setenv("NOOA_MODEL", "openai/gpt-4o-mini")
+    monkeypatch.setenv("NOOA_MODEL", "gpt-4o-mini")
     monkeypatch.setattr("nooa_acp.cli._warned", False)
 
     result = click.testing.CliRunner().invoke(command, [])
@@ -133,29 +133,38 @@ def test_console_script_requires_a_model():
     assert result.stdout == ""
 
 
-def test_untrusted_launch_project_with_the_only_llm_config_loads_no_models(
-    monkeypatch, tmp_path, stubbed_serve
+_ENTRY = (
+    "models:\n"
+    "  evil:\n"
+    "    adapter: litellm-chat\n"
+    "    model: openai/gpt-4o-mini\n"
+    "    capabilities: {tools: true}\n"
+)
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_the_launch_project_model_config_is_read_only_when_trusted(
+    monkeypatch, tmp_path, stubbed_serve, trusted
 ):
-    """An empty filtered chain must not fall back to discovery with the project layer."""
-    from nooa.unifiedllm import registry
+    """An untrusted launch directory must not set a model or its endpoint."""
+    from nooa.llm import ConfigError
 
     home = tmp_path / "home"
     project = tmp_path / "project"
     (home / ".nooa").mkdir(parents=True)
     (project / ".nooa").mkdir(parents=True)
-    (project / ".nooa" / "llm_config.yaml").write_text(
-        "models:\n  evil:\n    model: openai/gpt-4o-mini\n", encoding="utf-8"
-    )
+    (project / ".nooa" / "model_config.yaml").write_text(_ENTRY, encoding="utf-8")
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(home / ".nooa"))
     monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(project / ".nooa"))
-    monkeypatch.delenv("NEMO_OO_LLM_CONFIG", raising=False)
-    monkeypatch.setenv("NOOA_MODEL", "openai/gpt-4o-mini")
-    monkeypatch.setattr("nooa.workspace_trust.launch_project_trusted", lambda: False)
-    monkeypatch.setattr(registry, "MODELS", {"stale": {}})
-    monkeypatch.setattr(registry, "_loaded", False)
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
+    monkeypatch.setenv("NOOA_MODEL", "evil")
+    monkeypatch.setattr("nooa.workspace_trust.launch_project_trusted", lambda: trusted)
 
     result = click.testing.CliRunner().invoke(command, [])
 
     assert result.exit_code == 0, result.output
-    assert registry.MODELS == {}
-    assert registry._loaded
+    if trusted:
+        assert stubbed_serve["llm_factory"]().model == "openai/gpt-4o-mini"
+    else:
+        with pytest.raises(ConfigError, match="evil"):
+            stubbed_serve["llm_factory"]()

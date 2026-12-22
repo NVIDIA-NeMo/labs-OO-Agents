@@ -24,8 +24,8 @@ import pytest
 import nooa.agent
 from nooa import Agent
 from nooa.config.truncation_config import CaptureConfig, TruncationConfig
+from nooa.llm.testing import fake_llm
 from nooa.overflow import OverflowDir
-from nooa.unifiedllm import FakeLLMClient
 
 needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 
@@ -64,7 +64,7 @@ def _run(code: str, tmp_path: Path) -> list[str]:
 
 def _agent(**capture: object) -> Agent:
     return Agent(
-        llm=FakeLLMClient([]),
+        llm=fake_llm(),
         truncation=TruncationConfig(capture=CaptureConfig(**capture)),
     )
 
@@ -123,13 +123,13 @@ def test_no_temporary_directory_still_runs_the_cell_with_memory_only(tmp_path):
         import nooa.agent
         from nooa import Agent
         from nooa.config.truncation_config import CaptureConfig, TruncationConfig
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
         nooa.agent._auto_tracing_attempted = True
         tempfile.tempdir = {str(tmp_path / "missing")!r}
         config = TruncationConfig(capture=CaptureConfig(max_stdout=10, file_backed=True))
         ran = []
-        agent = Agent(llm=FakeLLMClient([]), truncation=config)
+        agent = Agent(llm=fake_llm([]), truncation=config)
         result = asyncio.run(agent.runtime.execute_code(
             "mark(); print('0123456789' * 10, end='')",
             builtins={{"mark": lambda: ran.append(True)}}, validate=False))
@@ -151,13 +151,13 @@ def test_a_forked_child_gets_its_own_capture_folder(tmp_path):
         import nooa.agent
         from nooa import Agent
         from nooa.config.truncation_config import CaptureConfig, TruncationConfig
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
         nooa.agent._auto_tracing_attempted = True
         config = TruncationConfig(capture=CaptureConfig(max_stdout=10, file_backed=True))
 
         def run(text):
-            agent = Agent(llm=FakeLLMClient([]), truncation=config)
+            agent = Agent(llm=fake_llm([]), truncation=config)
             result = asyncio.run(agent.runtime.execute_code(
                 f"print({text!r} * 100, end='')", validate=False))
             match = re.search(r"full output: (.+)]", result.stdout)

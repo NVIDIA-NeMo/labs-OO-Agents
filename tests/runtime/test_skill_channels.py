@@ -17,10 +17,10 @@ from unittest.mock import patch
 import pytest
 
 from nooa.interactive import Done, InteractiveAgent
+from nooa.llm.testing import fake_llm
 from nooa.runtime.channels import JobHandle, QueueManager
 from nooa.skill import Skill
 from nooa.skill_registry import SkillRegistry
-from nooa.unifiedllm import FakeLLMClient
 
 TIMEOUT = 5
 
@@ -55,7 +55,7 @@ class RobotSkill(Skill):
         self.events = self._inbox.reader
 
 
-class Host(InteractiveAgent, llm=FakeLLMClient()):
+class Host(InteractiveAgent, llm=fake_llm()):
     """A host-driven agent whose turns record what they were handed."""
 
     def __init__(self, *skills: tuple[str, Skill], **kwargs):

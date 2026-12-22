@@ -10,8 +10,10 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from typing import Annotated, Any, Literal
 
-import openai
 import pytest
+
+# The OpenAI SDK is an optional extra (nooa[openai]); without it these tests do not apply.
+openai = pytest.importorskip("openai")
 from pydantic import BaseModel, Field, RootModel, ValidationError
 
 from nooa._immutable_json import json_containers
@@ -26,6 +28,7 @@ from nooa.llm import (
     ContextExceeded,
     Input,
     Instructions,
+    InvalidOutput,
     LLMRequest,
     MediaLimit,
     MediaRejected,
@@ -492,6 +495,29 @@ def test_output_items_round_trip_exactly() -> None:
     assert json.dumps(ENCRYPTED) in raw
 
 
+def test_thought_signature_is_cut_from_a_proxy_call_id() -> None:
+    """The call's id drops a proxy's Gemini signature; this model's replay still sends it."""
+    wire_id = "call_7__thought__AY89a1+8g+Zgpy/sig=="
+    item = function_call(call_id=wire_id)
+    adapter, replay = make(response(item), answer("2.1 million."))
+    request = LLMRequest(turns=[Input(parts=["Population of Paris?"])], tools=[LOOKUP])
+    reply = adapter.send(request)
+    (call,) = reply.output.parts
+    assert isinstance(call, ToolCall) and call.id == "call_7"
+    result = Input(parts=[ToolResult(tool_call_id="call_7", content="2.1 million")])
+    adapter.send(request.model_copy(update={"turns": [*request.turns, reply.output, result]}))
+    sent = replay.bodies[1]["input"]
+    assert sent[1] == item  # the call as the server wrote it
+    assert sent[2]["call_id"] == wire_id  # and its output under the same id
+    # another model gets no native data: only the plain id, with no signature
+    bare = call.model_copy(update={"native": None})
+    adapter, replay = make(answer("ok"))
+    adapter.send(LLMRequest(turns=[*request.turns, Output(parts=(bare,)), result], tools=[LOOKUP]))
+    sent = replay.bodies[0]["input"]
+    assert [entry.get("call_id") for entry in sent[1:]] == ["call_7", "call_7"]
+    assert "__thought__" not in json.dumps(sent)
+
+
 def test_reasoning_part_mapping() -> None:
     adapter, _ = make(response(reasoning(), message("391")), capabilities=REASONING)
     reply = adapter.send(ask("17 * 23?"))
@@ -597,7 +623,7 @@ def test_structured_output_failures() -> None:
             ),
             OutputLimit,
         ),
-        (answer('{"city": "Paris"}'), BadRequest),
+        (answer('{"city": "Paris"}'), InvalidOutput),
         (response(refusal), Refused),
     ]
     for recording, cls in cases:
@@ -833,6 +859,8 @@ _IMAGE = Image.from_bytes(PNG, media_type="image/png")
         ),
         (error(400, "Invalid image.", code="invalid_base64_image"), MediaRejected),
         (error(400, "Could not fetch.", code="failed_to_download_image"), MediaRejected),
+        (error(400, "Failed to load image: cannot identify image file"), MediaRejected),
+        (error(400, "cannot identify image file <_io.BytesIO>"), MediaRejected),
         (error(400, "Image too big.", code="image_file_too_large"), MediaLimit),
         (
             error(
@@ -1457,3 +1485,46 @@ async def test_an_unreadable_200_reply_is_a_bad_request(body: bytes, mode: str) 
             await adapter.asend(ask("Q"))
     assert type(caught.value) is BadRequest
     assert "invalid reply" in caught.value.message
+
+
+def test_the_timeout_defaults_to_600_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    settings = OpenAIResponsesSettings(model="m")
+    assert settings.timeout == 600.0
+    assert OpenAIResponsesAdapter(settings, Capabilities())._client.timeout == 600.0
+    custom = OpenAIResponsesSettings(model="m", timeout=30)
+    assert OpenAIResponsesAdapter(custom, Capabilities())._client.timeout == 30
+
+
+def test_the_requests_cache_key_is_the_prompt_cache_key_of_any_adapter() -> None:
+    """One conversation keeps its key across adapter instances (a reloaded session)."""
+    keys = []
+    for _ in range(2):
+        adapter, replay = make(answer(), prompt_cache_key="llm-1", cache_key_header="X-Affinity")
+        adapter.send(LLMRequest(turns=[Input(parts=["Hi"])], cache_key="conversation-7"))
+        keys.append(replay.bodies[0]["prompt_cache_key"])
+        assert replay.requests[0].headers["X-Affinity"] == "conversation-7"
+    assert keys == ["conversation-7", "conversation-7"]
+
+
+def test_context_overflow_carries_the_stated_sizes() -> None:
+    adapter, _ = make(
+        error(
+            400,
+            "This model's maximum context length is 128000 tokens. However, your messages "
+            "resulted in 130000 tokens. Please reduce the length of the messages.",
+            code="context_length_exceeded",
+        )
+    )
+    with pytest.raises(ContextExceeded) as caught:
+        adapter.send(ask("Q"))
+    assert caught.value.prompt_tokens == 130_000
+    assert caught.value.context_window == 128_000
+
+
+def test_context_overflow_without_sizes_has_none() -> None:
+    adapter, _ = make(error(413, "Request entity too large."))
+    with pytest.raises(ContextExceeded) as caught:
+        adapter.send(ask("Q"))
+    assert caught.value.prompt_tokens is None
+    assert caught.value.context_window is None

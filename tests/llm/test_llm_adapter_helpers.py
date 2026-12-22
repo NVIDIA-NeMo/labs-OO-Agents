@@ -19,16 +19,21 @@ from nooa.llm import (
     ConfigError,
     Input,
     LLMRequest,
+    MediaRejected,
     Tool,
     ToolResult,
 )
 from nooa.llm.adapters._shared import (
+    RejectedMedia,
     StandardSettings,
+    add_user_text,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
+    context_exceeded,
     effective_settings,
     has_media,
+    healed_media_rejections,
     http_error_detail,
     json_instruction,
     keep_last_breakpoints,
@@ -37,7 +42,9 @@ from nooa.llm.adapters._shared import (
     request_fields,
     retry_after,
     should_not_retry,
+    stated_context_window,
     stated_media_limit,
+    stated_prompt_tokens,
     strip_fence,
     tool_schema,
     usage_count,
@@ -73,6 +80,21 @@ def test_keep_last_breakpoints_keeps_the_last_ones_up_to_the_limit():
     assert [m["n"] for m in marks if "mark" in m] == [2, 3, 4, 5]
     keep_last_breakpoints(marks, "mark", 1)
     assert [m["n"] for m in marks if "mark" in m] == [5]
+
+
+def test_add_user_text_joins_a_last_user_message_or_adds_one():
+    messages: list[dict] = [{"role": "system", "content": "S"}]
+    add_user_text(messages, "A")
+    assert messages[-1] == {"role": "user", "content": "A"}
+    add_user_text(messages, "B")
+    assert messages[-1] == {"role": "user", "content": "A\n\nB"}
+    messages.append({"role": "user", "content": [{"type": "text", "text": "Q"}]})
+    add_user_text(messages, "C")
+    assert messages[-1]["content"][-1] == {"type": "text", "text": "C"}
+    messages.append({"role": "tool", "tool_call_id": "1", "content": "r"})
+    add_user_text(messages, "D")
+    assert messages[-1] == {"role": "user", "content": "D"}
+    assert [m["role"] for m in messages] == ["system", "user", "user", "tool", "user"]
 
 
 def test_json_instruction():
@@ -229,6 +251,86 @@ def test_stated_media_limit(text, limit):
 def test_stated_media_limit_reads_each_text_in_turn():
     assert stated_media_limit(None, "Bad request", "Too many images: 3 (max 2)") == 2
     assert stated_media_limit() is None
+
+
+@pytest.mark.parametrize(
+    ("text", "prompt", "window"),
+    [
+        pytest.param(
+            "This model's maximum context length is 128000 tokens. However, your messages "
+            "resulted in 130000 tokens. Please reduce the length of the messages.",
+            130_000,
+            128_000,
+            id="openai-resulted-in",
+        ),
+        pytest.param(
+            "This model's maximum context length is 32768 tokens. However, you requested "
+            "33000 tokens (32000 in the messages, 1000 in the completion).",
+            32_000,
+            32_768,
+            id="openai-requested-with-breakdown",
+        ),
+        pytest.param(
+            "This model's maximum context length is 8192 tokens, however you requested "
+            "9000 tokens. Please reduce your prompt.",
+            9_000,
+            8_192,
+            id="openai-requested",
+        ),
+        pytest.param(
+            "This model's maximum context length is 262144 tokens. However, your request "
+            "has 270000 input tokens. Please reduce the length of the input messages.",
+            270_000,
+            262_144,
+            id="vllm-request-has-input-tokens",
+        ),
+        pytest.param("Your prompt (270,000 tokens) is too long.", 270_000, None, id="prompt-paren"),
+        pytest.param(
+            "The decoder prompt (length 300000) is longer than the maximum model length of 262144.",
+            300_000,
+            262_144,
+            id="vllm-decoder-prompt-length",
+        ),
+        pytest.param(
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            210_000,
+            200_000,
+            id="anthropic",
+        ),
+        pytest.param(
+            "The input token count (1200000) exceeds the maximum number of tokens allowed "
+            "(1048576).",
+            1_200_000,
+            None,
+            id="gemini",
+        ),
+        pytest.param("Input validation error: prompt is too long.", None, None, id="no-number"),
+        pytest.param("Request entity too large.", None, None, id="no-sizes"),
+        pytest.param("", None, None, id="empty"),
+    ],
+)
+def test_stated_prompt_tokens_and_window(text, prompt, window):
+    assert stated_prompt_tokens(text) == prompt
+    assert stated_context_window(text) == window
+
+
+def test_stated_sizes_read_each_text_in_turn():
+    assert stated_prompt_tokens(None, "too long", "prompt is too long: 5 tokens > 4 maximum") == 5
+    assert stated_prompt_tokens() is None
+    assert stated_context_window() is None
+
+
+def test_context_exceeded_carries_the_stated_sizes():
+    failure = context_exceeded(
+        "a: HTTP 400: too long", "prompt is too long: 210000 tokens > 200000 maximum", retry_after=1
+    )
+    assert (failure.message, failure.prompt_tokens, failure.context_window) == (
+        "a: HTTP 400: too long",
+        210_000,
+        200_000,
+    )
+    assert failure.retry_after == 1
+    assert context_exceeded("a: too long", None).prompt_tokens is None
 
 
 def test_check_extra_fields_refuses_fields_the_adapter_sets():
@@ -388,3 +490,112 @@ def test_reasoning_settings_may_only_name_listed_levels():
         check_standard_settings("a", misspelled, caps)
     with pytest.raises(ConfigError, match=r"'low', which is not one of none"):
         check_standard_settings("a", _Settings(reasoning_settings={"low": {}}), Capabilities())
+
+
+# ---- rejected attachments ----
+
+_OTHER_PNG = Image.from_bytes(b"\x89PNG\r\n\x1a\nother", media_type="image/png")
+_LINK = Image.from_url("https://example.com/cat.png")
+_NOTE = "[image/png not shown: the provider could not read it earlier]"
+
+
+def _with_media(*media: Image) -> LLMRequest:
+    result = ToolResult(tool_call_id="c1", content=("shot", *media))
+    return LLMRequest(turns=[Input(parts=["see", *media, result])])
+
+
+def test_rejected_media_key_is_the_sha256_of_the_data_url():
+    import hashlib
+
+    assert RejectedMedia.key(PNG) == hashlib.sha256(PNG.data_url.encode()).hexdigest()
+    same = Image.from_bytes(b"\x89PNG\r\n\x1a\n", media_type="image/png")
+    assert RejectedMedia.key(same) == RejectedMedia.key(PNG)
+    assert RejectedMedia.key(_OTHER_PNG) != RejectedMedia.key(PNG)
+    assert RejectedMedia.key(_LINK) == hashlib.sha256(_LINK.data_url.encode()).hexdigest()
+
+
+def test_rejected_media_masks_remembered_media_in_parts_and_tool_results():
+    rejected = RejectedMedia()
+    request = _with_media(PNG)
+    assert rejected.mask(request) is request  # nothing remembered yet
+    assert rejected.remember(request) is True
+    masked = rejected.mask(_with_media(PNG, _OTHER_PNG))
+    (turn,) = masked.turns
+    assert turn.parts[:3] == ("see", _NOTE, _OTHER_PNG)
+    assert turn.parts[3].content == ("shot", _NOTE, _OTHER_PNG)
+    assert request.turns[0].parts[1] is PNG  # the request given is unchanged
+
+
+def test_rejected_media_remember_says_whether_there_were_attachments():
+    rejected = RejectedMedia()
+    assert rejected.remember(LLMRequest(turns=[Input(parts=["hi"])])) is False
+    assert rejected.remember(_with_media(_LINK)) is True
+    assert not has_media(rejected.mask(_with_media(_LINK)))
+
+
+def test_rejected_media_send_retries_once_without_the_refused_media():
+    rejected = RejectedMedia()
+    sent: list[LLMRequest] = []
+
+    def reject_media(request: LLMRequest) -> str:
+        sent.append(request)
+        if has_media(request):
+            raise MediaRejected("invalid image")
+        return "ok"
+
+    assert rejected.send(_with_media(PNG), reject_media) == "ok"
+    assert len(sent) == 2 and not has_media(sent[1])
+    # a later request is masked before it goes out: one call
+    assert rejected.send(_with_media(PNG), reject_media) == "ok"
+    assert len(sent) == 3
+
+
+def test_rejected_media_send_propagates_a_second_rejection_and_one_without_media():
+    rejected = RejectedMedia()
+    calls: list[LLMRequest] = []
+
+    def always(request: LLMRequest) -> str:
+        calls.append(request)
+        raise MediaRejected("invalid image")
+
+    with pytest.raises(MediaRejected):
+        rejected.send(_with_media(PNG), always)
+    assert len(calls) == 2
+    with pytest.raises(MediaRejected):
+        rejected.send(LLMRequest(turns=[Input(parts=["hi"])]), always)
+    assert len(calls) == 3
+
+
+async def test_rejected_media_asend_behaves_like_send():
+    rejected = RejectedMedia()
+    sent: list[LLMRequest] = []
+
+    async def reject_media(request: LLMRequest) -> str:
+        sent.append(request)
+        if has_media(request):
+            raise MediaRejected("invalid image")
+        return "ok"
+
+    assert await rejected.asend(_with_media(PNG), reject_media) == "ok"
+    assert len(sent) == 2 and not has_media(sent[1])
+    with pytest.raises(MediaRejected):
+        await rejected.asend(_with_media(PNG), lambda _r: _raise())
+
+
+async def _raise() -> str:
+    raise MediaRejected("still invalid")
+
+
+def test_healed_media_rejections_lists_the_rejections_a_retry_answered():
+    rejected = RejectedMedia()
+
+    def reject_media(request: LLMRequest) -> str:
+        if has_media(request):
+            raise MediaRejected("invalid image")
+        return "ok"
+
+    rejected.send(_with_media(PNG), reject_media)  # outside a block: nothing kept
+    with healed_media_rejections() as healed:
+        assert rejected.send(_with_media(_OTHER_PNG), reject_media) == "ok"
+        assert rejected.send(_with_media(PNG), reject_media) == "ok"  # masked: no rejection
+    assert [str(exc) for exc in healed] == ["invalid image"]

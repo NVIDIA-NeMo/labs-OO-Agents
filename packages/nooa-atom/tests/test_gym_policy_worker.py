@@ -15,6 +15,8 @@ from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyViolation
 from nooa_bench.gym import GymEpisode, _RecordingClient
 from nooa_bench.gym_worker import main
 
+from nooa.llm.testing import fake_llm
+
 DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted'))"
 
 
@@ -108,7 +110,7 @@ async def wire(monkeypatch):
     def init(client, *args, **kwargs):
         original(client, *args, **kwargs)
         clients.append(client)
-        http = client._http.httpx_async
+        http = client._http
         transports.extend([http._transport, *[t for t in http._mounts.values() if t is not None]])
         mock = httpx.MockTransport(respond)
         http._transport = mock
@@ -1087,10 +1089,9 @@ async def test_worker_rejects_removed_namespace_selector_before_model_call(
 
 
 async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path, wire):
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
     from pydantic import BaseModel, Field
-
-    from nooa.unifiedllm import Tool
 
     class MessageArgs(BaseModel):
         text: str = Field(description="What to say to the user")
@@ -1148,9 +1149,8 @@ async def test_atom_calls_an_environment_tool_and_the_receipt_names_it(tmp_path,
 async def test_the_tasks_tools_are_a_named_skill_with_or_without_their_api_in_the_prompt(
     tmp_path, wire, monkeypatch, presentation
 ):
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -1218,9 +1218,8 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
     tmp_path, wire, monkeypatch
 ):
     """A worker the root delegates to has no ``self.task_tools``: the root has to know."""
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -1254,9 +1253,8 @@ async def test_an_orchestrating_root_is_told_that_the_tasks_tools_are_its_alone(
 async def test_a_delegated_worker_is_told_that_it_does_not_have_the_tasks_tools(
     tmp_path, wire, monkeypatch
 ):
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -1351,9 +1349,8 @@ async def test_a_checkpoint_never_touches_the_policy_receipt(tmp_path, wire, mon
 async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
     tmp_path, wire, monkeypatch
 ):
+    from nooa_bench.gym import TaskTool as Tool
     from nooa_bench.gym import run_gym_episode
-
-    from nooa.unifiedllm import Tool
 
     monkeypatch.chdir(tmp_path)
 
@@ -1411,7 +1408,7 @@ async def test_skill_search_finds_the_tasks_tools_by_name_and_by_description(
 
 
 async def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_path):
-    harness = atom_harness(object(), workdir=str(tmp_path))
+    harness = atom_harness(fake_llm(), workdir=str(tmp_path))
     owned = harness._owned_root
     assert owned is not None and owned.exists()
     await harness.close()
@@ -1420,14 +1417,14 @@ async def test_a_harness_whose_turn_never_starts_leaves_no_directory_behind(tmp_
     # A directory the caller supplied is the caller's.
     supplied = tmp_path / "sessions"
     supplied.mkdir()
-    await atom_harness(object(), workdir=str(tmp_path), sessions_dir=str(supplied)).close()
+    await atom_harness(fake_llm(), workdir=str(tmp_path), sessions_dir=str(supplied)).close()
     assert supplied.exists()
 
 
 async def test_close_keeps_the_directory_of_a_harness_whose_turn_was_started(tmp_path):
     """Once a turn was started, ``solve`` decides whether the records are kept (a failed
     verdict keeps them). ``close`` must not delete what ``solve`` kept."""
-    harness = atom_harness(object(), workdir=str(tmp_path))
+    harness = atom_harness(fake_llm(), workdir=str(tmp_path))
     owned = harness._owned_root
     harness._used = True  # what solve() sets before it starts the session
     await harness.close()
@@ -1440,7 +1437,7 @@ async def test_close_keeps_the_directory_of_a_harness_whose_turn_was_started(tmp
 async def test_a_failed_receipt_update_for_task_images_leaves_no_directory_behind(tmp_path):
     from types import SimpleNamespace
 
-    harness = atom_harness(object(), workdir=str(tmp_path))
+    harness = atom_harness(fake_llm(), workdir=str(tmp_path))
     owned = harness._owned_root
     assert owned is not None and owned.exists()
 
@@ -1457,7 +1454,7 @@ async def test_a_failed_receipt_update_for_task_images_leaves_no_directory_behin
 def test_an_unknown_presentation_is_refused():
 
     with pytest.raises(ValueError, match="one of: prefix, index, skill, deferred"):
-        atom_harness(object(), task_tools_presentation="banner")
+        atom_harness(fake_llm(), task_tools_presentation="banner")
 
 
 _PNG = bytes.fromhex(

@@ -253,12 +253,12 @@ class TestCachedRendererEndToEndOpenAI:
             provider_formatter=OpenAIProviderFormatter(),
         ).output
 
-        from nooa.llm_types import AssistantReasoning, AssistantText
+        from nooa.llm import Reasoning, Text
 
         turn = LLMResponse(
             parts=(
-                AssistantReasoning(native={"encrypted_content": "opaque"}),
-                AssistantText(text="answer"),
+                Reasoning(native={"encrypted_content": "opaque"}),
+                Text(text="answer"),
             ),
             replay_scope="responses:openai:test",
             tag="2",

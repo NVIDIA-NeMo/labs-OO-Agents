@@ -4,7 +4,7 @@
 
 Native Windows is refused at import unless NOOA_SKIP_PLATFORM_CHECK=1; this
 script opts in for itself. Exits 0 and prints ``SMOKE OK`` when: ``import nooa``
-works, a scripted (FakeLLMClient) agent runs with PredictStrategy and with
+works, a scripted (``fake_llm``) agent runs with PredictStrategy and with
 in-process CodeAct, every POSIX-only feature raises PosixOnlyFeatureError naming
 WSL 2, and (on real Windows) the refusal without the override is clean and the
 real ``nooa connect`` saves with its output redirected.
@@ -29,13 +29,14 @@ CONNECT_ARGS = [
     "custom",
     "--endpoint",
     "http://127.0.0.1:9/v1",
-    "--api-style",
-    "chat",
+    "--adapter",
+    "openai-chat",
     "--api-key-env",
-    "NOOA_SMOKE_FAKE_KEY",
+    "",
     "--as",
     "fake",
-    "--no-probe",
+    "--probe",
+    "none",
     "--no-catalogue",
     "--yes",
 ]
@@ -92,7 +93,7 @@ def _real_windows_checks() -> None:
     print("redirected output: check marks encode as UTF-8")
 
     with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "llm_config.yaml"
+        out = Path(tmp) / "model_config.yaml"
         save = subprocess.run(
             [str(nooa_exe), "connect", *CONNECT_ARGS, "--output", str(out)],
             env=_child_env(skip="1"),
@@ -116,19 +117,14 @@ def main() -> None:
     from nooa import Agent
     from nooa._platform import PosixOnlyFeatureError
     from nooa.decorators import strategy
+    from nooa.llm import Output, ToolCall
+    from nooa.llm.testing import fake_llm
     from nooa.strategies.predict import PredictStrategy
-    from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
     print("platform:", sys.platform, "nooa", getattr(nooa, "__version__", "?"))
 
     # 1. PredictStrategy with a scripted LLM
-    predict_llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                raw_response=None, content='{"value": "hello"}', tool_calls=[], finish_reason="stop"
-            )
-        ]
-    )
+    predict_llm = fake_llm('{"value": "hello"}')
 
     class Greeter(Agent, llm=predict_llm):
         @strategy(PredictStrategy())
@@ -141,20 +137,15 @@ def main() -> None:
     print("predict:", out)
 
     # 2. In-process CodeAct (default strategy) with a scripted LLM
-    codeact_llm = FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                raw_response=None,
-                content="",
-                tool_calls=[
-                    ToolCall(
-                        id="c1", name="execute_python", arguments=json.dumps({"code": "x = 2 + 3"})
-                    ),
-                    ToolCall(id="c2", name="return_result", arguments=json.dumps({"result": 5})),
-                ],
-                finish_reason="tool_calls",
+    codeact_llm = fake_llm(
+        Output(
+            parts=(
+                ToolCall(
+                    id="c1", name="execute_python", arguments=json.dumps({"code": "x = 2 + 3"})
+                ),
+                ToolCall(id="c2", name="return_result", arguments=json.dumps({"result": 5})),
             )
-        ]
+        )
     )
 
     class Adder(Agent, llm=codeact_llm):
@@ -221,7 +212,7 @@ def main() -> None:
                 import yaml
 
                 with tempfile.TemporaryDirectory() as tmp:
-                    out = Path(tmp) / "llm_config.yaml"
+                    out = Path(tmp) / "model_config.yaml"
                     res = CliRunner().invoke(connect_command, [*CONNECT_ARGS, "--output", str(out)])
                     assert res.exit_code == 0, (res.exit_code, res.output)
                     assert "fake" in yaml.safe_load(out.read_text(encoding="utf-8"))["models"], (

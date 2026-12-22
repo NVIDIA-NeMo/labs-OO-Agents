@@ -311,7 +311,7 @@ class RenderedMessage(BaseModel):
         default=None,
         repr=False,
         exclude=True,
-        description="Plain reasoning carried to UnifiedLLM for replay as assistant text",
+        description="Plain reasoning carried to the model for replay as assistant text",
     )
     tool_call_id: str | None = Field(
         default=None, description="Tool-call id this message is a result for"

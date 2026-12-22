@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # =============================================================================
 # runtime/actor.py
@@ -56,9 +56,9 @@ class TestActorGetCode:
 
     def test_get_code_nonexistent_method(self):
         from nooa.agent import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _SimpleAgent(Agent, llm=llm):
             async def my_method(self) -> str:
@@ -75,9 +75,9 @@ class TestActorListMethods:
 
     def test_property_skipped_in_list_methods(self):
         from nooa.agent import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentWithProperty(Agent, llm=llm):
             @property
@@ -100,9 +100,9 @@ class TestActorEvaluateExpression:
 
     async def test_completed_process_no_output(self):
         from nooa.agent import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _EvalAgent(Agent, llm=llm):
             async def run(self) -> str:
@@ -123,9 +123,9 @@ class TestActorEvaluateExpression:
 
     async def test_completed_process_returncode_only(self):
         from nooa.agent import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _EvalAgent(Agent, llm=llm):
             async def run(self) -> str:
@@ -146,9 +146,9 @@ class TestActorEvaluateExpression:
     async def test_repl_exception_is_swallowed(self):
         """Lines 1269-1270: exception when extracting REPL locals."""
         from nooa.agent import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _EvalAgent(Agent, llm=llm):
             async def run(self) -> str:
@@ -179,9 +179,9 @@ class TestActorExpandVariables:
 
     async def test_silent_mode_none_value_keeps_placeholder(self):
         from nooa.agent import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _A(Agent, llm=llm):
             async def run(self) -> str:
@@ -198,9 +198,9 @@ class TestActorExpandVariables:
     async def test_silent_mode_format_spec_error(self):
         """Lines 1380-1384: format spec fails in silent mode."""
         from nooa.agent import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _A(Agent, llm=llm):
             async def run(self) -> str:
@@ -222,9 +222,9 @@ class TestActorExpandVariables:
     async def test_silent_mode_format_spec_error_with_conversion(self):
         """Lines 1380-1384: conversion + format spec error in silent mode keeps placeholder."""
         from nooa.agent import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _A(Agent, llm=llm):
             async def run(self) -> str:
@@ -251,9 +251,9 @@ class TestActorGenerate:
     async def test_generate_without_method_context(self):
         """Line 380: RuntimeError when _current_method is None."""
         from nooa.agent import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _A(Agent, llm=llm):
             async def run(self) -> str:
@@ -271,10 +271,10 @@ class TestActorGenerate:
     async def test_generate_without_llm_context(self):
         """Line 392: RuntimeError when no LLM client in context."""
         from nooa.agent import Agent
+        from nooa.llm.testing import fake_llm
         from nooa.runtime.actor import _current_llm_var, _current_method_var
-        from nooa.unifiedllm import FakeLLMClient
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _A(Agent, llm=llm):
             async def run(self) -> str:
@@ -657,7 +657,7 @@ class TestLibraryManagerFailures:
         from nooa.agent import Agent
         from nooa.library_manager import LibraryManager
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _A(Agent, llm=llm):
             pass
@@ -679,7 +679,7 @@ class TestLibraryManagerFailures:
         from nooa.agent import Agent
         from nooa.library_manager import LibraryManager
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _A(Agent, llm=llm):
             pass
@@ -927,9 +927,9 @@ class TestAgentInstanceValues:
 
     def test_property_that_raises_unexpected_exception(self):
         from nooa.agent import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentWithBadProp(Agent, llm=llm):
             @property
@@ -1065,23 +1065,15 @@ class TestNemoRelayMiddlewareLLMModelName:
     """
 
     def test_llm_model_name_extracted_from_agent(self):
-        """Lines 99-101: model_name comes from agent._llm.model."""
-        try:
-            from nooa.nemo_relay_middleware import _extract_model_name
-        except (ImportError, AttributeError):
-            # If the helper isn't exposed, test via the agent attribute path
-            agent = MagicMock()
-            agent._llm = MagicMock()
-            agent._llm.model = "gpt-4"
+        """Without a client on the call, the model name comes from agent._llm.model."""
+        from types import SimpleNamespace
 
-            llm = getattr(agent, "_llm", None)
-            model_name = getattr(llm, "model", "") if llm is not None else ""
-            assert model_name == "gpt-4"
-        else:
-            agent = MagicMock()
-            agent._llm = MagicMock()
-            agent._llm.model = "gpt-4"
-            assert _extract_model_name(agent) == "gpt-4"
+        from nooa.nemo_relay_middleware import _extract_model_name
+
+        agent = MagicMock()
+        agent._llm = MagicMock()
+        agent._llm.model = "gpt-4"
+        assert _extract_model_name(SimpleNamespace(client=None, agent=agent)) == "gpt-4"
 
     def test_llm_model_name_empty_when_no_llm(self):
         """model_name remains empty when agent has no _llm."""
@@ -1211,7 +1203,7 @@ class TestLibraryManagerScanSkipInvalidDir:
         from nooa.agent import Agent
         from nooa.library_manager import LibraryManager
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _A(Agent, llm=llm):
             pass
@@ -1239,7 +1231,7 @@ class TestActorExpandVariablesConversion:
     async def test_silent_mode_with_conversion_keeps_placeholder(self):
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _A(Agent, llm=llm):
             async def run(self) -> str:
@@ -1319,7 +1311,7 @@ class TestDefaultContextViewNoneContent:
         from nooa.default_context_view import apply_block_overrides
         from nooa.strategies.current_call import CurrentCall
 
-        class Example(Agent, llm=object()):
+        class Example(Agent, llm=fake_llm()):
             pass
 
         agent = Example()
@@ -1425,10 +1417,10 @@ class TestCodeValidatorVisitCallPaths:
         import ast
 
         from nooa import Agent
+        from nooa.llm.testing import fake_llm
         from nooa.runtime.code_validator import REPLPolicyValidator, ValidationContext
-        from nooa.unifiedllm import FakeLLMClient
 
-        class _A(Agent, llm=FakeLLMClient()):
+        class _A(Agent, llm=fake_llm()):
             async def my_async(self): ...
 
         ctx = ValidationContext(agent=_A())
@@ -1443,10 +1435,10 @@ class TestCodeValidatorVisitCallPaths:
         import ast
 
         from nooa import Agent
+        from nooa.llm.testing import fake_llm
         from nooa.runtime.code_validator import REPLPolicyValidator, ValidationContext
-        from nooa.unifiedllm import FakeLLMClient
 
-        class _A(Agent, llm=FakeLLMClient()):
+        class _A(Agent, llm=fake_llm()):
             async def my_async(self): ...
 
         ctx = ValidationContext(agent=_A())
@@ -1460,10 +1452,10 @@ class TestCodeValidatorVisitCallPaths:
         import ast
 
         from nooa import Agent
+        from nooa.llm.testing import fake_llm
         from nooa.runtime.code_validator import REPLPolicyValidator, ValidationContext
-        from nooa.unifiedllm import FakeLLMClient
 
-        class _A(Agent, llm=FakeLLMClient()):
+        class _A(Agent, llm=fake_llm()):
             async def my_async(self): ...
 
         ctx = ValidationContext(agent=_A())
@@ -1477,10 +1469,10 @@ class TestCodeValidatorVisitCallPaths:
         import ast
 
         from nooa import Agent
+        from nooa.llm.testing import fake_llm
         from nooa.runtime.code_validator import REPLPolicyValidator, ValidationContext
-        from nooa.unifiedllm import FakeLLMClient
 
-        class _A(Agent, llm=FakeLLMClient()):
+        class _A(Agent, llm=fake_llm()):
             async def my_async(self): ...
 
         ctx = ValidationContext(agent=_A())
@@ -2210,7 +2202,7 @@ class TestMethodWrapperNonGenerationDirect:
             strategy=None,
         )
 
-        agent = Agent(llm=FakeLLMClient())
+        agent = Agent(llm=fake_llm())
 
         async def passthrough(ctx: object, nxt: object) -> object:
             return await nxt(ctx)

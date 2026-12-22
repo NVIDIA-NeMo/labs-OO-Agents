@@ -20,9 +20,11 @@ from nooa import Agent, strategy
 from nooa.config.strategy_config import CodeActConfig
 from nooa.context_blocks.events import ToolCallEvent
 from nooa.events import PythonOutput, ResultStatus
+from nooa.llm import ToolCall
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # Module globals are visible to generated cells (execute_code builds its
 # globals from the agent's module), so the test can hand the cell events.
@@ -50,7 +52,7 @@ def _cell_response(code: str, call_id: str) -> LLMResponse:
     )
 
 
-class Worker(Agent, llm=FakeLLMClient()):
+class Worker(Agent, llm=fake_llm()):
     @strategy(CodeActStrategy())
     async def work(self) -> str:
         """Do the work."""
@@ -62,7 +64,7 @@ async def test_cancel_during_cell_records_cancelled_output():
     global CELL_STARTED, CELL_BLOCKER
     CELL_STARTED = asyncio.Event()
     CELL_BLOCKER = asyncio.Event()
-    agent = Worker(llm=FakeLLMClient([_cell_response(_CELL, "call_cell")]))
+    agent = Worker(llm=fake_llm(_cell_response(_CELL, "call_cell")))
 
     task = asyncio.create_task(agent.work())
     await asyncio.wait_for(CELL_STARTED.wait(), timeout=10)
@@ -100,7 +102,7 @@ async def test_a_failing_record_does_not_replace_the_cancellation(monkeypatch, c
     global CELL_STARTED, CELL_BLOCKER
     CELL_STARTED = asyncio.Event()
     CELL_BLOCKER = asyncio.Event()
-    agent = Worker(llm=FakeLLMClient([_cell_response(_CELL, "call_cell")]))
+    agent = Worker(llm=fake_llm(_cell_response(_CELL, "call_cell")))
     real_add = agent.event_manager.add
 
     def add(event, *args, **kwargs):
@@ -118,14 +120,14 @@ async def test_a_failing_record_does_not_replace_the_cancellation(monkeypatch, c
     assert "store is broken" in caplog.text
 
 
-class _BlockingLLM(FakeLLMClient):
+class _BlockingAdapter(FakeAdapter):
     """A model call that never returns until cancelled."""
 
     def __init__(self) -> None:
         super().__init__()
         self.entered = asyncio.Event()
 
-    async def acall(self, *args: Any, **kwargs: Any) -> LLMResponse:
+    async def asend(self, request: Any) -> Any:
         self.entered.set()
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
@@ -133,11 +135,11 @@ class _BlockingLLM(FakeLLMClient):
 
 @pytest.mark.asyncio
 async def test_cancel_during_model_call_emits_no_python_output():
-    llm = _BlockingLLM()
-    agent = Worker(llm=llm)
+    adapter = _BlockingAdapter()
+    agent = Worker(llm=FakeLLM(adapter))
 
     task = asyncio.create_task(agent.work())
-    await asyncio.wait_for(llm.entered.wait(), timeout=10)
+    await asyncio.wait_for(adapter.entered.wait(), timeout=10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -154,7 +156,7 @@ class _BlockingPrefill:
         return _CELL
 
 
-class PrefillWorker(Agent, llm=FakeLLMClient()):
+class PrefillWorker(Agent, llm=fake_llm()):
     @strategy(CodeActStrategy(config=CodeActConfig(prefill=_BlockingPrefill())))
     async def work(self) -> str:
         """Do the work."""
@@ -168,7 +170,7 @@ async def test_cancel_during_prefill_cell_records_cancelled_output():
     global CELL_STARTED, CELL_BLOCKER
     CELL_STARTED = asyncio.Event()
     CELL_BLOCKER = asyncio.Event()
-    agent = PrefillWorker(llm=FakeLLMClient([]))
+    agent = PrefillWorker(llm=fake_llm())
 
     task = asyncio.create_task(agent.work())
     await asyncio.wait_for(CELL_STARTED.wait(), timeout=10)
@@ -207,7 +209,7 @@ await CELL_BLOCKER.wait()
 """
 
 
-class Nesting(Agent, llm=FakeLLMClient()):
+class Nesting(Agent, llm=fake_llm()):
     @strategy(CodeActStrategy())
     async def work(self) -> str:
         """Do the work."""
@@ -231,8 +233,8 @@ async def test_nested_cancel_records_each_cell_with_its_own_output():
     CELL_STARTED = asyncio.Event()
     CELL_BLOCKER = asyncio.Event()
     agent = Nesting(
-        llm=FakeLLMClient(
-            [_cell_response(_OUTER_CELL, "call_outer"), _cell_response(_INNER_CELL, "call_inner")]
+        llm=fake_llm(
+            _cell_response(_OUTER_CELL, "call_outer"), _cell_response(_INNER_CELL, "call_inner")
         )
     )
 
@@ -264,7 +266,7 @@ await CELL_BLOCKER.wait()
 """
 
 
-class MixedNesting(Agent, llm=FakeLLMClient()):
+class MixedNesting(Agent, llm=fake_llm()):
     @strategy(CodeActStrategy())
     async def work(self) -> str:
         """Do the work."""
@@ -288,11 +290,9 @@ async def test_nested_cancel_through_a_non_codeact_cell_keeps_the_outer_output()
     CELL_STARTED = asyncio.Event()
     CELL_BLOCKER = asyncio.Event()
     agent = MixedNesting(
-        llm=FakeLLMClient(
-            [
-                _cell_response(_STEP_CELL, "call_outer"),
-                LLMResponse(raw_response=None, content=_PURE_PYTHON_CODE, finish_reason="stop"),
-            ]
+        llm=fake_llm(
+            _cell_response(_STEP_CELL, "call_outer"),
+            LLMResponse(raw_response=None, content=_PURE_PYTHON_CODE, finish_reason="stop"),
         )
     )
 

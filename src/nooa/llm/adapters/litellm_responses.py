@@ -66,13 +66,18 @@ from litellm.utils import ProviderConfigManager
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
+    RejectedMedia,
     StandardSettings,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
+    context_exceeded,
     effective_settings,
     has_media,
+    image_error,
+    invalid_output,
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
@@ -324,8 +329,8 @@ class LiteLLMResponsesSettings(StandardSettings, LiteLLMResponsesRequestFields):
     prompt_cache_key: str | None = Field(
         default=None,
         min_length=1,
-        description="Groups requests for prompt caching where the route takes it; "
-        "None: each adapter makes its own random key",
+        description="Groups requests for prompt caching where the route takes it, when the "
+        "request has no cache_key; None: each adapter makes its own random key",
     )
     text_format: Literal["json_schema", "json_object"] | None = Field(
         default=None,
@@ -360,7 +365,7 @@ class LiteLLMResponsesSettings(StandardSettings, LiteLLMResponsesRequestFields):
         return value
 
 
-class LiteLLMResponsesAdapter:
+class LiteLLMResponsesAdapter(LLMAdapterBase):
     """Adapter for models LiteLLM routes, in the Responses API format.
 
     See the module docstring. The API key is read from
@@ -379,6 +384,7 @@ class LiteLLMResponsesAdapter:
         self._api_key = read_api_key(ADAPTER_NAME, settings.api_key_env)
         self.settings = settings
         self.capabilities = capabilities
+        self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens = settings.max_output_tokens
         for fields in (settings, *settings.reasoning_settings.values()):
             check_extra_fields(ADAPTER_NAME, "extra_body", fields.extra_body or {}, _OWNED_FIELDS)
@@ -389,7 +395,21 @@ class LiteLLMResponsesAdapter:
             self._prompt_cache_key = None
         self._cache_marks = self._bridged and settings.cache_marks
 
+    def _cache_key(self, request: LLMRequest) -> str | None:
+        """The prompt cache key, where the route takes one: the request's, else the adapter's."""
+        if self._prompt_cache_key is None:
+            return None
+        return request.cache_key or self._prompt_cache_key
+
     def send(self, request: LLMRequest) -> LLMResponse:
+        """Send ``request``; a refused attachment is left out and the call made once more."""
+        return self._rejected.send(request, self._calibrating(self._send_once))
+
+    async def asend(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``send``."""
+        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
+
+    def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one ``litellm.responses`` call."""
         kwargs = self._kwargs(request)
         try:
@@ -398,8 +418,8 @@ class LiteLLMResponsesAdapter:
             raise _failure(exc, request) from exc
         return self._response(request, response)
 
-    async def asend(self, request: LLMRequest) -> LLMResponse:
-        """Async twin of ``send``, through ``litellm.aresponses``."""
+    async def _asend_once(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``_send_once``, through ``litellm.aresponses``."""
         kwargs = self._kwargs(request)
         try:
             response = await litellm.aresponses(**kwargs)
@@ -465,7 +485,7 @@ class LiteLLMResponsesAdapter:
                 "reasoning": {"effort": effort} if effort else None,
                 "max_output_tokens": settings.max_output_tokens,
                 "include": [_ENCRYPTED_REASONING] if encrypted else None,
-                "prompt_cache_key": self._prompt_cache_key,
+                "prompt_cache_key": self._cache_key(request),
                 "api_key": self._api_key,
                 "api_base": settings.api_base,
                 "api_version": settings.api_version,
@@ -534,7 +554,7 @@ class LiteLLMResponsesAdapter:
             elif kind == "reasoning":
                 parts.append(Reasoning(text=_reasoning_text(item), native=_native(item)))
             # other items are built-in tools, which this adapter never asks for
-        usage = _usage(getattr(response, "usage", None), response)
+        usage = _usage(getattr(response, "usage", None), response, self.settings.model)
         result = LLMResponse(
             output=Output(parts=tuple(parts)),
             raw_response=response,
@@ -551,7 +571,7 @@ class LiteLLMResponsesAdapter:
             # done; under must_not the LLM class drops the calls, and a reply
             # holding only calls fails there
             return result
-        parsed = _parse_answer(request.output_type, _answer_text(answer))
+        parsed = _parse_answer(request.output_type, _answer_text(answer), result)
         return result.model_copy(update={"parsed": parsed})
 
 
@@ -825,6 +845,8 @@ class _NotStrict(Exception):
     """The schema can't be sent in strict mode."""
 
 
+# A strict schema needs one of these: a type, or what stands for one.
+_TYPED_KEYWORDS = frozenset({"type", "anyOf", "$ref", "enum", "const"})
 _UNWALKED_KEYWORDS = frozenset(
     {
         "oneOf",
@@ -871,7 +893,7 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
     visit (``oneOf`` and ``discriminator`` of a discriminated union,
     ``prefixItems`` of a tuple, ``not``, ``if``/``then``/``else``,
     ``patternProperties`` and the like), since its subschemas would stay
-    unchecked. So is a schema whose root is not an object (a list or a
+    unchecked. So is a schema with a node that has no type (an ``Any`` field gives ``{}``). So is a schema whose root is not an object (a list or a
     union), an ``allOf`` with more than one schema, and a one-schema ``allOf``
     whose keys differ from the same keys beside it (merging them would drop a
     constraint), and likewise a ``$ref`` with a constraint beside it that
@@ -888,7 +910,10 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
     return strict
 
 
-def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) -> dict[str, Any]:
+def _strict_node(
+    node: Any, root: dict[str, Any], expanding: tuple[str, ...], typed: bool = True
+) -> dict[str, Any]:
+    # ``typed=False``: an ``allOf`` branch, merged into a node that has the type.
     if not isinstance(node, dict):
         raise _NotStrict("a schema that is not an object")
     unwalked = _UNWALKED_KEYWORDS.intersection(node)
@@ -913,7 +938,7 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
             raise _NotStrict(f"a $ref with a different constraint beside it: {ref}")
         node.clear()
         node.update({**target, **rest})  # the node's own keys win
-        return _strict_node(node, root, (*expanding, ref))
+        return _strict_node(node, root, (*expanding, ref), typed)
     if node.get("type") == "object":
         properties = node.get("properties", {})
         if not isinstance(properties, dict):
@@ -930,12 +955,16 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
     items = node.get("items")
     if isinstance(items, dict):
         node["items"] = _strict_node(items, root, expanding)
+    elif items is True:
+        raise _NotStrict("unconstrained items")  # like ``items: {}``, no type
     elif items is not None and not isinstance(items, bool):
         raise _NotStrict("items that are not one schema")
     for keyword in ("anyOf", "allOf"):
         variants = node.get(keyword)
         if isinstance(variants, list):
-            node[keyword] = [_strict_node(sub, root, expanding) for sub in variants]
+            node[keyword] = [
+                _strict_node(sub, root, expanding, typed=keyword == "anyOf") for sub in variants
+            ]
     all_of = node.pop("allOf", None)
     if all_of is not None:
         if not isinstance(all_of, list) or len(all_of) != 1:
@@ -944,6 +973,10 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
         if any(key in node and node[key] != value for key, value in branch.items()):
             raise _NotStrict("an allOf that adds to a constraint beside it")
         node.update(branch)
+    if typed and not _TYPED_KEYWORDS.intersection(node):
+        # An unconstrained schema (``{}``, from an ``Any`` field) has no type,
+        # which strict mode requires of every schema.
+        raise _NotStrict("a schema without a type")
     if "default" in node and node["default"] is None:
         node.pop("default")
     return node
@@ -1076,7 +1109,7 @@ def _check_complete(response: Any, partial: LLMResponse, refusal: str, ceiling: 
         )
 
 
-def _usage(usage: Any, response: Any) -> LLMUsage | None:
+def _usage(usage: Any, response: Any, model: str) -> LLMUsage | None:
     """Usage in Responses terms: ``input_tokens`` counts all input, cached input included.
 
     A count the reply leaves out is ``None``. LiteLLM can't always tell: its
@@ -1094,12 +1127,14 @@ def _usage(usage: Any, response: Any) -> LLMUsage | None:
         cached_input_tokens=usage_count(_field(details, "cached_tokens")),
         cache_write_input_tokens=usage_count(_field(details, "cache_write_tokens")),
         reasoning_tokens=usage_count(_field(output, "reasoning_tokens")),
-        cost_usd=_cost(response),
+        cost_usd=_cost(response, model),
     )
 
 
-def _parse_answer(output_type: type[BaseModel], content: str | None) -> BaseModel:
-    """The answer validated into ``output_type``; an answer that does not fit is ``BadRequest``.
+def _parse_answer(
+    output_type: type[BaseModel], content: str | None, response: LLMResponse
+) -> BaseModel:
+    """The answer validated into ``output_type``; ``InvalidOutput`` (with ``response``) if it does not fit.
 
     Cut-off and refused replies never get here: the adapter raises
     ``OutputLimit`` and ``Refused`` for them first.
@@ -1107,27 +1142,40 @@ def _parse_answer(output_type: type[BaseModel], content: str | None) -> BaseMode
     try:
         return output_type.model_validate_json(strip_fence(content or ""))
     except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
+        raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
-def _cost(response: Any) -> float | None:
+def _cost(response: Any, model: str) -> float | None:
     """LiteLLM's estimate of the response cost in USD, or ``None`` when it has none.
 
     The ``response_cost`` LiteLLM computed for the call (in the response's
     ``_hidden_params``) comes first; otherwise ``litellm.completion_cost``,
     which raises a plain ``Exception`` for a model its price table doesn't
-    list, so any exception there means "no estimate".
+    list, so any exception there means "no estimate". LiteLLM reports 0 for
+    some calls it could not price, so 0 counts only when its price table
+    lists ``model`` (the entry's LiteLLM model string); else it is ``None``.
     """
     hidden = getattr(response, "_hidden_params", None) or {}
-    if hidden.get("response_cost") is not None:
-        return hidden["response_cost"]
-    try:
-        return litellm.completion_cost(completion_response=response)
-    except Exception:  # noqa: BLE001 - LiteLLM's "model not mapped" is a plain Exception
+    cost = hidden.get("response_cost")
+    if cost is None:
+        try:
+            cost = litellm.completion_cost(completion_response=response)
+        except Exception:  # noqa: BLE001 - LiteLLM's "model not mapped" is a plain Exception
+            return None
+    if cost == 0 and not _priced(model):
         return None
+    return cost
+
+
+def _priced(model: str) -> bool:
+    """Whether LiteLLM's price table lists a price for ``model`` (a LiteLLM model string)."""
+    try:
+        info = litellm.get_model_info(model)
+    except Exception:  # noqa: BLE001 - LiteLLM's "model not mapped" is a plain Exception
+        return False
+    return any(
+        info.get(key) is not None for key in ("input_cost_per_token", "output_cost_per_token")
+    )
 
 
 # ---- errors ----
@@ -1139,7 +1187,10 @@ def _response_failure(error: Any) -> ModelError:
     message = str(_field(error, "message") or "")
     cls = _CODE_FAILURES.get(code, BadRequest)
     detail = f": {message}" if message else ""
-    return cls(f"{ADAPTER_NAME}: the response failed{f' ({code})' if code else ''}{detail}")
+    text = f"{ADAPTER_NAME}: the response failed{f' ({code})' if code else ''}{detail}"
+    if cls is ContextExceeded:
+        return context_exceeded(text, message)
+    return cls(text)
 
 
 # LiteLLM raises its own exceptions, which subclass the openai SDK's; the
@@ -1264,6 +1315,8 @@ def _failure(exc: BaseException, request: LLMRequest) -> ModelError:
     wait = retry_after(headers)
     if cls is MediaLimit:
         return MediaLimit(text, limit=stated_media_limit(message), retry_after=wait)
+    if cls is ContextExceeded:
+        return context_exceeded(text, message, retry_after=wait)
     return cls(text, retry_after=wait)
 
 
@@ -1334,9 +1387,7 @@ def _status_class(status: int, message: str, request: LLMRequest) -> type[ModelE
         "too large" in text or "at most" in text or "exceed" in text or "maximum" in text
     ):
         return ConfigError  # the reply ceiling set at load is above what the model allows
-    if "image" in text:
-        if "too large" in text or "too many" in text or "exceed" in text:
-            return MediaLimit
-        if "invalid" in text or "unsupported" in text or "could not" in text:
-            return MediaRejected
+    media_error = image_error(text)
+    if media_error is not None:
+        return media_error
     return BadRequest

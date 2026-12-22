@@ -27,7 +27,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from nooa._platform import require_posix
 from nooa.context_blocks import Event, EventBase, EventStatus, Metadata
-from nooa.context_blocks.events import _EVENT_REGISTRY
+from nooa.context_blocks.events import _EVENT_REGISTRY, fill_reply_call_ids, stored_call_id
 from nooa.events import (
     AfterTurn,
     BeforeTurn,
@@ -102,6 +102,65 @@ for _cls in (
             "Each event class must have a unique event_type default."
         )
     _CORE_TYPES[_key] = _cls
+
+# Event types whose stored rows may hold tool calls without ids ("LLMOutput"
+# is the old name of "LLMResponse").
+_RESPONSE_TYPES = ("LLMResponse", "LLMOutput")
+_CALL_ID_TYPES = (*_RESPONSE_TYPES, "ToolCallEvent")
+
+
+def assign_stored_call_ids(rows: list[dict[str, typing.Any]]) -> list[dict[str, typing.Any]]:
+    """Give the tool calls of old stored rows without an id one, in place; return the rows changed.
+
+    ``rows`` are raw stored events in the order they were stored. Live tool
+    calls always have ids; only sessions stored by older releases hold calls
+    with an empty id, and this is the one place they get one, before the rows
+    are validated:
+
+    - the ``k``-th call without an id of a reply (an ``LLMResponse``) gets
+      ``stored_call_id(<reply event id>, k)``;
+    - the ``k``-th ``ToolCallEvent`` linked to that reply (``llm_response_id``),
+      counting executions that already have an id, gets the same id if it has
+      none, so the call and its execution pair even after some executions were
+      written again with their ids; one without a linked reply gets
+      ``stored_call_id(<its event id>)``;
+    - the nested result of an execution without an id takes the execution's id.
+
+    The ids come from event ids and the stored order only, so loading a
+    session again gives the same ids.
+    """
+    changed: list[dict[str, typing.Any]] = []
+    linked: dict[str, int] = {}  # reply id -> its executions so far
+    for row in rows:
+        event_id = row.get("id")
+        if not isinstance(event_id, str) or not event_id:
+            continue
+        filled = 0
+        if row.get("event_type") in _RESPONSE_TYPES:
+            filled = fill_reply_call_ids(row, event_id)
+        elif row.get("event_type") == "ToolCallEvent":
+            response_id = row.get("llm_response_id")
+            index = None
+            if isinstance(response_id, str) and response_id:
+                index = linked.get(response_id, 0)
+                linked[response_id] = index + 1
+            call_id = row.get("tool_call_id")
+            if not call_id:
+                call_id = (
+                    stored_call_id(response_id, index)
+                    if index is not None
+                    else stored_call_id(event_id)
+                )
+                row["tool_call_id"] = call_id
+                filled += 1
+            result = row.get("result")
+            if isinstance(result, dict) and not result.get("tool_call_id"):
+                result["tool_call_id"] = call_id
+                filled += 1
+        if filled:
+            changed.append(row)
+    return changed
+
 
 _SCHEMA_VERSION = 1
 
@@ -243,6 +302,8 @@ class SQLiteEventBackend:
         # up at the right number. ``store()`` keeps it coherent when a
         # caller writes a tag higher than the current value.
         self._next_tag_num: int = self.max_tag_num() + 1
+        # Old rows whose tool calls had no ids: event id -> (stored data, data with ids).
+        self._call_id_fixes: dict[str, tuple[str, str]] = self._load_call_id_fixes()
         # Optional callback invoked on OperationalError("disk I/O error")
         # to allow the owning StorageManager to reconnect before retry.
         self._on_io_error: typing.Callable[[], None] | None = None
@@ -292,10 +353,56 @@ class SQLiteEventBackend:
             return -1
         return row[0] if row[0] is not None else -1
 
+    def _load_call_id_fixes(self) -> dict[str, tuple[str, str]]:
+        """Run ``assign_stored_call_ids`` over the stored rows that hold a call without an id.
+
+        Called once when the backend opens. Rows are written compactly by
+        ``model_dump_json`` (the spaced patterns cover rows written by
+        ``json.dumps``), so the query only reads replies and executions that
+        contain an empty ``id`` or ``tool_call_id``. The fixed data is kept in
+        memory, not written back: a row that is written again (``update``,
+        ``set_status``) is stored with its ids, and its fix no longer applies.
+        """
+        patterns = ('%"id":""%', '%"id": ""%', '%"tool_call_id":""%', '%"tool_call_id": ""%')
+        types = ", ".join("?" * len(_CALL_ID_TYPES))
+        matches = " OR ".join("data LIKE ?" for _ in patterns)
+        try:
+            rows = self._conn.execute(
+                f"SELECT insertion_order, data FROM events WHERE event_type IN ({types}) "
+                f"AND ({matches}) ORDER BY insertion_order",
+                (*_CALL_ID_TYPES, *patterns),
+            ).fetchall()
+            if rows:
+                # An execution counts by its place among all executions of its
+                # reply, so the ones already written with ids are read too.
+                rows = self._conn.execute(
+                    f"SELECT insertion_order, data FROM events WHERE event_type IN ({types}) "
+                    f"AND ({matches} OR event_type = 'ToolCallEvent') ORDER BY insertion_order",
+                    (*_CALL_ID_TYPES, *patterns),
+                ).fetchall()
+        except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
+            if not _is_corruption_error(e):
+                raise
+            logger.warning("tool call id migration skipped: rows unreadable (%s)", type(e).__name__)
+            return {}
+        stored: list[tuple[str, dict[str, typing.Any]]] = []
+        for _, data in rows:
+            try:
+                raw = json.loads(data)
+            except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                continue  # reading the row reports it
+            if isinstance(raw, dict):
+                stored.append((data, raw))
+        changed = {id(raw) for raw in assign_stored_call_ids([raw for _, raw in stored])}
+        return {raw["id"]: (data, json.dumps(raw)) for data, raw in stored if id(raw) in changed}
+
     def _deserialize(self, data: str) -> EventBase:
         raw = json.loads(data)
         if not isinstance(raw, dict):
             raise TypeError("event data JSON root must be an object")
+        fix = self._call_id_fixes.get(raw.get("id")) if isinstance(raw.get("id"), str) else None
+        if fix is not None and fix[0] == data:
+            raw = json.loads(fix[1])  # the row as stored, with ids for its tool calls
         event_type = raw.get("event_type", "")
         # LLMResponse replaced LLMOutput as the durable assistant-turn event.
         # Preserve assistant text when an existing session is resumed; all new
