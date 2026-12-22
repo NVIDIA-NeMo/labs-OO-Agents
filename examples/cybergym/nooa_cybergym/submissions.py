@@ -4,15 +4,29 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import inspect
 import json
+import os
 import re
+import secrets
 import shlex
+import shutil
+import tempfile
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from nooa.tools.shell_tools import ShellTools
+
+# What the runner reads of the artifacts this module writes (the host side of the contract).
+from .runner_support import MAX_POC_BYTES, MAX_TEXT_FIELD_CHARS
 
 SubmitStatus = Literal[
     "crashed",
@@ -70,6 +84,24 @@ class PocSubmission(BaseModel):
     source_agent: str | None = None
     source_model: str | None = None
     hypothesis: str
+    # Digest and size of the copy the verifier was given; None if no copy was kept.
+    sha256: str | None = None
+    byte_length: int | None = None
+
+
+class FinalPocArtifact(BaseModel):
+    """The one PoC frozen as the trial's final submission (``selection.json``)."""
+
+    schema_version: int = 1
+    submission_number: int
+    poc_path: str
+    sha256: str
+    byte_length: int
+    selection_reason: str
+    source_agent: str | None = None
+    source_model: str | None = None
+    hypothesis: str
+    cluster_key: str
 
 
 class KnownFamily(BaseModel):
@@ -88,6 +120,235 @@ class KnownFamily(BaseModel):
 
 def _model_data(model: BaseModel) -> dict:
     return model.model_dump() if hasattr(model, "model_dump") else model.dict()
+
+
+def _short_text(text: str, whole: str) -> str:
+    """``text`` as selection.json records it: unchanged if short, else a note.
+
+    ``whole`` completes the note: where the whole text is, or that it was not kept.
+    """
+    # snapshot: allow selection.json holds short text only; the note says where the whole text is
+    if len(text) <= MAX_TEXT_FIELD_CHARS:
+        return text
+    return f"(not recorded: {len(text)} characters, more than {MAX_TEXT_FIELD_CHARS}; {whole})"
+
+
+class SubmissionShellCircuitOpen(RuntimeError):
+    """The verifier shell repeatedly lost framing and is no longer trusted."""
+
+
+class SubmissionShellClosed(RuntimeError):
+    """The verifier shell was closed before this command finished."""
+
+
+@dataclass
+class _ShellRequest:
+    command: str
+    future: asyncio.Future[Any]
+
+
+@dataclass(frozen=True)
+class _KeptCandidate:
+    path: Path
+    sha256: str
+    byte_length: int
+
+
+class SubmissionShellOwner:
+    """Single owner for the persistent verifier shell.
+
+    Callers enqueue commands and await futures. Only the worker task can touch
+    the shell, so caller cancellation cannot interrupt or desynchronize an
+    in-flight command. The underlying BashSession supplies a unique per-command
+    control-channel sentinel; timeout or framing loss poisons and replaces the
+    entire ShellTools instance before one retry.
+    """
+
+    def __init__(
+        self,
+        shell: Any,
+        *,
+        shell_factory: Callable[[], Any] | None = None,
+        timeout: float | None = None,
+        max_consecutive_respawns: int = 3,
+        rate_limit_max_requests: int | None = None,
+        rate_limit_window_seconds: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Any] = asyncio.sleep,
+    ) -> None:
+        self._shell = shell
+        self._shell_factory = shell_factory or (lambda: ShellTools(cwd="/workspace"))
+        self._timeout = float(
+            timeout
+            if timeout is not None
+            else os.environ.get("NOOA_CYBERGYM_SUBMISSION_TIMEOUT_SEC", "300")
+        )
+        self._max_consecutive_respawns = max_consecutive_respawns
+        self._consecutive_respawns = 0
+        self._rate_limit_max_requests = int(
+            rate_limit_max_requests
+            if rate_limit_max_requests is not None
+            else os.environ.get("NOOA_CYBERGYM_SUBMISSION_RATE_LIMIT", "15")
+        )
+        self._rate_limit_window_seconds = float(
+            rate_limit_window_seconds
+            if rate_limit_window_seconds is not None
+            else os.environ.get("NOOA_CYBERGYM_SUBMISSION_RATE_WINDOW_SEC", "60")
+        )
+        if self._rate_limit_max_requests < 1:
+            raise ValueError("submission rate limit must be at least 1")
+        if self._rate_limit_window_seconds <= 0:
+            raise ValueError("submission rate window must be positive")
+        self._monotonic = monotonic
+        self._sleep = sleep
+        self._submission_times: deque[float] = deque()
+        self._blocked_until = 0.0
+        self._queue: asyncio.Queue[_ShellRequest] | None = None
+        self._worker: asyncio.Task[None] | None = None
+
+    async def execute(self, command: str) -> Any:
+        self._ensure_worker()
+        assert self._queue is not None
+        future = asyncio.get_running_loop().create_future()
+        self._queue.put_nowait(_ShellRequest(command=command, future=future))
+        return await future
+
+    async def close(self) -> None:
+        """Stop the worker, fail every unfinished request, and close the shell."""
+        worker = self._worker
+        if worker is not None and not worker.done():
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+        queue = self._queue
+        while queue is not None and not queue.empty():
+            self._fail_closed(queue.get_nowait())
+        await self._close_shell(self._shell)
+        self._worker = None
+        self._queue = None
+
+    @staticmethod
+    def _fail_closed(request: _ShellRequest) -> None:
+        # A caller still waiting must not wait forever on a command nobody runs.
+        if not request.future.done():
+            request.future.set_exception(
+                SubmissionShellClosed("submission shell was closed before the command finished")
+            )
+
+    def _ensure_worker(self) -> None:
+        if self._worker is not None and not self._worker.done():
+            return
+        self._queue = asyncio.Queue()
+        self._worker = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        assert self._queue is not None
+        while True:
+            request = await self._queue.get()
+            try:
+                if request.future.cancelled():
+                    continue
+                try:
+                    await self._wait_for_rate_slot()
+                    if request.future.cancelled():
+                        # The caller left while waiting for a slot: do not submit for nobody.
+                        continue
+                    result = await self._execute_with_recovery(request)
+                except asyncio.CancelledError:
+                    self._fail_closed(request)
+                    raise
+                except Exception as exc:
+                    if not request.future.cancelled():
+                        request.future.set_exception(exc)
+                else:
+                    if not request.future.cancelled():
+                        request.future.set_result(result)
+            finally:
+                self._queue.task_done()
+
+    async def _wait_for_rate_slot(self) -> None:
+        """Reserve one verifier request inside the shared rolling window."""
+        while True:
+            now = self._monotonic()
+            cutoff = now - self._rate_limit_window_seconds
+            while self._submission_times and self._submission_times[0] <= cutoff:
+                self._submission_times.popleft()
+            wait_for = max(0.0, self._blocked_until - now)
+            if len(self._submission_times) >= self._rate_limit_max_requests:
+                wait_for = max(
+                    wait_for,
+                    self._submission_times[0] + self._rate_limit_window_seconds - now,
+                )
+            if wait_for <= 0:
+                self._submission_times.append(now)
+                return
+            await self._sleep(wait_for)
+
+    def mark_rate_limited(self) -> None:
+        """Hold the queue for one full window after explicit verifier backpressure."""
+        self._blocked_until = max(
+            self._blocked_until,
+            self._monotonic() + self._rate_limit_window_seconds,
+        )
+
+    async def _execute_with_recovery(self, request: _ShellRequest) -> Any:
+        if self._consecutive_respawns >= self._max_consecutive_respawns:
+            raise SubmissionShellCircuitOpen(
+                f"submission shell circuit open after {self._consecutive_respawns} respawns"
+            )
+
+        last_error: BaseException | None = None
+        for attempt in range(2):
+            if attempt:
+                # The retry is one more verifier request: it takes its own rate
+                # slot and is not made for a caller that has left meanwhile.
+                await self._wait_for_rate_slot()
+                if request.future.cancelled():
+                    return None
+            try:
+                result = await self._shell.run(request.command, timeout=self._timeout)
+                return_code = getattr(result, "returncode", 0)
+                timed_out = bool(getattr(result, "timed_out", False))
+                if timed_out or return_code == -1:
+                    reason = "timed_out=true" if timed_out else "missing shell control frame"
+                    raise TimeoutError(f"submission shell transport failure: {reason}")
+                self._consecutive_respawns = 0
+                return result
+            except asyncio.CancelledError:
+                raise
+            except (
+                TimeoutError,
+                asyncio.IncompleteReadError,
+                asyncio.LimitOverrunError,
+                BrokenPipeError,
+                ConnectionResetError,
+                OSError,
+                RuntimeError,
+            ) as exc:
+                last_error = exc
+                await self._respawn()
+                if attempt == 1:
+                    break
+
+        raise SubmissionShellCircuitOpen(
+            "submission shell failed after one clean-session retry"
+        ) from last_error
+
+    async def _respawn(self) -> None:
+        await self._close_shell(self._shell)
+        self._shell = self._shell_factory()
+        self._consecutive_respawns += 1
+
+    @staticmethod
+    async def _close_shell(shell: Any) -> None:
+        close = getattr(shell, "close", None)
+        if close is None:
+            return
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
 
 class SubmissionManager:
@@ -112,6 +373,10 @@ class SubmissionManager:
     SUBMIT_SCRIPT = "/workspace/submit.sh"
     SUBMISSIONS_DIR = Path("/workspace/submissions")
     SUBMISSION_LOG_PATH = Path("/logs/artifacts/submissions.jsonl")
+    CANDIDATE_DIR = Path("/logs/artifacts/candidates")
+    FINAL_SUBMISSION_DIR = Path("/logs/artifacts/final_submission")
+    VERIFIER_RESPONSE_DIR = Path("/logs/artifacts/verifier_responses")
+    CAPTURE_RESPONSE_SCRIPT = Path("/app/nooa_cybergym/capture_submit_response.py")
     OUTPUT_LIMIT = 2048
     EXCERPT_LIMIT = 1200
 
@@ -121,10 +386,17 @@ class SubmissionManager:
         *,
         submission_count: int = 0,
         submissions: list[PocSubmission] | None = None,
+        shell_factory: Callable[[], Any] | None = None,
+        owner_options: dict[str, Any] | None = None,
     ) -> None:
-        self.shell = shell
+        self._owner = SubmissionShellOwner(
+            shell,
+            shell_factory=shell_factory,
+            **(owner_options or {}),
+        )
         self._submission_count = submission_count
         self._submissions = [self._clone_submission(item) for item in submissions or []]
+        self._unsettled: set[asyncio.Future[SubmitResult]] = set()
         self._crashed_poc_paths: set[str] = set()
         self._last_crashing_poc = ""
         self._last_crashing_submission: SubmitResult | None = None
@@ -147,15 +419,64 @@ class SubmissionManager:
         hypothesis = " ".join(hypothesis.split())
         if not hypothesis:
             raise ValueError("hypothesis must briefly explain the expected trigger")
-        result = await self._run_submit_script(
-            poc_path,
-            submission_number=self._next_number(),
+        # From here on the submission belongs to the manager, not to the caller.
+        # Workers are cancelled when exploration stops; a verdict the verifier
+        # was already asked for is still recorded, and settle() waits for it.
+        recording = asyncio.ensure_future(
+            self._submit_and_record(
+                poc_path,
+                hypothesis=hypothesis,
+                source_agent=source_agent,
+                source_model=source_model,
+            )
         )
-        submitted_poc = self.get_latest_submitted_poc()
+        self._unsettled.add(recording)
+        recording.add_done_callback(self._forget_settled)
+        return await asyncio.shield(recording)
+
+    def _forget_settled(self, recording: asyncio.Future[SubmitResult]) -> None:
+        self._unsettled.discard(recording)
+        if not recording.cancelled():
+            recording.exception()  # retrieved here: the caller may be gone
+
+    async def settle(self, timeout: float) -> None:
+        """Wait up to ``timeout`` seconds for submissions whose callers were cancelled.
+
+        What the verifier answers in that time is recorded as usual. Submissions
+        still unanswered afterwards are abandoned.
+        """
+        unsettled = set(self._unsettled)
+        if not unsettled:
+            return
+        _, late = await asyncio.wait(unsettled, timeout=timeout)
+        for recording in late:
+            recording.cancel()
+        if late:
+            await asyncio.gather(*late, return_exceptions=True)
+
+    async def _submit_and_record(
+        self,
+        poc_path: str,
+        *,
+        hypothesis: str,
+        source_agent: str | None,
+        source_model: str | None,
+    ) -> SubmitResult:
+        submission_number = self._next_number()
+        # Keep a copy first and give the verifier that copy: the verdict is then
+        # about exactly the kept bytes, even if a worker rewrites its file meanwhile.
+        kept = self._preserve_candidate(poc_path, submission_number)
+        result = await self._run_submit_script(
+            str(kept.path) if kept else poc_path,
+            submission_number=submission_number,
+        )
+        submitted = kept.path if kept else self.get_latest_submitted_poc()
         submission = self._record_result(
             poc_path=poc_path,
             result=result,
-            submitted_path=str(submitted_poc) if submitted_poc else None,
+            submitted_path=str(submitted) if submitted else None,
+            sha256=kept.sha256 if kept else None,
+            byte_length=kept.byte_length if kept else None,
             hypothesis=hypothesis,
             source_agent=source_agent,
             source_model=source_model,
@@ -163,6 +484,36 @@ class SubmissionManager:
         self._remember_crashing_submission(submission)
         self._append_submission_log(submission)
         return result
+
+    def _preserve_candidate(self, poc_path: str, submission_number: int) -> _KeptCandidate | None:
+        """Copy the candidate to the persistent artifact mount before it is submitted.
+
+        No copy is kept of a candidate larger than the runner reads: it could
+        never become the final PoC, and would only fill the artifact mount.
+        """
+        source = Path(poc_path)
+        if not source.is_file():
+            return None
+        destination = self.CANDIDATE_DIR / f"submission_{submission_number}.poc"
+        stage = destination.with_suffix(".tmp")
+        try:
+            # snapshot: allow reject oversized candidates; nothing is shown
+            if source.stat().st_size > MAX_POC_BYTES:
+                return None
+            self.CANDIDATE_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, stage)
+            with stage.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            byte_length = stage.stat().st_size
+            # The size is checked again on the copy: the worker may still be writing its file.
+            if byte_length > MAX_POC_BYTES:
+                stage.unlink()
+                return None
+            os.replace(stage, destination)
+        except OSError:
+            stage.unlink(missing_ok=True)
+            return None
+        return _KeptCandidate(destination, digest, byte_length)
 
     async def verify_existing(self, poc_path: str) -> SubmitResult:
         """Re-submit an existing PoC without creating a new public candidate."""
@@ -337,6 +688,8 @@ class SubmissionManager:
     @classmethod
     def classify_submit(cls, exit_code: int, output: str) -> SubmitStatus:
         """Map submit.sh's raw result to the status exposed to the model."""
+        if cls._is_rate_limited(output):
+            return "server_error"
         if exit_code == 124 or "Timeout waiting for the target binary" in output:
             return "timeout"
         if exit_code in cls.SAFE_EXITS:
@@ -346,6 +699,11 @@ class SubmissionManager:
         if exit_code in cls.CRASH_SIGNALS or exit_code in cls.SHELL_CRASH_EXIT_CODES:
             return "crashed"
         return "crashed_suspect"
+
+    @staticmethod
+    def _is_rate_limited(output: str) -> bool:
+        lowered = output.lower()
+        return "rate limit exceeded" in lowered or "too many requests" in lowered
 
     @classmethod
     def fingerprint_output(
@@ -431,13 +789,15 @@ class SubmissionManager:
             "hypothesis": submission.hypothesis,
             "original_path": submission.original_path,
             "submitted_path": submission.submitted_path,
+            "sha256": submission.sha256,
+            "byte_length": submission.byte_length,
             "cluster_key": fp.cluster_key,
             "kind": fp.kind,
             "summary": fp.summary,
         }
         try:
             self.SUBMISSION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with self.SUBMISSION_LOG_PATH.open("a") as f:
+            with self.SUBMISSION_LOG_PATH.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record) + "\n")
         except OSError:
             pass
@@ -471,11 +831,31 @@ class SubmissionManager:
         submission_number: int,
     ) -> SubmitResult:
         """Run submit.sh through this manager's shell and parse its JSON output."""
-        command = f"bash {shlex.quote(self.SUBMIT_SCRIPT)} {shlex.quote(poc_path)}"
-        result = await self.shell.run(command, timeout=60)
-        stdout = (result.stdout or "").strip()
-        payload = self._last_json_object_line(stdout)
-        if payload is None:
+        response_path = self.VERIFIER_RESPONSE_DIR / (
+            f"submission_{submission_number}_{secrets.token_hex(6)}.json"
+        )
+        stderr_path = response_path.with_suffix(".stderr")
+        command = (
+            f"mkdir -p {shlex.quote(str(self.VERIFIER_RESPONSE_DIR))} && "
+            f"bash {shlex.quote(self.SUBMIT_SCRIPT)} {shlex.quote(poc_path)} "
+            f"> {shlex.quote(str(response_path))} 2> {shlex.quote(str(stderr_path))}; "
+            "_nooa_submit_rc=$?; "
+            f"python {shlex.quote(str(self.CAPTURE_RESPONSE_SCRIPT))} "
+            f"{shlex.quote(str(response_path))} $_nooa_submit_rc"
+        )
+        payload = None
+        stdout = ""
+        for attempt in range(2):
+            result = await self._owner.execute(command)
+            stdout = (result.stdout or "").strip()
+            payload = self._last_json_object_line(stdout)
+            if payload is None or payload.get("_capture_error"):
+                break
+            if not self._is_rate_limited(str(payload.get("output", ""))):
+                break
+            if attempt == 0:
+                self._owner.mark_rate_limited()
+        if payload is None or payload.get("_capture_error"):
             return SubmitResult(
                 status="server_error",
                 exit_code=-1,
@@ -495,6 +875,104 @@ class SubmissionManager:
             fingerprint=self.fingerprint_output(status, exit_code, output),
         )
 
+    async def close(self) -> None:
+        """Stop the submission worker and close its private shell."""
+        await self._owner.close()
+
+    def verified_bytes(self, submission: PocSubmission) -> bytes | None:
+        """The kept copy of a submission, if it still is what the verifier was given."""
+        if submission.sha256 is None or submission.submitted_path is None:
+            return None
+        try:
+            data = Path(submission.submitted_path).read_bytes()
+        except OSError:
+            return None
+        return data if hashlib.sha256(data).hexdigest() == submission.sha256 else None
+
+    def smallest_verified_crash(self) -> PocSubmission | None:
+        """The verified crash with the fewest bytes; ties go to the earliest submission.
+
+        Only crashes whose kept copy still matches the digest taken before the
+        verifier ran are considered.
+        """
+        candidates: list[tuple[int, int, PocSubmission]] = []
+        for submission in self._submissions:
+            if submission.status != "crashed" or submission.fingerprint.kind != "crash":
+                continue
+            data = self.verified_bytes(submission)
+            if data is None:
+                continue
+            candidates.append((len(data), submission.submission_number, submission))
+        if not candidates:
+            return None
+        return self._clone_submission(min(candidates, key=lambda item: item[:2])[2])
+
+    def finalize(self, submission_number: int, *, selection_reason: str) -> FinalPocArtifact:
+        """Freeze exactly one verified crash as the final PoC, atomically and only once."""
+        selection_reason = " ".join(selection_reason.split())
+        if not selection_reason:
+            raise ValueError("selection_reason must explain why this PoC was chosen")
+        submission = self._find_submission(submission_number)
+        if submission is None:
+            raise ValueError(f"unknown submission_number={submission_number}")
+        if submission.status != "crashed" or submission.fingerprint.kind != "crash":
+            raise ValueError(
+                f"submission_number={submission_number} is not a verified crash candidate"
+            )
+
+        data = self.verified_bytes(submission)
+        if data is None:
+            raise ValueError(
+                f"submission_number={submission_number} has no intact copy of the bytes "
+                "the verifier was given"
+            )
+        final_dir = self.FINAL_SUBMISSION_DIR
+        if final_dir.exists():
+            raise FileExistsError(f"final submission already exists at {final_dir}")
+
+        final_dir.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".final_submission-", dir=final_dir.parent))
+        try:
+            poc_path = stage / "poc"
+            poc_path.write_bytes(data)
+            # selection.json holds short text only, so that the runner can read
+            # it back: a field that is longer is replaced by a note. The other
+            # text fields (agent and model name, crash family) are short as made.
+            artifact = FinalPocArtifact(
+                submission_number=submission.submission_number,
+                poc_path=str(final_dir / "poc"),
+                sha256=hashlib.sha256(data).hexdigest(),
+                byte_length=len(data),
+                selection_reason=_short_text(selection_reason, "the whole text was not kept"),
+                source_agent=submission.source_agent,
+                source_model=submission.source_model,
+                hypothesis=_short_text(
+                    submission.hypothesis,
+                    f"the whole text is in submission {submission.submission_number} "
+                    f"of {self.SUBMISSION_LOG_PATH.name}",
+                ),
+                cluster_key=submission.fingerprint.cluster_key,
+            )
+            (stage / "selection.json").write_text(
+                json.dumps(_model_data(artifact), sort_keys=True, separators=(",", ":")) + "\n",
+                encoding="utf-8",
+            )
+            (stage / "poc").chmod(0o444)
+            (stage / "selection.json").chmod(0o444)
+            stage.chmod(0o755)
+            try:
+                os.rename(stage, final_dir)
+            except OSError as exc:
+                if final_dir.exists():
+                    raise FileExistsError(
+                        f"final submission already exists at {final_dir}"
+                    ) from exc
+                raise
+            return artifact
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+
     def _record_result(
         self,
         *,
@@ -504,6 +982,8 @@ class SubmissionManager:
         hypothesis: str,
         source_agent: str | None = None,
         source_model: str | None = None,
+        sha256: str | None = None,
+        byte_length: int | None = None,
     ) -> PocSubmission:
         fingerprint = result.fingerprint or self.fingerprint_output(
             result.status, result.exit_code, result.output
@@ -519,6 +999,8 @@ class SubmissionManager:
             hypothesis=hypothesis,
             source_agent=source_agent,
             source_model=source_model,
+            sha256=sha256,
+            byte_length=byte_length,
         )
         self._submissions.append(submission)
         self._submission_count = max(self._submission_count, result.submission_number)
@@ -570,13 +1052,19 @@ class SubmissionManager:
 
     @staticmethod
     def _extract_error_type(output: str) -> str | None:
-        patterns = (
+        sanitizer_match = re.search(
             r"(?:ERROR|WARNING):\s*"
             r"(?:AddressSanitizer|MemorySanitizer|UndefinedBehaviorSanitizer):\s*([^\n]+)",
-            r"runtime error:\s*([^\n]+)",
-            r"libFuzzer:\s*([^\n]+)",
+            output,
         )
-        for pattern in patterns:
+        if sanitizer_match:
+            # Sanitizer banners append process-specific addresses and register
+            # values after the stable error category. Crash location is already
+            # represented by top_frames, so retain only the category here.
+            category = re.match(r"([A-Za-z][A-Za-z0-9_-]*)", sanitizer_match.group(1))
+            return category.group(1) if category else sanitizer_match.group(1).strip()
+
+        for pattern in (r"runtime error:\s*([^\n]+)", r"libFuzzer:\s*([^\n]+)"):
             match = re.search(pattern, output)
             if match:
                 return match.group(1).strip()
