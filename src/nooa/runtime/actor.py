@@ -14,7 +14,7 @@ import math
 import time
 import types
 import warnings
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -262,25 +262,6 @@ _current_context_view_var: contextvars.ContextVar[Any] = contextvars.ContextVar(
 _decorator_context_var: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "decorator_context", default=None
 )
-
-
-@contextmanager
-def without_inherited_prompt_context() -> Iterator[None]:
-    """Run the body as a separate task, not a nested part of the caller's prompt.
-
-    Within it, the context the caller's methods pass down (``@strategy``
-    context blocks and scoped context blocks) is not inherited; it is back
-    on exit. Every place that starts such a separate model call (a history
-    summary, for example) uses this, so a new kind of inherited context is
-    dropped in one place.
-    """
-    decorator_token = _decorator_context_var.set(None)
-    scoped_token = _scoped_blocks_var.set(None)
-    try:
-        yield
-    finally:
-        _scoped_blocks_var.reset(scoped_token)
-        _decorator_context_var.reset(decorator_token)
 
 
 # Task-local stdout/stderr buffers for async-safe capture
