@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Composable context assembly contracts and reusable mechanisms."""
 
+import functools
 import logging
 from collections.abc import AsyncIterator, Iterable, Sequence
 from datetime import datetime
@@ -163,15 +164,19 @@ def apply_context_budget(
     call: "CurrentCall",
     evictable: Sequence[Block],
 ) -> tuple[ContextItem, ...]:
-    """Apply the call budget by replacing candidates in the supplied priority."""
+    """Apply the call budget by replacing candidates in the supplied priority.
+
+    Blocks are counted with the call's token counter (the model's
+    ``estimate_tokens``); without one, with the default estimate.
+    """
     limit = call.context_budget
     if limit is None:
         return tuple(items)
     counter = call.context_token_counter
     if counter is None:
-        from nooa.token_counter import char_approximate_token_counter
+        from nooa.llm.estimate import estimate_text_tokens
 
-        counter = char_approximate_token_counter
+        counter = functools.partial(estimate_text_tokens, None)  # no model: the default estimate
 
     result = list(items)
     total = sum(

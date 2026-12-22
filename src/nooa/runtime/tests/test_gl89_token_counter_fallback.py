@@ -4,9 +4,9 @@
 
 gl-89 history: an earlier revision raised a RuntimeError when token limits were
 set but the LLM had no count_tokens. That requirement has since been removed:
-the runtime now sizes eviction with a provider-calibrated chars→tokens ratio
-(prompt_tokens / total_chars from the last response, defaulting to ~4 chars per
-token). No LLM token counter is required, and there is no RuntimeError.
+the runtime now sizes eviction with the LLM's ``estimate_tokens`` (by default a
+chars→tokens ratio the adapter calibrates from reported usage, starting at ~4
+chars per token). No LLM token counter is required, and there is no RuntimeError.
 ``char_approximate_token_counter`` remains a public utility (the same 4-chars
 heuristic).
 """
@@ -45,8 +45,8 @@ class TestCharApproximateTokenCounter:
 
 
 class TestCalibratedFallback:
-    """Runtime needs no LLM count_tokens: eviction is sized with a
-    provider-calibrated chars→tokens ratio, not the LLM tokenizer."""
+    """Runtime needs no LLM count_tokens: eviction is sized with the LLM's
+    estimate_tokens (a calibrated chars→tokens ratio by default)."""
 
     def test_actor_has_no_get_token_counter(self):
         """_get_token_counter was removed long ago — no per-call counter lookup."""
@@ -56,14 +56,14 @@ class TestCalibratedFallback:
 
     def test_actor_does_not_require_an_llm_token_counter(self):
         """The old RuntimeError demanding an LLM count_tokens is gone; the
-        runtime defines a cold-start chars→tokens ratio instead."""
+        runtime sizes blocks with the LLM's estimate_tokens instead."""
         import inspect
 
         import nooa.runtime.actor as actor_mod
 
         source = inspect.getsource(actor_mod)
         assert "has no count_tokens method" not in source
-        assert "_DEFAULT_TOKENS_PER_CHAR" in source
+        assert "estimate_text_tokens" in source
 
     @pytest.mark.asyncio
     async def test_build_messages_without_llm_counter_does_not_raise(self):

@@ -8,7 +8,7 @@ import asyncio
 import inspect
 import json
 import threading
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
@@ -230,3 +230,68 @@ async def test_the_fake_llm_estimates_and_calibrates_without_changes():
     assert llm.estimate_tokens(request) == 250
     await llm.acall(request)
     assert llm.estimate_tokens(request) == 300
+
+
+# ---- callers ----
+
+
+async def test_the_runtime_budgets_blocks_with_the_llm_estimate():
+    """The actor counts each block, and the request, with the LLM's estimate."""
+    from nooa import Agent
+    from nooa.runtime.actor import _current_llm_var
+
+    seen: list[Any] = []
+    llm = fake_llm(capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": 8192}))
+    original = llm.estimate_tokens
+
+    def recording(items):
+        seen.append(items)
+        return original(items)
+
+    llm.estimate_tokens = recording  # type: ignore[method-assign]
+
+    class A(Agent, llm=llm):
+        async def respond(self, prompt: str) -> str:
+            """Respond."""
+            ...
+
+    agent = A()
+    token = _current_llm_var.set(llm)
+    try:
+        await agent.runtime._build_messages(type(agent).respond, call_args=(agent, "hi"))
+    finally:
+        _current_llm_var.reset(token)
+    blocks = seen[:-1]
+    assert blocks  # each budgeted block was counted as one text part
+    assert all(len(items) == 1 and isinstance(items[0], str) for items in blocks)
+    # the estimate of the request's turns stands in before usage is reported
+    assert agent.runtime.estimated_prompt_tokens == original(seen[-1])
+
+
+def test_the_summarizer_caps_its_input_with_the_summary_llm_estimate():
+    from nooa import Agent
+    from nooa.agents import SummarizationAgent
+    from nooa.events import Message
+
+    llm = fake_llm(capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": 2000}))
+    counted: list[object] = []
+    original = llm.estimate_tokens
+
+    def counting(items):
+        counted.append(items)
+        return original(items)
+
+    llm.estimate_tokens = counting  # type: ignore[method-assign]
+
+    class A(Agent, llm=llm):
+        async def chat(self, m: str) -> str:
+            """Chat."""
+            ...
+
+    agent = A()
+    for i in range(10):
+        agent.event_manager.add(Message(content=f"event {i}"))
+    summarizer = SummarizationAgent(agent)
+    tags = agent.event_manager.keys()
+    summarizer._render_range_to_markdown(tags[0], tags[-1])
+    assert len(counted) == 10

@@ -35,7 +35,6 @@ from nooa.config.strategy_config import PredictConfig
 from nooa.decorators import strategy
 from nooa.metaclass import no_trace
 from nooa.strategies import PredictStrategy
-from nooa.token_counter import char_approximate_token_counter
 
 logger = logging.getLogger(__name__)
 
@@ -728,14 +727,14 @@ class SummarizationAgent(Agent):
         # always fits. See _input_token_budget for the budget derivation.
         budget = self._input_token_budget()
         if budget is not None:
-            count = char_approximate_token_counter
+            summary_llm = self._summary_llm()
             kept: list[str] = []
             used = 0
             dropped = 0
             sep = 4  # "\n\n" between parts, counted approximately
             # Walk newest -> oldest so the most recent survive the cap.
             for part in reversed(rendered):
-                cost = count(part) + sep
+                cost = summary_llm.estimate_tokens((part,)) + sep
                 if used + cost > budget and kept:
                     dropped = len(rendered) - len(kept)
                     break
