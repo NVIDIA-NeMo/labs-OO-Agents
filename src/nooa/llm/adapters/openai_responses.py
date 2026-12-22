@@ -25,7 +25,10 @@ the top-level ``instructions`` field can't keep instructions in place):
   ``explicit`` mode: then the input content part before each of the last four
   boundaries gets a ``prompt_cache_breakpoint``.
 - An ``output_type`` is asked for as ``text_format`` says (``json_schema``,
-  ``json_object``, or unset: only an instruction with the schema). The answer
+  ``json_object``, or unset: only an instruction with the schema). Without
+  ``json_schema`` the instruction ends the last user input (a new user
+  message when the input ends otherwise), not a trailing ``developer``
+  message, which some servers take only at the start. The answer
   is the text of the ``final_answer`` messages, else of those that are not
   ``commentary``.
 - With ``image_generation`` set, the API's built-in tool is sent, and each
@@ -81,6 +84,7 @@ from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
+    add_input_text,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
@@ -474,7 +478,7 @@ class OpenAIResponsesAdapter(LLMAdapterBase):
             return wrapped
         if output_format == "json_object":
             text["format"] = {"type": "json_object"}
-        body["input"].append(_message(self.settings.instruction_role, json_instruction(schema)))
+        add_input_text(body["input"], json_instruction(schema))
         return wrapped
 
     # ---- response ----

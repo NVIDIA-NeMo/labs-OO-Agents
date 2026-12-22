@@ -26,6 +26,7 @@ from nooa.llm import (
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
+    add_input_text,
     add_user_text,
     check_extra_fields,
     check_standard_settings,
@@ -95,6 +96,29 @@ def test_add_user_text_joins_a_last_user_message_or_adds_one():
     add_user_text(messages, "D")
     assert messages[-1] == {"role": "user", "content": "D"}
     assert [m["role"] for m in messages] == ["system", "user", "user", "tool", "user"]
+
+
+def test_add_input_text_joins_a_last_user_message_or_adds_one():
+    items: list[dict] = [{"type": "message", "role": "developer", "content": "S"}]
+    add_input_text(items, "A")
+    assert items[-1] == {"type": "message", "role": "user", "content": "A"}
+    add_input_text(items, "B")
+    assert items[-1] == {"type": "message", "role": "user", "content": "A\n\nB"}
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
+    items.append({"type": "message", "role": "user", "content": [image]})
+    add_input_text(items, "C")
+    assert items[-1]["content"] == [image, {"type": "input_text", "text": "C"}]
+    items.append({"type": "function_call_output", "call_id": "1", "output": "r"})
+    add_input_text(items, "D")
+    assert items[-1] == {"type": "message", "role": "user", "content": "D"}
+    kinds = [(i["type"], i.get("role")) for i in items]
+    assert kinds == [
+        ("message", "developer"),
+        ("message", "user"),
+        ("message", "user"),
+        ("function_call_output", None),
+        ("message", "user"),
+    ]
 
 
 def test_json_instruction():
