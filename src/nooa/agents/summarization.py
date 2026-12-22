@@ -40,8 +40,6 @@ from nooa.token_counter import char_approximate_token_counter
 logger = logging.getLogger(__name__)
 
 _in_summary_fork = contextvars.ContextVar("in_summary_fork", default=False)
-# Upper bound on the summary requests of one forced compaction (compact_now).
-_MAX_COMPACTION_PASSES = 6
 
 
 # CodeAct tools whose ``code`` argument may carry a final ``return_result``.
@@ -594,137 +592,8 @@ class SummarizationAgent(Agent):
 
     @hidden
     @no_trace
-    def _compaction_keep(self) -> int:
-        """How many of the most recent events a forced compaction keeps as they are."""
-        keep = getattr(getattr(self, "config", None), "preserve_recent", None)
-        return keep if isinstance(keep, int) and keep >= 0 else 2
-
-    @hidden
-    @no_trace
-    async def compact_now(self) -> bool:
-        """Summarize the older history now and apply it at once; True if the history changed.
-
-        The runtime calls this when the model refused a request as too long
-        for its context window (forced compaction); it then rebuilds the
-        request and sends it once more. Every event older than the most
-        recent ones (``preserve_recent`` of the config, else 2) collapses
-        into summaries. A summary still running is awaited and applied first.
-
-        The older history is usually too long for one summary request too, so
-        it is summarized in passes, oldest first: each pass takes the oldest
-        events that fit the summary LLM's input budget (``_input_token_budget``,
-        its context window less the reply reserve) and collapses them into one
-        summary, which the next pass summarizes again with the following
-        events. A pass that fails is tried once more with half as much. At most
-        ``_MAX_COMPACTION_PASSES`` passes; a failure leaves the history as the
-        passes before it left it. Returns False when nothing changed.
-        """
-        manager = self.target_event_manager
-        if manager is None or _in_summary_fork.get():
-            return False
-        if self._pending_task is not None:
-            await asyncio.gather(self._pending_task, return_exceptions=True)
-            applied = self._apply_pending_summary()
-        else:
-            applied = False
-        budget = self._input_token_budget()
-        count = char_approximate_token_counter
-        keep = self._compaction_keep()
-        changed = False
-        for _ in range(_MAX_COMPACTION_PASSES):
-            pairs = list(manager.items())
-            # Never collapse part of a tool-call turn that stays in the kept events.
-            cut = _turn_safe_cut(pairs, max(len(pairs) - keep, 0) if keep else len(pairs))
-            selected = pairs[:cut]
-            # After a pass the summary is the oldest event: done once it is alone.
-            if not selected or (changed and len(selected) < 2):
-                break
-            chunk, size = self._compaction_chunk(selected, budget, count, merge=changed)
-            if not chunk:
-                break  # nothing more fits the budget with the previous summary
-            start, end = chunk[0][0], chunk[-1][0]
-            try:
-                # The source is exactly the events the pass collapses.
-                text = "\n\n".join(
-                    part for _, part in self._rendered_events(chunk, model_visible_only=True)
-                )
-            except Exception:
-                logger.warning(
-                    "Could not prepare the summary source; history is unchanged", exc_info=True
-                )
-                break
-            summary = await self._forced_summary(text, start, end) if text else None
-            if not summary:
-                if len(chunk) <= (2 if changed else 1):
-                    break  # nothing smaller left to try
-                budget = max(1, size // 2)
-                continue
-            try:
-                manager.collapse(start, end, summary)
-            except Exception:
-                logger.warning("Failed to apply the forced summary", exc_info=True)
-                break
-            changed = True
-            if end == selected[-1][0]:
-                break
-        return changed or applied
-
-    @hidden
-    @no_trace
-    def _compaction_chunk(
-        self,
-        selected: list[tuple[str, "EventBase"]],
-        budget: int | None,
-        count: "Callable[[str], int]",
-        *,
-        merge: bool,
-    ) -> tuple[list[tuple[str, "EventBase"]], int]:
-        """The oldest events of ``selected`` that fit ``budget`` tokens, and their size.
-
-        Sized as the summary source renders them. The chunk never ends inside
-        a tool-call turn. A first pass takes at least one event; a ``merge``
-        (the first event is the previous pass's summary, which alone makes no
-        progress) needs the summary and at least one more event within the
-        budget, else the chunk is empty: the pass stops instead of collapsing
-        events its source could not hold. Without a budget, all of ``selected``.
-        """
-        rendered = self._rendered_events(selected, model_visible_only=True)
-        sizes = {tag: count(text) + 4 for tag, text in rendered}
-        minimum = 2 if merge else 1
-        chunk: list[tuple[str, EventBase]] = []
-        used = 0
-        for tag, event in selected:
-            cost = sizes.get(tag, 0)
-            if budget is not None and used + cost > budget and (merge or chunk):
-                break
-            chunk.append((tag, event))
-            used += cost
-        cut = _turn_safe_cut(selected, len(chunk))
-        if cut < minimum:
-            return [], 0
-        chunk = chunk[:cut]  # snapshot: allow pick whole events for one summary request
-        return chunk, sum(sizes.get(tag, 0) for tag, _ in chunk)
-
-    @hidden
-    @no_trace
-    async def _forced_summary(self, text: str, start: str, end: str) -> str | None:
-        """Summarize ``text`` (events ``start``..``end``) as a separate task; None on failure."""
-        from nooa.runtime.actor import without_inherited_prompt_context
-
-        # A separate task, not a nested continuation of the parent's prompt.
-        token = _in_summary_fork.set(True)
-        try:
-            with without_inherited_prompt_context():
-                await self._run_summarization(text, start, end)
-        finally:
-            _in_summary_fork.reset(token)
-        summary, self._pending_summary = self._pending_summary, None
-        return summary if isinstance(summary, str) and summary.strip() else None
-
-    @hidden
-    @no_trace
-    def _apply_pending_summary(self) -> bool:
-        """Apply a completed summary to the target event manager; True if it was applied.
+    def _apply_pending_summary(self) -> None:
+        """Apply a completed summary to the target event manager.
 
         Called only from ``_handle_before_turn``. Running exclusively at
         the turn boundary guarantees the next ``_build_messages()`` sees
@@ -732,9 +601,11 @@ class SummarizationAgent(Agent):
         check at AfterTurn reads fresh stats — no cascade from stale
         cached totals possible.
         """
-        if self._pending_task is None or not self._pending_task.done():
-            return False
-        applied = False
+        if self._pending_task is None:
+            return
+
+        if not self._pending_task.done():
+            return
 
         # Get the result (summary is stored in _pending_summary by _run_summarization)
         if self._pending_summary is not None and self._pending_range is not None:
@@ -742,7 +613,6 @@ class SummarizationAgent(Agent):
             try:
                 assert self.target_event_manager is not None
                 self.target_event_manager.collapse(start_tag, end_tag, self._pending_summary)
-                applied = True
                 logger.debug(f"Applied summary: {start_tag} -> {end_tag}")
             except Exception as e:
                 logger.warning(f"Failed to apply summary: {e}")
@@ -751,7 +621,6 @@ class SummarizationAgent(Agent):
         self._pending_task = None
         self._pending_range = None
         self._pending_summary = None
-        return applied
 
     # -------------------------------------------------------------------------
     # Utility methods
@@ -794,51 +663,6 @@ class SummarizationAgent(Agent):
 
     @hidden
     @no_trace
-    def _rendered_events(
-        self, events: "Sequence[tuple[str, EventBase]]", *, model_visible_only: bool = False
-    ) -> list[tuple[str, str]]:
-        """``(tag, markdown)`` of each event as the summary source shows it.
-
-        ``model_visible_only`` skips records the model never sees (metadata,
-        runtime and empty events).
-        """
-        if model_visible_only:
-            from nooa.context_view import is_model_visible
-
-            events = [(tag, event) for tag, event in events if is_model_visible(event)]
-        if not events:
-            return []
-
-        from nooa.context_blocks import (
-            BlockMetadata,
-            ResolvedBlock,
-            Role,
-            format_message_content,
-        )
-        from nooa.context_blocks.utils import truncating_pformat
-
-        event_format = None
-        if self._target_agent is not None:
-            target_truncation = getattr(self._target_agent, "_truncation", None)
-            if target_truncation is not None:
-                event_format = target_truncation.event_format
-        format_kwargs = event_format.model_dump() if event_format is not None else {}
-
-        rendered: list[tuple[str, str]] = []
-        for tag, event in events:
-            event_role = getattr(event, "_role", Role.USER)
-            body = truncating_pformat(event, **format_kwargs)
-            block = ResolvedBlock(
-                key=f"event_{tag}",
-                content=body,
-                role=event_role,
-                metadata=BlockMetadata(tag=str(tag)),
-            )
-            rendered.append((tag, format_message_content(block, "markdown")))
-        return rendered
-
-    @hidden
-    @no_trace
     def _render_range_to_markdown(
         self, start_tag: str, end_tag: str, *, model_visible_only: bool = False
     ) -> str:
@@ -860,11 +684,40 @@ class SummarizationAgent(Agent):
             return ""
 
         events = self._get_events_in_range(start_tag, end_tag)
-        rendered = [
-            text for _, text in self._rendered_events(events, model_visible_only=model_visible_only)
-        ]
-        if not rendered:
+        if model_visible_only:
+            from nooa.context_view import is_model_visible
+
+            events = [(tag, event) for tag, event in events if is_model_visible(event)]
+
+        if not events:
             return ""
+
+        from nooa.context_blocks import (
+            BlockMetadata,
+            ResolvedBlock,
+            Role,
+            format_message_content,
+        )
+        from nooa.context_blocks.utils import truncating_pformat
+
+        event_format = None
+        if self._target_agent is not None:
+            target_truncation = getattr(self._target_agent, "_truncation", None)
+            if target_truncation is not None:
+                event_format = target_truncation.event_format
+        format_kwargs = event_format.model_dump() if event_format is not None else {}
+
+        rendered: list[str] = []
+        for tag, event in events:
+            event_role = getattr(event, "_role", Role.USER)
+            body = truncating_pformat(event, **format_kwargs)
+            block = ResolvedBlock(
+                key=f"event_{tag}",
+                content=body,
+                role=event_role,
+                metadata=BlockMetadata(tag=str(tag)),
+            )
+            rendered.append(format_message_content(block, "markdown"))
 
         # Total-input cap. Per-event ``event_format`` bounds each event's fields,
         # but the SUM across a long range can still exceed the summarizer's own
@@ -934,46 +787,6 @@ class SummarizationAgent(Agent):
 # =============================================================================
 # Helper Functions
 # =============================================================================
-def _turn_safe_cut(pairs: "Sequence[tuple[str, EventBase]]", cut: int) -> int:
-    """``cut`` moved back so that ``pairs[:cut]`` never splits a tool-call turn.
-
-    A response whose tool calls or outputs fall after the cut stays with them
-    in the part after it. A split turn is dropped from replay, so the next
-    request would lose the calls' results.
-    """
-    from nooa.context_blocks.events import ToolCallEvent
-    from nooa.events import PythonOutput
-    from nooa.llm_types import LLMResponse
-
-    call_turn = {
-        event.tool_call_id: event.llm_response_id
-        for _, event in pairs
-        if isinstance(event, ToolCallEvent) and event.llm_response_id is not None
-    }
-    while 0 < cut < len(pairs):
-        response_at = {
-            event.id: index
-            for index, (_, event) in enumerate(pairs[:cut])
-            if isinstance(event, LLMResponse)
-        }
-        split = [
-            response_at[turn]
-            for _, event in pairs[cut:]
-            for turn in (
-                event.llm_response_id
-                if isinstance(event, ToolCallEvent)
-                else call_turn.get(event.tool_call_id)
-                if isinstance(event, PythonOutput)
-                else None,
-            )
-            if turn in response_at
-        ]
-        if not split:
-            break
-        cut = min(split)
-    return cut
-
-
 def _failure_reason(exc: BaseException) -> str:
     """``exc`` and its causes as one line, for logs, metrics and SummarizationError.
 
@@ -1120,8 +933,38 @@ class TokenBudgetSummarizer(SummarizationAgent):
         turn is dropped from replay, so the next request would no longer carry
         every event to summarize and the cached checkpoint could not run.
         """
+        from nooa.context_blocks.events import ToolCallEvent
+        from nooa.events import PythonOutput
+        from nooa.llm_types import LLMResponse
+
         keep = self.config.preserve_recent
-        cut = _turn_safe_cut(pairs, max(len(pairs) - keep, 0) if keep else len(pairs))
+        cut = max(len(pairs) - keep, 0) if keep else len(pairs)
+        while 0 < cut < len(pairs):
+            response_at = {
+                event.id: index
+                for index, (_, event) in enumerate(pairs[:cut])
+                if isinstance(event, LLMResponse)
+            }
+            call_turn = {
+                event.tool_call_id: event.llm_response_id
+                for _, event in pairs
+                if isinstance(event, ToolCallEvent) and event.llm_response_id is not None
+            }
+            split = [
+                response_at[turn]
+                for _, event in pairs[cut:]
+                for turn in (
+                    event.llm_response_id
+                    if isinstance(event, ToolCallEvent)
+                    else call_turn.get(event.tool_call_id)
+                    if isinstance(event, PythonOutput)
+                    else None,
+                )
+                if turn in response_at
+            ]
+            if not split:
+                break
+            cut = min(split)
         return tuple((tag, event.id) for tag, event in pairs[:cut])
 
     @hidden
@@ -1417,7 +1260,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
 
     @hidden
     @no_trace
-    def _apply_pending_summary(self) -> bool:
+    def _apply_pending_summary(self) -> None:
         if self._pending_task is not None and self._pending_task.done():
             if self._pending_source and self._pending_range:
                 try:
@@ -1429,7 +1272,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                     logger.warning("Discarding stale summary: source events changed")
                     self._pending_summary = None
             self._pending_source = None
-        return super()._apply_pending_summary()
+        super()._apply_pending_summary()
 
     @classmethod
     def install(
