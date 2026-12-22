@@ -8,6 +8,7 @@ The stored assistant turn (``LLMResponse``, an event) holds the parts of
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from collections.abc import Iterable, Mapping
@@ -26,7 +27,7 @@ from pydantic import (
 
 from nooa._immutable_json import freeze, json_containers
 from nooa.agentdoc import spec
-from nooa.context_blocks.events import EventBase
+from nooa.context_blocks.events import EventBase, fill_reply_call_ids
 from nooa.context_blocks.roles import Role
 from nooa.llm import types as llm
 from nooa.llm.types import Output, Reasoning, Text, ToolCall
@@ -587,7 +588,15 @@ class LLMResponse(EventBase):
 
     @classmethod
     def __restore_snapshot__(cls, data: dict[str, Any]) -> LLMResponse:
-        """Migrate flat archives before a generic loader filters unknown fields."""
+        """Migrate flat archives before a generic loader filters unknown fields.
+
+        A reply archived by an older release can hold tool calls without an id;
+        they get the same ids as when its session is loaded from storage.
+        """
+        event_id = data.get("id") if isinstance(data, dict) else None
+        if isinstance(event_id, str) and event_id:
+            data = copy.deepcopy(data)
+            fill_reply_call_ids(data, event_id)
         return cls.model_validate(data, context={"archive": True})
 
     def replace_parts(self, parts: tuple[AssistantPart, ...]) -> LLMResponse:

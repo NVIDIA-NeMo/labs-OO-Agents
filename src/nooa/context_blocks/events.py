@@ -49,6 +49,36 @@ def stored_call_id(event_id: str, index: int | None = None) -> str:
     return base if index is None else f"{base}_{index}"
 
 
+def reply_tool_calls(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """The stored tool calls of a raw reply row, in order: its parts, or a flat row's ``tool_calls``."""
+    if "parts" in row:
+        items, flat = row["parts"], False
+    else:
+        items, flat = row.get("tool_calls"), True
+    if not isinstance(items, (list, tuple)):
+        return []
+    return [
+        item
+        for item in items
+        if isinstance(item, dict) and (flat or item.get("kind") == "tool_call")
+    ]
+
+
+def fill_reply_call_ids(row: dict[str, Any], event_id: str) -> int:
+    """Give the ``k``-th tool call without an id of a raw reply row ``stored_call_id(event_id, k)``.
+
+    Changes ``row`` in place and returns how many calls got an id. Only data
+    stored by older releases has calls without an id; storage and snapshot
+    restore both repair it with this before validating.
+    """
+    filled = 0
+    for call in reply_tool_calls(row):
+        if not call.get("id"):
+            call["id"] = stored_call_id(event_id, filled)
+            filled += 1
+    return filled
+
+
 # === Global Event Registry ===
 
 # Mapping of event_type string -> EventBase subclass.

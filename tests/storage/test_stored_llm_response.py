@@ -335,3 +335,44 @@ def test_from_response_keeps_an_unknown_cost_unknown_and_a_text_reply_stops():
     event = LLMResponse.from_response(response)
     assert event.finish_reason == "stop"
     assert event.usage is not None and event.usage.cost_usd is None
+
+
+def test_an_execution_written_again_keeps_its_place_in_the_batch():
+    """Only the second execution still lacks an id: it still pairs with the second call."""
+    from nooa.context_view import replayable
+
+    call = {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
+    response = {**OLD_ROW, "id": "0123456789abcdef-rest", "parts": [call, call]}
+    ids = ["call_0123456789abcdef_0", "call_0123456789abcdef_1"]
+    executions = [
+        {
+            "event_type": "ToolCallEvent",
+            "id": f"fedcba987654321{n}-rest",
+            "tool_call_id": ids[0] if n == 0 else "",  # the first was written again
+            "name": "run",
+            "arguments": {},
+            "llm_response_id": response["id"],
+            "result": {
+                "tool_call_id": ids[0] if n == 0 else "",
+                "content": f"ok {n}",
+                "result_status": "complete",
+            },
+        }
+        for n in range(2)
+    ]
+    backend = _backend_with_rows([("1", response), ("2", executions[0]), ("3", executions[1])])
+    events = [backend.get(tag) for tag in ("1", "2", "3")]
+    assert [call.id for call in events[0].tool_calls] == ids
+    assert [event.tool_call_id for event in events[1:]] == ids
+    assert replayable(events) == tuple(events)
+
+
+def test_an_archived_reply_with_calls_without_ids_restores_from_a_snapshot():
+    call = {"kind": "tool_call", "native": None, "id": "", "name": "run", "arguments": "{}"}
+    archived = {**OLD_ROW, "id": "0123456789abcdef-rest", "parts": [call, dict(call)]}
+    restored = LLMResponse.__restore_snapshot__(archived)
+    assert [c.id for c in restored.tool_calls] == [
+        "call_0123456789abcdef_0",
+        "call_0123456789abcdef_1",
+    ]
+    assert archived["parts"][0]["id"] == ""  # the archive itself is not changed

@@ -27,7 +27,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from nooa._platform import require_posix
 from nooa.context_blocks import Event, EventBase, EventStatus, Metadata
-from nooa.context_blocks.events import _EVENT_REGISTRY, stored_call_id
+from nooa.context_blocks.events import _EVENT_REGISTRY, fill_reply_call_ids, stored_call_id
 from nooa.events import (
     AfterTurn,
     BeforeTurn,
@@ -109,21 +109,6 @@ _RESPONSE_TYPES = ("LLMResponse", "LLMOutput")
 _CALL_ID_TYPES = (*_RESPONSE_TYPES, "ToolCallEvent")
 
 
-def _response_calls(row: dict[str, typing.Any]) -> list[dict[str, typing.Any]]:
-    """The stored tool calls of a reply row, in order: its parts, or a flat row's ``tool_calls``."""
-    if "parts" in row:
-        items, flat = row["parts"], False
-    else:
-        items, flat = row.get("tool_calls"), True
-    if not isinstance(items, list):
-        return []
-    return [
-        item
-        for item in items
-        if isinstance(item, dict) and (flat or item.get("kind") == "tool_call")
-    ]
-
-
 def assign_stored_call_ids(rows: list[dict[str, typing.Any]]) -> list[dict[str, typing.Any]]:
     """Give the tool calls of old stored rows without an id one, in place; return the rows changed.
 
@@ -134,36 +119,38 @@ def assign_stored_call_ids(rows: list[dict[str, typing.Any]]) -> list[dict[str, 
 
     - the ``k``-th call without an id of a reply (an ``LLMResponse``) gets
       ``stored_call_id(<reply event id>, k)``;
-    - the ``k``-th ``ToolCallEvent`` without an id linked to that reply
-      (``llm_response_id``) gets the same id, so the call and its execution
-      pair; one without a linked reply gets ``stored_call_id(<its event id>)``;
+    - the ``k``-th ``ToolCallEvent`` linked to that reply (``llm_response_id``),
+      counting executions that already have an id, gets the same id if it has
+      none, so the call and its execution pair even after some executions were
+      written again with their ids; one without a linked reply gets
+      ``stored_call_id(<its event id>)``;
     - the nested result of an execution without an id takes the execution's id.
 
     The ids come from event ids and the stored order only, so loading a
     session again gives the same ids.
     """
     changed: list[dict[str, typing.Any]] = []
-    linked: dict[str, int] = {}  # reply id -> its executions without an id so far
+    linked: dict[str, int] = {}  # reply id -> its executions so far
     for row in rows:
         event_id = row.get("id")
         if not isinstance(event_id, str) or not event_id:
             continue
         filled = 0
         if row.get("event_type") in _RESPONSE_TYPES:
-            for call in _response_calls(row):
-                if not call.get("id"):
-                    call["id"] = stored_call_id(event_id, filled)
-                    filled += 1
+            filled = fill_reply_call_ids(row, event_id)
         elif row.get("event_type") == "ToolCallEvent":
+            response_id = row.get("llm_response_id")
+            index = None
+            if isinstance(response_id, str) and response_id:
+                index = linked.get(response_id, 0)
+                linked[response_id] = index + 1
             call_id = row.get("tool_call_id")
             if not call_id:
-                response_id = row.get("llm_response_id")
-                if isinstance(response_id, str) and response_id:
-                    index = linked.get(response_id, 0)
-                    linked[response_id] = index + 1
-                    call_id = stored_call_id(response_id, index)
-                else:
-                    call_id = stored_call_id(event_id)
+                call_id = (
+                    stored_call_id(response_id, index)
+                    if index is not None
+                    else stored_call_id(event_id)
+                )
                 row["tool_call_id"] = call_id
                 filled += 1
             result = row.get("result")
@@ -381,8 +368,8 @@ class SQLiteEventBackend:
         matches = " OR ".join("data LIKE ?" for _ in patterns)
         try:
             rows = self._conn.execute(
-                f"SELECT data FROM events WHERE event_type IN ({types}) AND ({matches}) "
-                "ORDER BY insertion_order",
+                f"SELECT insertion_order, data FROM events WHERE event_type IN ({types}) "
+                f"AND ({matches}) ORDER BY insertion_order",
                 (*_CALL_ID_TYPES, *patterns),
             ).fetchall()
         except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
@@ -390,8 +377,16 @@ class SQLiteEventBackend:
                 raise
             logger.warning("tool call id migration skipped: rows unreadable (%s)", type(e).__name__)
             return {}
+        if rows:
+            # An execution counts by its place among all executions of its
+            # reply, so the ones already written with ids are read too.
+            rows = self._conn.execute(
+                f"SELECT insertion_order, data FROM events WHERE event_type IN ({types}) "
+                f"AND ({matches} OR event_type = 'ToolCallEvent') ORDER BY insertion_order",
+                (*_CALL_ID_TYPES, *patterns),
+            ).fetchall()
         stored: list[tuple[str, dict[str, typing.Any]]] = []
-        for (data,) in rows:
+        for _, data in rows:
             try:
                 raw = json.loads(data)
             except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
