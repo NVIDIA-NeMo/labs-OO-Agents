@@ -65,16 +65,17 @@ def reply_tool_calls(row: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def fill_reply_call_ids(row: dict[str, Any], event_id: str) -> int:
-    """Give the ``k``-th tool call without an id of a raw reply row ``stored_call_id(event_id, k)``.
+    """Give the ``k``-th tool call of a raw reply row, if it has no id, ``stored_call_id(event_id, k)``.
 
     Changes ``row`` in place and returns how many calls got an id. Only data
     stored by older releases has calls without an id; storage and snapshot
     restore both repair it with this before validating.
     """
     filled = 0
-    for call in reply_tool_calls(row):
+    for index, call in enumerate(reply_tool_calls(row)):
         if not call.get("id"):
-            call["id"] = stored_call_id(event_id, filled)
+            # Numbered by place among all the reply's calls, as executions are.
+            call["id"] = stored_call_id(event_id, index)
             filled += 1
     return filled
 

@@ -284,6 +284,40 @@ def test_calls_stored_without_ids_get_matching_ids():
     llm.LLMRequest(turns=turns)
 
 
+def test_a_reply_with_some_call_ids_numbers_the_missing_one_like_its_execution():
+    # An old reply whose first call kept its id: the second call and its
+    # execution both count by their place among all the reply's calls.
+    reply_row = {
+        "event_type": "LLMResponse",
+        "id": "0123456789abcdef-mixed",
+        "tag": "2",
+        "finish_reason": "tool_calls",
+        "parts": [
+            {"kind": "tool_call", "id": "kept", "name": "run", "arguments": "{}"},
+            {"kind": "tool_call", "id": "", "name": "run", "arguments": "{}"},
+        ],
+    }
+    rows = [reply_row]
+    for n, call_id in enumerate(("kept", "")):
+        rows.append(
+            {
+                "event_type": "ToolCallEvent",
+                "id": f"fedcba987654321{n}-exec",
+                "tag": str(3 + n),
+                "tool_call_id": call_id,
+                "name": "run",
+                "arguments": {},
+                "llm_response_id": reply_row["id"],
+                "result": {"tool_call_id": call_id, "content": f"result {n}"},
+            }
+        )
+    assign_stored_call_ids(rows)
+    reply = LLMResponse.model_validate(reply_row)
+    second = ToolCallEvent.model_validate(rows[2])
+    assert [c.id for c in reply.tool_calls] == ["kept", stored_call_id(reply.id, 1)]
+    assert second.tool_call_id == second.result.tool_call_id == stored_call_id(reply.id, 1)
+
+
 def call(call_id):
     return ToolCallInfo(id=call_id, name="f", arguments="{}")
 

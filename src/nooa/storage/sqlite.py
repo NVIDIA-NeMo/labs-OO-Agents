@@ -372,19 +372,19 @@ class SQLiteEventBackend:
                 f"AND ({matches}) ORDER BY insertion_order",
                 (*_CALL_ID_TYPES, *patterns),
             ).fetchall()
+            if rows:
+                # An execution counts by its place among all executions of its
+                # reply, so the ones already written with ids are read too.
+                rows = self._conn.execute(
+                    f"SELECT insertion_order, data FROM events WHERE event_type IN ({types}) "
+                    f"AND ({matches} OR event_type = 'ToolCallEvent') ORDER BY insertion_order",
+                    (*_CALL_ID_TYPES, *patterns),
+                ).fetchall()
         except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
             if not _is_corruption_error(e):
                 raise
             logger.warning("tool call id migration skipped: rows unreadable (%s)", type(e).__name__)
             return {}
-        if rows:
-            # An execution counts by its place among all executions of its
-            # reply, so the ones already written with ids are read too.
-            rows = self._conn.execute(
-                f"SELECT insertion_order, data FROM events WHERE event_type IN ({types}) "
-                f"AND ({matches} OR event_type = 'ToolCallEvent') ORDER BY insertion_order",
-                (*_CALL_ID_TYPES, *patterns),
-            ).fetchall()
         stored: list[tuple[str, dict[str, typing.Any]]] = []
         for _, data in rows:
             try:
