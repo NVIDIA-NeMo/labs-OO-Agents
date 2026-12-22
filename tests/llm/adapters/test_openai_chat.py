@@ -447,6 +447,30 @@ def test_tool_call_ids_in_the_reply_are_kept_as_written() -> None:
     assert response.output.parts == (ToolCall(id=long_id, name="lookup", arguments="{}"),)
 
 
+def test_thought_signature_is_cut_from_a_proxy_tool_call_id() -> None:
+    """A LiteLLM proxy appends Gemini's signature to the id; the id keeps only its own part."""
+    signature = "AY89a1+8g+Zgpy/sig=="
+    fields = {"thought_signature": signature}
+    call = {
+        "id": f"call_123__thought__{signature}",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": "{}"},
+        "provider_specific_fields": fields,
+    }
+    adapter, replay = make(completion(None, tool_calls=[call]), completion("done"))
+    request = LLMRequest(turns=[Input(parts=["Q"])], tools=[LOOKUP])
+    response = adapter.send(request)
+    (part,) = response.output.parts
+    assert isinstance(part, ToolCall) and part.id == "call_123"
+    assert part.model_dump(mode="json")["native"] == {"provider_specific_fields": fields}
+    result = Input(parts=[ToolResult(tool_call_id=part.id, content="ok")])
+    adapter.send(request.model_copy(update={"turns": [*request.turns, response.output, result]}))
+    sent = replay.bodies[1]["messages"]
+    assert sent[1]["tool_calls"][0]["id"] == "call_123"
+    assert sent[1]["tool_calls"][0]["provider_specific_fields"] == fields  # sent back to Gemini
+    assert sent[2]["tool_call_id"] == "call_123"
+
+
 def test_tools_strict_when_the_schema_allows_it() -> None:
     class Loose(BaseModel):
         query: str
