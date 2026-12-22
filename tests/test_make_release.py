@@ -1030,7 +1030,7 @@ def test_fresh_wheel_quickstarts_isolate_customer_install_and_record_failures(
     assert report["outcome"] == ("failed" if failure else "passed")
     install = next(cmd for cmd, _ in calls if "install" in cmd)
     assert install[:4] == ["uv", "--no-config", "pip", "install"]
-    assert install[-3:] == ["--index-url", "https://pypi.org/simple", str(wheel)]
+    assert install[-3:] == ["--index-url", "https://pypi.org/simple", f"{wheel}[openai]"]
     if failure in ("example", "timeout", "unexpected"):
         assert report["examples"][0]["outcome"] == "failed"
         assert [case["outcome"] for case in report["examples"][1:]] == ["not_run", "not_run"]

@@ -586,7 +586,8 @@ def fresh_wheel_quickstarts(wheel: Path, manifest: ReleaseManifest | None = None
                     str(python),
                     "--index-url",
                     "https://pypi.org/simple",
-                    str(wheel.resolve()),
+                    # The quickstart model config uses openai-chat, which needs the SDK.
+                    f"{wheel.resolve()}[openai]",
                 ],
                 "install.log",
                 300,
