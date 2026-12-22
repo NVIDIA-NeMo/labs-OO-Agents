@@ -127,6 +127,7 @@ from nooa.llm import (
     Instructions,
     InvalidOutput,
     LLMAdapter,
+    LLMAdapterBase,
     LLMRequest,
     LLMResponse,
     MediaLimit,
@@ -144,6 +145,7 @@ from nooa.llm import (
     ToolResult,
     Transient,
 )
+from nooa.llm.estimate import calibrated
 from nooa.media import Audio, Image, Media, Video
 
 __all__ = [
@@ -847,6 +849,44 @@ class LLMAdapterContract:
         with pytest.raises(MediaRejected):
             await self._send(adapter, case_requests("text_reply")[0], mode)
         assert len(self.wire_requests()) == 6
+
+    # ---- the token estimate's calibration ----
+
+    async def test_a_reply_calibrates_the_token_estimate(self, mode: str) -> None:
+        adapter, request, response = await self._run("text_reply", mode)
+        assert isinstance(adapter, LLMAdapterBase), "an LLM adapter inherits LLMAdapterBase"
+        assert response.usage is not None and response.usage.input_tokens
+        assert adapter._calibration == calibrated(None, request, response.usage)
+        assert adapter._calibration is not None
+
+    async def test_a_cut_off_reply_calibrates_from_its_partial_usage(self, mode: str) -> None:
+        adapter = self._adapter("cut_off")
+        failure = await self._fail("cut_off", mode, adapter=adapter)
+        assert isinstance(adapter, LLMAdapterBase)
+        usage = failure.partial.usage if failure.partial is not None else None
+        if usage is None or not usage.input_tokens:
+            pytest.skip("the cut-off reply reports no input tokens")
+        assert adapter._calibration == calibrated(None, case_requests("cut_off")[0], usage)
+
+    async def test_a_rejected_media_retry_calibrates_from_what_was_sent(self, mode: str) -> None:
+        adapter = self._adapter("media_rejected")
+        assert isinstance(adapter, LLMAdapterBase)
+        image = Image.from_bytes(PNG, media_type="image/png")
+        response = await self._send(
+            adapter, LLMRequest(turns=[Input(parts=["What is in this image?", image])]), mode
+        )
+        # the rejected attempt has no usage; the retry went out with a note, not the image
+        masked = LLMRequest(
+            turns=[
+                Input(
+                    parts=[
+                        "What is in this image?",
+                        "[image/png not shown: the provider could not read it earlier]",
+                    ]
+                )
+            ]
+        )
+        assert adapter._calibration == calibrated(None, masked, response.usage)
 
     # ---- failures ----
 

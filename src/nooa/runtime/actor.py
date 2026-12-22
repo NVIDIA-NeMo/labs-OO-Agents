@@ -60,7 +60,8 @@ from nooa.events import (
     SystemPrompt,
 )
 from nooa.llm.errors import ContextExceeded, InvalidOutput, OutputLimit, Refused
-from nooa.llm.types import Text
+from nooa.llm.estimate import DEFAULT_TOKENS_PER_CHAR, estimate_text_tokens
+from nooa.llm.types import LLMRequest, Text
 from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
@@ -160,10 +161,6 @@ def _record_system_prompt(event_manager: Any, turns: tuple[Any, ...], generation
 # When the LLM API returns a context-window error, archive events until utilization
 # drops to this fraction of the token budget cap. Lower = more headroom before re-triggering.
 _ARCHIVE_TARGET_UTILIZATION = 0.60
-
-# Cold-start chars→tokens ratio (~4 chars per token) used before any provider
-# response has calibrated _tokens_per_char from real usage.
-_DEFAULT_TOKENS_PER_CHAR = 0.25
 
 
 def _collapse_oldest(
@@ -462,11 +459,10 @@ class ActorRuntime:
         self._last_context_event_ids: frozenset[str] = frozenset()
         self._event_format_cache: dict[tuple[tuple[str, Any], ...], Any] = {}
         self._event_format_cache_max_entries = 32
-        # Chars→tokens ratio, calibrated from the last provider response
-        # (prompt_tokens / total_chars). Every token estimate in the system is
-        # chars × this ratio, anchored to the real provider count. Defaults to
-        # the ~4-chars-per-token heuristic before the first response.
-        self._tokens_per_char: float = _DEFAULT_TOKENS_PER_CHAR
+        # The LLM's estimate of the last built request: turns, tools and
+        # output type (llm.estimate_tokens, calibrated by the adapter from real usage),
+        # for the paths that need a token count before the provider reports one.
+        self._last_estimated_prompt_tokens: int | None = None
         # Compact decision provenance keyed by generation_id, added to the
         # generation span when that generation ends.
         self._decision_trace_attributes: dict[str, dict[str, Any]] = {}
@@ -558,20 +554,20 @@ class ActorRuntime:
         # After successful calls, stats.total_tokens is provider usage. On a
         # COLD-START context error (the first call IS the overflow, so no prior
         # response has reported usage), stats.total_tokens is None — fall back
-        # to chars × the calibrated ratio (the same chars→tokens estimate used
-        # everywhere else) to size the shed.
+        # to the LLM's estimate of the last built request (the same estimate
+        # eviction uses) to size the shed.
         usable_window = max(1, ctx_window - (stats.reserved_output_tokens or 0))
         cap = int(usable_window * 0.70)
         target_tok = int(cap * _ARCHIVE_TARGET_UTILIZATION)
         # Char-based estimates used only when no provider token count exists.
-        events_tok = stats.events_tokens
-        if events_tok is None:
-            events_tok = round(stats.events_chars * self._tokens_per_char)
         total_tok = stats.total_tokens
         if total_tok is None:
-            total_tok = round(
-                (stats.context_blocks_chars + stats.events_chars) * self._tokens_per_char
-            )
+            total_tok = self._estimated_tokens(stats)
+        events_tok = stats.events_tokens
+        if events_tok is None:
+            # The events' share of the estimate, by their share of the characters.
+            total_chars = stats.context_blocks_chars + stats.events_chars
+            events_tok = round(total_tok * stats.events_chars / total_chars) if total_chars else 0
         if exc is not None and total_tok <= target_tok:
             # The provider rejected the request, so the prompt exceeded the
             # true window even if our estimate is still under target. Shed at
@@ -741,8 +737,9 @@ class ActorRuntime:
     def estimated_prompt_tokens(self) -> int | None:
         """Prompt tokens of the most recent request: the provider count, else an estimate.
 
-        Without a reported count the request's rendered characters times the
-        calibrated chars→tokens ratio (the one eviction sizing uses) stand in.
+        Without a reported count the LLM's estimate of the whole request
+        (turns, tools and output type; ``llm.estimate_tokens``, the estimate
+        eviction sizing uses) stands in.
         ``None`` before the first request is built.
         """
         stats = self._last_context_stats
@@ -750,7 +747,18 @@ class ActorRuntime:
             return None
         if stats.prompt_tokens is not None:
             return stats.prompt_tokens
-        return round((stats.context_blocks_chars + stats.events_chars) * self._tokens_per_char)
+        return self._estimated_tokens(stats)
+
+    def _estimated_tokens(self, stats: "ContextWindowStats") -> int:
+        """The estimated prompt tokens of the last built request.
+
+        The LLM's estimate made when the request was built; without one
+        (stats set by hand), its characters at the default ratio.
+        """
+        if self._last_estimated_prompt_tokens is not None:
+            return self._last_estimated_prompt_tokens
+        chars = stats.context_blocks_chars + stats.events_chars
+        return round(chars * DEFAULT_TOKENS_PER_CHAR)
 
     @property
     def _current_method(self) -> Any:
@@ -960,7 +968,6 @@ class ActorRuntime:
         if self._current_method is None:
             raise RuntimeError("generate() called with no current method context")
 
-        from nooa.llm.types import LLMRequest
         from nooa.runtime.context_limits import llm_context_limits
         from nooa.runtime.media_recovery import record_unsendable_media
         from nooa.runtime.middleware import LLMCallContext
@@ -985,6 +992,9 @@ class ActorRuntime:
                 call_args=self._current_call.args if self._current_call else (),
                 call_kwargs=self._current_call.kwargs if self._current_call else {},
                 llm_client=llm,
+                tools=call_tools,
+                output_type=output_model,
+                record_estimate=True,
             )
 
         built = await build()
@@ -1182,12 +1192,7 @@ class ActorRuntime:
                 self._last_context_stats = stats.model_copy(
                     update={"prompt_tokens": usage.input_tokens}
                 )
-                # Recalibrate the chars→tokens ratio from this real response:
-                # tokens_per_char = prompt_tokens / total_chars. The next
-                # render's eviction sizing uses it instead of a fixed heuristic.
-                total_chars = stats.context_blocks_chars + stats.events_chars
-                if total_chars > 0:
-                    self._tokens_per_char = usage.input_tokens / total_chars
+                # The LLM calibrates its token estimate from this usage itself.
         event_id = self.event_manager.add(response)
 
         return response, event_id
@@ -2882,8 +2887,18 @@ class ActorRuntime:
         call_kwargs: dict[str, Any] | None = None,
         *,
         llm_client: Any = None,
+        tools: tuple[Any, ...] = (),
+        output_type: type | None = None,
+        record_estimate: bool = False,
     ) -> _BuiltRequest:
         """Build one LLM request: its turns and what they were built from.
+
+        ``tools`` and ``output_type`` are what the request will be sent with;
+        they count in the estimate of the whole request
+        (``estimated_prompt_tokens``, the shed sizing of a context error).
+        ``record_estimate`` is set only by ``generate()``, for the request it
+        sends: that estimate is stored and the last provider count cleared. A
+        preview (``_build_messages``) leaves both as they are.
 
         Calls _prepare_context() to gather and resolve all blocks, then
         render_context() to format them with the agent's block formatter;
@@ -2920,18 +2935,10 @@ class ActorRuntime:
             usable_window = max(0, ctx_window - (reserved_output or 0))
             effective_context_limit = usable_window // 2
 
-        # Token sizing for eviction uses the provider-calibrated chars→tokens
-        # ratio (prompt_tokens / total_chars from the last response), not the
-        # LLM's tokenizer. Every token number in the system is therefore
-        # chars × the same ratio, anchored to real provider usage. No LLM
-        # ``count_tokens`` method is required.
-        ratio = self._tokens_per_char
-
+        # Token sizing for eviction uses the LLM's estimate (by default
+        # characters times a ratio the adapter calibrates from real usage).
         def count_tokens(text: str) -> int:
-            # chars × ratio. No per-block floor: the budget is compared against
-            # the SUM, so flooring each tiny block to ≥1 token would over-count
-            # (and spuriously evict) agents with many small context blocks.
-            return round(len(text) * ratio)
+            return estimate_text_tokens(llm_client, text)
 
         with hm.timer("time_prepare_context"):
             blocks = await self._prepare_context(
@@ -3001,5 +3008,15 @@ class ActorRuntime:
         # Mirrors of the latest request for agent.context_stats and recoveries.
         self._last_context_event_ids = request.event_ids
         self._last_context_stats = request.stats
-        self._last_prompt_tokens_actual = None
+        if record_estimate:
+            # The estimate of the whole request as it is sent: turns, tools and
+            # output type (per-block counts above are of the blocks alone).
+            self._last_estimated_prompt_tokens = (
+                llm_client.estimate_tokens(
+                    LLMRequest(turns=request.turns, tools=tools, output_type=output_type)
+                )
+                if llm_client is not None
+                else None
+            )
+            self._last_prompt_tokens_actual = None
         return request

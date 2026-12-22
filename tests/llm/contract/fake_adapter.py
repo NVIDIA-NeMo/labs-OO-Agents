@@ -28,6 +28,7 @@ from nooa.llm import (
     Input,
     Instructions,
     InvalidOutput,
+    LLMAdapterBase,
     LLMRequest,
     LLMResponse,
     LLMUsage,
@@ -144,7 +145,7 @@ def _retry_after(headers: dict[str, str]) -> float | None:
         return None
 
 
-class FakeChatAdapter:
+class FakeChatAdapter(LLMAdapterBase):
     """Adapter for the made-up ``fake-chat`` API."""
 
     connection_settings: ClassVar[tuple[str, ...]] = ()  # no setting separates connections
@@ -158,10 +159,10 @@ class FakeChatAdapter:
         self._model = model
 
     def send(self, request: LLMRequest) -> LLMResponse:
-        return self._rejected.send(request, self._send_once)
+        return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
-        return await self._rejected.asend(request, self._asend_once)
+        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
         return self._reply(request, self._post(self._body(request)))

@@ -66,6 +66,7 @@ from litellm.utils import ProviderConfigManager
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
@@ -362,7 +363,7 @@ class LiteLLMResponsesSettings(StandardSettings, LiteLLMResponsesRequestFields):
         return value
 
 
-class LiteLLMResponsesAdapter:
+class LiteLLMResponsesAdapter(LLMAdapterBase):
     """Adapter for models LiteLLM routes, in the Responses API format.
 
     See the module docstring. The API key is read from
@@ -394,11 +395,11 @@ class LiteLLMResponsesAdapter:
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
-        return self._rejected.send(request, self._send_once)
+        return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
-        return await self._rejected.asend(request, self._asend_once)
+        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one ``litellm.responses`` call."""

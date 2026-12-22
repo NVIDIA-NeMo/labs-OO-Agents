@@ -16,6 +16,7 @@ from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockForma
 from nooa.context_blocks.renderer import render_context
 from nooa.context_view import Block, apply_context_budget
 from nooa.events import PythonOutput
+from nooa.llm.estimate import Calibration
 from nooa.llm.testing import FAKE_CAPABILITIES, FakeAdapter, FakeLLM
 from nooa.runtime.actor import _current_llm_var
 from nooa.runtime.harness_metrics import harness_metrics_session
@@ -382,8 +383,8 @@ class TestDefaultBudgetSplit:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("ratio, evicted", [(0.25, True), (0.08, False)])
     async def test_eviction_consults_the_calibrated_ratio(self, ratio, evicted):
-        """Eviction sizing reads the live _tokens_per_char: a block that would
-        be evicted at the cold-start ratio survives once the ratio is lower."""
+        """Eviction sizing reads the LLM's calibrated estimate: a block that would
+        be evicted at the default ratio survives once the ratio is lower."""
         # No explicit max_tokens → default 4096 output reserve applies:
         # usable = 8192 − 4096 = 4096 → budget = 2048 tokens.
         agent = _mk_agent(context_window=8192)
@@ -391,7 +392,9 @@ class TestDefaultBudgetSplit:
         # The budget covers framework blocks too. Leave room for them:
         # 12,000 chars → 3,000 tokens at 0.25 (evicted), or 960 at 0.08 (fits).
         agent.context["mid"] = "z " * 6000
-        agent.runtime._tokens_per_char = ratio
+        agent._llm._adapter._calibration = Calibration(
+            tokens=ratio, chars=1.0
+        )  # ratio = tokens / chars
 
         method = type(agent).respond
         token = _current_llm_var.set(agent._llm)

@@ -93,12 +93,17 @@ class TestTokenCalibration:
         assert not hasattr(runtime, "_token_calibration_ratio")
 
     @pytest.mark.asyncio
-    async def test_provider_response_recalibrates_tokens_per_char(self):
-        """A provider response updates _tokens_per_char to exactly
-        input_tokens / total_chars, replacing the cold-start default."""
+    async def test_provider_response_recalibrates_the_llm_estimate(self):
+        """A provider response calibrates the LLM's token estimate, which the
+        runtime uses: the first reply sets tokens per character to
+        input_tokens / the request's characters, replacing the default."""
         import pytest as _pytest
 
+        from nooa.llm import Input
+        from nooa.llm.estimate import DEFAULT_TOKENS_PER_CHAR, default_estimate
+
         llm = _llm_reporting(5_000)
+        probe = (Input(parts=("x" * 400,)),)
 
         class A(Agent, llm=llm):
             @strategy(CodeActStrategy(on_text_only=return_text_as_result))
@@ -110,20 +115,18 @@ class TestTokenCalibration:
         agent.event_manager.add(Message(content="x" * 400))
         runtime = agent.runtime
 
-        # Before any response: the cold-start default.
-        from nooa.runtime.actor import _DEFAULT_TOKENS_PER_CHAR
-
-        assert runtime._tokens_per_char == _DEFAULT_TOKENS_PER_CHAR
+        # Before any response: the default ratio.
+        assert llm.estimate_tokens(probe) == round(400 * DEFAULT_TOKENS_PER_CHAR)
+        assert not hasattr(runtime, "_tokens_per_char")
 
         await agent.respond("hi")
 
-        stats = runtime._last_context_stats
-        total_chars = stats.context_blocks_chars + stats.events_chars
-        assert total_chars > 0
-        # Ratio is exactly input_tokens / total_chars from this response...
-        assert runtime._tokens_per_char == _pytest.approx(5_000 / total_chars)
+        chars = default_estimate(llm.requests[-1], 1.0)
+        assert chars > 0
+        # The ratio is input_tokens / the request's characters from this response...
+        assert llm.estimate_tokens(probe) == _pytest.approx(400 * 5_000 / chars, abs=1)
         # ...and it actually moved off the default (small prompt → large ratio).
-        assert runtime._tokens_per_char != _DEFAULT_TOKENS_PER_CHAR
+        assert llm.estimate_tokens(probe) != round(400 * DEFAULT_TOKENS_PER_CHAR)
 
 
 class TestTokenCalibrationEdgeCases:

@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""A character-based token estimate for context budgets.
+"""A fixed character-based token estimate, a public utility.
 
-Used where no provider usage is known to calibrate against: the summarizer
-sizes its own input with it, and a context budget falls back to it when the
-call has no token counter.
+The framework itself does not use it: it estimates with ``LLM.estimate_tokens``
+(the adapter's ratio, calibrated from reported usage, rounded up per part),
+or ``nooa.llm.estimate.default_text_estimate`` where there is no model. This
+utility keeps its own fixed rule, ``len(text) // 4``, so its results differ
+slightly from those (they round up, it rounds down, and they calibrate).
 """
 
 

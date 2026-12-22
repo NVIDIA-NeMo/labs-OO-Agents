@@ -163,15 +163,19 @@ def apply_context_budget(
     call: "CurrentCall",
     evictable: Sequence[Block],
 ) -> tuple[ContextItem, ...]:
-    """Apply the call budget by replacing candidates in the supplied priority."""
+    """Apply the call budget by replacing candidates in the supplied priority.
+
+    Blocks are counted with the call's token counter (the model's
+    ``estimate_tokens``); without one, with the default estimate.
+    """
     limit = call.context_budget
     if limit is None:
         return tuple(items)
     counter = call.context_token_counter
     if counter is None:
-        from nooa.token_counter import char_approximate_token_counter
+        from nooa.llm.estimate import default_text_estimate
 
-        counter = char_approximate_token_counter
+        counter = default_text_estimate
 
     result = list(items)
     total = sum(

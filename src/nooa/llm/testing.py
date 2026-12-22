@@ -42,6 +42,7 @@ from typing import Any, ClassVar
 
 from pydantic import ValidationError
 
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import RejectedMedia
 from nooa.llm.capabilities import Capabilities, MediaSupport
 from nooa.llm.errors import BadRequest, InvalidOutput, OutputLimit
@@ -88,7 +89,7 @@ class FakeExhausted(BadRequest):
     """A strict ``FakeAdapter`` was sent a request after its script ran out."""
 
 
-class FakeAdapter:
+class FakeAdapter(LLMAdapterBase):
     """An adapter that plays a script and records each request it is sent.
 
     ``requests`` holds every request in order, as the adapter got it (after
@@ -132,11 +133,11 @@ class FakeAdapter:
         self._script.extend(items)
 
     def send(self, request: LLMRequest) -> LLMResponse:
-        return self._rejected.send(request, self._next)
+        return self._rejected.send(request, self._calibrating(self._next))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         await asyncio.sleep(0)
-        return self._rejected.send(request, self._next)
+        return self._rejected.send(request, self._calibrating(self._next))
 
     def _next(self, request: LLMRequest) -> LLMResponse:
         self.requests.append(request)

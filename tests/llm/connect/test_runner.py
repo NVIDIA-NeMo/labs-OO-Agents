@@ -27,6 +27,7 @@ from nooa.llm import (
     ContextExceeded,
     Input,
     InvalidOutput,
+    LLMAdapterBase,
     LLMRequest,
     LLMResponse,
     LLMUsage,
@@ -83,7 +84,7 @@ class NoKeySettings(BaseModel):
     model: str = Field(min_length=1)
 
 
-class ScriptAdapter:
+class ScriptAdapter(LLMAdapterBase):
     """Answers each send with the next script item; records what each build got."""
 
     connection_settings: ClassVar[tuple[str, ...]] = ()  # it makes no connections

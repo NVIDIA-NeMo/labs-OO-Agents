@@ -77,6 +77,7 @@ from openai.types.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
@@ -327,7 +328,7 @@ conversation it sends (``instructions``, ``previous_response_id``,
 name them."""
 
 
-class OpenAIResponsesAdapter:
+class OpenAIResponsesAdapter(LLMAdapterBase):
     """Adapter for the OpenAI Responses API; see the module docstring.
 
     Building it reads the API key and checks the capabilities: what this
@@ -368,11 +369,11 @@ class OpenAIResponsesAdapter:
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
-        return self._rejected.send(request, self._send_once)
+        return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
-        return await self._rejected.asend(request, self._asend_once)
+        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one Responses API call."""
