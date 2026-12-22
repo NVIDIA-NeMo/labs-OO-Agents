@@ -21,6 +21,7 @@ def model_entry(
     *,
     adapter: Adapter = "openai-responses",
     max_output_tokens: int | None = None,
+    context_window: int | None = None,
     reasoning_level: str | None = None,
     api_key_env: str | None = "OPENAI_API_KEY",
 ) -> dict[str, Any]:
@@ -28,9 +29,12 @@ def model_entry(
 
     The key stays in the environment variable ``api_key_env``, not in settings, so model-generated code cannot
     read it from the model object. The entry claims tool calls (the agent's REPL) and, when one is chosen, the
-    reasoning level as the model's only level.
+    reasoning level as the model's only level. ``context_window`` is the endpoint's limit in tokens: without
+    it, NOOA can't archive history when a request gets too long, and the question fails instead.
     """
     capabilities: dict[str, Any] = {"tools": True}
+    if context_window:
+        capabilities["context_window"] = context_window
     if reasoning_level:
         capabilities["reasoning_levels"] = [reasoning_level]
     entry: dict[str, Any] = {

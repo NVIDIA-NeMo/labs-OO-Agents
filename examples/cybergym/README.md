@@ -45,13 +45,16 @@ Configure the models available through your LLM provider in
 its adapter (`openai-chat` for the OpenAI-compatible gateway), the endpoint's
 model id, its capabilities (context window, reasoning levels) and settings. A
 user `~/.config/nooa/model_config.yaml`, a project `.nooa/model_config.yaml` or
-`NOOA_MODEL_CONFIG` may redefine an alias. The aliases referenced by the finder
+`NOOA_MODEL_CONFIG` may redefine an alias, but only where the agent runs: the
+runner does not pass these files or the variable into the task container, so
+there only the bundled file applies unless you add them to the image. The aliases referenced by the finder
 lanes in [`agent.py`](nooa_cybergym/agent.py) must match entries in that file.
 
 | Setting | Where to configure it |
 |---|---|
 | Provider credentials and shared endpoint | `.env` |
-| Model aliases, provider model names, capabilities, and token limits | `nooa_cybergym/model_config.yaml` |
+| Model aliases, provider model names and capabilities | `nooa_cybergym/model_config.yaml` |
+| Reply token limit | `NOOA_CYBERGYM_MAX_OUTPUT_TOKENS` or the runner's `--max-output-tokens` (default 32768; overrides the alias's `max_output_tokens`) |
 | Finder models | `LANES` in `nooa_cybergym/agent.py` |
 | Orchestrator and reviewer model | `--model` (default: `glm-5.2`) |
 | Expander model | `DEFAULT_MODEL_NAME` in `nooa_cybergym/agent.py` |

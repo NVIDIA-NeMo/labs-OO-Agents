@@ -53,6 +53,7 @@ class Config:
     base_url: str  # the endpoint's API base URL
     max_output_tokens: int  # per model reply
     reasoning_level: str | None = None
+    context_window: int | None = None  # the endpoint's limit in tokens; needed to archive history
     adapter: Adapter = "openai-responses"  # or openai-chat for Chat Completions
 
 
@@ -72,6 +73,7 @@ def llm_client(config: Config) -> LLM:
         config.base_url,
         adapter=config.adapter,
         max_output_tokens=config.max_output_tokens,
+        context_window=config.context_window,
         reasoning_level=config.reasoning_level,
     )
 
