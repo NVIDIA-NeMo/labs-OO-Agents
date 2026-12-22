@@ -460,6 +460,15 @@ atom:
     blocks: {}             # name: false switches a block off
 ```
 
+### Native Excel PivotTables
+
+Set `workbook_pivots=True` on `AtomHarness` to expose the workbook skill when
+tasks may require native PivotTables. The skill uses LibreOffice Calc and
+Python 3 in the task environment. It checks for the backend, adds pivots to
+an XLSX draft, then reopens and refreshes the saved pivots against their
+specified source ranges. It can also inspect native tables in a final workbook.
+Use a separate output to retain the original because Calc re-saves the workbook.
+
 ### Native Gym benchmark policy (separate prerequisite)
 
 `nooa_atom.gym:AtomHarness` runs through `nooa_bench.gym_worker`. This native adapter
