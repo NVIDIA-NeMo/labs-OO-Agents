@@ -35,7 +35,7 @@ _SCANNED = ("src", "packages", "tests", "examples", "util", "scripts")
 _SKIPPED_DIRS = {".venv", "node_modules", "__pycache__", ".git", "build", "dist"}
 # Examples that pin a released NOOA (their pyproject.toml) and run against that
 # release; they move to nooa.llm when their pin does.
-_PINNED_EXAMPLES = (Path("examples/officeqa_v2"),)
+_PINNED_EXAMPLES = (Path("examples/officeqa_v2"), Path("examples/cybergym"))
 
 
 def _repo_files(suffix: str) -> list[Path]:
