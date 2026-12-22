@@ -198,15 +198,12 @@ See `examples/advanced/memory.py` and `examples/quickstart/12_memory.py`.
 - Reading an expression block returns its declaration, not a value:
   `self.context["progress"]` is `Context(expr="self.format_project_state()")`.
   Call `self.format_project_state()` for the current value.
-- `self.context["k"] = None` suppresses a user, skill, `@strategy(context=...)` or `ScopedContext`
-  block from prompt rendering. Use `del self.context["k"]` / `.pop("k")` to
-  remove a user block entirely.
+- `self.context["k"] = None` hides a block and discards its stored user value.
+  Restore a user block by assigning its value or expression and prefix again.
+- Host code can use `agent.context_manager.disable(key)` / `.enable(key)` to
+  temporarily hide skill or scoped blocks while preserving their evaluation owner.
 - A bare `self.context["k"] = value` is fixed content in the volatile suffix.
   Use `Context(value, prefix=True)` for stable, cache-friendly content.
-- Legacy APIs still work but emit `DeprecationWarning`:
-  `set_static("k", v)` → `self.context["k"] = Context(v, prefix=True)`;
-  `set_dynamic("k", e)` → `Context(expr=e)`; `disable("k")` →
-  `self.context["k"] = None`; `DynamicContext(e)` → `Context(expr=e)`.
 
 ## Related skills
 
