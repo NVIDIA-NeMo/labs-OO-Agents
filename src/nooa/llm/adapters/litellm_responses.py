@@ -547,7 +547,7 @@ class LiteLLMResponsesAdapter(LLMAdapterBase):
             elif kind == "reasoning":
                 parts.append(Reasoning(text=_reasoning_text(item), native=_native(item)))
             # other items are built-in tools, which this adapter never asks for
-        usage = _usage(getattr(response, "usage", None), response)
+        usage = _usage(getattr(response, "usage", None), response, self.settings.model)
         result = LLMResponse(
             output=Output(parts=tuple(parts)),
             raw_response=response,
@@ -1102,7 +1102,7 @@ def _check_complete(response: Any, partial: LLMResponse, refusal: str, ceiling: 
         )
 
 
-def _usage(usage: Any, response: Any) -> LLMUsage | None:
+def _usage(usage: Any, response: Any, model: str) -> LLMUsage | None:
     """Usage in Responses terms: ``input_tokens`` counts all input, cached input included.
 
     A count the reply leaves out is ``None``. LiteLLM can't always tell: its
@@ -1120,7 +1120,7 @@ def _usage(usage: Any, response: Any) -> LLMUsage | None:
         cached_input_tokens=usage_count(_field(details, "cached_tokens")),
         cache_write_input_tokens=usage_count(_field(details, "cache_write_tokens")),
         reasoning_tokens=usage_count(_field(output, "reasoning_tokens")),
-        cost_usd=_cost(response),
+        cost_usd=_cost(response, model),
     )
 
 
@@ -1138,21 +1138,37 @@ def _parse_answer(
         raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
-def _cost(response: Any) -> float | None:
+def _cost(response: Any, model: str) -> float | None:
     """LiteLLM's estimate of the response cost in USD, or ``None`` when it has none.
 
     The ``response_cost`` LiteLLM computed for the call (in the response's
     ``_hidden_params``) comes first; otherwise ``litellm.completion_cost``,
     which raises a plain ``Exception`` for a model its price table doesn't
-    list, so any exception there means "no estimate".
+    list, so any exception there means "no estimate". LiteLLM reports 0 for
+    some calls it could not price, so 0 counts only when its price table
+    lists ``model`` (the entry's LiteLLM model string); else it is ``None``.
     """
     hidden = getattr(response, "_hidden_params", None) or {}
-    if hidden.get("response_cost") is not None:
-        return hidden["response_cost"]
-    try:
-        return litellm.completion_cost(completion_response=response)
-    except Exception:  # noqa: BLE001 - LiteLLM's "model not mapped" is a plain Exception
+    cost = hidden.get("response_cost")
+    if cost is None:
+        try:
+            cost = litellm.completion_cost(completion_response=response)
+        except Exception:  # noqa: BLE001 - LiteLLM's "model not mapped" is a plain Exception
+            return None
+    if cost == 0 and not _priced(model):
         return None
+    return cost
+
+
+def _priced(model: str) -> bool:
+    """Whether LiteLLM's price table lists a price for ``model`` (a LiteLLM model string)."""
+    try:
+        info = litellm.get_model_info(model)
+    except Exception:  # noqa: BLE001 - LiteLLM's "model not mapped" is a plain Exception
+        return False
+    return any(
+        info.get(key) is not None for key in ("input_cost_per_token", "output_cost_per_token")
+    )
 
 
 # ---- errors ----

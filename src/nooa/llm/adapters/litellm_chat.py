@@ -516,7 +516,7 @@ class LiteLLMChatAdapter(LLMAdapterBase):
             output=Output(parts=tuple(parts)),
             raw_response=completion,
             # LiteLLM leaves ``usage`` off a response that reports none
-            usage=_usage(getattr(completion, "usage", None), completion),
+            usage=_usage(getattr(completion, "usage", None), completion, self.settings.model),
             model_name=completion.model or self.settings.model,
         )
         reason = choice.finish_reason
@@ -883,7 +883,7 @@ def _either(first: int | None, second: int | None) -> int | None:
     return first if first else (second if second is not None else first)
 
 
-def _usage(usage: Any, completion: Any) -> LLMUsage | None:
+def _usage(usage: Any, completion: Any, model: str) -> LLMUsage | None:
     """Usage in LiteLLM's terms: ``prompt_tokens`` counts all input, cached input included.
 
     A count the reply leaves out is ``None``. LiteLLM can't always tell:
@@ -908,25 +908,41 @@ def _usage(usage: Any, completion: Any) -> LLMUsage | None:
             usage_count(getattr(usage, "cache_creation_input_tokens", None)),
         ),
         reasoning_tokens=usage_count(getattr(details, "reasoning_tokens", None)),
-        cost_usd=_cost(completion),
+        cost_usd=_cost(completion, model),
     )
 
 
-def _cost(completion: Any) -> float | None:
+def _cost(completion: Any, model: str) -> float | None:
     """LiteLLM's estimate of the response cost in USD, or ``None`` when it has none.
 
     The ``response_cost`` LiteLLM computed for the call (in the response's
     ``_hidden_params``) comes first; otherwise ``litellm.completion_cost``,
     which raises a plain ``Exception`` for a model its price table doesn't
-    list, so any exception there means "no estimate".
+    list, so any exception there means "no estimate". LiteLLM reports 0 for
+    some calls it could not price, so 0 counts only when its price table
+    lists ``model`` (the entry's LiteLLM model string); else it is ``None``.
     """
     hidden = getattr(completion, "_hidden_params", None) or {}
-    if hidden.get("response_cost") is not None:
-        return hidden["response_cost"]
-    try:
-        return litellm.completion_cost(completion_response=completion)
-    except Exception:  # noqa: BLE001 - LiteLLM's "model not mapped" is a plain Exception
+    cost = hidden.get("response_cost")
+    if cost is None:
+        try:
+            cost = litellm.completion_cost(completion_response=completion)
+        except Exception:  # noqa: BLE001 - LiteLLM's "model not mapped" is a plain Exception
+            return None
+    if cost == 0 and not _priced(model):
         return None
+    return cost
+
+
+def _priced(model: str) -> bool:
+    """Whether LiteLLM's price table lists a price for ``model`` (a LiteLLM model string)."""
+    try:
+        info = litellm.get_model_info(model)
+    except Exception:  # noqa: BLE001 - LiteLLM's "model not mapped" is a plain Exception
+        return False
+    return any(
+        info.get(key) is not None for key in ("input_cost_per_token", "output_cost_per_token")
+    )
 
 
 # ---- OpenAI's JSON schema rules (LiteLLM's Chat Completions format follows them) ----

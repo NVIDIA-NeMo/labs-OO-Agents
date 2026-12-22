@@ -842,7 +842,7 @@ async def test_reasoning_tokens_and_unknown_cost(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.parametrize(
     ("estimate", "cost_usd"),
-    [(0.0, 0.0), (0.25, 0.25)],
+    [(0.0, None), (0.25, 0.25)],  # 0 for a model with no price is unknown
 )
 async def test_cost_is_litellms_estimate(
     monkeypatch: pytest.MonkeyPatch, estimate: object, cost_usd: float | None
@@ -857,15 +857,27 @@ async def test_cost_is_litellms_estimate(
     assert (response.usage.cost_usd is None) == (cost_usd is None)
 
 
-def test_cost_reads_litellms_response_cost_first() -> None:
+def test_cost_reads_litellms_response_cost_first(monkeypatch: pytest.MonkeyPatch) -> None:
     class Priced:
         _hidden_params = {"response_cost": 0.25}
 
-    assert _cost(Priced()) == 0.25
+    assert _cost(Priced(), "openai/my-local-model") == 0.25
     Priced._hidden_params = {"response_cost": None}
-    assert _cost(Priced()) is None  # no price LiteLLM knows for the plain object
+    # no price LiteLLM knows for the plain object
+    assert _cost(Priced(), "openai/my-local-model") is None
     Priced._hidden_params = {"response_cost": 0}
-    assert _cost(Priced()) == 0.0  # a free call is 0, not unknown
+    # LiteLLM's price table is stubbed: the real one may change or be fetched
+    table = {"free/model": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}}
+
+    def model_info(model: str) -> dict:
+        if model not in table:
+            raise Exception("model isn't mapped yet")  # what LiteLLM raises
+        return table[model]
+
+    monkeypatch.setattr(litellm, "get_model_info", model_info)
+    assert _cost(Priced(), "free/model") == 0.0  # priced at 0 in the table: free
+    # 0 for a model LiteLLM has no price for: unknown, not free
+    assert _cost(Priced(), "openai/my-local-model") is None
 
 
 async def test_cut_off_answer_is_output_limit(monkeypatch: pytest.MonkeyPatch) -> None:
