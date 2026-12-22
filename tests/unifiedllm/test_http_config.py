@@ -270,6 +270,66 @@ def test_httpx_clients_preserve_litellm_transport_hardening():
         c.close()
 
 
+def _redirecting(http, seen: list, location: str, status: int):
+    """Route this client's requests to a mock: model.test redirects, anything else answers."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("x-api-key")))
+        if request.url.host == "model.test" and request.url.path.startswith("/v1/"):
+            return httpx.Response(status, headers={"location": location})
+        return httpx.Response(200, json={})
+
+    http._transport = httpx.MockTransport(handler)
+    http._mounts = {}  # no proxy from the environment
+
+
+@pytest.mark.parametrize("status", [302, 307])
+@pytest.mark.parametrize("client_name", ["CompletionClient", "ResponsesClient"])
+async def test_redirect_from_https_to_http_is_refused(client_name, status):
+    """A custom credential header is never sent over plain http after a redirect (#853)."""
+    import nooa.unifiedllm as unifiedllm
+
+    c = getattr(unifiedllm, client_name)("openai/m", api_key="k")
+    try:
+        for http in (c._http.httpx_async, c._http.httpx_sync):
+            seen: list = []
+            _redirecting(http, seen, "http://other.test/v1/responses", status)
+            request = http.build_request(
+                "POST", "https://model.test/v1/responses", json={}, headers={"X-API-Key": "s"}
+            )
+            with pytest.raises(httpx.UnsupportedProtocol, match="Refusing redirect from https"):
+                if isinstance(http, httpx.AsyncClient):
+                    await http.send(request)
+                else:
+                    http.send(request)
+            assert seen == [("https://model.test/v1/responses", "s")]
+    finally:
+        await c.aclose()
+
+
+@pytest.mark.parametrize(
+    ("start", "location"),
+    [
+        ("https://model.test/v1/responses", "https://other.test/v1/responses"),
+        ("https://model.test/v1/responses", "/v2/responses"),
+        ("http://model.test/v1/responses", "http://other.test/v1/responses"),
+    ],
+)
+async def test_other_redirects_are_still_followed(start, location):
+    from nooa.unifiedllm import ResponsesClient
+
+    c = ResponsesClient("openai/m", api_key="k")
+    try:
+        seen: list = []
+        http = c._http.httpx_async
+        _redirecting(http, seen, location, 307)
+        response = await http.post(start, json={})
+        assert response.status_code == 200
+        assert len(seen) == 2
+    finally:
+        await c.aclose()
+
+
 def test_call_forwards_client_to_litellm(monkeypatch):
     """CompletionClient.call must hand its own client object to litellm.completion."""
     import litellm

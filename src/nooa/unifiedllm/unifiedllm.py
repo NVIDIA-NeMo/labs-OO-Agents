@@ -242,6 +242,34 @@ warnings.filterwarnings(
 # clients with different HttpConfigs stay fully independent.
 
 
+def _refuse_https_downgrade(response: Any) -> None:
+    """Refuse a redirect from an https URL to a plain http one.
+
+    httpx follows redirects with every request header except ``Authorization``,
+    so a custom credential header (``X-API-Key``) and, on a 307 or 308, the
+    request body would otherwise be sent in clear text.
+    """
+    import httpx
+
+    if not response.has_redirect_location or response.request.url.scheme != "https":
+        return
+    try:
+        target = response.request.url.join(response.headers["location"])
+    except httpx.InvalidURL:
+        return  # httpx refuses a malformed location itself
+    if target.scheme != "https":
+        # The SDKs above report this as a bare connection error, so say what happened here.
+        message = (
+            f"Refusing redirect from https to {target.scheme}://{target.netloc.decode('ascii')}"
+        )
+        logger.warning(message)
+        raise httpx.UnsupportedProtocol(message, request=response.request)
+
+
+async def _arefuse_https_downgrade(response: Any) -> None:
+    _refuse_https_downgrade(response)
+
+
 class _ClientHttp:
     """Per-client HTTP transport: owns httpx clients + litellm wrappers.
 
@@ -284,11 +312,18 @@ class _ClientHttp:
         # The per-client httpx clients. These are what carry this client's
         # connection-pool limits (incl. max_keepalive_connections) + timeouts.
         # transport is left as httpx's default so ``limits`` actually applies.
+        # Redirects are followed (above), but never from https to plain http.
         self.httpx_async: httpx.AsyncClient = httpx.AsyncClient(
-            limits=self.limits, timeout=self._timeout, **hardening
+            limits=self.limits,
+            timeout=self._timeout,
+            event_hooks={"response": [_arefuse_https_downgrade]},
+            **hardening,
         )
         self.httpx_sync: httpx.Client = httpx.Client(
-            limits=self.limits, timeout=self._timeout, **hardening
+            limits=self.limits,
+            timeout=self._timeout,
+            event_hooks={"response": [_refuse_https_downgrade]},
+            **hardening,
         )
 
         # litellm wrappers, filled in by _build_* below.

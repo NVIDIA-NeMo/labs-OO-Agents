@@ -645,6 +645,36 @@ def test_recording_client_keeps_openai_explicit_cache_off():
     assert explicit.cache_breakpoint == "openai"
 
 
+async def test_recording_client_refuses_a_redirect_from_https_to_http():
+    """Gym's payload headers never reach a plain http server after a redirect (#853)."""
+    from nooa.unifiedllm import RetryConfig
+
+    seen: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.scheme, request.headers.get("x-api-key")))
+        return httpx.Response(302, headers={"location": "http://other.test/v1/responses"})
+
+    client = _RecordingClient(
+        "openai/gym-policy",
+        api_base="https://model.test/v1",
+        api_key="nemo-gym",
+        extra_headers={"X-API-Key": "secret"},
+        retry_config=RetryConfig(max_retries=0),
+        max_policy_calls=None,
+        records=[],
+    )
+    client._http.httpx_async._transport = httpx.MockTransport(handler)
+    client._http.httpx_async._mounts = {}  # no proxy from the environment
+    try:
+        with pytest.raises(Exception, match="Refusing redirect from https"):
+            await client.acall([{"role": "user", "content": "hi"}])
+    finally:
+        await client.aclose()
+    assert seen and all(scheme == "https" for scheme, _key in seen)
+    assert all(key == "secret" for _scheme, key in seen)
+
+
 async def test_run_gym_episode_policy_budget_is_a_gradable_stop():
     log: list[dict] = []
     server, task, port = await _serve(_responses_app(log))
