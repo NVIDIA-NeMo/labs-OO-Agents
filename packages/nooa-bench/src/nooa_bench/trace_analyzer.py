@@ -45,6 +45,34 @@ _TOTAL_TOKEN_ATTRS = (
     "total_tokens",
 )
 
+_SPAN_KIND_ATTR = "openinference.span.kind"
+_LLM_CALL_SPAN = "llm_call"
+
+
+def _without_duplicate_llm_calls(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``spans`` without each ``llm_call`` span that a provider LLM span also records.
+
+    NOOA records every LLM round-trip as an ``llm_call`` span. When LiteLLM's
+    OpenInference instrumentor is active, an LLM-kind span (``acompletion``)
+    records the same call and starts inside the ``llm_call`` span's time range,
+    in the same trace; that one is kept. Native adapters emit only ``llm_call``.
+    """
+    provider_starts = [
+        (span["trace_id"], span["start_ns"]) for span in spans if span["name"] != _LLM_CALL_SPAN
+    ]
+
+    def recorded_elsewhere(call: dict[str, Any]) -> bool:
+        start, end = call["start_ns"], call["end_ns"] or call["start_ns"]
+        return any(
+            (not trace_id or not call["trace_id"] or trace_id == call["trace_id"])
+            and start <= when <= end
+            for trace_id, when in provider_starts
+        )
+
+    return [
+        span for span in spans if span["name"] != _LLM_CALL_SPAN or not recorded_elsewhere(span)
+    ]
+
 
 def _extract_any_value(value_obj: dict[str, Any]) -> Any:
     """Extract a Python value from an OTLP AnyValue object."""
@@ -104,6 +132,7 @@ def _iter_trace_spans(doc: dict[str, Any]):
             for scope_spans in resource_spans.get("scopeSpans", []):
                 for span in scope_spans.get("spans", []):
                     yield {
+                        "trace_id": span.get("traceId", ""),
                         "name": span.get("name", ""),
                         "start_ns": _parse_time_ns(span.get("startTimeUnixNano")),
                         "end_ns": _parse_time_ns(span.get("endTimeUnixNano")),
@@ -118,6 +147,7 @@ def _iter_trace_spans(doc: dict[str, Any]):
         attrs = {}
 
     yield {
+        "trace_id": doc.get("trace_id", doc.get("traceId", "")),
         "name": doc.get("name", ""),
         "start_ns": _parse_time_ns(
             doc.get("start_time_unix_nano", doc.get("startTimeUnixNano", doc.get("start_time")))
@@ -169,6 +199,7 @@ class TraceAnalyzer:
         trace_end_ns: int | None = None
         total_llm_calls = 0
 
+        llm_spans: list[dict[str, Any]] = []
         with open(path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -176,63 +207,59 @@ class TraceAnalyzer:
                     continue
                 try:
                     doc = json.loads(line)
-
-                    for span in _iter_trace_spans(doc):
-                        start_ns = span["start_ns"]
-                        end_ns = span["end_ns"]
-
-                        # Track overall trace timing
-                        if start_ns > 0 and (trace_start_ns is None or start_ns < trace_start_ns):
-                            trace_start_ns = start_ns
-                        if end_ns > 0 and (trace_end_ns is None or end_ns > trace_end_ns):
-                            trace_end_ns = end_ns
-
-                        # Look for LLM spans
-                        attrs = span["attributes"]
-                        span_name = span["name"]
-
-                        # Check if this is an LLM call span
-                        if self._is_llm_span(span_name, attrs):
-                            total_llm_calls += 1
-
-                            # Extract model name
-                            model_name = _first_attr(attrs, _MODEL_ATTRS, "unknown")
-
-                            # Initialize model stats if not seen before
-                            if model_name not in model_stats:
-                                model_stats[model_name] = ModelUsageStats(model_name=model_name)
-
-                            stats = model_stats[model_name]
-
-                            # Extract token counts with validation
-                            prompt_tokens = _first_attr(attrs, _PROMPT_TOKEN_ATTRS, 0)
-                            completion_tokens = _first_attr(attrs, _COMPLETION_TOKEN_ATTRS, 0)
-                            total_tokens = _first_attr(attrs, _TOTAL_TOKEN_ATTRS, None)
-
-                            # Validate and parse token counts
-                            prompt_count = self._parse_token_count(
-                                prompt_tokens, "prompt_tokens", path
-                            )
-                            completion_count = self._parse_token_count(
-                                completion_tokens, "completion_tokens", path
-                            )
-                            total_count = self._parse_token_count(
-                                total_tokens, "total_tokens", path
-                            )
-                            combined_count = prompt_count + completion_count
-
-                            stats.prompt_tokens += prompt_count
-                            stats.completion_tokens += completion_count
-                            stats.total_tokens += combined_count or total_count
-                            stats.call_count += 1
-
-                            # Calculate latency in milliseconds
-                            if start_ns > 0 and end_ns > 0:
-                                latency_ms = (end_ns - start_ns) / 1e6
-                                stats.latencies_ms.append(latency_ms)
-
                 except json.JSONDecodeError:
                     continue
+                for span in _iter_trace_spans(doc):
+                    start_ns = span["start_ns"]
+                    end_ns = span["end_ns"]
+
+                    # Track overall trace timing
+                    if start_ns > 0 and (trace_start_ns is None or start_ns < trace_start_ns):
+                        trace_start_ns = start_ns
+                    if end_ns > 0 and (trace_end_ns is None or end_ns > trace_end_ns):
+                        trace_end_ns = end_ns
+
+                    if span["name"] == _LLM_CALL_SPAN or self._is_llm_span(
+                        span["name"], span["attributes"]
+                    ):
+                        llm_spans.append(span)
+
+        # Second pass: each LLM call once (see ``_without_duplicate_llm_calls``).
+        for span in _without_duplicate_llm_calls(llm_spans):
+            total_llm_calls += 1
+            attrs = span["attributes"]
+            start_ns = span["start_ns"]
+            end_ns = span["end_ns"]
+
+            # Extract model name
+            model_name = _first_attr(attrs, _MODEL_ATTRS, "unknown")
+
+            # Initialize model stats if not seen before
+            if model_name not in model_stats:
+                model_stats[model_name] = ModelUsageStats(model_name=model_name)
+
+            stats = model_stats[model_name]
+
+            # Extract token counts with validation
+            prompt_tokens = _first_attr(attrs, _PROMPT_TOKEN_ATTRS, 0)
+            completion_tokens = _first_attr(attrs, _COMPLETION_TOKEN_ATTRS, 0)
+            total_tokens = _first_attr(attrs, _TOTAL_TOKEN_ATTRS, None)
+
+            # Validate and parse token counts
+            prompt_count = self._parse_token_count(prompt_tokens, "prompt_tokens", path)
+            completion_count = self._parse_token_count(completion_tokens, "completion_tokens", path)
+            total_count = self._parse_token_count(total_tokens, "total_tokens", path)
+            combined_count = prompt_count + completion_count
+
+            stats.prompt_tokens += prompt_count
+            stats.completion_tokens += completion_count
+            stats.total_tokens += combined_count or total_count
+            stats.call_count += 1
+
+            # Calculate latency in milliseconds
+            if start_ns > 0 and end_ns > 0:
+                latency_ms = (end_ns - start_ns) / 1e6
+                stats.latencies_ms.append(latency_ms)
 
         # Calculate total runtime
         runtime_seconds = 0.0
@@ -247,7 +274,15 @@ class TraceAnalyzer:
         )
 
     def _is_llm_span(self, span_name: str, attributes: dict[str, Any]) -> bool:
-        """Check if a span represents an LLM API call."""
+        """Check if a span represents an LLM API call.
+
+        A span that declares an OpenInference kind is one only when that kind
+        is ``LLM`` (NOOA's ``generation`` and ``llm_call`` spans are ``CHAIN``);
+        spans without a kind fall back to name and attribute heuristics.
+        """
+        kind = attributes.get(_SPAN_KIND_ATTR)
+        if kind is not None:
+            return kind == "LLM"
         # Check span name
         llm_span_names = ["llm", "chat", "completion", "generation", "inference"]
         if any(name in span_name.lower() for name in llm_span_names):

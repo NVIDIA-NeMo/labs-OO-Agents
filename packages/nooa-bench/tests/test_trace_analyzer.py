@@ -182,3 +182,126 @@ def test_missing_trace_returns_empty_stats(tmp_path: Path) -> None:
     assert stats.total_runtime_seconds == 0.0
     assert stats.total_llm_calls == 0
     assert stats.models_used == []
+
+
+def _span(name: str, start_s: float, end_s: float, trace_id: str = "t1", **attrs: object) -> dict:
+    return {
+        "traceId": trace_id,
+        "name": name,
+        "startTimeUnixNano": str(int(start_s * 1e9)),
+        "endTimeUnixNano": str(int(end_s * 1e9)),
+        "attributes": [_attr(key, value) for key, value in attrs.items()],
+    }
+
+
+def _otlp(*spans: dict) -> dict:
+    return {"resourceSpans": [{"scopeSpans": [{"spans": list(spans)}]}]}
+
+
+def _llm_call(start_s: float, end_s: float, prompt: int, completion: int, **kw: object) -> dict:
+    """NOOA's own ``llm_call`` span (CHAIN kind) with reported usage."""
+    return _span(
+        "llm_call",
+        start_s,
+        end_s,
+        **{
+            "openinference.span.kind": "CHAIN",
+            "llm.model_name": "model-a",
+            "gen_ai.request.model": "model-a",
+            "llm.token_count.prompt": prompt,
+            "llm.token_count.completion": completion,
+            **kw,
+        },
+    )
+
+
+def _acompletion(start_s: float, end_s: float, prompt: int, completion: int) -> dict:
+    """LiteLLM's OpenInference LLM-kind span for the same call."""
+    return _span(
+        "acompletion",
+        start_s,
+        end_s,
+        **{
+            "openinference.span.kind": "LLM",
+            "llm.model_name": "model-a",
+            "llm.token_count.prompt": prompt,
+            "llm.token_count.completion": completion,
+        },
+    )
+
+
+def _generation(start_s: float, end_s: float) -> dict:
+    """NOOA's ``generation`` span (CHAIN kind), the parent of the calls."""
+    return _span("generation", start_s, end_s, **{"openinference.span.kind": "CHAIN"})
+
+
+def test_litellm_call_is_counted_once(tmp_path: Path) -> None:
+    trace_path = tmp_path / "litellm.jsonl"
+    _write_jsonl(
+        trace_path,
+        _otlp(_generation(0.5, 3.0), _llm_call(1.0, 2.0, 10, 5), _acompletion(1.1, 1.9, 10, 5)),
+    )
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 1
+    [model] = stats.models_used
+    assert (model.prompt_tokens, model.completion_tokens, model.total_tokens) == (10, 5, 15)
+    assert model.call_count == 1
+    assert model.latencies_ms == [800.0]
+
+
+def test_native_llm_call_is_counted_once(tmp_path: Path) -> None:
+    trace_path = tmp_path / "native.jsonl"
+    _write_jsonl(trace_path, _otlp(_generation(0.5, 3.0), _llm_call(1.0, 2.0, 10, 5)))
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 1
+    [model] = stats.models_used
+    assert (model.prompt_tokens, model.completion_tokens, model.total_tokens) == (10, 5, 15)
+    assert model.latencies_ms == [1000.0]
+
+
+def test_sequential_litellm_calls_are_each_counted_once(tmp_path: Path) -> None:
+    trace_path = tmp_path / "litellm_two.jsonl"
+    # The provider spans arrive in a later batch than their llm_call spans.
+    _write_jsonl(
+        trace_path,
+        _otlp(_generation(0.5, 6.0), _llm_call(1.0, 2.0, 10, 5), _llm_call(3.0, 4.0, 20, 7)),
+        _otlp(_acompletion(1.1, 1.9, 10, 5), _acompletion(3.1, 3.9, 20, 7)),
+    )
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 2
+    [model] = stats.models_used
+    assert (model.prompt_tokens, model.completion_tokens, model.total_tokens) == (30, 12, 42)
+    assert model.call_count == 2
+
+
+def test_sequential_native_llm_calls_are_each_counted_once(tmp_path: Path) -> None:
+    trace_path = tmp_path / "native_two.jsonl"
+    _write_jsonl(
+        trace_path,
+        _otlp(_generation(0.5, 6.0), _llm_call(1.0, 2.0, 10, 5), _llm_call(3.0, 4.0, 20, 7)),
+    )
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 2
+    [model] = stats.models_used
+    assert (model.prompt_tokens, model.completion_tokens, model.total_tokens) == (30, 12, 42)
+    assert model.latencies_ms == [1000.0, 1000.0]
+
+
+def test_provider_span_in_another_trace_does_not_hide_llm_call(tmp_path: Path) -> None:
+    trace_path = tmp_path / "two_traces.jsonl"
+    other = _acompletion(1.1, 1.9, 3, 2)
+    other["traceId"] = "t2"
+    _write_jsonl(trace_path, _otlp(_llm_call(1.0, 2.0, 10, 5), other))
+
+    stats = TraceAnalyzer().analyze_trace(str(trace_path))
+
+    assert stats.total_llm_calls == 2
+    assert stats.models_used[0].total_tokens == 20
