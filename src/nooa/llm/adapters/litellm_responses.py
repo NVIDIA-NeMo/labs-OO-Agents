@@ -885,7 +885,7 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
     visit (``oneOf`` and ``discriminator`` of a discriminated union,
     ``prefixItems`` of a tuple, ``not``, ``if``/``then``/``else``,
     ``patternProperties`` and the like), since its subschemas would stay
-    unchecked. So is a schema whose root is not an object (a list or a
+    unchecked. So is a schema with a node that has no type (an ``Any`` field gives ``{}``). So is a schema whose root is not an object (a list or a
     union), an ``allOf`` with more than one schema, and a one-schema ``allOf``
     whose keys differ from the same keys beside it (merging them would drop a
     constraint), and likewise a ``$ref`` with a constraint beside it that
@@ -947,6 +947,8 @@ def _strict_node(
     items = node.get("items")
     if isinstance(items, dict):
         node["items"] = _strict_node(items, root, expanding)
+    elif items is True:
+        raise _NotStrict("unconstrained items")  # like ``items: {}``, no type
     elif items is not None and not isinstance(items, bool):
         raise _NotStrict("items that are not one schema")
     for keyword in ("anyOf", "allOf"):

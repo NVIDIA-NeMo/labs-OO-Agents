@@ -77,3 +77,27 @@ def test_enum_const_anyof_and_refs_count_as_typed(adapter: str) -> None:
         },
     }
     assert _strict_schema(adapter)(schema) is not None
+
+
+def _wrapped(field: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "object", "properties": {"f": field}, "required": ["f"]}
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"anyOf": [{"type": "string"}, {}]},  # Optional[Any]-like: a variant without a type
+        {"allOf": [{}]},  # an allOf with nothing typed beside it
+        {"type": "array", "items": True},  # unconstrained items, like items: {}
+    ],
+)
+def test_untyped_variants_are_not_sent_strict(adapter: str, field: dict[str, Any]) -> None:
+    assert _strict_schema(adapter)(_wrapped(field)) is None
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_an_allof_branch_merged_into_a_typed_node_stays_strict(adapter: str) -> None:
+    strict = _strict_schema(adapter)(_wrapped({"type": "string", "allOf": [{"maxLength": 5}]}))
+    assert strict is not None
+    assert strict["properties"]["f"] == {"type": "string", "maxLength": 5}
