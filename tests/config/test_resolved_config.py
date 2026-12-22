@@ -92,10 +92,19 @@ class TestResolvedConfig:
         "entry",
         [{"model": "gpt-x"}, {"adapter": "openai-chat", "capabilities": {"context_window": 0}}],
     )
-    def test_an_invalid_entry_names_its_alias(self, _isolate, entry):
-        (_isolate / "model_config.yaml").write_text(yaml.safe_dump({"models": {"bad": entry}}))
+    def test_an_invalid_entry_is_left_out_with_a_warning(self, _isolate, entry, caplog):
+        good = {"adapter": "openai-chat", "model": "gpt-x"}
+        (_isolate / "model_config.yaml").write_text(
+            yaml.safe_dump({"models": {"bad": entry, "good": good}})
+        )
+        with caplog.at_level("WARNING", logger="nooa.config.resolved"):
+            rc = resolved_config()
+        assert list(rc.models) == ["good"]
+        assert "'bad'" in caplog.text
+
+    def test_from_entry_names_the_alias_of_a_bad_entry(self):
         with pytest.raises(ValueError, match="'bad'"):
-            resolved_config()
+            ModelEntry.from_entry("bad", {"model": "gpt-x"})
 
     def test_an_old_llm_config_file_is_not_read(self, _isolate):
         (_isolate / "llm_config.yaml").write_text("models:\n  old:\n    model_name: openai/x\n")

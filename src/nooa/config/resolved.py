@@ -16,6 +16,7 @@ import cycle and to keep this module's load cheap.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
@@ -25,6 +26,8 @@ from nooa.llm.capabilities import Capabilities
 # (filename, env-var) for each layered config file.
 _SETTINGS = ("settings.yaml", "NEMO_OO_SETTINGS")
 _SECRETS = ("secrets.yaml", "NEMO_OO_SECRETS")
+
+log = logging.getLogger(__name__)
 
 
 class Secrets(BaseModel):
@@ -81,9 +84,10 @@ class ResolvedConfig(BaseModel):
     """Everything the three config files resolve to, as typed objects.
 
     - ``models`` — alias → :class:`ModelEntry`, from the ``model_config.yaml``
-      layers (merged, a later file replacing whole entries). The adapter's
-      settings are not validated: ``nooa.llm.load_llm`` checks them when it
-      loads the entry.
+      layers (merged, a later file replacing whole entries). An entry without
+      an adapter or with invalid capabilities is left out with a logged
+      warning. The adapter's settings are not validated: ``nooa.llm.load_llm``
+      checks them when it loads the entry.
     - ``secrets`` — :class:`Secrets`; values are ``SecretStr`` (masked on
       print/dump; ``.get_secret_value()`` for plaintext).
     - ``settings`` — merged ``settings.yaml`` mapping. Left as a dict because
@@ -119,11 +123,15 @@ def resolved_config() -> ResolvedConfig:
         {str(k): SecretStr(str(v)) for k, v in env_raw.items()} if isinstance(env_raw, dict) else {}
     )
 
-    models = {
-        str(alias): ModelEntry.from_entry(str(alias), dict(entry))
-        for alias, entry in read_llm_config().items()
-        if isinstance(entry, dict)
-    }
+    models: dict[str, ModelEntry] = {}
+    for alias, entry in read_llm_config().items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            models[str(alias)] = ModelEntry.from_entry(str(alias), dict(entry))
+        except ValueError as exc:
+            # A view of the config: one bad entry must not hide the others.
+            log.warning("Leaving out %s", exc)
 
     return ResolvedConfig(
         models=models,
