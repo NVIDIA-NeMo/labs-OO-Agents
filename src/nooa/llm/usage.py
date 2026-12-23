@@ -14,7 +14,10 @@ for its final reply, not for each retry.
 
 The active counters live in a context variable: the asyncio tasks started
 inside a block share them, and concurrent runs with their own block stay
-apart::
+apart. A plain thread (``threading.Thread``, ``loop.run_in_executor``) does
+not copy the context, so its calls are not counted; use
+``asyncio.to_thread`` or ``contextvars.copy_context().run`` to keep the
+counters::
 
     with counting_usage() as usage:
         await llm.acall(request)
