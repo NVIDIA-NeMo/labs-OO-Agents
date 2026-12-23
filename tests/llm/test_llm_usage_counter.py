@@ -21,7 +21,6 @@ from nooa.llm import (
     Text,
     UsageCounter,
     counting_usage,
-    current_usage_counter,
 )
 from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
 
@@ -58,29 +57,17 @@ async def test_the_llm_counts_into_its_own_counter():
     assert counter.as_dict() == {"input_tokens": 20, "output_tokens": 4}
 
 
-@pytest.mark.asyncio
-async def test_the_llm_counts_into_the_current_counter():
-    llm = fake_llm("a", usage=_usage(7, 3))
-    assert current_usage_counter() is None
-    with counting_usage() as counter:
-        assert current_usage_counter() is counter
-        await llm.acall(REQUEST)
-    assert current_usage_counter() is None
-    assert counter.as_dict() == {"input_tokens": 7, "output_tokens": 3}
-
-
-@pytest.mark.asyncio
-async def test_counting_usage_can_reuse_a_counter_and_restores_the_previous_one():
-    llm = fake_llm("a", "b", usage=_usage(1, 1))
+def test_the_llm_counts_into_the_current_counter_and_an_inner_one_replaces_it():
+    llm = fake_llm("a", "b", "c", usage=_usage(5, 1))
+    llm.call(REQUEST)  # no counter: not counted anywhere
     outer = UsageCounter()
     with counting_usage(outer) as given:
         assert given is outer
         with counting_usage() as inner:
-            await llm.acall(REQUEST)
-        assert current_usage_counter() is outer
-        await llm.acall(REQUEST)
-    assert inner.as_dict() == {"input_tokens": 1, "output_tokens": 1}
-    assert outer.as_dict() == {"input_tokens": 1, "output_tokens": 1}
+            llm.call(REQUEST)
+        llm.call(REQUEST)  # the outer counter is current again
+    assert inner.as_dict() == {"input_tokens": 5, "output_tokens": 1}
+    assert outer.as_dict() == {"input_tokens": 5, "output_tokens": 1}
 
 
 @pytest.mark.asyncio
@@ -119,22 +106,6 @@ async def test_a_reply_without_usage_makes_both_totals_unknown():
     assert counter.as_dict() == {"input_tokens": None, "output_tokens": None}
 
 
-def test_a_blocking_call_is_counted():
-    with counting_usage() as counter:
-        fake_llm("a", usage=_usage(4, 1)).call(REQUEST)
-    assert counter.as_dict() == {"input_tokens": 4, "output_tokens": 1}
-
-
-@pytest.mark.asyncio
-async def test_two_llms_can_share_one_counter():
-    counter = UsageCounter()
-    first = _counted_llm("a", usage=_usage(3, 1), counter=counter)
-    second = _counted_llm("b", usage=_usage(5, 2), counter=counter)
-    await first.acall(REQUEST)
-    second.call(REQUEST)
-    assert counter.as_dict() == {"input_tokens": 8, "output_tokens": 3}
-
-
 @pytest.mark.asyncio
 async def test_concurrent_tasks_with_their_own_counters_stay_apart():
     async def run(n):
@@ -170,13 +141,3 @@ def test_threads_sharing_a_counter_lose_no_counts():
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(lambda _: counter.add(_usage(1, 2)), range(2000)))
     assert counter.as_dict() == {"input_tokens": 2000, "output_tokens": 4000}
-
-
-def test_an_inner_counter_replaces_the_outer_one():
-    llm = fake_llm("a", "b", usage=_usage(5, 1))
-    with counting_usage() as outer:
-        with counting_usage() as inner:
-            llm.call(REQUEST)
-        llm.call(REQUEST)
-    assert inner.as_dict() == {"input_tokens": 5, "output_tokens": 1}
-    assert outer.as_dict() == {"input_tokens": 5, "output_tokens": 1}

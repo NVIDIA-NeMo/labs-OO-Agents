@@ -12,7 +12,7 @@ from nooa import Agent
 from nooa.agents import TokenBudgetSummarizer
 from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.events import Message
-from nooa.llm import Input, LLMRequest, LLMResponse, LLMUsage, Output, OutputLimit, Refused, Text
+from nooa.llm import Input, LLMRequest, LLMUsage, counting_usage
 from nooa.llm.testing import fake_llm
 from nooa.runtime.actor import _current_llm_var, _current_method_var
 from nooa.runtime.middleware import LLMCallContext
@@ -37,17 +37,16 @@ async def _generate(agent, llm):
 
 @pytest.mark.asyncio
 async def test_a_call_through_generate_is_counted_once():
-    start_task_tokens()
     llm = fake_llm("answer", usage=LLMUsage(input_tokens=120, output_tokens=7))
     agent = _A(llm=llm)
     agent.event_manager.add(Message(content="hello"))
-    await _generate(agent, llm)
-    assert get_task_tokens() == {"n_input_tokens": 120, "n_output_tokens": 7}
+    with counting_usage() as usage:
+        await _generate(agent, llm)
+    assert usage.as_dict() == {"input_tokens": 120, "output_tokens": 7}
 
 
 @pytest.mark.asyncio
 async def test_the_cached_summary_fork_is_counted():
-    start_task_tokens()
     agent = Agent(llm=fake_llm())
     for i in range(3):
         agent.event_manager.add(Message(content=f"fact {i}"))
@@ -69,50 +68,20 @@ async def test_the_cached_summary_fork_is_counted():
         return call
 
     try:
-        await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
-        await summarizer._pending_task
+        with counting_usage() as usage:
+            await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+            await summarizer._pending_task
         assert len(llm.requests) == 1  # the summary fork went to the model
-        assert get_task_tokens() == {"n_input_tokens": 400, "n_output_tokens": 21}
+        assert usage.as_dict() == {"input_tokens": 400, "output_tokens": 21}
     finally:
         await agent.aclose()
 
 
-@pytest.mark.asyncio
-async def test_an_unreported_count_makes_the_task_total_unknown():
-    start_task_tokens()
-    request = LLMRequest(turns=(Input(parts=("hi",)),))
-    await fake_llm("a", usage=LLMUsage(input_tokens=5, output_tokens=2)).acall(request)
-    await fake_llm("b", usage=LLMUsage(output_tokens=1)).acall(request)
-    # The input of the second call is unknown, so the input total is too.
-    assert get_task_tokens() == {"n_input_tokens": None, "n_output_tokens": 3}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("error_type", [OutputLimit, Refused])
-async def test_a_cut_off_or_refused_reply_counts_its_partial_usage(error_type):
-    request = LLMRequest(turns=(Input(parts=("hi",)),))
-    partial = await fake_llm("so far", usage=LLMUsage(input_tokens=100, output_tokens=50)).acall(
-        request
+def test_the_deprecated_task_token_helpers_still_count():
+    with pytest.deprecated_call():
+        start_task_tokens()
+    fake_llm("a", usage=LLMUsage(input_tokens=5, output_tokens=2)).call(
+        LLMRequest(turns=(Input(parts=("hi",)),))
     )
-    error = error_type("stopped", partial=partial)
-
-    start_task_tokens()
-    with pytest.raises(error_type) as raised:
-        await fake_llm(error).acall(request)
-    assert raised.value.partial is not None
-    assert get_task_tokens() == {"n_input_tokens": 100, "n_output_tokens": 50}
-
-    start_task_tokens()
-    with pytest.raises(error_type):
-        await fake_llm(error_type("stopped")).acall(request)  # no partial response
-    assert get_task_tokens() == {"n_input_tokens": 0, "n_output_tokens": 0}
-
-
-@pytest.mark.asyncio
-async def test_a_reply_without_usage_makes_both_totals_unknown():
-    start_task_tokens()
-    request = LLMRequest(turns=(Input(parts=("hi",)),))
-    await fake_llm("a", usage=LLMUsage(input_tokens=5, output_tokens=2)).acall(request)
-    reply = LLMResponse(output=Output(parts=(Text(text="b"),)), usage=None, model_name="m")
-    await fake_llm(reply).acall(request)
-    assert get_task_tokens() == {"n_input_tokens": None, "n_output_tokens": None}
+    with pytest.deprecated_call():
+        assert get_task_tokens() == {"n_input_tokens": 5, "n_output_tokens": 2}

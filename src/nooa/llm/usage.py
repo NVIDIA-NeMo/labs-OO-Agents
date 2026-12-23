@@ -2,21 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Counting the tokens that ``LLM`` calls use.
 
-A ``UsageCounter`` adds up the input and output tokens of the replies it is
-given. Each ``LLM.acall`` and ``LLM.call`` adds its reply's usage to one
-counter: the ``usage`` counter the ``LLM`` was built with, else the current
-counter of the running code (``counting_usage``), else none. One counter
-gets each reply: a ``usage`` counter or an inner ``counting_usage`` block
-replaces the outer counter for those calls, it does not add to it.
+Each ``LLM.acall`` and ``LLM.call`` adds its reply's usage to one
+``UsageCounter``: the ``usage`` counter the ``LLM`` was built with, else the
+current one set by ``counting_usage``, else none. An inner counter replaces
+the outer one for its calls; it does not add to it. A reply that ends in
+``OutputLimit``, ``Refused`` or ``InvalidOutput`` adds the usage of its
+partial response (it was still paid for); another failure adds nothing. A
+call is counted once, for its final reply, not for each retry.
 
-The current counter is kept in a context variable, so it is seen by the code
-that set it and by the asyncio tasks that code starts (they copy the context
-and share the same counter), while concurrent runs that each set their own
-counter stay apart::
+The current counter lives in a context variable: the asyncio tasks started
+inside the block share it, and concurrent runs with their own block stay
+apart::
 
-    with counting_usage() as counter:
+    with counting_usage() as usage:
         await llm.acall(request)
-    counter.as_dict()  # {"input_tokens": 120, "output_tokens": 7}
+    usage.as_dict()  # {"input_tokens": 120, "output_tokens": 7}
 """
 
 from __future__ import annotations
@@ -28,15 +28,14 @@ from threading import Lock
 
 from nooa.llm.types import LLMUsage
 
-__all__ = ["UsageCounter", "counting_usage", "current_usage_counter"]
+__all__ = ["UsageCounter", "counting_usage"]
 
 
 class UsageCounter:
-    """Running totals of input and output tokens.
+    """Running totals of input and output tokens, safe to share between threads.
 
-    A total is ``None`` (unknown) once a reply did not report that count: a
-    total with an unknown part is unknown, never a smaller sum. Safe to share
-    between threads (blocking ``LLM.call`` may run in worker threads).
+    A total is ``None`` (unknown) once a reply did not report that count,
+    never a smaller sum.
     """
 
     def __init__(self) -> None:
@@ -69,22 +68,9 @@ def _plus(total: int | None, value: int | None) -> int | None:
 _current: ContextVar[UsageCounter | None] = ContextVar("nooa_llm_usage_counter", default=None)
 
 
-def current_usage_counter() -> UsageCounter | None:
-    """The counter ``LLM`` calls without their own ``usage`` counter add to; ``None`` if none is set."""
-    return _current.get()
-
-
-def set_usage_counter(counter: UsageCounter | None) -> None:
-    """Make ``counter`` the current counter for the rest of this context (``None``: no counter)."""
-    _current.set(counter)
-
-
 @contextmanager
 def counting_usage(counter: UsageCounter | None = None) -> Iterator[UsageCounter]:
-    """Make ``counter`` (default: a new one) the current counter inside the ``with`` block and yield it.
-
-    The previous current counter is restored when the block ends.
-    """
+    """Make ``counter`` (default: a new one) the current counter inside the ``with`` block and yield it."""
     counter = UsageCounter() if counter is None else counter
     token = _current.set(counter)
     try:

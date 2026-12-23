@@ -23,6 +23,8 @@ classifiers = [
 ]
 dependencies = [
     "pydantic>=2.14.2",
+    # typing_extensions.deprecated (warnings.deprecated is Python 3.13+).
+    "typing-extensions>=4.5",
     # from mcp-nemo-oo-agents (now internal)
     "httpx>=0.27.0",
     # Model config, skills and workspace files are YAML; nooa.util.quickstart reads .env.
