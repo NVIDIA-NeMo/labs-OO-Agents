@@ -32,6 +32,7 @@ Three behaviours differ from the non-generator wrappers, deliberately:
 import asyncio
 import inspect
 import logging
+import sys
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -69,9 +70,14 @@ async def _flush_litellm_journal() -> None:
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     await asyncio.sleep(0)
+    # Only tracing (``enable_tracing``) installs the journal; it imports LiteLLM,
+    # so it is not imported just to find that nothing is pending.
+    journal = sys.modules.get("nooa.tracing._litellm_journal")
+    if journal is None:
+        return
     from nooa.runtime.async_safety import _in_agent_context
-    from nooa.tracing._litellm_journal import flush_pending
 
+    flush_pending = journal.flush_pending
     token = _in_agent_context.set(False)
     try:
         await asyncio.to_thread(flush_pending)

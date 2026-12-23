@@ -18,9 +18,9 @@ The **class docstring** is part of the static system-prompt prefix — it appear
 import asyncio
 from typing import Annotated
 from nooa import Agent
-from nooa.unifiedllm import get_llm_client
+from nooa.llm import load_llm
 
-llm = get_llm_client("my-model")    # alias saved by nooa connect; configure it first
+llm = load_llm("my-model")          # alias saved by nooa connect; configure it first
 
 class Summarizer(Agent, llm=llm):
     """Produce concise, faithful summaries."""          # class docstring → static prefix
@@ -43,17 +43,17 @@ Use `Annotated[type, "description"]` on parameters and return types to give the 
 
 ## LLM clients and cascading
 
-Use an already configured registry alias with `get_llm_client("my-model")`.
-To configure a model, get the user's permission and follow
-[nooa-connect](../nooa-connect/SKILL.md): agents run its headless stages, not the
-interactive wizard. For registry semantics, reply budgets, reasoning-level
-configuration and caching, use
+Load an already configured alias from `model_config.yaml` with
+`load_llm("my-model")` (`from nooa.llm import load_llm`). To configure a model,
+get the user's permission and follow [nooa-connect](../nooa-connect/SKILL.md):
+agents run its stages, not the guided setup. For what an entry means
+(adapter, settings, capabilities, reasoning levels), use
 [nooa-model-configuration](../nooa-model-configuration/SKILL.md).
 On Windows, run nooa inside WSL 2; native Windows stops at `import nooa`
 unless `NOOA_SKIP_PLATFORM_CHECK=1` is set.
 For images, audio, video, PDFs, and CodeAct `show()`, use
-[nooa-media](../nooa-media/SKILL.md). Configure each model's `media_inputs`
-with the formats your provider accepts.
+[nooa-media](../nooa-media/SKILL.md). A model takes the media kinds listed in
+its entry's `capabilities.media_input`.
 The rest of this section covers how an agent selects and inherits its client.
 
 **Resolution cascade** for which LLM a method uses — first match wins:
@@ -217,7 +217,7 @@ async def classify(self, text: str) -> Intent: ...
 async def implement(self, task: str) -> str: ...
 ```
 
-**Configuration fields go through `config=`.** `PredictStrategy(max_retries=3)` and `CodeActStrategy(max_iterations=10)` are errors — wrap options in `PredictConfig(...)`/`CodeActConfig(...)`. Strategy-level extension points such as `CodeActStrategy(on_text_only=...)` remain direct constructor arguments. Useful `CodeActConfig` fields: `max_iterations`, `max_retries`, `cell_timeout`, `max_tokens`, `temperature`, `max_consecutive_text_only`, `loop_guard`, `restrictions`.
+**Configuration fields go through `config=`.** `PredictStrategy(max_retries=3)` and `CodeActStrategy(max_iterations=10)` are errors — wrap options in `PredictConfig(...)`/`CodeActConfig(...)`. Strategy-level extension points such as `CodeActStrategy(on_text_only=...)` remain direct constructor arguments. Useful `CodeActConfig` fields: `max_iterations`, `max_retries`, `cell_timeout`, `max_consecutive_text_only`, `loop_guard`, `restrictions`.
 
 CodeAct preserves a model response that contains prose but no tool call. By
 default it appends an `Error` asking the model to use `execute_python` or
@@ -288,9 +288,9 @@ class SearchAgent(Agent, llm=llm):
 
 ```python
 from nooa import print_prompt, build_prompt_data, enable_logging
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
-agent = MyAgent(llm=FakeLLMClient())            # no network
+agent = MyAgent(llm=fake_llm())                 # no network
 await print_prompt(agent.my_method, sample_arg)  # exact system + task prompt the LLM would see
 data = await build_prompt_data(agent.my_method, sample_arg)  # structured PromptData
 

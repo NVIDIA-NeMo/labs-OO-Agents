@@ -528,7 +528,7 @@ def test_strict_fast_checks_sync_all_public_ci_dependencies_first(mr, monkeypatc
 
     monkeypatch.setattr(mr, "run", fake_run)
 
-    mr.fast_checks(verify_containment=True)
+    mr.fast_checks(sync_environment=True)
 
     assert commands[0] == [
         "uv",
@@ -543,12 +543,12 @@ def test_strict_fast_checks_sync_all_public_ci_dependencies_first(mr, monkeypatc
     )
 
 
-def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_path, monkeypatch):
+def test_strict_arm_reads_aliases_from_the_ci_model_config_only(mr, tmp_path, monkeypatch):
     tree = tmp_path / "tree"
     tree.mkdir()
     (tree / "uv.lock").write_text("locked")
-    wheel = tmp_path / "nemo_oo_agents_nvidia-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"wheel")
+    config = tmp_path / "model_config.yaml"
+    config.write_text("models: {}\n")
     output_root = tmp_path / "evidence"
     commands = []
     eval_env = None
@@ -581,7 +581,7 @@ def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_pa
         1,
         1,
         strict_ci=True,
-        internal_wheel=wheel,
+        model_config=config,
         output_root=output_root,
         sample_timeout=10,
         hang_timeout=20,
@@ -590,17 +590,24 @@ def test_strict_arm_uses_explicit_wheel_without_env_or_ambient_extras(mr, tmp_pa
 
     assert arm.counts() == (1, 1)
     assert ["uv", "sync", "--frozen", "--all-extras", "--no-extra", "sandbox"] in commands
-    assert any(str(wheel) in cmd and "pip" in cmd for cmd in commands)
+    assert not any("pip" in cmd for cmd in commands)
+    check = next(cmd for cmd in commands if "-c" in cmd)
+    assert check[0] == str(tree / ".venv" / "bin" / "python") and check[-1] == str(config)
+    assert "read_llm_config(sys.argv[1])" in check[2]
+    assert commands.index(check) < next(
+        i for i, cmd in enumerate(commands) if "eval_pipeline" in cmd
+    )
     eval_cmd = next(cmd for cmd in commands if "eval_pipeline" in cmd)
     assert "--no-cache" in eval_cmd and "--trace-files" in eval_cmd
     assert "--timeout" in eval_cmd and "--hang-timeout" in eval_cmd
     assert "OTLP_ENDPOINT" not in eval_env
+    assert eval_env["NOOA_MODEL_CONFIG"] == str(config)
     assert not (tree / ".env").exists()
 
 
-def test_strict_capability_installs_same_wheel_in_both_fresh_arms(mr, tmp_path, monkeypatch):
-    wheel = tmp_path / "nemo_oo_agents_nvidia-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"wheel")
+def test_strict_capability_gives_both_fresh_arms_the_same_model_config(mr, tmp_path, monkeypatch):
+    config = tmp_path / "model_config.yaml"
+    config.write_text("models: {}\n")
     calls = []
 
     @contextmanager
@@ -610,7 +617,7 @@ def test_strict_capability_installs_same_wheel_in_both_fresh_arms(mr, tmp_path, 
         yield tree
 
     def fake_arm(tree, label, cache_key, models, runs, limit, **kwargs):
-        calls.append((tree, kwargs["internal_wheel"], kwargs["strict_ci"]))
+        calls.append((tree, kwargs["model_config"], kwargs["strict_ci"]))
         arm = mr.ArmResults(label)
         arm.by_case["case"] = [True]
         arm.case_tier["case"] = "stable"
@@ -620,6 +627,7 @@ def test_strict_capability_installs_same_wheel_in_both_fresh_arms(mr, tmp_path, 
 
     monkeypatch.setattr(mr, "worktree_at", fake_worktree)
     monkeypatch.setattr(mr, "run_capability_arm", fake_arm)
+    monkeypatch.setattr(mr, "prepare_strict_arm", lambda *_args, **_kwargs: None)
     diff, _base, _head = mr.capability_diff(
         "v0.0.9",
         "a" * 40,
@@ -627,13 +635,13 @@ def test_strict_capability_installs_same_wheel_in_both_fresh_arms(mr, tmp_path, 
         1,
         1,
         strict_ci=True,
-        internal_wheel=wheel,
+        model_config=config,
         artifact_dir=tmp_path / "artifacts",
     )
 
     assert diff.hard_gate_passed
     assert len(calls) == 2
-    assert all(call[1:] == (wheel, True) for call in calls)
+    assert all(call[1:] == (config, True) for call in calls)
     assert calls[0][0] != calls[1][0]
 
 
@@ -729,8 +737,12 @@ def test_public_notes_have_a_fallback_when_github_returns_no_changes(mr):
 
 
 def _ci_args(mr, tmp_path):
-    wheel = tmp_path / "nemo_oo_agents_nvidia-0.1.0-py3-none-any.whl"
-    wheel.write_bytes(b"wheel")
+    # Every gate alias has an entry: the gate checks that before anything runs.
+    config = tmp_path / "model_config.yaml"
+    config.write_text(
+        "models:\n"
+        + "".join(f"  {alias}: {{adapter: openai-chat, model: m}}\n" for alias in mr.GATE_MODELS)
+    )
     return mr._parser().parse_args(
         [
             "v1.2.3",
@@ -739,8 +751,8 @@ def _ci_args(mr, tmp_path):
             "a" * 40,
             "--controller-sha",
             "b" * 40,
-            "--internal-wheel",
-            str(wheel),
+            "--model-config",
+            str(config),
             "--artifact-dir",
             str(tmp_path / "artifacts"),
             "--pipeline-url",
@@ -752,6 +764,18 @@ def _ci_args(mr, tmp_path):
             "--create-draft",
         ]
     )
+
+
+def test_ci_fails_before_any_step_when_a_gate_alias_is_missing(mr, tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "fake-github-token")
+    args = _ci_args(mr, tmp_path)
+    args.model_config.write_text("models:\n  claude-haiku: {adapter: openai-chat, model: m}\n")
+    monkeypatch.setenv("NVIDIA_INTERNAL_API_KEY", "test-key")
+    monkeypatch.setattr(
+        mr, "preflight", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran"))
+    )
+    with pytest.raises(mr.ReleaseError, match="missing model aliases"):
+        mr.ci_main(args)
 
 
 def test_unmerged_candidate_requires_reduced_scope_and_never_drafts(mr, tmp_path, monkeypatch):
@@ -938,6 +962,7 @@ def test_fresh_wheel_quickstarts_isolate_customer_install_and_record_failures(
     monkeypatch.setenv("PYTHONPATH", str(REPO / "src"))
     monkeypatch.setenv("UV_CONSTRAINT", "ambient-constraints.txt")
     monkeypatch.setenv("NEMO_OO_LLM_CONFIG", "ambient-registry.yaml")
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", "ambient-model-config.yaml")
     calls = []
 
     def fake_run(cmd, **kwargs):
@@ -948,6 +973,15 @@ def test_fresh_wheel_quickstarts_isolate_customer_install_and_record_failures(
         env = kwargs["env"]
         live = cmd[-1].endswith(tuple(mr.QUICKSTART_EXAMPLES))
         assert env.get("NVIDIA_INFERENCE_API_KEY") == ("test-inference-key" if live else None)
+        if live:
+            # The examples read their model from the copy of the shipped file.
+            config = Path(env["NOOA_MODEL_CONFIG"])
+            assert config.parent == kwargs["cwd"]
+            assert (
+                config.read_bytes() == (REPO / "examples/quickstart/model_config.yaml").read_bytes()
+            )
+        else:
+            assert "NOOA_MODEL_CONFIG" not in env
         for name in (
             "GH_TOKEN",
             "OPENAI_API_KEY",
@@ -996,7 +1030,7 @@ def test_fresh_wheel_quickstarts_isolate_customer_install_and_record_failures(
     assert report["outcome"] == ("failed" if failure else "passed")
     install = next(cmd for cmd, _ in calls if "install" in cmd)
     assert install[:4] == ["uv", "--no-config", "pip", "install"]
-    assert install[-3:] == ["--index-url", "https://pypi.org/simple", str(wheel)]
+    assert install[-3:] == ["--index-url", "https://pypi.org/simple", f"{wheel}[openai]"]
     if failure in ("example", "timeout", "unexpected"):
         assert report["examples"][0]["outcome"] == "failed"
         assert [case["outcome"] for case in report["examples"][1:]] == ["not_run", "not_run"]
@@ -1088,3 +1122,195 @@ def test_built_core_wheel_must_pass_quickstarts_before_combined_smoke(
         mr.build_and_smoke("v1.2.3", "a" * 40, manifest)
         assert any("install" in cmd for cmd in calls)
     assert calls.count(["quickstarts"]) == 1
+
+
+def test_strict_capability_checks_both_arms_before_the_first_paid_run(mr, tmp_path, monkeypatch):
+    config = tmp_path / "model_config.yaml"
+    config.write_text("models: {}\n")
+    events = []
+
+    @contextmanager
+    def fake_worktree(ref):
+        tree = tmp_path / ref.replace("/", "_")
+        tree.mkdir(exist_ok=True)
+        yield tree
+
+    def fake_run(cmd, **kwargs):
+        if "-c" in cmd:  # the model config check
+            events.append(("check", kwargs["cwd"].name))
+            if kwargs["cwd"].name == "v0.0.9":
+                raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def paid_arm(*_args, **_kwargs):
+        events.append(("paid run",))
+        raise AssertionError("no arm may run before both are checked")
+
+    monkeypatch.setattr(mr, "worktree_at", fake_worktree)
+    monkeypatch.setattr(mr, "run", fake_run)
+    monkeypatch.setattr(mr, "run_capability_arm", paid_arm)
+    with pytest.raises(subprocess.CalledProcessError):
+        mr.capability_diff(
+            "v0.0.9",
+            "a" * 40,
+            ["model-a"],
+            1,
+            1,
+            strict_ci=True,
+            model_config=config,
+            artifact_dir=tmp_path / "artifacts",
+        )
+    assert events == [("check", "a" * 40), ("check", "v0.0.9")]
+
+
+def _legacy_tree(path: Path) -> Path:
+    """A checkout from before nooa.llm: the old registry, no nooa.llm.loader."""
+    (path / "src" / "nooa" / "unifiedllm").mkdir(parents=True)
+    (path / "src" / "nooa" / "unifiedllm" / "registry.py").write_text("")
+    return path
+
+
+def test_a_baseline_before_nooa_llm_gets_its_own_config_format(mr, tmp_path, monkeypatch):
+    config = tmp_path / "model_config.yaml"
+    config.write_text("models: {}\n")
+    legacy = tmp_path / "llm_config.yaml"
+    legacy.write_text("models: {}\n")
+    prepared, armed = [], []
+
+    @contextmanager
+    def fake_worktree(ref):
+        tree = tmp_path / ref.replace("/", "_")
+        tree.mkdir(exist_ok=True)
+        if ref == "v0.0.13":
+            _legacy_tree(tree)
+        yield tree
+
+    def fake_prepare(tree, label, models, model_config, **kwargs):
+        prepared.append((tree.name, model_config, kwargs.get("legacy", False)))
+
+    def fake_arm(tree, label, cache_key, models, runs, limit, **kwargs):
+        armed.append((tree.name, kwargs["model_config"], kwargs.get("legacy", False)))
+        arm = mr.ArmResults(label)
+        arm.by_case["case"] = [True]
+        arm.case_tier["case"] = "stable"
+        arm.by_test[(models[0], "test")] = [True]
+        return arm
+
+    monkeypatch.setattr(mr, "worktree_at", fake_worktree)
+    monkeypatch.setattr(mr, "prepare_strict_arm", fake_prepare)
+    monkeypatch.setattr(mr, "run_capability_arm", fake_arm)
+    mr.capability_diff(
+        "v0.0.13",
+        "a" * 40,
+        ["model-a"],
+        1,
+        1,
+        strict_ci=True,
+        model_config=config,
+        legacy_model_config=legacy,
+        artifact_dir=tmp_path / "artifacts",
+    )
+    expected = [("a" * 40, config, False), ("v0.0.13", legacy, True)]
+    assert prepared == expected
+    assert armed == expected
+
+
+def test_a_baseline_before_nooa_llm_without_its_config_stops_before_any_run(
+    mr, tmp_path, monkeypatch
+):
+    config = tmp_path / "model_config.yaml"
+    config.write_text("models: {}\n")
+
+    @contextmanager
+    def fake_worktree(ref):
+        tree = tmp_path / ref.replace("/", "_")
+        tree.mkdir(exist_ok=True)
+        if ref == "v0.0.13":
+            _legacy_tree(tree)
+        yield tree
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("nothing may be synced or run")
+
+    monkeypatch.setattr(mr, "worktree_at", fake_worktree)
+    monkeypatch.setattr(mr, "run", forbidden)
+    monkeypatch.setattr(mr, "run_capability_arm", forbidden)
+    with pytest.raises(mr.ReleaseError, match="--baseline-model-config"):
+        mr.capability_diff(
+            "v0.0.13",
+            "a" * 40,
+            ["model-a"],
+            1,
+            1,
+            strict_ci=True,
+            model_config=config,
+            artifact_dir=tmp_path / "artifacts",
+        )
+
+
+def test_a_legacy_arm_is_checked_by_its_own_registry_and_runs_with_its_variable(
+    mr, tmp_path, monkeypatch
+):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    legacy = tmp_path / "llm_config.yaml"
+    legacy.write_text("models: {}\n")
+    output_root = tmp_path / "evidence"
+    commands, eval_env = [], {}
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        if "eval_pipeline" in cmd:
+            eval_env.update(kwargs["env"])
+            result_dir = output_root / "baseline" / "run"
+            result_dir.mkdir(parents=True)
+            write_eval(
+                result_dir / "result.noo-eval.jsonl",
+                [("model-a", "test-a", "case-a", "stable", True, None)],
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(mr, "run", fake_run)
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", "/elsewhere/model_config.yaml")
+    mr.run_capability_arm(
+        tree,
+        "baseline",
+        "baseline",
+        ["model-a"],
+        1,
+        1,
+        strict_ci=True,
+        model_config=legacy,
+        output_root=output_root,
+        legacy=True,
+    )
+    check = next(cmd for cmd in commands if "-c" in cmd)
+    assert "nooa.unifiedllm.registry import load_model_entries" in check[2]
+    assert "read_llm_config" not in check[2]
+    assert check[-1] == str(legacy)
+    assert eval_env["NEMO_OO_LLM_CONFIG"] == str(legacy)
+    assert "NOOA_MODEL_CONFIG" not in eval_env
+
+
+def test_the_legacy_alias_check_rejects_a_new_format_entry(mr, tmp_path, monkeypatch):
+    """The old registry's check runs for real against a stand-in old registry."""
+    tree = _legacy_tree(tmp_path / "old")
+    (tree / "src" / "nooa" / "__init__.py").write_text("")
+    (tree / "src" / "nooa" / "unifiedllm" / "__init__.py").write_text("")
+    (tree / "src" / "nooa" / "unifiedllm" / "registry.py").write_text(
+        "import yaml\n"
+        "def load_model_entries(*paths):\n"
+        "    out = {}\n"
+        "    for p in paths:\n"
+        "        out.update((yaml.safe_load(p.read_text()) or {}).get('models') or {})\n"
+        "    return out\n"
+    )
+    config = tmp_path / "llm_config.yaml"
+    monkeypatch.setenv("PYTHONPATH", str(tree / "src"))
+    config.write_text("models:\n  model-a: {model_name: openai/m, api_base: https://x/v1}\n")
+    mr.check_model_config(config, ["model-a"], python=Path(sys.executable), cwd=tree, legacy=True)
+    config.write_text("models:\n  model-a: {adapter: openai-chat, model: m}\n")
+    with pytest.raises(mr.ReleaseError, match="not in the llm_config.yaml format"):
+        mr.check_model_config(
+            config, ["model-a"], python=Path(sys.executable), cwd=tree, legacy=True
+        )

@@ -12,8 +12,9 @@ from nooa_atom.agent.work_shell import Shell, ShellOwner, shell_owner
 from nooa import Agent
 from nooa.config.truncation_config import CaptureConfig, TruncationConfig
 from nooa.decorators import strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.context_vars import capture_overflow
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _cell(code: str, i: int) -> LLMResponse:
@@ -22,11 +23,11 @@ def _cell(code: str, i: int) -> LLMResponse:
 
 class _Session(
     Agent,
-    llm=FakeLLMClient(),
+    llm=fake_llm(),
     truncation=TruncationConfig(capture=CaptureConfig(file_backed=True)),
 ):
     def __init__(self, responses: list[LLMResponse]) -> None:
-        super().__init__(llm=FakeLLMClient(responses, strict_exhaustion=True))
+        super().__init__(llm=fake_llm(*responses))
         self._shells = ShellOwner()
         self.child: _Session | None = None
         self.seen: list[bool] = []
@@ -87,10 +88,10 @@ async def test_a_cancelled_owner_close_still_closes_its_folder():
     assert session is not None
     original_close = session.close
 
-    async def slow_close() -> None:  # hold the Shell's close at a real await
+    async def slow_close(*, interrupt: bool = False) -> bool | None:
         entered.set()
         await release.wait()
-        await original_close()
+        return await original_close(interrupt=interrupt)
 
     session.close = slow_close  # type: ignore[method-assign]
     closer = asyncio.create_task(owner.aclose())

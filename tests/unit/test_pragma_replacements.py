@@ -8,11 +8,11 @@ proving the code path is exercisable and correct.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # =============================================================================
 # Task 2: context_budget()
@@ -23,20 +23,21 @@ class TestContextBudget:
     """context_budget() — formerly 3 pragmas on a pure function."""
 
     def test_returns_percentage_of_context_window(self):
-        """``context_window`` is the canonical UnifiedLLM attribute."""
+        """The window is the LLM's ``capabilities.context_window``."""
+        from types import SimpleNamespace
+
         from nooa.agents.summarization import context_budget
 
-        llm = MagicMock(spec=["context_window"])
-        llm.context_window = 1_000_000
+        llm = SimpleNamespace(capabilities=SimpleNamespace(context_window=1_000_000))
         assert context_budget(llm, 0.8) == 800_000
         assert context_budget(llm, 0.5) == 500_000
 
-    def test_falls_back_to_context_limit(self):
-        """Legacy callers that set ``context_limit`` on custom wrappers still work."""
+    def test_uses_the_capabilities_context_window(self):
+        from types import SimpleNamespace
+
         from nooa.agents.summarization import context_budget
 
-        llm = MagicMock(spec=["context_limit"])
-        llm.context_limit = 100_000
+        llm = SimpleNamespace(capabilities=SimpleNamespace(context_window=100_000))
         assert context_budget(llm, 0.8) == 80_000
 
     def test_returns_fallback_when_no_attributes(self):
@@ -55,10 +56,11 @@ class TestContextBudget:
         assert context_budget(llm) == 100_000
 
     def test_default_percent_is_80(self):
+        from types import SimpleNamespace
+
         from nooa.agents.summarization import context_budget
 
-        llm = MagicMock(spec=["context_window"])
-        llm.context_window = 200_000
+        llm = SimpleNamespace(capabilities=SimpleNamespace(context_window=200_000))
         assert context_budget(llm) == 160_000
 
     def test_returns_fallback_when_context_window_is_zero(self):
@@ -117,7 +119,7 @@ class TestSummarizationAgentKwargsOverride:
         from nooa.agents.summarization import TokenBudgetSummarizer
         from nooa.config.summarizer_config import TokenBudgetConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -144,7 +146,7 @@ class TestRunSummarizationExceptionHandler:
         from nooa.agents.summarization import TokenBudgetSummarizer
         from nooa.config.summarizer_config import TokenBudgetConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -167,7 +169,7 @@ class TestRunSummarizationExceptionHandler:
         from nooa.agents.summarization import TokenBudgetSummarizer
         from nooa.config.summarizer_config import TokenBudgetConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -192,7 +194,7 @@ class TestApplyPendingSummaryExceptionHandler:
         from nooa.agents.summarization import TokenBudgetSummarizer
         from nooa.config.summarizer_config import TokenBudgetConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -236,7 +238,7 @@ class TestMethodSummarizerComputeRange:
         from nooa.agents.summarization import MethodSummarizer
         from nooa.config.summarizer_config import MethodSummarizerConfig
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _Parent(Agent, llm=llm):
             async def chat(self, msg: str) -> str:
@@ -350,92 +352,6 @@ class TestMethodSummarizerComputeRange:
 
 
 # =============================================================================
-# Task 7: Retry exhaustion in pure_python.py
-# =============================================================================
-
-
-class TestPurePythonTimeoutRetryExhaustion:
-    """Repeated httpx timeouts exhaust retries and raise GenerationError."""
-
-    @pytest.mark.asyncio
-    async def test_httpx_timeout_exhausts_retries(self):
-        import httpx
-
-        from nooa.agent import Agent
-        from nooa.decorators import strategy
-        from nooa.errors import GenerationError
-        from nooa.strategies.pure_python import PurePythonStrategy
-
-        llm = FakeLLMClient()
-
-        class _TestAgent(Agent, llm=llm):
-            @strategy(PurePythonStrategy(max_retries=1, max_iterations=10))
-            async def compute(self) -> int:
-                """Compute something."""
-                ...
-
-        agent = _TestAgent()
-
-        with patch.object(
-            PurePythonStrategy,
-            "_generate_code",
-            new_callable=AsyncMock,
-            side_effect=httpx.ReadTimeout("read timed out"),
-        ):
-            with pytest.raises(GenerationError, match="timed out"):
-                await agent.compute()
-
-
-class TestPurePythonValidationRetryExhaustion:
-    """Repeated validation errors exhaust retries and raise GenerationError.
-
-    Note: PydanticValidationError from _generate_code is treated as a generic
-    LLM API error (the dedicated handler was removed because _generate_code
-    cannot actually raise PydanticValidationError). Validation errors from
-    return-value checking are handled in _finalize_success instead.
-    """
-
-    @pytest.mark.asyncio
-    async def test_validation_error_exhausts_retries(self):
-        from pydantic import BaseModel
-        from pydantic import ValidationError as PydanticValidationError
-
-        from nooa.agent import Agent
-        from nooa.decorators import strategy
-        from nooa.errors import GenerationError
-        from nooa.strategies.pure_python import PurePythonStrategy
-
-        class Result(BaseModel):
-            value: int
-
-        llm = FakeLLMClient()
-
-        class _TestAgent(Agent, llm=llm):
-            @strategy(PurePythonStrategy(max_retries=1, max_iterations=10))
-            async def compute(self) -> Result:
-                """Return a Result."""
-                ...
-
-        agent = _TestAgent()
-
-        # Create a real PydanticValidationError
-        try:
-            Result(value="not_an_int")  # type: ignore[arg-type]
-        except PydanticValidationError as e:
-            validation_err = e
-
-        with patch.object(
-            PurePythonStrategy,
-            "_generate_code",
-            new_callable=AsyncMock,
-            side_effect=validation_err,
-        ):
-            # Falls through to generic except Exception handler → "LLM API error"
-            with pytest.raises(GenerationError, match="LLM API error"):
-                await agent.compute()
-
-
-# =============================================================================
 # Task 8: Tool call result handling in codeact.py
 # =============================================================================
 
@@ -501,7 +417,7 @@ class TestInstanceValuesExceptionHandling:
     def test_property_raising_attribute_error_is_skipped(self):
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentWithBadProp(Agent, llm=llm):
             @property
@@ -519,7 +435,7 @@ class TestInstanceValuesExceptionHandling:
     def test_property_raising_type_error_is_skipped(self):
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentWithBadProp(Agent, llm=llm):
             @property
@@ -538,7 +454,7 @@ class TestInstanceValuesExceptionHandling:
         """The broad except Exception path."""
         from nooa.agent import Agent
 
-        llm = FakeLLMClient()
+        llm = fake_llm()
 
         class _AgentWithBadProp(Agent, llm=llm):
             @property

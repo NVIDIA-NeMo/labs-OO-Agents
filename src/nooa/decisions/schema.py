@@ -29,7 +29,8 @@ from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel, JsonValue
 
-from nooa.decisions.client import (
+from nooa.decisions.media import collect_decision_attachments, reject_nested_media
+from nooa.decisions.requests import (
     BooleanAnswer,
     BooleanQuestion,
     ChoiceAnswer,
@@ -40,7 +41,6 @@ from nooa.decisions.client import (
     ScoreAnswer,
     ScoreQuestion,
 )
-from nooa.decisions.media import collect_decision_attachments, reject_nested_media
 from nooa.decisions.types import (
     BooleanDecision,
     ChoiceDecision,
@@ -110,7 +110,6 @@ class DecisionSchema:
         *,
         context: Mapping[str, Any] | None = None,
         events: Sequence[Any] | None = None,
-        media_inputs: object = (),
     ) -> DecisionRequest:
         """Build a decision request from the bound call arguments.
 
@@ -118,7 +117,7 @@ class DecisionSchema:
         in the state. ``context`` and ``events`` are the context blocks and
         events selected for this call (see ``nooa.decisions.state``).
         """
-        references, attachments = collect_decision_attachments(parameters, media_inputs)
+        references, attachments = collect_decision_attachments(parameters)
         state = render_decision_state(
             parameters,
             self.shared_guidance,

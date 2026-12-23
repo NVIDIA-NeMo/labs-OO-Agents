@@ -13,6 +13,276 @@ from nooa.agentdoc import doc
 from nooa.tools import ShellTools
 
 
+@pytest.fixture(params=[False, True], ids=["host", "without-procfs"])
+def no_procfs(request, monkeypatch):
+    if request.param:
+        stat = Path.stat
+
+        def without_procfs(path, *args, **kwargs):
+            if path.is_relative_to("/proc"):
+                raise FileNotFoundError(path)
+            return stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", without_procfs)
+
+    return request.param
+
+
+async def test_staged_companions_share_a_live_directory(skill_dir, no_procfs):
+    import errno
+    import gc
+    import os
+
+    from nooa.task_skills import stage_task_skills, task_skill_records
+
+    companion = skill_dir / "guide.txt"
+    companion.write_text("first")
+    staged = stage_task_skills(skill_dir.parent)
+    (root,) = staged.instantiate()
+    (child,) = staged.instantiate()
+    fd = staged.declarations[0].directory.fd
+    handle = root.shell.cwd
+    try:
+        assert root.source_dir == child.source_dir
+        if no_procfs:
+            assert root.source_dir is None
+        assert handle.samefile(skill_dir)
+        assert task_skill_records({"guide": root})[0]["source_folder"] == str(skill_dir)
+        assert (await root.shell.run("cat guide.txt")).stdout == "first"
+        companion.write_text("second")
+        match = await root.shell.read("guide.txt")
+        assert Path(match.resolved_path).parent == handle
+        assert (await child.shell.run("cat guide.txt")).stdout == match.text == "second"
+        await child.shell.replace(match, "third")
+        await root.shell.close()
+        assert (await root.shell.run("cat guide.txt")).stdout == "third"
+        assert root.shell.cwd == handle
+        await root.shell.write_file("sub/note", "inside")
+        await root.shell.run("cd sub")
+        await root.shell.close()
+        assert (await root.shell.run("cat note")).stdout == "inside"
+        assert (await root.shell.read("note", (1, 1))).text == "inside"
+    finally:
+        await root.detach()
+        await child.detach()
+    del staged, root, child, match
+    gc.collect()
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
+
+
+async def test_staged_shell_navigates_from_skill_folder(skill_dir, no_procfs):
+    from nooa.task_skills import stage_task_skills
+
+    (skill,) = stage_task_skills(skill_dir.parent).instantiate()
+    sub = skill_dir / "sub"
+    sub.mkdir()
+    try:
+        parent = await skill.shell.run("cd .. && pwd")
+        assert parent.success and parent.stdout.strip() == str(skill_dir.parent)
+        await skill.shell.close()
+        child = await skill.shell.run(f"cd {skill_dir.name}/sub && pwd")
+        assert child.success and child.stdout.strip() == str(sub)
+        await skill.shell.close()
+        restarted = await skill.shell.run("pwd && cd .. && pwd")
+        assert restarted.success and restarted.stdout.splitlines() == [str(sub), str(skill_dir)]
+    finally:
+        await skill.detach()
+
+
+async def test_staged_matches_track_selected_edition(skill_dir, no_procfs):
+    from shutil import which
+
+    from nooa.task_skills import stage_task_skills
+    from nooa.tools.shell_tools import StaleMatchError
+
+    first = skill_dir / "first.txt"
+    second = skill_dir / "second.txt"
+    first.write_text("title\nfirst\n")
+    second.write_text("title\nsecond\n")
+    current = skill_dir / "current.txt"
+    current.symlink_to(first.name)
+    (skill,) = stage_task_skills(skill_dir.parent).instantiate()
+    try:
+        whole = await skill.shell.read("current.txt")
+        window = await skill.shell.read("current.txt", (1, 1))
+        anchors = [whole, window]
+        if which("rg") and which("grep"):
+            hits = await skill.shell.run("grep -n title current.txt")
+            assert hits.matches
+            anchors.extend(hits.matches)
+
+        current.unlink()
+        current.symlink_to(second.name)
+        anchors.append(whole[1:1])  # slicing retains the selection; it is not a new read
+        for match in anchors:
+            with pytest.raises(StaleMatchError, match="file identity changed"):
+                await skill.shell.replace(match, "new title")
+        fresh = await skill.shell.read("current.txt")
+        assert fresh.text == second.read_text() == "title\nsecond\n"
+        await skill.shell.replace(fresh[1:1], "new title")
+        assert second.read_text() == "new title\nsecond\n"
+        assert first.read_text() == "title\nfirst\n"
+    finally:
+        await skill.detach()
+
+
+def test_staged_checked_open_flags_and_truncation(skill_dir, monkeypatch):
+    import os
+    from unittest.mock import Mock
+
+    from nooa._pinned_directory import FileIdentityChanged, select_file
+    from nooa.task_skills import stage_task_skills
+
+    directory = stage_task_skills(skill_dir.parent).declarations[0].directory
+    path = skill_dir / "note.txt"
+    path.write_text("original")
+    with select_file(path, directory) as original:
+        selected = original.retain()
+    opener = Mock(wraps=directory.opener)
+    monkeypatch.setattr(directory, "opener", opener)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = selected.checked_opener(str(path), flags)
+    try:
+        _, open_flags = opener.call_args.args
+        assert open_flags & os.O_NONBLOCK
+        assert not open_flags & (os.O_CREAT | os.O_TRUNC)
+        assert os.get_blocking(fd)
+        assert path.read_text() == ""
+    finally:
+        os.close(fd)
+
+    other = skill_dir / "other.txt"
+    other.write_text("keep")
+    with pytest.raises(FileIdentityChanged):
+        selected.checked_opener(str(other), flags)
+    assert other.read_text() == "keep"
+
+
+async def test_staged_substring_edit_checks_selected_regular_file(
+    skill_dir, no_procfs, monkeypatch
+):
+    import os
+    from unittest.mock import Mock
+
+    from nooa.task_skills import stage_task_skills
+
+    staged = stage_task_skills(skill_dir.parent)
+    directory = staged.declarations[0].directory
+    (skill,) = staged.instantiate()
+    path = skill_dir / "note.txt"
+    path.write_bytes("prefix café suffix\r\n".encode())
+    (skill_dir / "link").symlink_to(path.name)
+    opener = Mock(wraps=directory.opener)
+    monkeypatch.setattr(directory, "opener", opener)
+    try:
+        result = await skill.shell.replace("link", "café", "tea")
+        assert result.new_text == "tea"
+        assert path.read_bytes() == b"prefix tea suffix\n"
+        assert (skill_dir / "link").is_symlink()
+        read, write = [call.args[1] for call in opener.call_args_list]
+        assert read & os.O_NONBLOCK
+        assert write & os.O_WRONLY and not write & (os.O_CREAT | os.O_TRUNC)
+    finally:
+        await skill.detach()
+
+
+async def test_staged_matches_share_bounded_pins(skill_dir, monkeypatch):
+    import errno
+    import gc
+    import os
+
+    from nooa import _pinned_directory
+    from nooa.task_skills import stage_task_skills
+
+    # Exercise admission at a tiny mock budget, independent of the OS descriptor limit.
+    monkeypatch.setattr(_pinned_directory, "_MAX_MATCH_PINS", 1)
+    staged = stage_task_skills(skill_dir.parent)
+    (skill,) = staged.instantiate()
+    (other,) = stage_task_skills(skill_dir.parent).instantiate()
+    path = skill_dir / "note.txt"
+    path.write_text("first\nsecond\n")
+    try:
+        first = await skill.shell.read(path.name)
+        line = await skill.shell.read(path.name, (2, 2))
+        region = first[1:1]
+        pin_fd = first._file._fd
+        assert len(_pinned_directory._pins) == 1
+        assert first._file is line._file is region._file
+        assert first.text == path.read_text() and line.text == "second\n"
+        with pytest.raises(ValueError, match="release older Matches"):
+            await other.shell.read("SKILL.md")
+        await skill.shell.replace(region, "updated")
+        assert path.read_text() == "updated\nsecond\n"
+        del first, line, region
+        gc.collect()
+        with pytest.raises(OSError) as closed:
+            os.fstat(pin_fd)
+        assert closed.value.errno == errno.EBADF
+        assert len(_pinned_directory._pins) == 0
+        assert (await other.shell.read("SKILL.md")).text
+    finally:
+        await skill.detach()
+        await other.detach()
+
+
+async def test_staged_search_reports_pin_limit_without_losing_hits(skill_dir, monkeypatch):
+    from shutil import which
+
+    from nooa import _pinned_directory
+    from nooa.task_skills import stage_task_skills
+
+    if not which("rg") or not which("grep"):
+        pytest.skip("anchor harvesting requires grep and rg")
+    monkeypatch.setattr(_pinned_directory, "_MAX_MATCH_PINS", 2)
+    (skill,) = stage_task_skills(skill_dir.parent).instantiate()
+    for name in ("a.txt", "b.txt"):
+        (skill_dir / name).write_text("hit\n")
+    command = "grep -n hit a.txt b.txt"
+    try:
+        held = await skill.shell.read("SKILL.md")
+        result = await skill.shell.run(command)
+        assert result.success and result.stdout.splitlines() == ["a.txt:1:hit", "b.txt:1:hit"]
+        assert result.matches is None
+        assert "release older Matches" in result.stderr
+        del held
+        retry = await skill.shell.run(command)
+        assert retry.success and not retry.stderr
+        assert sorted(m.path for m in retry.matches) == ["a.txt", "b.txt"]
+    finally:
+        await skill.detach()
+
+
+async def test_staged_checked_open_reports_unavailable_selection(skill_dir, monkeypatch):
+    import errno
+    from unittest.mock import Mock
+
+    from nooa.task_skills import stage_task_skills
+    from nooa.tools.shell_tools import StaleMatchError
+
+    staged = stage_task_skills(skill_dir.parent)
+    (skill,) = staged.instantiate()
+    try:
+        match = await skill.shell.read("SKILL.md")
+        unavailable = Mock(side_effect=OSError(errno.ENXIO, "unavailable selection"))
+        monkeypatch.setattr(staged.declarations[0].directory, "opener", unavailable)
+        with pytest.raises(StaleMatchError, match="file identity changed"):
+            await skill.shell.replace(match, "updated")
+    finally:
+        await skill.detach()
+
+
+def test_staged_binding_rejects_mismatched_identity(skill_dir, monkeypatch):
+    from nooa.task_skills import TaskSkillError, stage_task_skills
+
+    staged = stage_task_skills(skill_dir.parent)
+    # Model a filesystem reporting a different identity without mutating the tree.
+    monkeypatch.setattr(Path, "lstat", lambda path: path.parent.stat())
+    with pytest.raises(TaskSkillError, match="staged directory identity changed"):
+        staged.instantiate()
+
+
 def test_skill_metaclass_composes_with_abc():
     class AbstractSkill(Skill, ABC):
         @abstractmethod

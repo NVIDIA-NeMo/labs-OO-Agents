@@ -26,12 +26,12 @@ LATER_SESSION = textwrap.dedent(
     import asyncio, sys
     from pathlib import Path
     from nooa_atom.agent.agent import AtomAgent
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
     async def main():
         root = Path(sys.argv[1])
         agent = AtomAgent(
-            llm=FakeLLMClient([]), cwd=root, libs_dir=root / ".nooa" / "skills", skills_dirs=[]
+            llm=fake_llm([]), cwd=root, libs_dir=root / ".nooa" / "skills", skills_dirs=[]
         )
         try:
             print("LIST", await agent.skill_writing.list())
@@ -68,11 +68,9 @@ def _later_session(root, *exprs: str) -> str:
 def _agent(root):
     from nooa_atom.agent.agent import AtomAgent
 
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    return AtomAgent(
-        llm=FakeLLMClient([]), cwd=root, libs_dir=root / ".nooa" / "skills", skills_dirs=[]
-    )
+    return AtomAgent(llm=fake_llm(), cwd=root, libs_dir=root / ".nooa" / "skills", skills_dirs=[])
 
 
 async def test_a_code_skill_is_saved_in_nooa_skills_and_active_in_a_new_session(tmp_path):
@@ -185,19 +183,19 @@ async def test_self_libs_is_gone(tmp_path):
 async def test_a_text_skill_named_like_an_agent_attribute_is_refused(tmp_path):
     agent = _agent(tmp_path)
     try:
-        repo = agent.repo
-        result = await agent.skill_writing.create("repo", "Repo tips.", text="Use rg.")
+        todo = agent.todo
+        result = await agent.skill_writing.create("todo", "Todo tips.", text="Use rg.")
         assert result.startswith("Not created")
-        assert "self.repo is already an attribute" in result
+        assert "self.todo is already an attribute" in result
         assert "choose another name" in result
-        # reload() does not import the directory and replace self.repo either.
-        skill_dir = tmp_path / ".nooa" / "skills" / "repo"
+        # reload() does not import the directory and replace self.todo either.
+        skill_dir = tmp_path / ".nooa" / "skills" / "todo"
         skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").write_text("---\nname: repo\ndescription: x\n---\nHi.\n")
-        reloaded = await agent.skill_writing.reload("repo")
+        (skill_dir / "SKILL.md").write_text("---\nname: todo\ndescription: x\n---\nHi.\n")
+        reloaded = await agent.skill_writing.reload("todo")
         assert "OK — written and loaded" not in reloaded
         assert "choose another name" in reloaded
-        assert agent.repo is repo
+        assert agent.todo is todo
         assert "local.repo" not in agent.skills.registry.loaded()
         # Control: the same SKILL.md under a free name does load, so the refusal
         # above is the collision, not the file.

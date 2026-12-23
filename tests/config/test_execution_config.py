@@ -4,7 +4,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from nooa.config.execution_config import ExecutionConfig
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm, tool_reply
 
 
 def test_execution_config_is_pydantic_model():
@@ -49,7 +49,7 @@ async def test_max_nesting_depth_enforced():
     """
     from nooa import Agent
 
-    llm = FakeLLMClient.with_tool_call("return_result", {"result": "done"})
+    llm = fake_llm(tool_reply("return_result", {"result": "done"}))
 
     class ShallowAgent(
         Agent,

@@ -19,7 +19,7 @@ from nooa_atom.session.store import SessionStore, sessions_root
 from nooa_cli.coding import CodingAgent as OldCodingAgent
 from nooa_cli.sessions.store import SessionStore as OldSessionStore
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 _TODO = "carry the plan over"
 
@@ -35,7 +35,7 @@ def _old_session(workspace, agent_name="CodingAgent", working_directory=None):
     ) as handle:
         handle.record_user_message("please remember the plan")
         agent = OldCodingAgent(
-            llm=FakeLLMClient([]),
+            llm=fake_llm(),
             storage=handle.storage,
             cwd=workspace,
             libs_dir=workspace / ".nooa" / "skills",
@@ -63,7 +63,7 @@ async def test_an_old_session_is_listed_and_loads_with_its_state(tmp_path, agent
 
     registry = SessionRegistry(store, agent_factory=create_session_agent)
     try:
-        session = await registry.load(session_id, llm=FakeLLMClient([]))
+        session = await registry.load(session_id, llm=fake_llm())
         assert isinstance(session._agent, AtomAgent)
         assert session._agent.cwd == workspace.resolve()
         assert [(e.role, e.content) for e in session.transcript()] == [
@@ -86,7 +86,7 @@ async def test_a_snapshot_that_cannot_be_restored_still_loads(tmp_path, caplog):
     )
     try:
         with caplog.at_level(logging.WARNING, logger="nooa_atom.session.registry"):
-            session = await registry.load(session_id, llm=FakeLLMClient([]))
+            session = await registry.load(session_id, llm=fake_llm())
         assert f"Session {session_id}: could not restore its latest saved state" in caplog.text
         [user, note] = session.transcript()
         assert (user.role, user.content) == ("user", "please remember the plan")
@@ -127,7 +127,7 @@ async def test_an_unreadable_latest_snapshot_falls_back_to_the_one_before(tmp_pa
     )
     try:
         with caplog.at_level(logging.WARNING, logger="nooa_atom.session.registry"):
-            session = await registry.load(session_id, llm=FakeLLMClient([]))
+            session = await registry.load(session_id, llm=fake_llm())
         assert "restored an older snapshot" in caplog.text
         [user, note] = session.transcript()
         assert user.role == "user"

@@ -28,14 +28,15 @@ from nooa.agentdoc.visibility import is_hidden_field
 from nooa.config import TruncationConfig, effective
 from nooa.context_blocks import ResultStatus, ToolCallEvent, ToolResult
 from nooa.decorators import strategy
-from nooa.errors import GenerationError, ProviderRefusalError
+from nooa.errors import GenerationError, ResultValidationLimitExceeded
 from nooa.events import AfterTurn, BeforeTurn, Error, Task
+from nooa.llm.errors import InvalidOutput
+from nooa.llm_types import LLMResponse
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.snapshot import cut, render_output
 from nooa.strategies.base import (
     GenerationStrategy,
     RuntimeServices,
-    build_sampling_kwargs,
 )
 from nooa.strategies.template import TemplateStrategy
 
@@ -59,7 +60,10 @@ class PredictStrategy(GenerationStrategy):
     output doesn't match the schema.
 
     Configuration (fields of PredictConfig, passed via config=):
-        max_retries: Maximum validation retry attempts
+        max_retries: Errors that end the call (default 3): N invalid answers
+            allow N-1 retries, as in CodeAct
+        max_result_retries: Retries after an invalid answer; overrides
+            ``max_retries`` (0 ends the call on the first invalid answer)
 
     Example:
         from nooa.config import PredictConfig
@@ -78,10 +82,6 @@ class PredictStrategy(GenerationStrategy):
         from nooa.config.strategy_config import PredictConfig as _PC
 
         self.config = config or _PC()
-
-    def _build_sampling_kwargs(self) -> dict[str, Any]:
-        """Build sampling kwargs for llm calls, excluding None values."""
-        return build_sampling_kwargs(self.config)
 
     @property
     def name(self) -> str:
@@ -273,22 +273,26 @@ class PredictStrategy(GenerationStrategy):
         # Collect all failed attempts for span attributes (added at the end)
         failed_attempts: list[dict[str, Any]] = []
 
-        # Validation retry loop
-        for attempt in range(1, self.config.max_retries + 1):
+        # Validation retry loop, with CodeAct's budget: retries after the first
+        # invalid answer (max_result_retries; None: max_retries - 1).
+        budget = self.config.max_result_retries
+        if budget is None:
+            budget = max(self.config.max_retries - 1, 0)
+        for attempt in range(1, budget + 2):
             raw_response_content = None  # Track raw response for error reporting
             llm_response = None  # Track raw LLM response
 
             try:
                 # Step 1: Call LLM (this doesn't parse, so it won't throw parse errors)
-                llm_response, _event_id = await self._call_llm_raw(runtime, response_model)
-                if getattr(llm_response, "refused", False) is True:
-                    # Retrying the same prompt is refused again, so fail now
-                    # instead of feeding the refusal back as a parse error.
-                    reason = llm_response.provider_finish_reason
-                    raise ProviderRefusalError(
-                        f"The model provider refused this request (finish reason {reason!r}).",
-                        provider_finish_reason=reason,
-                    )
+                try:
+                    llm_response, _event_id = await self._call_llm_raw(runtime, response_model)
+                except InvalidOutput as invalid:
+                    if invalid.partial is None:
+                        raise
+                    # The answer does not fit the return type. The runtime kept
+                    # the reply in history; validate it below like any reply, so
+                    # the model is asked to repair it with the validation error.
+                    llm_response = LLMResponse.from_response(invalid.partial)
 
                 # Step 2: Extract raw content BEFORE any parsing (for error reporting)
                 raw_response_content = self._extract_raw_from_llm_response(llm_response)
@@ -359,38 +363,28 @@ class PredictStrategy(GenerationStrategy):
                     }
                 )
 
-                if attempt >= self.config.max_retries:
+                error_msg = await self._format_validation_error(e, return_type, runtime)
+                if attempt > budget:
                     # Add ALL failed attempts to span before raising
                     self._add_all_failed_attempts_to_span(failed_attempts)
-
-                    error_details = await self._format_validation_error(e, return_type, runtime)
-                    raise GenerationError(
-                        f"Structured output validation failed after {self.config.max_retries} attempts.\n"
-                        f"Last error:\n{error_details}"
+                    raise ResultValidationLimitExceeded(
+                        f"Structured output validation failed after {attempt} attempts "
+                        f"({budget} retries allowed).\n"
+                        f"Last error:\n{error_msg}"
                     ) from e
 
-                # Add error feedback for next attempt
-                error_msg = await self._format_validation_error(e, return_type, runtime)
-
-                # Include raw output in error event for visibility
-                error_content = (
-                    f"Validation error (attempt {attempt}/{self.config.max_retries}):\n{error_msg}"
-                )
-                # Truncate if very long
-                max_err = self.config.max_error_chars
-                truncated_content = raw_response_content[:max_err]
-                if len(raw_response_content) > max_err:
-                    truncated_content += (
-                        f"\n... (truncated, {len(raw_response_content)} chars total)"
+                # The invalid answer stays in the conversation (the runtime
+                # kept the reply); the model is told what is wrong and which
+                # retry this is, as CodeAct tells it after a return_result.
+                runtime.event_manager.add(
+                    Error(
+                        content=f"{error_msg}\nThe turn goes on: fix the answer and reply "
+                        f"again (retry {attempt} of {budget})."
                     )
-                error_content += f"\n\nRaw LLM output:\n{truncated_content}"
-
-                runtime.event_manager.add(Error(content=error_content))
+                )
 
         # Should never reach here
-        raise GenerationError(
-            f"Structured output generation failed after {self.config.max_retries} attempts"
-        )
+        raise GenerationError(f"Structured output generation failed after {budget + 1} attempts")
 
     @strategy(TemplateStrategy())
     async def _build_task_message(
@@ -645,7 +639,6 @@ class PredictStrategy(GenerationStrategy):
         response, event_id = await runtime.generate(
             tools=None,
             output_model=response_model,
-            **self._build_sampling_kwargs(),
         )
 
         logger.debug(
@@ -679,7 +672,7 @@ class PredictStrategy(GenerationStrategy):
             json.JSONDecodeError: If string content cannot be parsed as JSON
             GenerationError: If response type is unexpected
         """
-        # UnifiedLLM keeps the validated object in ``parsed`` while ``content``
+        # The model keeps the validated object in ``parsed`` while ``content``
         # remains the durable provider text. Plain reasoning is only a fallback
         # for providers that place their requested JSON there.
         if llm_response.parsed is not None:
@@ -699,7 +692,7 @@ class PredictStrategy(GenerationStrategy):
 
         logger.debug(f"[PREDICT] Parsing: using={source}, type={type(content_to_parse).__name__}")
 
-        # Convert UnifiedLLM's validated Pydantic value to the validation layer's dict.
+        # Convert the model's validated Pydantic value to the validation layer's dict.
         if isinstance(content_to_parse, BaseModel):
             return content_to_parse.model_dump()
 
@@ -707,7 +700,7 @@ class PredictStrategy(GenerationStrategy):
         if isinstance(content_to_parse, dict):
             return content_to_parse.copy()
 
-        # For test mocking and string responses (FakeLLMClient or reasoning models)
+        # For test mocking and string responses (scripted fake models or reasoning models)
         if isinstance(content_to_parse, str):
             logger.debug(
                 f"[PREDICT] Parsing string content for {method_name}: "

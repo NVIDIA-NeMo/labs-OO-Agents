@@ -50,11 +50,17 @@ class SessionModeChanged(Metadata):
 
 
 class SessionModelChanged(Metadata):
-    """The session's model alias changed (``set_model``); a load restores it."""
+    """The session's model alias changed (``set_model``); a load restores it.
+
+    ``reasoning``: the level chosen with it, saved in the same record (a
+    level chosen while the session ran on its default model); ``None``
+    starts the model from its own default.
+    """
 
     _role: ClassVar[Role] = Role.METADATA
 
     model: str = ""
+    reasoning: str | None = None
 
 
 class SessionReasoningChanged(Metadata):
@@ -157,7 +163,7 @@ class TurnEnded(Metadata):
     outcome_kind: str = ""
     explanation: str = ""
     result_json: str = ""
-    usage: Usage = Field(default_factory=Usage)
+    usage: Usage = Field(default_factory=Usage.zero)
 
 
 class ChildDeleted(Metadata):
@@ -204,15 +210,20 @@ class UsageAttributed(Metadata):
     _role: ClassVar[Role] = Role.METADATA
 
     child_id: str = ""
-    usage: Usage = Field(default_factory=Usage)
+    usage: Usage = Field(default_factory=Usage.zero)
 
 
 class SnapshotRestoreFailed(Metadata):
-    """The saved agent state could not be restored when the session was loaded."""
+    """The saved agent state could not be restored (or only in part) when the session was loaded.
+
+    ``partial`` is True when the snapshot was restored but some parts of it
+    (static context blocks) were skipped; ``error`` then names them.
+    """
 
     _role: ClassVar[Role] = Role.METADATA
 
     error: str = ""
+    partial: bool = False
 
 
 class SessionRecovered(EventBase):

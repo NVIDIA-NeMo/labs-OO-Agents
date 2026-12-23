@@ -14,8 +14,8 @@ from pydantic import BaseModel
 from nooa import Agent, Block, Context, Skill, strategy
 from nooa.context_blocks.events import UserEvent
 from nooa.default_context_view import active_skills
+from nooa.llm import load_llm
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import get_llm_client
 
 load_dotenv(find_dotenv(usecwd=True), override=True)
 
@@ -26,6 +26,25 @@ pytestmark = [
         reason="NVIDIA internal API key not set",
     ),
 ]
+
+
+def nemotron_super_v3():
+    """Nemotron Super v3 on the NVIDIA Inference Hub, through ``openai-chat``."""
+    key_env = (
+        "NVIDIA_INFERENCE_API_KEY"
+        if os.getenv("NVIDIA_INFERENCE_API_KEY")
+        else "NVIDIA_INTERNAL_API_KEY"
+    )
+    entry = {
+        "adapter": "openai-chat",
+        "model": "nvidia/nvidia/nemotron-3-super-v3",
+        "base_url": "https://inference-api.nvidia.com/v1",
+        "api_key_env": key_env,
+        "max_output_tokens": 512,
+        "temperature": 0,
+        "capabilities": {"tools": True, "context_window": 128_000},
+    }
+    return load_llm("nemotron-super-v3", config={"nemotron-super-v3": entry})
 
 
 class Decision(BaseModel):
@@ -97,14 +116,7 @@ class DefaultInventoryAgent(Agent):
 @pytest.mark.asyncio
 async def test_context_view_end_to_end_on_nemotron_super_v3(monkeypatch):
     monkeypatch.setenv("OTLP_ENDPOINT", "http://127.0.0.1:1/v1/traces")
-    key = os.getenv("NVIDIA_INFERENCE_API_KEY") or os.environ["NVIDIA_INTERNAL_API_KEY"]
-    llm = get_llm_client(
-        "openai/nvidia/nvidia/nemotron-3-super-v3",
-        api_base="https://inference-api.nvidia.com/v1",
-        api_key=key,
-        max_tokens=512,
-        temperature=0,
-    )
+    llm = nemotron_super_v3()
     agent = InventoryAgent(llm=llm, context={"ignored_manager_block": "ignored"})
     inventory = {"apple": 3, "orange": 0}
 
@@ -127,14 +139,7 @@ async def test_context_view_end_to_end_on_nemotron_super_v3(monkeypatch):
 @pytest.mark.asyncio
 async def test_default_views_end_to_end_on_nemotron_super_v3(monkeypatch):
     monkeypatch.setenv("OTLP_ENDPOINT", "http://127.0.0.1:1/v1/traces")
-    key = os.getenv("NVIDIA_INFERENCE_API_KEY") or os.environ["NVIDIA_INTERNAL_API_KEY"]
-    llm = get_llm_client(
-        "openai/nvidia/nvidia/nemotron-3-super-v3",
-        api_base="https://inference-api.nvidia.com/v1",
-        api_key=key,
-        max_tokens=512,
-        temperature=0,
-    )
+    llm = nemotron_super_v3()
     agent = DefaultInventoryAgent(llm=llm)
     inventory = {"apple": 3, "orange": 0}
 

@@ -11,10 +11,10 @@ Focus on:
 import pytest
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class AgentUnderTest(Agent, llm=_TEST_LLM):
@@ -157,7 +157,7 @@ async def test_expansion_forbidden_private_access():
     """Test that private attribute access works (no sandboxing)."""
     agent_instance = AgentUnderTest()
 
-    text = "Private: {self._agent_id}"
+    text = "Private: {self._llm}"
 
     # Private attributes are accessible (no sandboxing)
     result = await agent_instance.runtime.expand_variables(text)

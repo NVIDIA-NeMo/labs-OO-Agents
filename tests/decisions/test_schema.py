@@ -8,12 +8,7 @@ import pytest
 from pydantic import BaseModel
 
 from nooa.decisions import ChoiceDecision, Criteria, Instructions, Threshold
-from nooa.decisions.client import (
-    BooleanAnswer,
-    ChoiceAnswer,
-    DecisionResponse,
-    ScoreAnswer,
-)
+from nooa.decisions.requests import BooleanAnswer, ChoiceAnswer, DecisionResponse, ScoreAnswer
 from nooa.decisions.schema import compile_decision_schema, render_decision_state
 
 

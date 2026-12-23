@@ -22,8 +22,8 @@ from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.runtime.hooks import get_hooks
-from nooa.unifiedllm import FakeLLMClient
 
 
 @pytest.fixture
@@ -89,7 +89,7 @@ def _parent_namer(spans):
 @pytest.mark.asyncio
 async def test_generator_body_calls_nest_under_the_generator_span(in_memory_spans):
     """The exported tree must match who actually issued each call."""
-    agent = _GeneratorAgent(llm=FakeLLMClient())
+    agent = _GeneratorAgent(llm=fake_llm())
     assert await agent.drain() == [0, 1]
 
     spans = in_memory_spans.get_finished_spans()
@@ -129,7 +129,7 @@ async def test_abandoned_generator_span_is_still_exported(in_memory_spans):
 
     from nooa.tracing._hooks_impl import _get_active_spans
 
-    agent = _GeneratorAgent(llm=FakeLLMClient())
+    agent = _GeneratorAgent(llm=fake_llm())
 
     async def consumer():
         async for _v in agent.produce(1000):
@@ -154,7 +154,7 @@ async def test_generator_span_reactivates_across_tasks(in_memory_spans):
     """Each resume restores native OTel context without leaking it to consumers."""
     from nooa.tracing._hooks_impl import _get_active_spans
 
-    agent = _GeneratorAgent(llm=FakeLLMClient())
+    agent = _GeneratorAgent(llm=fake_llm())
     stream = agent.produce(2)
     first_item_ready = asyncio.Event()
     inspect_starting_registry = asyncio.Event()
@@ -202,7 +202,7 @@ async def test_generator_span_reactivates_in_independently_rooted_task_context(i
     """The originating hooks survive a resume in a task that inherited no hooks."""
     from nooa.tracing._hooks_impl import _get_active_spans
 
-    agent = _GeneratorAgent(llm=FakeLLMClient())
+    agent = _GeneratorAgent(llm=fake_llm())
     stream = agent.produce(2)
 
     assert await anext(stream) == 0
@@ -244,7 +244,7 @@ async def test_cross_task_aclose_parents_traced_cleanup(in_memory_spans):
             finally:
                 await self.cleanup()
 
-    agent = CleanupAgent(llm=FakeLLMClient())
+    agent = CleanupAgent(llm=fake_llm())
     stream = agent.values()
     assert await asyncio.create_task(anext(stream)) == 1
     await asyncio.create_task(stream.aclose())
@@ -266,7 +266,7 @@ async def test_cross_task_generator_cancellation_marks_span_error(in_memory_span
             yield "ready"
             await asyncio.Event().wait()
 
-    stream = SlowAgent(llm=FakeLLMClient()).values()
+    stream = SlowAgent(llm=fake_llm()).values()
     assert await asyncio.create_task(anext(stream)) == "ready"
 
     resume = asyncio.create_task(anext(stream))

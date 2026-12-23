@@ -12,8 +12,8 @@ from nooa import Agent
 from nooa.config import TruncationConfig
 from nooa.config.effective import _current_truncation_config_var
 from nooa.config.truncation_config import FormatConfig
+from nooa.llm.testing import fake_llm
 from nooa.strategies.predict import PredictStrategy, _bounded_error_text
-from nooa.unifiedllm import FakeLLMClient
 
 
 def test_short_error_text_is_unchanged():
@@ -51,7 +51,7 @@ async def test_many_pydantic_errors_are_bounded():
         error = exc
     limit = TruncationConfig().event_format.max_string
     message = await PredictStrategy()._format_validation_error(
-        error, Rows, Agent(llm=FakeLLMClient([])).runtime
+        error, Rows, Agent(llm=fake_llm()).runtime
     )
     assert "chars omitted; full output not kept" in message
     assert len(message) < limit + 1_000

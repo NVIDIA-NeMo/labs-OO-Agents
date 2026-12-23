@@ -36,18 +36,6 @@ class GenerationError(NemoOOAgentsError):
     pass
 
 
-class ProviderRefusalError(GenerationError):
-    """The model provider refused or filtered the request (e.g. ``content_filter``).
-
-    Resending the same history is refused again; the conversation history has
-    to change before the session can continue.
-    """
-
-    def __init__(self, message: str, provider_finish_reason: str | None = None) -> None:
-        super().__init__(message)
-        self.provider_finish_reason = provider_finish_reason
-
-
 class GenerationAborted(GenerationError):
     """Generation was explicitly aborted by the agent (via task.abort() in generated code)."""
 
@@ -68,6 +56,24 @@ class IterationLimitExceeded(GenerationError):
 
 class RetryLimitExceeded(GenerationError):
     """Generation stopped after max_retries consecutive errors."""
+
+    pass
+
+
+class TextOnlyLimitExceeded(GenerationError):
+    """Generation stopped because the model kept replying in plain text without a tool call."""
+
+    pass
+
+
+class ResultValidationLimitExceeded(GenerationError):
+    """Generation stopped because the returned result failed validation more often than its retries allow."""
+
+    pass
+
+
+class OutputTokensExhausted(GenerationError):
+    """Generation stopped because replies kept ending at the output-token limit before a tool call was complete."""
 
     pass
 
@@ -150,6 +156,17 @@ class NemoOOAgentsRuntimeError(NemoOOAgentsError):
     """Error in agent runtime system.
 
     Named to avoid shadowing Python's built-in RuntimeError.
+    """
+
+    pass
+
+
+class SummarizationError(NemoOOAgentsRuntimeError):
+    """A history summary failed and the summarizer is configured to raise.
+
+    Raised by ``TokenBudgetSummarizer`` with ``on_failure="raise"``; the failed
+    summary request is the ``__cause__``. History is unchanged. Strategies do not
+    retry it: the method call ends and the caller decides what to do.
     """
 
     pass

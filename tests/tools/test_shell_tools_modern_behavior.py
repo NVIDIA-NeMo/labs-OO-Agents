@@ -162,9 +162,12 @@ async def test_replace_match_rejects_old_new_without_modifying_file(
         else:
             await sh.replace(match, "return a * b", replacement)
     assert path.read_bytes() == original.encode()
-    assert "replace(match, new_text)" in str(error.value)
-    assert "replace(path, old, new)" in str(error.value)
-    assert "no file was changed" in str(error.value)
+    hint = str(error.value)
+    assert "replace(match, new_text)" in hint
+    assert "replace(path, old, new)" in hint
+    assert "identity-checked staged edit" in hint
+    assert "match.resolved_path keeps the pathname, not the captured file identity" in hint
+    assert "no file was changed" in hint
 
 
 @pytest.mark.asyncio
@@ -391,3 +394,57 @@ def test_run_documents_cwd_for_the_model():
     assert "cwd: str | Path | None = None" in rendered
     assert "cwd: Directory for this command only" in rendered
     assert "run(command, stdin=, timeout=, cwd=)" in doc(ShellTools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["exit 3", "set -o errexit\nfalse"], ids=["exit", "errexit"])
+async def test_command_that_ends_bash_returns_although_a_daemon_holds_its_pipes(tmp_path, ending):
+    import os
+    import signal
+    import time
+
+    from tests.process_liveness import alive, wait_pid
+
+    # The daemon left bash's group but inherited its pipes, the control pipe included.
+    daemon = None
+    sh = ShellTools(cwd=str(tmp_path), default_timeout=20)
+    try:
+        started = time.monotonic()
+        r = await sh.run(
+            f"setsid sh -c 'echo $$ > daemon; exec sleep 60' &\necho started\n{ending}"
+        )
+        elapsed = time.monotonic() - started
+        daemon = await wait_pid(tmp_path / "daemon")
+        # -1: bash ended without a status for the command; not a timeout.
+        assert (r.returncode, r.timed_out, r.stdout) == (-1, False, "started")
+        # The model is told why there is no status, and that the shell starts anew.
+        assert "the command ended the shell" in r.stderr and "new one" in r.stderr
+        assert elapsed < 8, elapsed
+        assert alive(daemon)
+        again = await sh.run("echo next")  # a fresh bash
+        assert (again.returncode, again.stdout) == (0, "next")
+    finally:
+        await sh.close()
+        if daemon is not None:
+            os.kill(daemon, signal.SIGKILL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["exit 3", "set -o errexit\nfalse"], ids=["exit", "errexit"])
+async def test_streamed_command_that_ends_bash_says_so_before_it_is_done(tmp_path, ending):
+    sh = ShellTools(cwd=str(tmp_path), default_timeout=20)
+    try:
+        events = [event async for event in sh.run_stream(f"echo started\n{ending}")]
+        done = events[-1]
+        assert (done.kind, done.returncode, done.timed_out) == ("done", -1, False)
+        assert "".join(e.text for e in events[:-1] if e.kind == "stdout") == "started\n"
+        # As run() does: the last stderr event tells why there is no status.
+        note = events[-2]
+        assert note.kind == "stderr"
+        assert note.text.startswith("[the command ended the shell") and "new one" in note.text
+        # A command that leaves the shell running gets no note.
+        events = [event async for event in sh.run_stream("echo next; false")]
+        assert [(e.kind, e.text) for e in events[:-1]] == [("stdout", "next\n")]
+        assert (events[-1].returncode, events[-1].timed_out) == (1, False)
+    finally:
+        await sh.close()

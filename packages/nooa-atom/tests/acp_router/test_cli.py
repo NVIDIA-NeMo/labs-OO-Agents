@@ -231,20 +231,20 @@ def test_the_cli_module_imports_nothing_heavy_at_load_time():
     assert heavy == []
 
 
-def test_llm_config_summary_names_the_files_and_the_env_var(tmp_path, monkeypatch):
+def test_model_config_summary_names_the_files_and_the_env_var(tmp_path, monkeypatch):
     """The server logs where a workspace's model configuration comes from."""
-    from nooa_atom.acp.cli import llm_config_summary
+    from nooa_atom.acp.cli import model_config_summary
 
     workspace = tmp_path / "workspace"
     (workspace / ".nooa").mkdir(parents=True)
-    own = workspace / ".nooa" / "llm_config.yaml"
+    own = workspace / ".nooa" / "model_config.yaml"
     own.write_text("models: {}\n")
-    config = tmp_path / "llm_config.yaml"
+    config = tmp_path / "model_config.yaml"
     config.write_text("models: {}\n")
-    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", str(config))
-    summary = llm_config_summary(workspace)
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(config))
+    summary = model_config_summary(workspace)
     assert f"{own.resolve()}, {config.resolve()}" in summary
-    assert f"NEMO_OO_LLM_CONFIG={config}" in summary
+    assert f"NOOA_MODEL_CONFIG={config}" in summary
 
-    monkeypatch.delenv("NEMO_OO_LLM_CONFIG")
-    assert "NEMO_OO_LLM_CONFIG not set" in llm_config_summary(workspace)
+    monkeypatch.delenv("NOOA_MODEL_CONFIG")
+    assert "NOOA_MODEL_CONFIG not set" in model_config_summary(workspace)

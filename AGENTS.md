@@ -35,6 +35,11 @@ The framework already shows the LLM every argument: the method signature accompa
 - **Everything visible by default.** Module-level and agent-level names are visible to the LLM (in `doc(self)` and exec_globals). Hide explicitly with `@hidden`, `Annotated[T, hidden]`, or `with hidden:`.
 - **Generator methods are hand-written, never generated.** A method containing `yield` is traced like any other, but generation strategies commit one final result and do not define a stream protocol. Writing both `yield` and a `...` generation marker raises `TypeError`; applying `@strategy` to a deterministic generator also raises with instructions to remove the decorator. See [Generator methods](#generator-methods).
 
+### Pull Requests
+
+- **Title = changelog entry.** Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `<type>(<scope>): <description>` (`feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `style`, `revert`; `!` before the colon for a breaking change). Write it for users.
+- **Never edit `CHANGELOG.md` in a PR.** It is written from PR titles at release; editing it makes every other open PR conflict. CI checks both (see `CONTRIBUTING.md`).
+
 ### Visibility
 
 Single rule (Python-style): **visible by default, hide explicitly.**
@@ -149,19 +154,30 @@ self.context["plan"] = Context(plan.format(), prefix=True)
 self.context["project_state"] = Context(expr="self.format_project_state()")
 ```
 
+**A context view decides what a request contains.** To change what the model
+sees (which events, which blocks, where the cache boundary sits), write a
+`ContextView` (`docs/context.md`, `skills/nooa-context-views/SKILL.md`). Do not
+call `render_context()` or `collect_context_items()` yourself, and do not
+construct `CacheBoundary()` outside a view: only the runtime builds requests.
+`tests/test_context_view_convention.py` enforces this with allow-lists that
+name each permitted file and its reason; it also keeps `nooa.context_view` and
+`nooa.default_context_view` free of load-time imports from `nooa.runtime`,
+`nooa.strategies` and `nooa.agent`.
+
 ### Model onboarding and media
 
 - Recommend `uv add "nooa[cli]"` for model setup; humans can use
   `uv run nooa connect`. Agents follow the canonical headless workflow in
   [nooa-connect](skills/nooa-connect/SKILL.md): obtain permission for configuration,
-  network checks and writes, then use stages. Use saved aliases in agent code.
-  Registry semantics and offline setup also belong in
+  network checks and writes, then use stages. Use saved aliases in agent code
+  (`load_llm("alias")`). The `model_config.yaml` format and manual setup belong in
   `skills/nooa-model-configuration/SKILL.md` and `docs/model-connect.md`.
   On Windows, run nooa inside WSL 2: native Windows stops at `import nooa`
   unless `NOOA_SKIP_PLATFORM_CHECK=1` is set.
 - Import `Image`, `Audio`, `Video`, and `File` from `nooa.media`. Pass them as
-  method arguments or use `show()` while CodeAct runs. Configure `media_inputs`
-  for each model; formats left out are replaced with text notices. `File`
+  method arguments or use `show()` while CodeAct runs. List the MIME types each
+  model takes in its entry's `capabilities.media_input`; media left out is replaced
+  with a text note. `File`
   supports PDFs. See `docs/media.md` and `skills/nooa-media/SKILL.md`.
 
 ### Tracing
@@ -288,6 +304,19 @@ async def task(self, data: str):
 ```
 
 For deeper authoring guidance, see `skills/nooa-agent-authoring/SKILL.md`.
+
+## Model layer (`nooa.llm`)
+
+The model layer has agreed design boundaries; keep changes inside them:
+
+1. The interface stays stable. A change to what code outside `nooa.llm` uses (names, signatures, fields, behavior) is an API change: say so in the PR description and get a careful review.
+2. Adapters stay small and simple. Each adapter covers one API. Don't make an adapter cope with several kinds of endpoint (special cases, alternative ways to read the same value, extra logic for how different servers behave); add a separate adapter or a plain setting that Connect detects. Code shared between adapters stays plain and knows no provider.
+3. The interface is generic. Code outside the adapters never depends on a provider, an API or an SDK.
+4. Requirements are checked once, when an LLM is loaded, never where it is called.
+5. Configuration belongs to the loader, not to the request or the call.
+6. Connect uses the same adapters and does not reimplement what they do.
+7. No backward compatibility: no compatibility code for old keys, names or loading paths.
+8. The stored history never changes for a model; turns a model can't take are masked only in the request.
 
 ## Python & Dependencies
 

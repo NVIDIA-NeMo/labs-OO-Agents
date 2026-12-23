@@ -9,8 +9,8 @@ critical for allowing LLMs to generate helper methods with @strategy decorators.
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
 class SampleAgent(Agent):
@@ -36,11 +36,10 @@ async def test_llm_can_generate_plan_decorated_method_with_ellipsis():
     3. The decorator should correctly detect the ellipsis and mark for generation
     """
     # Create fake LLM that generates a helper method with @strategy decorator
-    llm = FakeLLMClient.with_code_responses(
-        [
-            # First response: Define a helper method with @strategy and ellipsis
-            # Note: We must define the target method properly (not redefine it)
-            """
+    llm = fake_llm(
+        # First response: Define a helper method with @strategy and ellipsis
+        # Note: We must define the target method properly (not redefine it)
+        """
 # Define a helper method with @strategy decorator and ellipsis
 @strategy(PredictStrategy())
 
@@ -51,8 +50,7 @@ async def _helper(self, text: str) -> str:
 
 # Implement the actual target method
 return "Helper method created"
-"""
-        ]
+""",
     )
 
     my_agent = SampleAgent(llm=llm)
@@ -70,9 +68,8 @@ return "Helper method created"
 @pytest.mark.asyncio
 async def test_llm_can_generate_multiple_plan_methods():
     """Test that LLM can generate multiple @strategy methods in one response."""
-    llm = FakeLLMClient.with_code_responses(
-        [
-            """
+    llm = fake_llm(
+        """
 # Define two helper methods with @strategy decorators
 @strategy(PredictStrategy())
 
@@ -90,8 +87,7 @@ async def _helper2(self, y: int) -> int:
 
 # Return success message
 return "Created 2 helpers"
-"""
-        ]
+""",
     )
 
     my_agent = SampleAgent(llm=llm)
@@ -107,9 +103,8 @@ return "Created 2 helpers"
 @pytest.mark.asyncio
 async def test_llm_generated_plan_method_with_implementation():
     """Test that LLM can also generate @strategy methods WITH implementations (not ellipsis)."""
-    llm = FakeLLMClient.with_code_responses(
-        [
-            """
+    llm = fake_llm(
+        """
 # Define helper with implementation (not ellipsis)
 async def _helper_with_impl(self, x: int) -> int:
     '''Helper with actual implementation.'''
@@ -117,8 +112,7 @@ async def _helper_with_impl(self, x: int) -> int:
 
 # Return success message
 return "Helper method with implementation created"
-"""
-        ]
+""",
     )
 
     my_agent = SampleAgent(llm=llm)
@@ -136,9 +130,8 @@ return "Helper method with implementation created"
 @pytest.mark.asyncio
 async def test_namespace_includes_decorators_and_strategies():
     """Test that @strategy decorator and strategy classes are available in LLM execution namespace."""
-    llm = FakeLLMClient.with_code_responses(
-        [
-            """
+    llm = fake_llm(
+        """
 # Verify all imports are available
 imports_available = [
     strategy,
@@ -151,8 +144,7 @@ imports_available = [
 
 # Return the count
 return f"Found {len(imports_available)} imports"
-"""
-        ]
+""",
     )
 
     my_agent = SampleAgent(llm=llm)

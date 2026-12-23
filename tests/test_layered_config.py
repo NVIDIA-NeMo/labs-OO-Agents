@@ -9,7 +9,7 @@ Two entry points:
 - :func:`load_layered_yaml` — deep-merge of every layer into one dict
   (last wins; ``null`` deletes).
 
-Like ``test_llm_config_chain``, these use the ``NEMO_OO_USER_DIR`` /
+These use the ``NEMO_OO_USER_DIR`` /
 ``NEMO_OO_PROJECT_DIR`` overrides so they never touch the real config
 directory.
 """
@@ -104,6 +104,27 @@ class TestLayeredPaths:
         _write(u, "a: 2\n")
         chain = layered_paths(_FILENAME, _ENV_VAR, prepend=[bundled])
         assert chain == [bundled.resolve(), u.resolve()]
+
+    def test_above_project_sits_between_project_and_env(
+        self, user_dir, project_dir, tmp_path, monkeypatch
+    ):
+        u = user_dir / _FILENAME
+        pr = project_dir / _FILENAME
+        w = tmp_path / "workspace" / ".nooa" / _FILENAME
+        e = tmp_path / "e.yaml"
+        for x in (u, pr, w, e):
+            _write(x, "a: 1\n")
+        monkeypatch.setenv(_ENV_VAR, str(e))
+        missing = tmp_path / "missing.yaml"
+        chain = layered_paths(_FILENAME, _ENV_VAR, above_project=[missing, w])
+        assert chain == [u.resolve(), pr.resolve(), w.resolve(), e.resolve()]
+        # Listed in the env var too, it keeps the env var's higher place.
+        monkeypatch.setenv(_ENV_VAR, f"{w},{e}")
+        chain = layered_paths(_FILENAME, _ENV_VAR, above_project=[w])
+        assert chain == [u.resolve(), pr.resolve(), w.resolve(), e.resolve()]
+        monkeypatch.setenv(_ENV_VAR, f"{e},{w}")
+        chain = layered_paths(_FILENAME, _ENV_VAR, above_project=[w])
+        assert chain == [u.resolve(), pr.resolve(), e.resolve(), w.resolve()]
 
     def test_no_env_var_disables_layer(self, user_dir, project_dir, tmp_path, monkeypatch):
         e = tmp_path / "e.yaml"

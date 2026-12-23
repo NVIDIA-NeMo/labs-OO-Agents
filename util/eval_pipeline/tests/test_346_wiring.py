@@ -3,11 +3,9 @@
 """Regression tests for GitLab issue #346 (eval_pipeline unwired/mis-wired params).
 
 Covers:
-  * temperature/top_p from model config actually reach the LLM client (#346-2)
-  * the model_factory registry-dispatch import path resolves (#346-3)
+  * temperature/top_p from model config actually reach the LLM (#346-2)
+  * model_factory loads aliases of the nooa model config first (#346-3)
 """
-
-import importlib
 
 import pytest
 
@@ -65,10 +63,10 @@ test_suite: []
 """
         )
         evaluator = evaluator_from_config(config_file)
-        client = evaluator._model_factories["m"]()
-        # CompletionClient stores passthrough kwargs on .config
-        assert client.config.get("temperature") == 0.42
-        assert client.config.get("top_p") == 0.88
+        llm = evaluator._model_factories["m"]()
+        assert llm._adapter.settings.temperature == 0.42
+        assert llm._adapter.settings.top_p == 0.88
+        assert llm.max_output_tokens == 4096
 
     def test_sampling_params_absent_when_unset(self, tmp_path):
         """No temperature/top_p configured => they are not forced into the client."""
@@ -90,53 +88,106 @@ test_suite: []
 """
         )
         evaluator = evaluator_from_config(config_file)
-        client = evaluator._model_factories["m"]()
-        assert "temperature" not in client.config
-        assert "top_p" not in client.config
+        llm = evaluator._model_factories["m"]()
+        assert llm._adapter.settings.temperature is None
+        assert llm._adapter.settings.top_p is None
 
 
-class TestRegistryImportPath:
-    """model_factory registry dispatch must use the real import path (#346-3)."""
+class TestModelConfigAliases:
+    """Model references resolve to aliases of the nooa model config (#346-3)."""
 
-    def test_correct_registry_path_importable(self):
-        mod = importlib.import_module("nooa.unifiedllm.registry")
-        assert hasattr(mod, "MODELS")
-        assert hasattr(mod, "get_llm_client")
-        assert hasattr(mod, "ensure_loaded")
+    @pytest.fixture
+    def model_config(self, tmp_path, monkeypatch):
+        path = tmp_path / "model_config.yaml"
+        path.write_text(
+            """
+models:
+  judge:
+    adapter: openai-chat
+    model: judge-model
+    base_url: https://judge.example.com/v1
+    api_key_env: JUDGE_API_KEY
+    capabilities:
+      tools: true
+      reasoning_levels: [low, high]
+"""
+        )
+        monkeypatch.setenv("NOOA_MODEL_CONFIG", str(path))
+        monkeypatch.setenv("JUDGE_API_KEY", "test-key")
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.chdir(tmp_path)
+        return path
 
-    def test_old_top_level_path_does_not_exist(self):
-        """The pre-fix `unifiedllm.registry` top-level package must not exist,
-        confirming the old import was a permanently-swallowed ImportError."""
-        with pytest.raises(ImportError):
-            importlib.import_module("unifiedllm.registry")
-
-    def test_model_factory_dispatches_after_ensure_loaded(self, monkeypatch):
-        """Dispatch must call ensure_loaded() BEFORE the membership check.
-
-        The registry starts empty, so a model only becomes visible once
-        ensure_loaded() has run. This simulates that: the model is absent until
-        our fake ensure_loaded populates it, proving the ordering is correct.
-        """
+    def test_model_factory_loads_a_configured_alias(self, model_config):
         from eval_pipeline import model_factory
-        from nooa.unifiedllm import registry
 
-        sentinel = object()
-        key = "__test_346_model__"
-        registry.MODELS.pop(key, None)  # ensure absent before ensure_loaded runs
+        llm = model_factory.client("judge", max_tokens=123)
+        assert llm.model == "judge-model"
+        assert llm.max_output_tokens == 123
 
-        def _fake_ensure_loaded():
-            registry.MODELS[key] = {"model_name": "x"}
+    def test_registry_reference_keeps_the_alias_and_overrides(self, model_config, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            """
+name: test_eval
+models:
+  j:
+    registry: judge
+    max_tokens: 2048
+    reasoning_effort: high
+agent_models: [j]
+test_suite: []
+"""
+        )
+        cfg = load_config(config_file)
+        spec = cfg.models["j"]
+        assert spec.config_alias == "judge"
+        assert spec.model_name == "judge-model"
+        assert spec.endpoint == "https://judge.example.com/v1"
 
-        monkeypatch.setattr(registry, "ensure_loaded", _fake_ensure_loaded)
-        monkeypatch.setattr(registry, "_loaded", True)
-        monkeypatch.setattr(registry, "get_llm_client", lambda mid, **kw: sentinel)
+        llm = evaluator_from_config(config_file)._model_factories["j"]()
+        assert llm.model == "judge-model"
+        assert llm.max_output_tokens == 2048
+        assert llm.reasoning_level == "high"
+
+    def test_unknown_alias_is_a_value_error(self, model_config, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("name: t\nmodels:\n  x: nowhere\ntest_suite: []\n")
+        with pytest.raises(ValueError, match="not found in the nooa model config"):
+            load_config(config_file)
+
+    def test_subprocess_agent_reloads_the_spec(self, model_config):
+        from eval_pipeline.agents import agent_from_spec
+        from eval_pipeline.eval_types import AgentSpec
+
+        spec = ModelSpec(id="j", model_name="judge-model", config_alias="judge", max_tokens=99)
+
+        class _Agent:
+            def __init__(self, llm):
+                self.llm = llm
+
+            async def run(self):
+                return None
+
+        import sys
+        import types
+
+        module = types.ModuleType("_test_346_agent_module")
+        module.A = _Agent
+        sys.modules[module.__name__] = module
         try:
-            result = model_factory.client(key)
+            wrapper = agent_from_spec(
+                AgentSpec(
+                    agent_module=module.__name__,
+                    agent_class="A",
+                    method="run",
+                    client_config=spec.model_dump(exclude_none=True),
+                )
+            )
         finally:
-            registry.MODELS.pop(key, None)
-        # If ensure_loaded ran after (or not at all) the membership check, the
-        # model would be missing and dispatch would fall through -> not sentinel.
-        assert result is sentinel
+            del sys.modules[module.__name__]
+        assert wrapper.agent.llm.model == "judge-model"
+        assert wrapper.agent.llm.max_output_tokens == 99
 
 
 class _Marker:

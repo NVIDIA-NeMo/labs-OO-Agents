@@ -26,7 +26,7 @@ import pytest
 from nooa import Agent
 from nooa.context_blocks.events import ToolCallEvent
 from nooa.events import PythonOutput
-from nooa.unifiedllm import CompletionClient
+from nooa.llm import RetrySettings, load_llm
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "archival_95pct.json.gz"
 _API_BASE = "https://inference-api.nvidia.com/v1"
@@ -58,8 +58,7 @@ class TestArchivalOnContextErrorE2E:
 
     @pytest.mark.asyncio
     async def test_full_archival_lifecycle(self):
-        api_key = os.environ.get(_API_KEY_ENV, "")
-        if not api_key:
+        if not os.environ.get(_API_KEY_ENV):
             pytest.skip(f"{_API_KEY_ENV} not set")
         if not _FIXTURE_PATH.exists():
             pytest.skip(f"Fixture not found: {_FIXTURE_PATH}")
@@ -67,23 +66,26 @@ class TestArchivalOnContextErrorE2E:
         fixture_data = _load_fixture()
         ctx_window = fixture_data["context_window"]
         all_events = fixture_data["events"]
-        model_name = "openai/" + fixture_data["model"]
-
-        llm = CompletionClient(
-            model=model_name,
-            api_base=_API_BASE,
-            api_key=api_key,
-            temperature=0,
+        entry = {
+            "adapter": "openai-chat",
+            "model": fixture_data["model"],
+            "base_url": _API_BASE,
+            "api_key_env": _API_KEY_ENV,
+            "temperature": 0,
+            "capabilities": {"tools": True, "context_window": ctx_window},
+        }
+        llm = load_llm(
+            "archival-e2e",
+            config={"archival-e2e": entry},
+            retry=RetrySettings(max_retries=0, rate_limit_extra_retries=0),
         )
-        if llm.context_window is None:
-            llm._registry_config = {"context_window": ctx_window}
 
-        class A(Agent, llm=llm):
+        class A(Agent):
             async def respond(self, prompt: str) -> str:
                 """Respond to {prompt}."""
                 ...
 
-        agent = A()
+        agent = A(llm=llm)
 
         summary_events: list = []
         agent.event_manager.on("Summary", lambda ev: summary_events.append(ev))

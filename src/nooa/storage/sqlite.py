@@ -17,6 +17,7 @@ import threading
 import typing
 import uuid
 from collections.abc import Iterator
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -26,7 +27,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from nooa._platform import require_posix
 from nooa.context_blocks import Event, EventBase, EventStatus, Metadata
-from nooa.context_blocks.events import _EVENT_REGISTRY
+from nooa.context_blocks.events import _EVENT_REGISTRY, fill_reply_call_ids, stored_call_id
 from nooa.events import (
     AfterTurn,
     BeforeTurn,
@@ -101,6 +102,65 @@ for _cls in (
             "Each event class must have a unique event_type default."
         )
     _CORE_TYPES[_key] = _cls
+
+# Event types whose stored rows may hold tool calls without ids ("LLMOutput"
+# is the old name of "LLMResponse").
+_RESPONSE_TYPES = ("LLMResponse", "LLMOutput")
+_CALL_ID_TYPES = (*_RESPONSE_TYPES, "ToolCallEvent")
+
+
+def assign_stored_call_ids(rows: list[dict[str, typing.Any]]) -> list[dict[str, typing.Any]]:
+    """Give the tool calls of old stored rows without an id one, in place; return the rows changed.
+
+    ``rows`` are raw stored events in the order they were stored. Live tool
+    calls always have ids; only sessions stored by older releases hold calls
+    with an empty id, and this is the one place they get one, before the rows
+    are validated:
+
+    - the ``k``-th call without an id of a reply (an ``LLMResponse``) gets
+      ``stored_call_id(<reply event id>, k)``;
+    - the ``k``-th ``ToolCallEvent`` linked to that reply (``llm_response_id``),
+      counting executions that already have an id, gets the same id if it has
+      none, so the call and its execution pair even after some executions were
+      written again with their ids; one without a linked reply gets
+      ``stored_call_id(<its event id>)``;
+    - the nested result of an execution without an id takes the execution's id.
+
+    The ids come from event ids and the stored order only, so loading a
+    session again gives the same ids.
+    """
+    changed: list[dict[str, typing.Any]] = []
+    linked: dict[str, int] = {}  # reply id -> its executions so far
+    for row in rows:
+        event_id = row.get("id")
+        if not isinstance(event_id, str) or not event_id:
+            continue
+        filled = 0
+        if row.get("event_type") in _RESPONSE_TYPES:
+            filled = fill_reply_call_ids(row, event_id)
+        elif row.get("event_type") == "ToolCallEvent":
+            response_id = row.get("llm_response_id")
+            index = None
+            if isinstance(response_id, str) and response_id:
+                index = linked.get(response_id, 0)
+                linked[response_id] = index + 1
+            call_id = row.get("tool_call_id")
+            if not call_id:
+                call_id = (
+                    stored_call_id(response_id, index)
+                    if index is not None
+                    else stored_call_id(event_id)
+                )
+                row["tool_call_id"] = call_id
+                filled += 1
+            result = row.get("result")
+            if isinstance(result, dict) and not result.get("tool_call_id"):
+                result["tool_call_id"] = call_id
+                filled += 1
+        if filled:
+            changed.append(row)
+    return changed
+
 
 _SCHEMA_VERSION = 1
 
@@ -242,6 +302,8 @@ class SQLiteEventBackend:
         # up at the right number. ``store()`` keeps it coherent when a
         # caller writes a tag higher than the current value.
         self._next_tag_num: int = self.max_tag_num() + 1
+        # Old rows whose tool calls had no ids: event id -> (stored data, data with ids).
+        self._call_id_fixes: dict[str, tuple[str, str]] = self._load_call_id_fixes()
         # Optional callback invoked on OperationalError("disk I/O error")
         # to allow the owning StorageManager to reconnect before retry.
         self._on_io_error: typing.Callable[[], None] | None = None
@@ -291,10 +353,56 @@ class SQLiteEventBackend:
             return -1
         return row[0] if row[0] is not None else -1
 
+    def _load_call_id_fixes(self) -> dict[str, tuple[str, str]]:
+        """Run ``assign_stored_call_ids`` over the stored rows that hold a call without an id.
+
+        Called once when the backend opens. Rows are written compactly by
+        ``model_dump_json`` (the spaced patterns cover rows written by
+        ``json.dumps``), so the query only reads replies and executions that
+        contain an empty ``id`` or ``tool_call_id``. The fixed data is kept in
+        memory, not written back: a row that is written again (``update``,
+        ``set_status``) is stored with its ids, and its fix no longer applies.
+        """
+        patterns = ('%"id":""%', '%"id": ""%', '%"tool_call_id":""%', '%"tool_call_id": ""%')
+        types = ", ".join("?" * len(_CALL_ID_TYPES))
+        matches = " OR ".join("data LIKE ?" for _ in patterns)
+        try:
+            rows = self._conn.execute(
+                f"SELECT insertion_order, data FROM events WHERE event_type IN ({types}) "
+                f"AND ({matches}) ORDER BY insertion_order",
+                (*_CALL_ID_TYPES, *patterns),
+            ).fetchall()
+            if rows:
+                # An execution counts by its place among all executions of its
+                # reply, so the ones already written with ids are read too.
+                rows = self._conn.execute(
+                    f"SELECT insertion_order, data FROM events WHERE event_type IN ({types}) "
+                    f"AND ({matches} OR event_type = 'ToolCallEvent') ORDER BY insertion_order",
+                    (*_CALL_ID_TYPES, *patterns),
+                ).fetchall()
+        except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
+            if not _is_corruption_error(e):
+                raise
+            logger.warning("tool call id migration skipped: rows unreadable (%s)", type(e).__name__)
+            return {}
+        stored: list[tuple[str, dict[str, typing.Any]]] = []
+        for _, data in rows:
+            try:
+                raw = json.loads(data)
+            except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                continue  # reading the row reports it
+            if isinstance(raw, dict):
+                stored.append((data, raw))
+        changed = {id(raw) for raw in assign_stored_call_ids([raw for _, raw in stored])}
+        return {raw["id"]: (data, json.dumps(raw)) for data, raw in stored if id(raw) in changed}
+
     def _deserialize(self, data: str) -> EventBase:
         raw = json.loads(data)
         if not isinstance(raw, dict):
             raise TypeError("event data JSON root must be an object")
+        fix = self._call_id_fixes.get(raw.get("id")) if isinstance(raw.get("id"), str) else None
+        if fix is not None and fix[0] == data:
+            raw = json.loads(fix[1])  # the row as stored, with ids for its tool calls
         event_type = raw.get("event_type", "")
         # LLMResponse replaced LLMOutput as the durable assistant-turn event.
         # Preserve assistant text when an existing session is resumed; all new
@@ -549,14 +657,30 @@ class SQLiteEventBackend:
     def insert_active_tag(self, tag: str, index: int) -> None:
         with self._lock:
             with self._conn:
-                # Shift existing positions >= index up by 1
+                # ``index`` is a list index into active_tags() (as in the
+                # in-memory backend), not a stored position: positions have
+                # gaps once a collapse removed tags. Insert at the position of
+                # the tag now at ``index`` (after the last tag when past the end).
+                # Same index rules as list.insert: negative counts from the end.
+                count, last = self._conn.execute(
+                    "SELECT COUNT(*), MAX(position) FROM active_tags"
+                ).fetchone()
+                if index < 0:
+                    index = max(count + index, 0)
+                if index >= count:
+                    position = last + 1 if count else 0
+                else:
+                    position = self._conn.execute(
+                        "SELECT position FROM active_tags ORDER BY position LIMIT 1 OFFSET ?",
+                        (index,),
+                    ).fetchone()[0]
                 self._conn.execute(
                     "UPDATE active_tags SET position = position + 1 WHERE position >= ?",
-                    (index,),
+                    (position,),
                 )
                 self._conn.execute(
                     "INSERT INTO active_tags (position, tag) VALUES (?, ?)",
-                    (index, tag),
+                    (position, tag),
                 )
 
     def remove_active_tag(self, tag: str) -> bool:
@@ -755,11 +879,22 @@ def _acquire_session_lock(lock_path: str) -> int:
                 f"(owner pid unavailable — lock file {lock_path!r} is empty or unreadable)."
             )
         raise SessionAlreadyActiveError(msg, session_id=session_id, owner_pid=owner_pid) from None
+    except BaseException:
+        # An interrupted flock has not handed the descriptor to its caller.
+        with suppress(OSError):
+            os.close(fd)
+        raise
 
     # Holder now; replace any stale predecessor record with ours.
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.ftruncate(fd, 0)
-    os.write(fd, _lock_owner_record())
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, _lock_owner_record())
+    except BaseException:
+        # No caller owns fd yet. Closing it drops the flock without replacing the inode.
+        with suppress(OSError):
+            os.close(fd)
+        raise
     return fd
 
 
@@ -871,23 +1006,24 @@ class SQLiteStorageManager:
         self._lock_fd: int | None = None
         self._closed = False
 
-        if self._db_path != ":memory:":
-            # Check before locking so a missing file (or directory) creates no
-            # stray lock file. mode=rw below still covers a delete after this.
-            if must_exist and not Path(self._db_path).exists():
-                raise sqlite3.OperationalError(f"unable to open database file: {self._db_path}")
-            lock_path = str(Path(self._db_path).with_suffix(".lock"))
-            self._lock_fd = _acquire_session_lock(lock_path)
-
         self._db_lock = threading.RLock()
-
         try:
+            if self._db_path != ":memory:":
+                # Check before locking so a missing file (or directory) creates no
+                # stray lock file. mode=rw below still covers a delete after this.
+                if must_exist and not Path(self._db_path).exists():
+                    raise sqlite3.OperationalError(f"unable to open database file: {self._db_path}")
+                lock_path = str(Path(self._db_path).with_suffix(".lock"))
+                self._lock_fd = _acquire_session_lock(lock_path)
+
             self._conn = self._open_connection()
             _ensure_schema(self._conn)
             self._backend = SQLiteEventBackend(self._conn, lock=self._db_lock)
             self._backend._on_io_error = self._reconnect
-        except Exception:
-            self.close()
+        except BaseException:
+            # Keep the construction error even if cleanup itself fails.
+            with suppress(BaseException):
+                self.close()
             raise
 
     def _open_connection(self) -> sqlite3.Connection:
@@ -897,6 +1033,16 @@ class SQLiteStorageManager:
             conn = sqlite3.connect(uri, uri=True, check_same_thread=self._check_same_thread)
         else:
             conn = sqlite3.connect(self._db_path, check_same_thread=self._check_same_thread)
+        try:
+            self._configure_connection(conn)
+        except BaseException:
+            # The manager does not own this connection until we return it.
+            with suppress(BaseException):
+                conn.close()
+            raise
+        return conn
+
+    def _configure_connection(self, conn: sqlite3.Connection) -> None:
         # Retry up to 5 s on SQLITE_BUSY before raising, giving concurrent
         # readers time to release shared locks on virtiofs/FUSE mounts.
         conn.execute("PRAGMA busy_timeout=5000")
@@ -919,7 +1065,6 @@ class SQLiteStorageManager:
         # malformed". FULL fsyncs before the commit is acknowledged, so an
         # interrupted write rolls back cleanly.
         conn.execute("PRAGMA synchronous=FULL")
-        return conn
 
     def _reconnect(self) -> None:
         """Close the current connection and open a fresh one.
@@ -935,10 +1080,10 @@ class SQLiteStorageManager:
             pass
         try:
             new_conn = self._open_connection()
-        except Exception:
-            # Reconnect failed — mark as closed so callers get a clear error
-            # rather than "cannot operate on a closed database".
+        except BaseException:
+            # The old connection is already closed; do not commit it in close().
             self._closed = True
+            self._release_lock()
             raise
         self._conn = new_conn
         self._backend._conn = self._conn
@@ -997,7 +1142,7 @@ class SQLiteStorageManager:
                 )
         return snapshot_id
 
-    def restore_snapshot(self, snapshot_id: str, agent: Agent) -> None:
+    def restore_snapshot(self, snapshot_id: str, agent: Agent) -> dict[str, str]:
         from nooa.errors.storage import SnapshotNotFoundError
 
         with self._db_lock:
@@ -1008,7 +1153,7 @@ class SQLiteStorageManager:
                 raise SnapshotNotFoundError(f"Snapshot '{snapshot_id}' not found")
             data = json.loads(row[0])
         snapshot = snapshot_from_dict(data)
-        snapshot.restore(agent)
+        return snapshot.restore(agent)
 
     def get_latest_snapshot_id(self) -> str | None:
         """Return the snapshot_id of the most recently saved snapshot, or None."""
@@ -1053,11 +1198,15 @@ class SQLiteStorageManager:
                     finally:
                         conn.close()
         finally:
-            if self._lock_fd is not None:
-                # Blank the record before releasing, so a machine that cannot see
-                # the kernel lock reads "free" and not a stale owner.
-                if self._db_path != ":memory:":
-                    _blank_lock_if_ours(str(Path(self._db_path).with_suffix(".lock")))
+            self._release_lock()
+
+    def _release_lock(self) -> None:
+        if self._lock_fd is not None:
+            # Blank the record before releasing, so a machine that cannot see
+            # the kernel lock reads "free" and not a stale owner.
+            try:
+                _blank_lock_if_ours(str(Path(self._db_path).with_suffix(".lock")))
+            finally:
                 _release_session_lock(self._lock_fd)
                 self._lock_fd = None
 

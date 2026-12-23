@@ -6,18 +6,19 @@ license = {text = "Apache-2.0"}
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "nooa[mcp]",
-    # The `nooa` command; the server is its `atom` subcommand. `[ast]` brings the
-    # tree-sitter grammars so RepoTools uses AST-aware code analysis by default.
-    "nooa-cli[ast]",
+    # All provider SDKs, so every adapter works out of the box.
+    "nooa[mcp,anthropic,litellm,openai]",
+    # The `nooa` command; the server is its `atom` subcommand.
+    "nooa-cli",
     "agent-client-protocol>=0.12.1,<0.13",
     "click>=8.1.0",
     "pydantic>=2.14.2",
     "pyyaml>=6.0",
     # nooa atom --http (ACP over WebSocket).
     "websockets>=14",
-    # Static ripgrep binary (upstream release, Unlicense OR MIT) installed as the `rg` script, so RepoTools'
-    # search works the same in every environment Atom runs in, including minimal task images.
+    # Static ripgrep binary (upstream release, Unlicense OR MIT) installed as the `rg` script, so the
+    # `rg` searches the prompt recommends work the same in every environment Atom runs in, including
+    # minimal task images.
     "ripgrep-bin>=15.2.0",
 ]
 
@@ -29,8 +30,8 @@ atom = "nooa_atom.acp.cli:command"
 atom = "nooa_atom.bench_agent:AtomBenchAgent"
 
 [project.optional-dependencies]
-# tree-sitter is now a regular dependency (via nooa-cli[ast]); kept so existing
-# `nooa-atom[ast]` installs still resolve.
+# Atom no longer uses tree-sitter; kept empty so existing `nooa-atom[ast]` installs
+# still resolve.
 ast = []
 
 # Explicit benchmark runtime profile; normal Atom installs do not acquire this bundle.

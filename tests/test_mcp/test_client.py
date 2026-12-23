@@ -5,7 +5,7 @@
 import asyncio
 import json
 
-import httpx
+import httpx2
 import pytest
 
 pytest.importorskip("mcp")
@@ -18,8 +18,9 @@ from unittest.mock import AsyncMock, MagicMock, patch  # noqa: E402
 from mcp.types import Tool as MCPRemoteTool  # noqa: E402
 
 from nooa.mcp import client as client_module  # noqa: E402
-from nooa.mcp import oauth  # noqa: E402
+from nooa.mcp.auth import BrowserSignIn, DiscoveringOAuthClientProvider  # noqa: E402
 from nooa.mcp.client import (  # noqa: E402
+    STUCK_REQUEST_GRACE_SECONDS,
     MCPBaseClient,
     MCPSSEClient,
     MCPStdioClient,
@@ -32,6 +33,7 @@ from nooa.mcp.tool import (  # noqa: E402
     MCPToolSpec,
     _make_dynamic_class,
     _tool_input_schema,
+    close_tool,
 )
 
 
@@ -322,24 +324,6 @@ def test_tool_call_timeout_default(client_class: type[MCPBaseClient], client_kwa
     assert client.tool_call_timeout == timedelta(seconds=60)
 
 
-@pytest.mark.parametrize(
-    ("uses_float_seconds", "expected"),
-    [
-        (False, timedelta(seconds=7.5)),
-        (True, 7.5),
-    ],
-)
-def test_session_timeout_matches_mcp_sdk_contract(
-    monkeypatch: pytest.MonkeyPatch,
-    uses_float_seconds: bool,
-    expected: timedelta | float,
-):
-    """MCP 1.x expects timedelta while MCP 2.x expects float seconds."""
-    monkeypatch.setattr(client_module, "_MCP_READ_TIMEOUT_USES_FLOAT", uses_float_seconds)
-
-    assert client_module._session_read_timeout(timedelta(seconds=7.5)) == expected
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "client_fixture, transport_patch",
@@ -399,6 +383,7 @@ async def test_sse_headers_passed_to_transport(
     mock_sse.assert_called_once_with(
         url="https://example.test/sse",
         headers={"Authorization": "Bearer token"},
+        auth=None,
     )
 
 
@@ -407,31 +392,29 @@ async def test_streamable_http_applies_tool_call_timeout(
     streamable_http_client: MCPStreamableHTTPClient,
     mock_client_session: AsyncMock,
 ):
-    """streamable-http gives httpx and the session the caller's tool_call_timeout.
+    """streamable-http gives the session the caller's tool_call_timeout: its only clock.
 
-    The transport has no timeout arguments of its own and uses whatever client it is
-    handed, so an httpx client built without one caps every tool call at httpx's 5s
-    default no matter what tool_call_timeout says.
+    The transport uses whatever httpx2 client it is handed; its read timeout ends the whole
+    transport, so it waits the call timeout + STUCK_REQUEST_GRACE_SECONDS: only a server stuck
+    past that loses the session. No write or pool timeout.
     """
     with (
-        patch("nooa.mcp.client.httpx.AsyncClient") as mock_async_client,
+        patch("nooa.mcp.client.httpx2.AsyncClient") as mock_async_client,
         patch("nooa.mcp.client.streamable_http_client") as mock_http,
         patch("nooa.mcp.client.ClientSession") as mock_session_class,
     ):
-        mock_http.return_value.__aenter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+        mock_http.return_value.__aenter__.return_value = (MagicMock(), MagicMock())
         mock_session_class.return_value.__aenter__.return_value = mock_client_session
 
         async with streamable_http_client.connect_to_server():
             pass
 
     timeout = mock_async_client.call_args.kwargs["timeout"]
-    assert timeout.read == 90
-    assert timeout.write == 90
+    assert timeout.read == 90 + STUCK_REQUEST_GRACE_SECONDS == 150
+    assert timeout.write is timeout.pool is None
     # Opening the connection is not a tool call and keeps its own short budget.
     assert timeout.connect == 5.0
-    assert mock_session_class.call_args.kwargs[
-        "read_timeout_seconds"
-    ] == client_module._session_read_timeout(timedelta(seconds=90))
+    assert mock_session_class.call_args.kwargs["read_timeout_seconds"] == 90
 
 
 @pytest.mark.asyncio
@@ -463,9 +446,10 @@ async def test_session_enforces_tool_call_timeout(
         async with client.connect_to_server():
             pass
 
-    assert mock_session_class.call_args.kwargs[
-        "read_timeout_seconds"
-    ] == client_module._session_read_timeout(expected_timeout)
+    assert (
+        mock_session_class.call_args.kwargs["read_timeout_seconds"]
+        == expected_timeout.total_seconds()
+    )
 
 
 @pytest.mark.parametrize(
@@ -484,22 +468,18 @@ def test_create_mcp_client_forwards_tool_call_timeout(kwargs: dict[str, str]):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provides_session_id", [False, True])
 async def test_streamable_http_connect_context_manager(
     streamable_http_client: MCPStreamableHTTPClient,
     mock_client_session: AsyncMock,
-    provides_session_id: bool,
 ):
-    """MCP 1.x and 2.x stream tuples both establish a usable session."""
-    mock_read = MagicMock()
-    mock_write = MagicMock()
-    mock_get_session_id = MagicMock(return_value="session-123")
-    transport_streams = (mock_read, mock_write, mock_get_session_id)
-    if not provides_session_id:
-        transport_streams = transport_streams[:2]
-
-    with patch("nooa.mcp.client.streamable_http_client") as mock_http:
-        mock_http.return_value.__aenter__.return_value = transport_streams
+    """The transport's two streams establish a usable session; the session ID comes from its header."""
+    with (
+        patch("nooa.mcp.client.streamable_http_client") as mock_http,
+        patch("nooa.mcp.client.SessionWatch") as mock_watch_class,
+    ):
+        mock_http.return_value.__aenter__.return_value = (MagicMock(), MagicMock())
+        watch = mock_watch_class.return_value
+        watch.session_id = None
 
         with patch("nooa.mcp.client.ClientSession") as mock_session_class:
             mock_session_class.return_value.__aenter__.return_value = mock_client_session
@@ -510,12 +490,26 @@ async def test_streamable_http_connect_context_manager(
             async with streamable_http_client.connect_to_server() as session:
                 assert session is not None
                 mock_client_session.initialize.assert_awaited_once()
-                # During connection, mcp_session_id should be available
-                expected_session_id = "session-123" if provides_session_id else None
-                assert streamable_http_client.mcp_session_id == expected_session_id
+                watch.attach.assert_called_once_with(mock_client_session)
+                assert streamable_http_client.mcp_session_id is None  # no reply with one yet
+                watch.session_id = "session-123"  # the watch read the server's header
+                assert streamable_http_client.mcp_session_id == "session-123"
 
             # After connection, mcp_session_id should be cleared
             assert streamable_http_client.mcp_session_id is None
+
+
+@pytest.mark.asyncio
+async def test_the_watch_reads_the_session_id_the_server_assigns():
+    """mcp 2.x keeps the session ID inside its transport; the watch reads the reply's header."""
+    watch = client_module.SessionWatch()
+    request = httpx2.Request("POST", "https://example.test/mcp", json={"jsonrpc": "2.0"})
+    await _seen(watch, httpx2.Response(200, request=request))
+    assert watch.session_id is None
+    await _seen(
+        watch, httpx2.Response(200, request=request, headers={"mcp-session-id": "session-123"})
+    )
+    assert watch.session_id == "session-123"
 
 
 @pytest.mark.asyncio
@@ -531,28 +525,23 @@ async def test_streamable_http_headers_passed_to_httpx_client(
     expected_headers: dict[str, str] | None,
     request: pytest.FixtureRequest,
 ):
-    """StreamableHTTPClient passes headers correctly to httpx.AsyncClient."""
+    """StreamableHTTPClient passes headers correctly to httpx2.AsyncClient."""
     client: MCPStreamableHTTPClient = request.getfixturevalue(client_fixture)
 
-    with patch("nooa.mcp.client.httpx.AsyncClient") as mock_httpx_client:
+    with patch("nooa.mcp.client.httpx2.AsyncClient") as mock_httpx_client:
         mock_client_instance = AsyncMock()
         mock_httpx_client.return_value.__aenter__.return_value = mock_client_instance
 
         with patch("nooa.mcp.client.streamable_http_client") as mock_http:
             mock_read = MagicMock()
             mock_write = MagicMock()
-            mock_get_session_id = MagicMock(return_value=None)
-            mock_http.return_value.__aenter__.return_value = (
-                mock_read,
-                mock_write,
-                mock_get_session_id,
-            )
+            mock_http.return_value.__aenter__.return_value = (mock_read, mock_write)
 
             with patch("nooa.mcp.client.ClientSession"):
                 async with client.connect_to_server():
                     pass
 
-                # Verify httpx.AsyncClient was created with expected headers
+                # Verify httpx2.AsyncClient was created with expected headers
                 mock_httpx_client.assert_called_once()
                 assert mock_httpx_client.call_args.kwargs["headers"] == expected_headers
 
@@ -579,21 +568,15 @@ def test_dynamic_method_supports_json_container_defaults():
 
 def test_create_from_server_honors_configured_oauth_mode():
     """OAuth browser/manual settings come from server config unless explicitly overridden."""
+    captured: dict[str, object] = {}
 
-    class UnauthorizedClient:
+    class RecordingClient:
         def __init__(self, *args, **kwargs):
-            self.headers = kwargs.get("headers") or {}
+            captured.update(kwargs)
 
         def connect_to_server(self):
-            client = self
-
             class Context:
                 async def __aenter__(self):
-                    if "Authorization" not in client.headers:
-                        response = MagicMock(status_code=401)
-                        raise httpx.HTTPStatusError(
-                            "unauthorized", request=MagicMock(), response=response
-                        )
                     session = AsyncMock()
                     session.list_tools.return_value.tools = []
                     return session
@@ -612,17 +595,19 @@ def test_create_from_server_honors_configured_oauth_mode():
         }
     }
 
-    with (
-        patch("nooa.mcp.tool.create_mcp_client", side_effect=UnauthorizedClient),
-        patch("nooa.mcp.tool.handle_mcp_oauth") as mock_oauth,
-    ):
-        mock_oauth.return_value = oauth.OAuthToken(access_token="token")
+    with patch("nooa.mcp.tool.create_mcp_client", side_effect=RecordingClient):
         from nooa.mcp.tool import MCPManager
 
         MCPManager.create_from_server("jira", servers=servers)
 
-    assert mock_oauth.call_args.kwargs["manual"] is True
-    assert mock_oauth.call_args.kwargs["open_browser"] is False
+    signin = captured["signin"]
+    assert isinstance(signin, BrowserSignIn)
+    assert signin._manual is True
+    assert signin._open_browser is False
+    provider = captured["auth"]
+    assert isinstance(provider, DiscoveringOAuthClientProvider)
+    # Signed in (or not needed) at connect: later sessions never start a sign-in.
+    assert provider.interactive is False
 
 
 def test_create_from_server_caller_headers_override_config():
@@ -826,11 +811,10 @@ def test_create_from_server_keeps_and_copies_nested_inline_config(monkeypatch):
     assert canary not in repr(transport_args)
 
 
-@pytest.mark.parametrize("attribute", ["inputSchema", "input_schema"])
-def test_tool_input_schema_supports_mcp_sdk_field_names(attribute: str):
-    """MCP 1.x and 2.x expose the input schema under different field names."""
+def test_tool_input_schema_reads_the_sdk_field():
+    """mcp 2.x exposes the input schema as ``input_schema``."""
     schema = {"type": "object", "properties": {}}
-    remote_tool = SimpleNamespace(**{attribute: schema})
+    remote_tool = SimpleNamespace(input_schema=schema)
 
     assert _tool_input_schema(remote_tool) is schema
 
@@ -899,7 +883,7 @@ async def test_create_url_server_builds_tool_from_explicit_client_config(transpo
     remote_tool = MagicMock()
     remote_tool.name = "echo"
     remote_tool.description = "Echo a value"
-    remote_tool.inputSchema = {
+    remote_tool.input_schema = {
         "type": "object",
         "properties": {"message": {"type": "string"}},
         "required": ["message"],
@@ -998,49 +982,6 @@ async def test_create_stdio_server_closes_connection_on_cancellation():
     assert closed.is_set()
 
 
-async def test_a_refreshed_client_keeps_the_configured_tool_call_timeout():
-    """The rebuilt client must not silently revert to the 60s default.
-
-    `refresh_ctx` did not carry `tool_call_timeout`, so after a 401 the client
-    rebuilt by `_refresh_access_token` used the factory default. A server given
-    a longer timeout on purpose started failing once its token first refreshed.
-    """
-    session = AsyncMock()
-    remote_tool = MagicMock()
-    remote_tool.name = "echo"
-    remote_tool.description = "Echo a value"
-    remote_tool.inputSchema = {"type": "object", "properties": {}}
-    session.list_tools.return_value.tools = [remote_tool]
-
-    class Context:
-        async def __aenter__(self):
-            return session
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-
-    client = MagicMock()
-    client.connect_to_server.return_value = Context()
-    configured = timedelta(seconds=300)
-
-    with patch("nooa.mcp.tool.create_mcp_client", return_value=client):
-        tool = await MCPManager.create_url_server(
-            "slow",
-            "https://mcp.example.test/mcp",
-            transport="streamable-http",
-            tool_call_timeout=configured,
-        )
-
-    token = MagicMock(token_type="Bearer", access_token="refreshed")
-    with (
-        patch("nooa.mcp.oauth.handle_mcp_oauth", new=AsyncMock(return_value=token)),
-        patch("nooa.mcp.tool.create_mcp_client", return_value=client) as rebuild,
-    ):
-        assert await tool._refresh_access_token() is True
-
-    assert rebuild.call_args.kwargs["tool_call_timeout"] == configured
-
-
 async def test_create_url_server_rejects_a_non_url_transport():
     """The validation branch was unreachable from tests."""
     with pytest.raises(ValueError, match="transport"):
@@ -1053,7 +994,7 @@ async def test_create_url_server_copies_the_caller_headers():
     remote_tool = MagicMock()
     remote_tool.name = "echo"
     remote_tool.description = "Echo"
-    remote_tool.inputSchema = {"type": "object", "properties": {}}
+    remote_tool.input_schema = {"type": "object", "properties": {}}
     session.list_tools.return_value.tools = [remote_tool]
 
     class Context:
@@ -1078,17 +1019,12 @@ async def test_create_url_server_copies_the_caller_headers():
 
 
 async def test_create_from_server_also_keeps_the_configured_timeout():
-    """The regression test covered the new factory, not the buggy path.
-
-    `create_from_server` is the synchronous config+OAuth path where refresh is
-    the normal case and where this bug actually lived, so reverting its
-    refresh_ctx fix was invisible.
-    """
+    """`create_from_server` gives its one client the configured tool-call timeout."""
     session = AsyncMock()
     remote_tool = MagicMock()
     remote_tool.name = "echo"
     remote_tool.description = "Echo"
-    remote_tool.inputSchema = {"type": "object", "properties": {}}
+    remote_tool.input_schema = {"type": "object", "properties": {}}
     session.list_tools.return_value.tools = [remote_tool]
 
     class Context:
@@ -1102,12 +1038,160 @@ async def test_create_from_server_also_keeps_the_configured_timeout():
     client.connect_to_server.return_value = Context()
     configured = timedelta(seconds=300)
 
-    with patch("nooa.mcp.tool.create_mcp_client", return_value=client):
-        tool = MCPManager.create_from_server(
+    with patch("nooa.mcp.tool.create_mcp_client", return_value=client) as create:
+        MCPManager.create_from_server(
             "svc",
             url="https://mcp.example.test/mcp",
             transport="streamable-http",
             tool_call_timeout=configured,
         )
 
-    assert tool._refresh_ctx["tool_call_timeout"] == configured
+    # One client for the tool's whole life: the OAuth provider refreshes inside it.
+    assert create.call_count == 1
+    assert create.call_args.kwargs["tool_call_timeout"] == configured
+
+
+# --- review round 14 (full review) regressions ------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_closing_session_leaves_the_session_id_of_a_newer_open_one(
+    streamable_http_client: MCPStreamableHTTPClient,
+    mock_client_session: AsyncMock,
+):
+    """A retired session that closes after the next one opened must not clear the new one's ID."""
+    watches = []
+
+    def make_watch(*args, **kwargs):
+        watch = MagicMock()
+        watch.session_id = f"id-{len(watches)}"
+        watches.append(watch)
+        return watch
+
+    with (
+        patch("nooa.mcp.client.streamable_http_client") as mock_http,
+        patch("nooa.mcp.client.SessionWatch", side_effect=make_watch),
+        patch("nooa.mcp.client.ClientSession") as mock_session_class,
+    ):
+        mock_http.return_value.__aenter__.return_value = (MagicMock(), MagicMock())
+        mock_session_class.return_value.__aenter__.return_value = mock_client_session
+        older = streamable_http_client.connect_to_server()
+        await older.__aenter__()
+        assert streamable_http_client.mcp_session_id == "id-0"
+        async with streamable_http_client.connect_to_server():
+            assert streamable_http_client.mcp_session_id == "id-1"
+            await older.__aexit__(None, None, None)
+            assert streamable_http_client.mcp_session_id == "id-1"
+        assert streamable_http_client.mcp_session_id is None
+
+
+async def _seen(watch: client_module.SessionWatch, response: httpx2.Response, **client) -> None:
+    """Show ``watch`` ``response`` through the response hook it adds to a client."""
+    async with watch.watch(httpx2.AsyncClient(**client)) as http:
+        for hook in http.event_hooks["response"]:
+            await hook(response)
+
+
+def _post(headers: dict[str, str] | None = None) -> httpx2.Request:
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "t"}}
+    return httpx2.Request("POST", "https://example.test/mcp", json=call, headers=headers)
+
+
+@pytest.mark.asyncio
+async def test_a_404_to_a_post_with_the_session_id_marks_the_session_expired():
+    watch = client_module.SessionWatch()
+    await _seen(watch, httpx2.Response(404, request=_post()))  # a stateless server's answer
+    assert watch.failure() is None
+    await _seen(watch, httpx2.Response(404, request=_post({"mcp-session-id": "s1"})))
+    assert isinstance(watch.failure(), client_module.SessionExpired)
+
+
+@pytest.mark.asyncio
+async def test_a_401_ends_the_session_only_without_an_httpx_auth():
+    watch = client_module.SessionWatch()
+    await _seen(watch, httpx2.Response(401, request=_post()), auth=httpx2.BasicAuth("u", "p"))
+    assert watch.failure() is None  # the auth flow's to handle
+    await _seen(watch, httpx2.Response(401, request=_post()))
+    failure = watch.failure()
+    assert isinstance(failure, httpx2.HTTPStatusError)
+    assert failure.response.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 429, 500, 503, 504])
+async def test_any_other_http_error_is_the_sdks_to_report(status):
+    # The SDK answers the call ("Server returned an error response"); the session goes on.
+    watch = client_module.SessionWatch()
+    await _seen(watch, httpx2.Response(status, request=_post({"mcp-session-id": "s1"})))
+    assert watch.failure() is None
+
+
+def _granted_server_client() -> MagicMock:
+    """A URL server that lists its tools, then refuses every new session with a 401."""
+    session = AsyncMock()
+    remote_tool = MagicMock()
+    remote_tool.name = "echo"
+    remote_tool.description = "Echo a value"
+    remote_tool.input_schema = {"type": "object", "properties": {"message": {"type": "string"}}}
+    session.list_tools.return_value.tools = [remote_tool]
+    request = httpx2.Request("POST", "https://mcp.example.test/mcp")
+    refused = httpx2.HTTPStatusError(
+        "401", request=request, response=httpx2.Response(401, request=request)
+    )
+    client = MagicMock()
+    opened = 0
+
+    class Context:
+        async def __aenter__(self):
+            nonlocal opened
+            opened += 1
+            if opened > 1:  # discovery opens fine; every later opening is refused
+                raise ExceptionGroup("tg", [refused])
+            return session
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    client.connect_to_server.side_effect = lambda: Context()
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_oauth_cache", [True, False])
+async def test_create_url_server_with_authorization_headers_never_uses_oauth(use_oauth_cache):
+    """A server granted with the caller's headers must never be called under another token."""
+    with patch("nooa.mcp.tool.create_mcp_client", return_value=_granted_server_client()) as create:
+        tool = await MCPManager.create_url_server(
+            "granted",
+            "https://mcp.example.test/mcp",
+            headers={"Authorization": "Bearer rollout"},
+            use_oauth_cache=use_oauth_cache,
+        )
+        with pytest.raises(RuntimeError):
+            await tool._call_tool("echo", {"message": "hi"})
+        await close_tool(tool)
+
+    assert "auth" not in create.call_args.kwargs
+    assert tool._session_owner._refresh is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_oauth_cache", [True, False])
+async def test_create_url_server_uses_the_oauth_cache_only_non_interactively(
+    use_oauth_cache, tmp_path, monkeypatch
+):
+    """Without headers that authorize, the cache's provider may refresh but never sign in."""
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path))
+    with patch("nooa.mcp.tool.create_mcp_client", return_value=_granted_server_client()) as create:
+        tool = await MCPManager.create_url_server(
+            "cached", "https://mcp.example.test/mcp", use_oauth_cache=use_oauth_cache
+        )
+        await close_tool(tool)
+
+    provider = create.call_args.kwargs.get("auth")
+    if use_oauth_cache:
+        assert isinstance(provider, DiscoveringOAuthClientProvider)
+        assert provider.interactive is False
+        assert provider.context.storage.path == tmp_path / "mcp_oauth.json"
+    else:
+        assert provider is None

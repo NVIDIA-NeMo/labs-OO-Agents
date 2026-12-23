@@ -1,17 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Build the agent and the model client for a session.
+"""Build the agent and the model for a session.
 
 ``create_session_agent`` is the session registry's default agent factory:
 every session, root or child, is built through it from its
 ``SessionOptions``. ``default_llm_factory`` is the model factory a host
-passes to the registry (``SessionRegistry(store, llm_factory=...)``).
+passes to the registry (``SessionRegistry(store, llm_factory=...)``): it
+loads a ``nooa.llm.LLM`` with ``nooa.llm.load_llm``.
 """
 
 from __future__ import annotations
 
 import inspect
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,10 +22,12 @@ from nooa_atom.agent.slash_commands import SlashCommand
 from nooa_atom.session.loader import load_agent_class
 from nooa_atom.skills.reflection import CORE_BLOCKS, Reflection
 from nooa_atom.workspace.controls import behavior_commands
-from nooa_atom.workspace.models import workspace_llm_client
+from nooa_atom.workspace.models import default_model, load_workspace_llm
 from nooa_atom.workspace.options import AtomOptions, configure_session_skills
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from nooa.storage.manager import StorageManager
     from nooa_atom.session.options import SessionOptions
     from nooa_atom.session.registry import LLMFactory
@@ -39,11 +43,15 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
 
     The class is loaded with ``load_agent_class`` (``module:Class`` or a
     ``file.py:Class`` path relative to the workspace). It gets the
-    session's ``storage`` and ``options.llm``. This function never builds a
-    client: a registry with an ``llm_factory`` calls it for every session
+    session's ``storage`` and ``options.llm``. This function never loads a
+    model: a registry with an ``llm_factory`` calls it for every session
     whose options carry no ``llm`` (alias ``options.model``, ``None`` for the
-    default model) and passes the result here. Without an ``llm_factory``
-    and without ``options.llm``, the class's own default client applies.
+    default model) and passes the result here. Without ``options.llm`` (no
+    ``llm_factory``) the class's own default applies; an interactive agent
+    then has no model until the host sets one. A saved session whose model
+    no longer loads passes no ``llm`` either: the agent gets its class's own
+    model if it declares one (a ``ConfigError`` when that does not load),
+    otherwise none until the user chooses one.
 
     ``AtomAgent`` (or a subclass) also gets its role from ``options.turn_method``
     (``nooa_atom.agent.roles.role_for``): the ``policy`` its ``handle`` turns
@@ -53,7 +61,8 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
     other subclass of its private base ``AtomAgentBase``) also gets the workspace's
     settings (``AtomOptions``): ``cwd``, ``skills_dirs``, ``summarization``,
     a ``libs_dir`` inside the workspace and, when one is configured
-    (``options.render_config`` over ``atom.render_config``), a ``render_config``, each one its ``__init__``
+    (``options.render_config`` over ``atom.render_config``), a ``render_config``,
+    and for ``AtomAgent`` a ``preload`` (``options.preload`` over ``atom.preload``), each one its ``__init__``
     accepts (a warning names the ones it does not), and then its MCP
     registry and configured skills (``configure_session_skills``) and its
     ``/skills`` and ``/mcp`` controls, before the registry restores any
@@ -77,6 +86,14 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
         parameters = inspect.signature(agent_class).parameters
         accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
         workspace = Path(atom_options.working_dir)
+        if options.additional_skills_dirs:
+            extra_skills_dirs = [
+                (p if p.is_absolute() else workspace / p).resolve()
+                for p in (Path(entry).expanduser() for entry in options.additional_skills_dirs)
+            ]
+            atom_options.skills_dirs = list(
+                dict.fromkeys([*atom_options.skills_dirs, *extra_skills_dirs])
+            )
         missing = []
         settings: dict[str, Any] = {
             "cwd": workspace,
@@ -103,6 +120,9 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
             settings["experimental_reflection_min_seconds"] = (
                 options.experimental_reflection_min_seconds
             )
+            preload = options.preload if options.preload is not None else atom_options.preload
+            if preload:
+                settings["preload"] = preload
         for name, value in settings.items():
             if name in parameters or accepts_any:
                 kwargs[name] = value
@@ -154,18 +174,72 @@ def create_session_agent(options: SessionOptions, storage: StorageManager) -> In
     return agent
 
 
-def default_llm_factory(*, workspace_default: str | None = None) -> LLMFactory:
-    """A model factory for ``SessionRegistry(llm_factory=...)``.
+class WorkspaceLLMFactory:
+    """A model factory for ``SessionRegistry(llm_factory=...)``: aliases of the session's workspace.
 
-    The registry calls it as ``factory(alias, workspace)`` for a session
-    without a client. A named alias is built with ``workspace_llm_client``,
-    against the model configuration of that workspace. No alias means the
-    default model: ``workspace_default`` when given, else the workspace's ``AtomOptions.default_model`` (its settings files, then
-    ``nooa.interactive.DEFAULT_MODEL``).
+    ``factory(alias, workspace, **settings)`` loads ``alias`` with
+    ``nooa.llm.load_llm`` against the model configuration of ``workspace``
+    (``nooa_atom.workspace.models.load_workspace_llm``), with the load settings
+    the registry passes (``reasoning_level``, ``max_output_tokens``). No
+    alias means the default model, which ``resolve`` names: ``default``
+    when given, else ``workspace_default(workspace)``. A name that is not an
+    alias there is a ``nooa.llm.ConfigError``; so is no default.
     """
 
-    def make(alias: str | None, workspace: Path) -> Any:
-        name = alias or workspace_default or AtomOptions.load(workspace).default_model
-        return workspace_llm_client(name, workspace)
+    def __init__(
+        self,
+        *,
+        default: str | None = None,
+        workspace_default: Callable[[Path], str | None] | None = None,
+    ) -> None:
+        self.default = default
+        self.workspace_default = workspace_default
 
-    return make
+    def resolve(self, alias: str | None, workspace: Path) -> str | None:
+        """The alias ``alias`` stands for in ``workspace`` (``None``: the default model)."""
+        if alias:
+            return alias
+        if self.default:
+            return self.default
+        return self.workspace_default(workspace) if self.workspace_default is not None else None
+
+    def __call__(
+        self,
+        alias: str | None,
+        workspace: Path,
+        *,
+        reasoning_level: str | None = None,
+        max_output_tokens: int | None = None,
+    ) -> Any:
+        name = self.resolve(alias, workspace)
+        if not name:
+            from nooa.llm import ConfigError
+
+            raise ConfigError(
+                f"no model configured for {workspace}: set NOOA_MODEL or run 'nooa connect'"
+            )
+        return load_workspace_llm(
+            name,
+            workspace,
+            reasoning_level=reasoning_level,
+            max_output_tokens=max_output_tokens,
+        )
+
+
+def default_llm_factory() -> LLMFactory:
+    """The model factory headless hosts use (``WorkspaceLLMFactory``).
+
+    No alias means the default model, chosen as the ACP server chooses it:
+    ``NOOA_MODEL`` (read when the factory is made), else the session
+    workspace's ``atom.default_model`` setting, else the first alias its
+    model configuration names (``nooa_atom.workspace.models.default_model``).
+    Without any of them a load is a ``ConfigError``. The default applies to
+    new sessions and to saved sessions that never recorded a model (they
+    reopen on the current default, which may have changed). A saved
+    session whose recorded model no longer loads waits for the user to
+    choose one (``SessionRegistry``).
+    """
+    return WorkspaceLLMFactory(
+        default=os.environ.get("NOOA_MODEL") or None,
+        workspace_default=default_model,
+    )

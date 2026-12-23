@@ -1752,29 +1752,35 @@ def _extract_methods(obj: type) -> list[CallableInfo]:
 
 
 def _extract_docstring(obj: type) -> str | None:
-    """Extract docstring, filtering framework noise.
+    """Use the nearest meaningful class docstring in Python's MRO.
 
-    Only returns docstrings defined directly on the class,
-    not inherited from parent classes.
+    Explicit docs on the requested type are preserved. Inherited framework
+    boilerplate and generated dataclass signatures are skipped.
     """
-    # Check if the class has its own __doc__ (not inherited from parent)
-    own_doc = obj.__dict__.get("__doc__")
+    from pydantic import BaseModel
 
-    if not own_doc:
-        return None
+    from nooa.agent import Agent
 
-    # Ensure it's a string (some built-ins have non-string __doc__ like member_descriptor)
-    if not isinstance(own_doc, str):
-        return None
+    for cls in obj.__mro__:
+        if cls is not obj and (
+            cls in (Agent, BaseModel) or cls.__module__ in ("builtins", "enum", "typing")
+        ):
+            continue
 
-    # Clean up the docstring
-    docstring = inspect.cleandoc(own_doc)
+        own_doc = vars(cls).get("__doc__")
+        # Some built-ins have non-string __doc__ values (e.g. descriptors).
+        if not isinstance(own_doc, str):
+            continue
+        docstring = inspect.cleandoc(own_doc)
+        if not docstring.strip():
+            continue
 
-    # Filter auto-generated dataclass docstring
-    if dataclasses.is_dataclass(obj) and docstring.startswith(f"{obj.__name__}("):
-        return None
+        # Check the declaring class's name, including for inherited signatures.
+        if dataclasses.is_dataclass(cls) and docstring.startswith(f"{cls.__name__}("):
+            continue
 
-    return docstring
+        return docstring
+    return None
 
 
 def format_type(type_hint: Any) -> str:
