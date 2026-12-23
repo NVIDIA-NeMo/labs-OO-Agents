@@ -6,6 +6,8 @@ The ``LLM`` adds the reply's usage to the task total for the actor's call
 and the summary fork alike.
 """
 
+import contextvars
+
 import pytest
 
 from nooa import Agent
@@ -97,3 +99,17 @@ def test_the_deprecated_task_counter_keeps_the_enclosing_counters_active():
         with pytest.deprecated_call():
             assert get_task_tokens() == {"n_input_tokens": 5, "n_output_tokens": 2}
     assert outer.as_dict() == {"input_tokens": 5, "output_tokens": 2}
+
+
+def test_a_new_task_counter_replaces_the_previous_one():
+    """Each ``start_task_tokens`` replaces its earlier counter instead of keeping it active."""
+    from nooa.llm.usage import _active
+
+    def run() -> int:
+        with counting_usage(), pytest.deprecated_call():
+            start_task_tokens()
+            start_task_tokens()
+            start_task_tokens()
+            return len(_active.get())
+
+    assert contextvars.Context().run(run) == 2

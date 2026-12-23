@@ -17,20 +17,28 @@ with::
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 from typing_extensions import deprecated
 
 from nooa.llm.usage import UsageCounter, _active
 
 __all__ = ["get_task_tokens", "start_task_tokens"]
 
+_task_counter: ContextVar[UsageCounter | None] = ContextVar("nooa_task_usage_counter", default=None)
+
 
 @deprecated("use nooa.llm.counting_usage")
 def start_task_tokens() -> None:
-    """Add a new counter to the active counters for the rest of this context.
+    """Make a new task counter active for the rest of this context.
 
-    The counters already active stay active, as with ``counting_usage``.
+    It replaces the counter of an earlier ``start_task_tokens`` call; the
+    ``counting_usage`` counters already active stay active.
     """
-    _active.set((*_active.get(), UsageCounter()))
+    previous = _task_counter.get()
+    counter = UsageCounter()
+    _active.set((*(c for c in _active.get() if c is not previous), counter))
+    _task_counter.set(counter)
 
 
 @deprecated("use nooa.llm.counting_usage")
