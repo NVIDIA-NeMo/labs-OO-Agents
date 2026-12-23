@@ -72,6 +72,7 @@ def iter_lines_keepends(
     *,
     max_line_chars: int,
     chunk_chars: int = CHUNK_CHARS,
+    newline: str | None = None,
     opener=None,
 ) -> Iterator[str]:
     """Yield lines exactly as ``read_text().splitlines(keepends=True)`` would.
@@ -84,13 +85,14 @@ def iter_lines_keepends(
             this many characters would otherwise defeat chunking, so it raises
             :class:`FileTooLargeError` rather than growing without limit.
         chunk_chars: Characters per read.
+        newline: As for :func:`open`; ``""`` keeps ``\\r\\n`` and ``\\r`` as they are.
 
     Raises:
         FileTooLargeError: A single line exceeded ``max_line_chars``.
         OSError: The file could not be opened or read.
     """
     carry = ""
-    with open(path, encoding="utf-8", opener=opener) as handle:
+    with open(path, encoding="utf-8", newline=newline, opener=opener) as handle:
         while True:
             chunk = handle.read(chunk_chars)
             if not chunk:
@@ -99,10 +101,12 @@ def iter_lines_keepends(
             # The trailing element may be an incomplete line, so it is held back
             # until the next chunk confirms where it ends.
             carry = parts.pop() if parts else ""
-            if len(carry) > max_line_chars:
+            # An untranslated \r\n counts as one character, like a translated one.
+            size = len(carry) - 1 if carry.endswith("\r\n") else len(carry)
+            if size > max_line_chars:
                 raise FileTooLargeError(
                     path,
-                    len(carry),
+                    size,
                     max_line_chars,
                     "A single line cannot be read in bounded chunks. Raise the budget "
                     "with ShellTools(max_file_bytes=...) if this file is safe to load "
@@ -168,8 +172,14 @@ def read_specific_lines(
     rather than the file's size, and reading stops after the highest requested
     line.
 
-    Line numbers past the end of the file are simply absent from the result,
-    which lets the caller keep its fail-closed "no trustworthy anchors" path.
+    ``wanted`` holds line numbers from ``grep``/``rg``, which end a line only at
+    ``\\n``. When text follows any other :meth:`str.splitlines` boundary, such as
+    ``\\f`` or a lone ``\\r``, that line is only a part of the searched line, and
+    every later number in a :class:`Match` is shifted, so reading stops there.
+
+    Line numbers past the end of the file, or from such a line on, are simply
+    absent from the result, which lets the caller keep its fail-closed "no
+    trustworthy anchors" path.
     """
     if not wanted:
         return {}
@@ -178,12 +188,17 @@ def read_specific_lines(
         return {}
 
     found: dict[int, str] = {}
+    complete = True
     for seen, line in enumerate(
-        iter_lines_keepends(path, max_line_chars=max_line_chars, opener=opener), 1
+        iter_lines_keepends(path, max_line_chars=max_line_chars, newline="", opener=opener), 1
     ):
+        if not complete:
+            found.pop(seen - 1, None)
+            break
+        complete = line.endswith("\n")
         if seen in wanted:
-            found[seen] = line
-        if seen >= highest:
+            found[seen] = line.replace("\r\n", "\n").replace("\r", "\n")
+        if seen >= highest and complete:
             break
     return found
 
