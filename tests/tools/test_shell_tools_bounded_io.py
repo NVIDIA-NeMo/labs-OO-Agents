@@ -425,6 +425,16 @@ def test_read_specific_lines_normalizes_newlines(tmp_path, newline):
     assert found == {1: "one\n", 2: "\n", 3: "three\n", 4: "last"}
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_read_specific_lines_counts_crlf_as_one_character(tmp_path, newline):
+    path = tmp_path / "f.txt"
+    path.write_bytes(f"one{newline}".encode())
+
+    assert read_specific_lines(path, {1}, max_line_chars=4) == {1: "one\n"}
+    with pytest.raises(FileTooLargeError):
+        read_specific_lines(path, {1}, max_line_chars=3)
+
+
 @pytest.mark.parametrize("chunk_chars", [1, 2, 3, 64])
 def test_iter_lines_keeps_source_newlines_across_chunks(tmp_path, chunk_chars):
     path = tmp_path / "f.txt"

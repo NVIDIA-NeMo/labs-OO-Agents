@@ -101,10 +101,12 @@ def iter_lines_keepends(
             # The trailing element may be an incomplete line, so it is held back
             # until the next chunk confirms where it ends.
             carry = parts.pop() if parts else ""
-            if len(carry) > max_line_chars:
+            # An untranslated \r\n counts as one character, like a translated one.
+            size = len(carry) - 1 if carry.endswith("\r\n") else len(carry)
+            if size > max_line_chars:
                 raise FileTooLargeError(
                     path,
-                    len(carry),
+                    size,
                     max_line_chars,
                     "A single line cannot be read in bounded chunks. Raise the budget "
                     "with ShellTools(max_file_bytes=...) if this file is safe to load "
