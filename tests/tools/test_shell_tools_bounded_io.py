@@ -373,6 +373,70 @@ async def test_grep_anchor_harvest_does_not_read_whole_files(sh, tmp_path, monke
     assert "needle_here" in again.matches[0].text
 
 
+@pytest.mark.skipif(
+    shutil.which("rg") is None or shutil.which("grep") is None,
+    reason="needs rg and grep on PATH",
+)
+@pytest.mark.parametrize("breaker", [*EXOTIC_BREAKS, "\r"])
+@pytest.mark.asyncio
+async def test_search_after_a_break_grep_does_not_count_has_no_matches(sh, tmp_path, breaker):
+    """grep ends lines at \\n only, so later line numbers name another line in a Match."""
+    path = tmp_path / "module.py"
+    path.write_bytes(f"first = 1{breaker}rest\ntarget\ntarget\nlast\n".encode())
+
+    result = await sh.run("grep -n target module.py")
+
+    assert result.stdout.split() == ["2:target", "3:target"]
+    assert result.matches is None
+
+
+@pytest.mark.skipif(
+    shutil.which("rg") is None or shutil.which("grep") is None,
+    reason="needs rg and grep on PATH",
+)
+@pytest.mark.parametrize("breaker", [*EXOTIC_BREAKS, "\r"])
+@pytest.mark.asyncio
+async def test_search_before_a_break_grep_does_not_count_keeps_matches(sh, tmp_path, breaker):
+    path = tmp_path / "module.py"
+    path.write_bytes(f"first\ntarget\nlast{breaker}rest\n".encode())
+
+    result = await sh.run("grep -n target module.py")
+
+    assert [(m.start, m.text) for m in result.matches] == [(2, "target\n")]
+
+
+@pytest.mark.parametrize("breaker", [*EXOTIC_BREAKS, "\r"])
+def test_read_specific_lines_omits_a_part_of_a_searched_line(tmp_path, breaker):
+    path = tmp_path / "f.txt"
+    path.write_bytes(f"one\ntwo{breaker}rest\n".encode())
+
+    found = read_specific_lines(path, {1, 2}, max_line_chars=DEFAULT_MAX_FILE_BYTES)
+
+    assert found == {1: "one\n"}
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_read_specific_lines_normalizes_newlines(tmp_path, newline):
+    path = tmp_path / "f.txt"
+    path.write_bytes(newline.join(["one", "", "three", "last"]).encode())
+
+    found = read_specific_lines(path, {1, 2, 3, 4}, max_line_chars=DEFAULT_MAX_FILE_BYTES)
+
+    assert found == {1: "one\n", 2: "\n", 3: "three\n", 4: "last"}
+
+
+@pytest.mark.parametrize("chunk_chars", [1, 2, 3, 64])
+def test_iter_lines_keeps_source_newlines_across_chunks(tmp_path, chunk_chars):
+    path = tmp_path / "f.txt"
+    path.write_bytes(b"one\r\n\r\ntwo\rthree\nlast")
+
+    lines = iter_lines_keepends(
+        path, max_line_chars=DEFAULT_MAX_FILE_BYTES, chunk_chars=chunk_chars, newline=""
+    )
+
+    assert list(lines) == ["one\r\n", "\r\n", "two\r", "three\n", "last"]
+
+
 @pytest.mark.asyncio
 async def test_write_file_then_ranged_read_round_trips(sh, tmp_path):
     await sh.write_file("f.txt", "line1\nline2\nline3\n")
