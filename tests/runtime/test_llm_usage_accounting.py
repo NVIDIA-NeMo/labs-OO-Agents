@@ -102,14 +102,26 @@ def test_the_deprecated_task_counter_keeps_the_enclosing_counters_active():
 
 
 def test_a_new_task_counter_replaces_the_previous_one():
-    """Each ``start_task_tokens`` replaces its earlier counter instead of keeping it active."""
+    """A task counter started inside a ``counting_usage`` block outlives it and replaces the earlier one."""
     from nooa.llm.usage import _active
 
-    def run() -> int:
-        with counting_usage(), pytest.deprecated_call():
-            start_task_tokens()
-            start_task_tokens()
-            start_task_tokens()
-            return len(_active.get())
+    def call() -> None:
+        fake_llm("a", usage=LLMUsage(input_tokens=5, output_tokens=2)).call(
+            LLMRequest(turns=(Input(parts=("hi",)),))
+        )
 
-    assert contextvars.Context().run(run) == 2
+    def run() -> tuple[dict[str, int | None], int, dict[str, int]]:
+        with pytest.deprecated_call():
+            start_task_tokens()
+        with counting_usage() as block:
+            with pytest.deprecated_call():
+                start_task_tokens()
+            call()
+        with pytest.deprecated_call():
+            tokens = get_task_tokens()
+        return tokens, len(_active.get()), block.as_dict()
+
+    tokens, active, block = contextvars.Context().run(run)
+    assert tokens == {"n_input_tokens": 5, "n_output_tokens": 2}
+    assert active == 0
+    assert block == {"input_tokens": 5, "output_tokens": 2}

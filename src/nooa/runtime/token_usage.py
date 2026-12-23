@@ -17,33 +17,28 @@ with::
 
 from __future__ import annotations
 
-from contextvars import ContextVar
-
 from typing_extensions import deprecated
 
-from nooa.llm.usage import UsageCounter, _active
+from nooa.llm.usage import UsageCounter, _active, _task
 
 __all__ = ["get_task_tokens", "start_task_tokens"]
-
-_task_counter: ContextVar[UsageCounter | None] = ContextVar("nooa_task_usage_counter", default=None)
 
 
 @deprecated("use nooa.llm.counting_usage")
 def start_task_tokens() -> None:
-    """Make a new task counter active for the rest of this context.
+    """Start a new task counter for the rest of this context.
 
-    It replaces the counter of an earlier ``start_task_tokens`` call; the
-    ``counting_usage`` counters already active stay active.
+    It replaces the counter of an earlier ``start_task_tokens`` call and counts
+    beside the ``counting_usage`` counters, which stay active.
     """
-    previous = _task_counter.get()
-    counter = UsageCounter()
-    _active.set((*(c for c in _active.get() if c is not previous), counter))
-    _task_counter.set(counter)
+    _task.set(UsageCounter())
 
 
 @deprecated("use nooa.llm.counting_usage")
 def get_task_tokens() -> dict[str, int | None]:
-    """The innermost active counter's totals as ``n_input_tokens`` / ``n_output_tokens`` (zeros when none is active)."""
-    counters = _active.get()
-    totals = counters[-1].as_dict() if counters else {"input_tokens": 0, "output_tokens": 0}
+    """The task counter's totals (else the innermost active counter's) as ``n_input_tokens`` / ``n_output_tokens``; zeros when there is none."""
+    counter = _task.get()
+    if counter is None and _active.get():
+        counter = _active.get()[-1]
+    totals = {"input_tokens": 0, "output_tokens": 0} if counter is None else counter.as_dict()
     return {"n_input_tokens": totals["input_tokens"], "n_output_tokens": totals["output_tokens"]}

@@ -71,6 +71,9 @@ def _plus(total: int | None, value: int | None) -> int | None:
 
 
 _active: ContextVar[tuple[UsageCounter, ...]] = ContextVar("nooa_llm_usage_counters", default=())
+# The counter of the deprecated ``nooa.runtime.token_usage.start_task_tokens``;
+# it counts beside the active counters and is not reset by ``counting_usage``.
+_task: ContextVar[UsageCounter | None] = ContextVar("nooa_task_usage_counter", default=None)
 
 
 @contextmanager
@@ -88,9 +91,10 @@ def counting_usage(counter: UsageCounter | None = None) -> Iterator[UsageCounter
 
 
 def add_usage(usage: LLMUsage | None) -> None:
-    """Add one reply's usage to each active counter, once per counter object."""
+    """Add one reply's usage to each active counter (and the task counter), once per counter object."""
     seen: set[int] = set()
-    for counter in _active.get():
+    task = _task.get()
+    for counter in (*_active.get(), *(() if task is None else (task,))):
         if id(counter) not in seen:
             seen.add(id(counter))
             counter.add(usage)
