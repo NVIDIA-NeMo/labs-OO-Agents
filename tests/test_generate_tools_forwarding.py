@@ -5,9 +5,9 @@
 Bedrock via litellm rejects ``tools=[]`` with UnsupportedParamsError ("Bedrock
 doesn't support tool calling without tools= param specified"). Callers like
 ``PredictStrategy`` pass ``tools=[]`` to signal "tool-free generation"; the
-runtime must translate that intent to "omit tools from the request" (i.e.
-forward ``tools=None`` to the underlying LLM client), not forward the empty
-list verbatim.
+runtime must translate that intent to "omit tools from the request": the
+request carries no tools (an empty tuple), and every adapter then leaves the
+``tools`` parameter out of the provider call.
 
 These tests pin that behaviour both at the generate() seam and end-to-end
 through PredictStrategy.
@@ -19,11 +19,12 @@ import pytest
 from pydantic import BaseModel
 
 from nooa import Agent, PredictStrategy, strategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 
 
 def _resp(content: Any) -> LLMResponse:
-    """Build a minimal LLMResponse for a FakeLLMClient."""
+    """Build a minimal LLMResponse for a fake_llm."""
     return LLMResponse(
         raw_response=None,
         content=content,
@@ -38,13 +39,11 @@ class _Label(BaseModel):
 
 @pytest.mark.asyncio
 async def test_generate_empty_tools_list_is_normalized_to_none():
-    """generate(tools=[]) must not forward an empty list to the LLM client.
+    """generate(tools=[]) must send a request without tools.
 
-    The FakeLLMClient records last_tools=None when no tools are passed and
-    last_tools=<list> when a non-empty list is passed; we rely on that to
-    assert normalization.
+    The fake records each request; a tool-free request has ``tools == ()``.
     """
-    fake = FakeLLMClient(scripted_responses=[_resp(_Label(label="x"))])
+    fake = fake_llm(_resp(_Label(label="x")))
 
     class A(Agent, llm=fake):
         @strategy(PredictStrategy())
@@ -55,9 +54,9 @@ async def test_generate_empty_tools_list_is_normalized_to_none():
     agent = A()
     await agent.classify("hello")
 
-    assert fake.last_tools is None, (
-        f"Expected tools=None to be forwarded, got {fake.last_tools!r}. "
-        "ActorRuntime.generate() must normalize empty tool lists to None so "
+    assert fake.requests[-1].tools == (), (
+        f"Expected a request without tools, got {fake.requests[-1].tools!r}. "
+        "ActorRuntime.generate() must send no tools for an empty tool list so "
         "providers that reject tools=[] (Bedrock) work."
     )
 

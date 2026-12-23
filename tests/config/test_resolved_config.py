@@ -2,22 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the typed file-config API under ``nooa.config``.
 
-``resolved_config()`` / ``ModelConfig`` / ``Secrets`` are the typed boundary
-over the layered YAML files (the programmatic ``nooa config show``).
+``resolved_config()`` / ``Secrets`` are the typed boundary over the layered
+YAML files (the programmatic ``nooa config show``); model entries are split
+into adapter, capabilities and the adapter's settings as written.
 """
 
 from __future__ import annotations
 
 import pytest
-from pydantic import ValidationError
+import yaml
 
-from nooa.config import (
-    ModelConfig,
-    ResolvedConfig,
-    Secrets,
-    get_model_config,
-    resolved_config,
-)
+from nooa.config import ModelEntry, ResolvedConfig, Secrets, resolved_config
+from nooa.llm import Capabilities
 
 
 @pytest.fixture(autouse=True)
@@ -28,30 +24,9 @@ def _isolate(tmp_path, monkeypatch):
     proj.mkdir()
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(user))
     monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(proj))
-    for v in ("NEMO_OO_SETTINGS", "NEMO_OO_SECRETS", "NEMO_OO_LLM_CONFIG"):
+    for v in ("NEMO_OO_SETTINGS", "NEMO_OO_SECRETS", "NOOA_MODEL_CONFIG"):
         monkeypatch.delenv(v, raising=False)
     return user
-
-
-class TestModelConfig:
-    def test_from_registry_defaults_model_name_to_alias(self):
-        mc = ModelConfig.from_registry(
-            "my-alias",
-            {"api_base": "https://example.test/v1", "api_key_env": "K"},
-        )
-        assert mc.model_name == "my-alias"
-        assert mc.api_base == "https://example.test/v1"
-        assert mc.api_key_env == "K"
-
-    def test_extra_passthrough_preserved(self):
-        mc = ModelConfig.from_registry("a", {"model_name": "m", "num_retries": 7})
-        # Unknown litellm passthrough keys are kept (extra="allow").
-        assert mc.num_retries == 7  # type: ignore[attr-defined]
-
-    def test_frozen(self):
-        mc = ModelConfig.from_registry("a", {"model_name": "m"})
-        with pytest.raises(ValidationError):
-            mc.model_name = "other"  # type: ignore[misc]
 
 
 class TestResolvedConfig:
@@ -78,18 +53,74 @@ class TestResolvedConfig:
         rc = resolved_config()
         assert rc.settings == {"atom": {"default_model": "foo"}}
 
-    def test_models_are_typed(self, _isolate):
-        (_isolate / "llm_config.yaml").write_text(
-            "models:\n"
-            "  m1:\n"
-            "    model_name: openai/x\n"
-            "    api_base: https://api.openai.com/v1\n"
-            "    api_key_env: OPENAI_API_KEY\n"
-        )
+    def test_models_are_typed_entries(self, _isolate):
+        entry = {
+            "adapter": "openai-chat",
+            "model": "gpt-x",
+            "api_key_env": "OPENAI_API_KEY",
+            "reasoning_settings": {"off": {"extra_body": {"x": 1}}},
+            "capabilities": {"tools": True, "reasoning_levels": ["off"]},
+        }
+        (_isolate / "model_config.yaml").write_text(yaml.safe_dump({"models": {"m1": entry}}))
         rc = resolved_config()
-        assert isinstance(rc.models["m1"], ModelConfig)
-        assert rc.models["m1"].api_base == "https://api.openai.com/v1"
-        assert rc.models["m1"].api_key_env == "OPENAI_API_KEY"
+        assert rc.models == {
+            "m1": ModelEntry(
+                adapter="openai-chat",
+                capabilities=Capabilities(tools=True, reasoning_levels=("off",)),
+                settings={
+                    "model": "gpt-x",
+                    "api_key_env": "OPENAI_API_KEY",
+                    "reasoning_settings": {"off": {"extra_body": {"x": 1}}},
+                },
+            )
+        }
+        assert rc.sources["model_config"] == [str((_isolate / "model_config.yaml").resolve())]
+
+    def test_entry_without_capabilities_supports_nothing(self, _isolate):
+        entry = {"adapter": "openai-chat", "model": "gpt-x"}
+        (_isolate / "model_config.yaml").write_text(yaml.safe_dump({"models": {"m1": entry}}))
+        rc = resolved_config()
+        assert rc.models["m1"].capabilities == Capabilities()
+        assert rc.models["m1"].settings == {"model": "gpt-x"}
+
+    def test_unknown_adapter_settings_are_kept_not_validated(self, _isolate):
+        entry = {"adapter": "no-such-adapter", "made_up": 1}
+        (_isolate / "model_config.yaml").write_text(yaml.safe_dump({"models": {"m1": entry}}))
+        assert resolved_config().models["m1"].settings == {"made_up": 1}
+
+    @pytest.mark.parametrize(
+        "entry",
+        [{"model": "gpt-x"}, {"adapter": "openai-chat", "capabilities": {"context_window": 0}}],
+    )
+    def test_an_invalid_entry_is_left_out_with_a_warning(self, _isolate, entry, caplog):
+        good = {"adapter": "openai-chat", "model": "gpt-x"}
+        (_isolate / "model_config.yaml").write_text(
+            yaml.safe_dump({"models": {"bad": entry, "good": good}})
+        )
+        with caplog.at_level("WARNING", logger="nooa.config.resolved"):
+            rc = resolved_config()
+        assert list(rc.models) == ["good"]
+        assert "'bad'" in caplog.text
+
+    def test_a_non_mapping_entry_is_left_out_with_a_warning(self, _isolate, caplog):
+        good = {"adapter": "openai-chat", "model": "gpt-x"}
+        (_isolate / "model_config.yaml").write_text(
+            yaml.safe_dump({"models": {"bad": "gpt-x", "good": good}})
+        )
+        with caplog.at_level("WARNING", logger="nooa.config.resolved"):
+            rc = resolved_config()
+        assert list(rc.models) == ["good"]
+        assert "'bad'" in caplog.text
+
+    def test_from_entry_names_the_alias_of_a_bad_entry(self):
+        with pytest.raises(ValueError, match="'bad'"):
+            ModelEntry.from_entry("bad", {"model": "gpt-x"})
+
+    def test_an_old_llm_config_file_is_not_read(self, _isolate):
+        (_isolate / "llm_config.yaml").write_text("models:\n  old:\n    model_name: openai/x\n")
+        rc = resolved_config()
+        assert rc.models == {}
+        assert "llm_config" not in rc.sources
 
     def test_sources_lists_winning_files(self, _isolate, monkeypatch):
         s = _isolate / "settings.yaml"
@@ -98,47 +129,22 @@ class TestResolvedConfig:
         assert str(s.resolve()) in rc.sources["settings"]
 
 
-class TestGetModelConfig:
-    def test_known_alias(self, _isolate):
-        (_isolate / "llm_config.yaml").write_text("models:\n  a:\n    model_name: openai/m\n")
-        from nooa.llm_config import llm_config_chain
-        from nooa.unifiedllm import reload_registry
-
-        reload_registry(*llm_config_chain())
-        mc = get_model_config("a")
-        assert isinstance(mc, ModelConfig)
-        assert mc.model_name == "openai/m"
-
-    def test_unknown_alias_returns_none(self, _isolate):
-        from nooa.unifiedllm import reload_registry
-
-        reload_registry()  # empty (bundled stubbed, no files)
-        assert get_model_config("does-not-exist") is None
-
-
-@pytest.mark.parametrize("upper", [{"model_name": "openai/new"}, {"media_inputs": []}, None])
-def test_model_layers_replace_whole_alias_without_stale_media(
-    _isolate, tmp_path, monkeypatch, upper
-):
-    import yaml
-
-    from nooa.llm_config import llm_config_chain
-    from nooa.unifiedllm import get_llm_client, reload_registry
-
-    (_isolate / "llm_config.yaml").write_text(
-        yaml.safe_dump(
-            {"models": {"shared": {"model_name": "openai/old", "media_inputs": ["image"]}}}
-        )
-    )
+@pytest.mark.parametrize("upper", [{"adapter": "openai-chat", "model": "new"}, None])
+def test_model_layers_replace_whole_alias(_isolate, tmp_path, monkeypatch, upper):
+    old = {
+        "adapter": "openai-chat",
+        "model": "old",
+        "capabilities": {"media_input": {"image/*": {}}},
+    }
+    (_isolate / "model_config.yaml").write_text(yaml.safe_dump({"models": {"shared": old}}))
     override = tmp_path / "override.yaml"
     override.write_text(yaml.safe_dump({"models": {"shared": upper}}))
-    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", str(override))
-    reload_registry(*llm_config_chain())
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(override))
     resolved = resolved_config()
     if upper is None:
         assert "shared" not in resolved.models
-        assert get_model_config("shared") is None
     else:
-        assert resolved.models["shared"].media_inputs == ()
-        with get_llm_client("shared") as client:
-            assert client.media_inputs == ()
+        # nothing of the lower entry stays
+        assert resolved.models["shared"] == ModelEntry(
+            adapter="openai-chat", settings={"model": "new"}
+        )

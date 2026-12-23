@@ -147,6 +147,27 @@ reasoning level, commands, usage, children, close, and each of the agent's
 own events (`AgentEventUpdate`). The ACP adapter uses only these; a test
 checks that the `nooa_atom.acp` package reads no `agent` attribute.
 
+A saved session resumes on the model it saved. When that model no longer
+loads (its alias was removed from the model configuration, or the agent no
+longer accepts it), the session still opens with its history, but it waits
+for the user to choose a model: every prompt, injected or steered message
+and command for the agent is refused with `ModelSelectionRequiredError`,
+whose message names the saved alias, and nothing is recorded or queued.
+Queued and replayed input stays queued. No configured or host default is
+loaded in its place: a default the user did not choose could cost money they
+did not expect. An agent class that declares its own model
+(`class MyAgent(InteractiveAgent, llm=...)`) runs on that model instead, as
+any instance of it would; when that model does not load either, opening the
+session fails with a `ConfigError` that names the agent class and its model
+alias. `set_model()` (the client's model picker) ends the wait; a host
+pause and a recording failure still hold the turns. A model configuration
+file that can't be read is a different error, `ModelConfigurationError`:
+the load fails, and works again once the file is repaired. Over ACP both are
+application error `-32000` with `data.reason` `model_selection_required` or
+`model_configuration_error`; a class model that does not load is invalid
+params (`-32602`), as for any model that is not configured. New sessions use the host's default model as
+before (`NOOA_MODEL`, else `atom.default_model`, else the first alias).
+
 Over ACP, a `session/prompt` sent during a turn is queued, not steered.
 `_nooa/session/inject` queues or steers a message without a prompt request,
 and `_nooa/session/revoke_inject` takes one back; see `docs/acp-router.md`
@@ -270,6 +291,7 @@ the core `TruncationConfig` fields are in
 | `instructions_file_chars` | 100,000 | one repository instruction file (`AGENTS.md`) |
 | `instructions_total_chars` | 200,000 | the whole `repository_instructions` block |
 | `deadline_command_chars` | 80 | the Shell command quoted in a cell deadline's note when it stops that command |
+| `acp_value_chars` | 10,000 | a cell's `Out[n]` value on an ACP Python tool card, as a whole (kept characters; a cut value adds one omission line) |
 
 ## Todo lookup and cell inspection
 
@@ -352,6 +374,10 @@ Shell has its own folder, removed when the Shell closes (`aclose`, `async with`
 exit). Files are otherwise deleted only at interpreter exit, never by garbage
 collection. This does not provide a PTY or live-input API.
 
+A Shell's bash finds the `rg` that nooa-atom installs (`ripgrep-bin`) even in an
+image without ripgrep: a folder holding only `rg` goes at the end of its `PATH`,
+so the image's own `rg`, `python` and other tools still come first.
+
 ## Python session namespace and optional Done reflection
 
 Atom always retains coherent Python globals across its live session's `handle`
@@ -386,6 +412,28 @@ the window even on timeout, error or no-op. The already-delivered result is unch
 Reflection may summarize only captured completed evidence, preserve archival
 originals, update its own notes block, and conservatively propose obsolete primitive
 bindings for deletion. It is not an automatic background expiry service.
+
+## Preloading libraries into python_cell
+
+A host can give `python_cell` extra libraries without an `AtomAgent` subclass.
+The names are bound in each root and child session's `python_cell` and listed in
+the "Already in scope" block like the module's own imports. Other generated
+methods a subclass adds with its own strategy do not get them:
+
+```python
+AtomAgent(preload=["import numpy as np", "from pxr import Usd, UsdGeom"])
+AtomAgent(preload={"np": "numpy", "Usd": "pxr.Usd"})  # cell name: dotted path
+```
+
+Hosts that build sessions from settings pass the same value as `atom.preload`
+in `settings.yaml`, `SessionOptions(preload=...)` (children inherit it, and it
+wins over the workspace setting) or `AtomHarness(preload=...)` for Gym. An
+untrusted workspace's own settings file cannot set it; user settings still can. Only plain
+`import` and `from ... import` statements are accepted. The imports run before the
+first cell. An entry that fails to import is skipped with a warning and counted in
+`harness.atom.preload_failure.count`; the session still starts. Blocked modules
+(`subprocess` by default) stay blocked. A cell may rebind a preloaded name, and the
+block then stops listing it.
 
 ## Reflection
 
@@ -437,8 +485,20 @@ attempts and closure are checked. Missing/incomplete evidence cannot become a cl
 completed episode. Operational session IDs and job names are not display titles.
 
 The native Gym plumbing and typed iteration/retry stop classification are a separate
-harness prerequisite, not the persistence treatment itself. Supervisor SIGTERM
-checkpoint/cancellation behavior is retained. Tests against fake/local model servers
+harness prerequisite, not the persistence treatment itself. At SIGTERM the worker tries
+to publish a lean checkpoint, then requests cancellation even if the save failed. It skips
+the deadline snapshot after a policy violation invalidates the output, if another thread
+holds the policy guard when rendering begins, or if the output publication lock is busy.
+This is not an I/O timeout: rendering, updating the receipt, or writing or renaming a file
+can still stall past the supervisor's grace period.
+
+The host must corroborate a budget stop with its supervisor record and check the episode's
+policy evidence against the receipt for this run before accepting the output. An interrupted
+checkpoint is not a policy pass. A kill before invalidation reaches disk can leave both
+files from before the violation. If acceptance requires proof that no rule was broken,
+the host must have evidence covering the stop or reject the run; two matching stale files
+are not that proof.
+Tests against fake/local model servers
 are not a benchmark result, sealed dependency parity or raw-capture reconciliation.
 The separate HCB adapter is **not certified** by this native guard.
 
@@ -482,7 +542,7 @@ In a folder you have not trusted, Atom loads no skills from it: nothing in
 `.nooa/skills` or the workspace's `.agents`/`.cursor`/`.claude` skill
 directories loads (no code skills, text skills or Markdown slash commands),
 skill directories and `active_skills` from the workspace's own settings are
-ignored, its `.nooa/llm_config.yaml` is not used, and a stored session whose
+ignored, its `.nooa/model_config.yaml` is not used, and a stored session whose
 agent is a `file.py:Class` in the folder does not load. The agent sees
 nothing about it; skills it writes in the session still work. The user gets
 one message at session start; an ACP client that can show forms is asked at
@@ -495,19 +555,57 @@ own skill directories (`~/.claude/skills` and the like) load everywhere. See
 `/skills list` shows every skill with its kind and state; `/skills activate`
 and `/skills deactivate` save the choice for code skills in the workspace
 settings. `/mcp` shows the MCP servers and their state. A server runs only
-after the person approves its exact configuration with
-`/mcp approve NAME` (review) and `/mcp approve NAME CODE`.
+after the person approves its exact configuration: `/mcp approve NAME`
+shows the review and asks Approve/Cancel (over ACP a
+`session/request_permission`); Approve approves exactly what was shown and
+connects. A host or client that cannot ask shows the review with a code;
+`/mcp approve NAME CODE` approves in one command.
 
 MCP sign-in uses the MCP SDK's OAuth support (discovery, client
 registration, PKCE, token refresh). Because a sandbox cannot receive a
 browser callback, sign-in is manual: the link is shown (as an agent message
 when the agent activated the server, in the command output for
-`/mcp approve`), the person opens it and signs in, then copies the address
-the browser ends on (the page may fail to load) and runs
-`/mcp auth NAME ADDRESS`. The agent is told when the server connects.
+`/mcp approve`) with "After you sign in, copy the address the browser
+ended on and paste it here.", the person opens it and signs in, then pastes
+the address the browser ends on as a message. A message that is only a URL
+with a `code` and the `state` of a waiting sign-in's link finishes that
+sign-in (`Session.take_pasted_sign_in`, called before the text is admitted):
+it is not sent to the model, recorded in the session or logged, since its
+code is a credential, and the reply is the outcome ("Signed in; MCP server
+'NAME' is connected (tools: ...)." or why not). Any other URL is an
+ordinary message. `/mcp auth NAME ADDRESS` still works. The agent is told
+when the server connects.
 Tokens are kept in `~/.config/nooa/mcp_oauth.json`, readable only by the
 user, so later connections need no sign-in. The `oauth_open_browser` and
-`oauth_manual` server settings are accepted but no longer used.
+`oauth_manual` server settings are accepted but no longer used. The core
+library's `oauth_grant`, `oauth_client_secret` and `oauth_authorization_server`
+settings (see `skills/nooa-tools-and-skills/SKILL.md`) are not supported here: a
+server definition with them is rejected as having unsupported fields.
+
+When the ACP client advertises URL elicitation (`clientCapabilities.elicitation.url`),
+nothing usually needs pasting: NOOA opens a one-off listener on `127.0.0.1:<ephemeral port>/callback`, uses it as that
+sign-in's redirect address, and sends the link as an `elicitation/create`
+with `mode: "url"` and the message "Sign in to MCP server 'NAME'. If the
+page doesn't load after you sign in, copy its address and paste it here."
+The person accepts and signs in in the browser; the page it lands on says
+"Signed in to NAME. You can close this tab.", NOOA sends
+`elicitation/complete` and an agent message with the outcome. When the
+browser cannot reach the listener (it runs on another machine), the person
+pastes the address instead; NOOA then also sends `elicitation/complete` and
+closes the listener. In a remote session (SSH: `SSH_CONNECTION`,
+`SSH_CLIENT` or `SSH_TTY`; a sandbox with `SANDBOX_VM_ID` and
+`SBX_NO_DISPLAY`, the checks of `nooa.mcp.oauth.remote_session`) NOOA opens
+no listener: the sign-in goes as the form when the client shows forms, and
+its text says to paste the address ("After you sign in, copy the address
+the browser ended on and paste it here."). Declining
+cancels the sign-in. This applies to root sessions and to servers without
+`oauth_client_id` or `oauth_redirect_uri` (those keep the pasted sign-in);
+a stored client registration for another redirect address is registered
+again. If the listener cannot bind or the client fails the request, the
+paste instructions are shown. The
+redirect address is visible in the sign-in link's `redirect_uri` query
+parameter, so a sandbox host router can forward that `127.0.0.1:<port>`
+callback to the sandbox; setting that up is the installer's job, not NOOA's.
 
 Issuer changes remain fail-closed. To intentionally start over, run
 `/mcp forget-auth NAME` (one exact configured name, not a glob), or call
@@ -598,14 +696,13 @@ item has already reached the consumer at that point, so resume cannot magically
 replay it in memory. Close/reopen can replay its never-recorded consumption; external
 side effects may already have occurred. This is not exactly-once execution.
 
-Model selections are persisted immediately; effective model info/options change
-only on successful activation. Pending activation is attempted once, not implicitly
-retried every turn. A failed activation restores the old client and retains the new
-client for cleanup. Old/pending/failed clients remain owned across cancelled disposal
-or metadata failure; clients shared with children are retired until children close.
-A hung old-client close is cancellable preparation with input still queued and old
-cleanup ownership retained. Final resource close requires cooperative clients; there
-is no timeout/forced-disposal policy in this change.
+Model selections are saved at once; the session switches to the new model right
+before its next turn, and a running turn keeps its model. The switch is attempted
+once, not retried every turn: if it fails, the session keeps its previous model.
+Switching does not close the previous model (a child may still share it); models
+are not closed per session, and the host closes the shared connections once at
+shutdown (`nooa.llm.close_llm_connections`). Input stays queued when preparing a
+turn fails.
 
 ### Compatibility and scope
 

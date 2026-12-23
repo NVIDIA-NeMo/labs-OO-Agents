@@ -161,8 +161,16 @@ class TestMediaToContentBlock:
         block = media_to_content_block(v)
         assert block == {
             "type": "video_url",
-            "video_url": {"url": "https://example.com/clip.mp4"},
+            "video_url": {"url": "https://example.com/clip.mp4", "format": "video/mp4"},
         }
+
+    def test_video_declared_type_survives_the_stored_block(self):
+        from nooa.runtime.media_capture import content_block_to_media
+
+        v = Video.from_url("https://example.test/clip", media_type="video/webm")
+        block = media_to_content_block(v)
+        assert block["video_url"]["format"] == "video/webm"
+        assert content_block_to_media(block).media_type == "video/webm"
 
     def test_video_vendor_metadata_merged_into_block(self):
         v = Video.from_url("https://example.com/clip.mp4", fps=1, max_frames=32)
@@ -287,3 +295,14 @@ class TestAutoConvert:
         assert block is not None
         assert block["type"] == "image_url"
         assert block["image_url"]["format"] == "image/png"
+
+
+def test_data_url_type_reads_the_header_only():
+    from nooa.media import _url_media_type
+    from nooa.runtime.media_capture import _data_url_type
+
+    url = "data:video/webm;base64," + "A" * 1000
+    assert _data_url_type(url) == "video/webm"
+    assert _url_media_type(url, "video/") == "video/webm"
+    assert _data_url_type("data:Image/PNG") == "image/png"
+    assert _data_url_type("https://example.test/a.png") == ""

@@ -121,6 +121,71 @@ def test_nooa_bench_run_uses_the_registry(monkeypatch, tmp_path):
     assert kwargs["turn_method"] == "handle_batch"
 
 
+def test_nooa_bench_run_closes_the_model_connections_once(monkeypatch, tmp_path):
+    import nooa.llm
+
+    _installed(monkeypatch, fake=_HeadlessAgent)
+    closed: list[int] = []
+
+    async def close() -> None:
+        closed.append(1)
+
+    monkeypatch.setattr(nooa.llm, "close_llm_connections", close)
+    outcome = CliRunner().invoke(
+        main, ["run", "--agent", "fake", "--workspace", str(tmp_path), "do it"]
+    )
+    assert outcome.exit_code == 0, outcome.output
+    assert closed == [1]
+
+
+def test_nooa_bench_run_closes_the_model_connections_when_the_run_fails(monkeypatch, tmp_path):
+    import nooa.llm
+
+    class _Crashing(_HeadlessAgent):
+        @classmethod
+        async def run_headless(cls, task, **kwargs):
+            raise RuntimeError("boom")
+
+    _installed(monkeypatch, fake=_Crashing)
+    closed: list[int] = []
+
+    async def close() -> None:
+        closed.append(1)
+
+    monkeypatch.setattr(nooa.llm, "close_llm_connections", close)
+    outcome = CliRunner().invoke(
+        main, ["run", "--agent", "fake", "--workspace", str(tmp_path), "t"]
+    )
+    assert outcome.exit_code != 0
+    assert closed == [1]
+
+
+def test_a_failed_close_keeps_the_result_and_the_tasks_own_error(monkeypatch, tmp_path):
+    import nooa.llm
+
+    async def close() -> None:
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(nooa.llm, "close_llm_connections", close)
+    _installed(monkeypatch, fake=_HeadlessAgent)
+    outcome = CliRunner().invoke(
+        main, ["run", "--agent", "fake", "--workspace", str(tmp_path), "do it"]
+    )
+    assert outcome.exit_code == 0, outcome.output
+    assert '"status": "done"' in outcome.stdout
+
+    class _Crashing(_HeadlessAgent):
+        @classmethod
+        async def run_headless(cls, task, **kwargs):
+            raise ValueError("task failed")
+
+    _installed(monkeypatch, fake=_Crashing)
+    outcome = CliRunner().invoke(
+        main, ["run", "--agent", "fake", "--workspace", str(tmp_path), "t"]
+    )
+    assert isinstance(outcome.exception, ValueError), outcome.exception
+
+
 def test_nooa_bench_run_checks_the_agents_turn_methods(monkeypatch, tmp_path):
     _installed(monkeypatch, fake=_HeadlessAgent)
     outcome = CliRunner().invoke(

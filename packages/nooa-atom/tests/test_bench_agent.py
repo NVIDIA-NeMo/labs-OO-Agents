@@ -12,12 +12,12 @@ from nooa_atom.session.store import sessions_root
 from nooa_bench import AGENT_CLASSES, runner
 from nooa_bench.agents import available_agents, load_agent
 
-from nooa.unifiedllm import LLMUsage
+from nooa.llm_types import LLMUsage
 
 RESULT = (
-    "return_result(Done(explanation='solved', result=TaskResult("
+    "return_result(TaskResult("
     "solution_description='wrote hello.py', evidence='it printed hello', "
-    "how_to_verify='python hello.py', report='hello.py prints hello')))"
+    "how_to_verify='python hello.py', report='hello.py prints hello'))"
 )
 
 
@@ -80,7 +80,7 @@ async def test_a_run_without_a_result_is_a_failure(workspace):
 
 async def test_the_runner_writes_result_trajectory_and_answer(monkeypatch, tmp_path, workspace):
     llm = CellLLM([cell(RESULT, usage=LLMUsage(input_tokens=120, output_tokens=30))])
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: llm)
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: llm)
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setattr(runner, "ANSWER_FILE", tmp_path / "answer.txt")
 
@@ -101,7 +101,7 @@ async def test_the_runner_writes_result_trajectory_and_answer(monkeypatch, tmp_p
 
 
 async def test_the_runner_reports_a_failed_run(monkeypatch, tmp_path, workspace):
-    monkeypatch.setattr("nooa.unifiedllm.get_llm_client", lambda *args, **kwargs: CellLLM([]))
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: CellLLM([]))
     monkeypatch.setattr(runner, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setattr(runner, "ANSWER_FILE", tmp_path / "answer.txt")
 

@@ -12,15 +12,16 @@ from unittest.mock import MagicMock
 import pytest
 
 import nooa.nemo_relay_middleware as nm
-from nooa.unifiedllm import AssistantReasoning, AssistantText, LLMResponse, LLMUsage, ToolCall
+from nooa.llm import Reasoning, Text, ToolCall
+from nooa.llm_types import LLMResponse, LLMUsage
 
 
 def test_canonical_response_projects_to_relay_shape_without_private_state():
     response = LLMResponse(
         raw_response=object(),
         parts=(
-            AssistantText(text="hello"),
-            AssistantReasoning(text="plain reasoning", native={"opaque": "provider-only"}),
+            Text(text="hello"),
+            Reasoning(text="plain reasoning", native={"opaque": "provider-only"}),
             ToolCall(id="call-1", name="search", arguments='{"q":"x"}'),
         ),
         parsed={"value": 42},
@@ -57,8 +58,8 @@ def test_canonical_response_never_exposes_private_raw_response_to_relay():
     response = LLMResponse(
         raw_response=raw,
         parts=(
-            AssistantText(text="public answer"),
-            AssistantReasoning(text="", native={"encrypted_content": "provider-secret"}),
+            Text(text="public answer"),
+            Reasoning(text="", native={"encrypted_content": "provider-secret"}),
         ),
     )
 
@@ -80,7 +81,7 @@ def test_no_cost_estimate_is_not_sent_as_a_cost():
 
 def test_state_only_response_does_not_create_a_relay_message():
     payload = nm._relay_response(
-        LLMResponse(parts=(AssistantReasoning(text="", native={"opaque": "provider-only"}),))
+        LLMResponse(parts=(Reasoning(text="", native={"opaque": "provider-only"}),))
     )
 
     assert "message" not in payload["choices"][0]

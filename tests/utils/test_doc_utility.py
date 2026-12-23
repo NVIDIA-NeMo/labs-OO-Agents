@@ -11,10 +11,10 @@ Note: The output format uses Python class syntax per the agentdoc design doc.
 from nooa import Agent
 from nooa.agentdoc import doc
 from nooa.agentdoc.introspect import methods, variables
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 # Test fixtures - simple agent classes for testing
 
@@ -228,7 +228,6 @@ class TestAgentDocHidesInternals:
         output = doc(agent_instance)
 
         # Should NOT show private attributes
-        assert "_agent_id" not in output
         assert "_llm" not in output
 
     def test_hides_framework_attributes(self):
@@ -334,17 +333,6 @@ class TestAgentDocFrameworkAPIs:
             field_name = line.strip().split(":")[0].split("=")[0].strip()
             assert field_name != "runtime", f"runtime field should be hidden, found in: {line}"
 
-    def test_agent_id_hidden_in_doc(self):
-        """Test that agent_id is NOT visible in doc(agent_instance).
-
-        agent_id is a @hidden @property — public read-only for devs but hidden from LLM.
-        """
-        agent_instance = SimpleAgent()
-        output = doc(agent_instance)
-        assert "agent_id" not in output, (
-            "agent_id should be hidden from doc(self) — it is a @hidden @property"
-        )
-
     def test_event_manager_hidden_in_doc(self):
         """Test that self.event_manager is NOT visible in doc(agent_instance).
 
@@ -392,7 +380,6 @@ class TestAgentDocFieldExtraction:
         assert "runtime" not in field_names
         assert "event_manager" not in field_names
         assert "_llm" not in field_names
-        assert "_agent_id" not in field_names
 
     def test_agent_with_tool_shows_tool(self):
         """Test that tool-bearing agents show the tool in doc output."""
@@ -405,12 +392,9 @@ class TestAgentDocFieldExtraction:
 
 def test_hidden_method_excluded_from_type_info():
     """@hidden methods should not appear in __type_info__()."""
-    from unittest.mock import MagicMock
-
     from nooa import Agent, hidden
 
-    llm = MagicMock()
-    llm.model = "test"
+    llm = fake_llm()
 
     class TestAgent(Agent, llm=llm):
         async def public_method(self):
@@ -430,13 +414,10 @@ def test_hidden_method_excluded_from_type_info():
 
 def test_underscore_method_hidden_by_default():
     """_private methods are hidden by default; @spec(hidden=False) opts them back in."""
-    from unittest.mock import MagicMock
-
     from nooa import Agent
     from nooa.agentdoc import spec
 
-    llm = MagicMock()
-    llm.model = "test"
+    llm = fake_llm()
 
     class TestAgent(Agent, llm=llm):
         async def _private_method(self):
@@ -457,12 +438,10 @@ def test_underscore_method_hidden_by_default():
 def test_hidden_field_excluded_from_instance_values():
     """Annotated[T, hidden] fields should not appear in __instance_values__()."""
     from typing import Annotated
-    from unittest.mock import MagicMock
 
     from nooa import Agent, hidden
 
-    llm = MagicMock()
-    llm.model = "test"
+    llm = fake_llm()
 
     class TestAgent(Agent, llm=llm):
         public_val: str = "visible"
@@ -478,12 +457,9 @@ def test_hidden_field_excluded_from_instance_values():
 
 def test_underscore_field_visible_without_hidden():
     """_private fields should now be VISIBLE (no underscore convention)."""
-    from unittest.mock import MagicMock
-
     from nooa import Agent
 
-    llm = MagicMock()
-    llm.model = "test"
+    llm = fake_llm()
 
     class TestAgent(Agent, llm=llm):
         pass

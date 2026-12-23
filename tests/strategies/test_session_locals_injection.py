@@ -13,9 +13,11 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 
 def _resp(content: str, tool_calls: list | None = None) -> LLMResponse:
@@ -39,7 +41,7 @@ def _return_result(result: Any, call_id: str = "call_return") -> ToolCall:
     return ToolCall(id=call_id, name="return_result", arguments=json.dumps({"result": result}))
 
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class TestCodeActSessionLocalsInjection:
@@ -55,12 +57,10 @@ class TestCodeActSessionLocalsInjection:
                 """Return 42."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert result == 42
 
@@ -77,13 +77,11 @@ class TestCodeActSessionLocalsInjection:
         # LLM code reads `injected_value` from session_locals and returns inline.
         # Single scripted response: if injection fails (NameError), there's no
         # fallback response so the test correctly fails.
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("return_result(injected_value * 2)")]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("return_result(injected_value * 2)")]),
         )
         stack: dict[str, Any] = {"injected_value": 42}
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute(_session_locals=stack)
         assert result == 84
 
@@ -98,14 +96,12 @@ class TestCodeActSessionLocalsInjection:
                 ...
 
         # LLM defines a variable, then returns
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("computed = 99\nprint(computed)")]),
-                _resp("", tool_calls=[_return_result(result=99)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("computed = 99\nprint(computed)")]),
+            _resp("", tool_calls=[_return_result(result=99)]),
         )
         stack: dict[str, Any] = {}
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute(_session_locals=stack)
         assert result == 99
         assert "computed" in stack
@@ -122,11 +118,9 @@ class TestCodeActSessionLocalsInjection:
                 ...
 
         # First call: define counter = 1
-        fake_llm1 = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("counter = 1")]),
-                _resp("", tool_calls=[_return_result(result="done")]),
-            ]
+        fake_llm1 = fake_llm(
+            _resp("", tool_calls=[_tool_call("counter = 1")]),
+            _resp("", tool_calls=[_return_result(result="done")]),
         )
         stack: dict[str, Any] = {}
         agent = TestAgent(llm=fake_llm1)
@@ -134,11 +128,9 @@ class TestCodeActSessionLocalsInjection:
         assert stack.get("counter") == 1
 
         # Second call: LLM reads counter (injected) and increments
-        fake_llm2 = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("counter = counter + 1")]),
-                _resp("", tool_calls=[_return_result(result="done")]),
-            ]
+        fake_llm2 = fake_llm(
+            _resp("", tool_calls=[_tool_call("counter = counter + 1")]),
+            _resp("", tool_calls=[_return_result(result="done")]),
         )
         agent2 = TestAgent(llm=fake_llm2)
         await agent2.step(_session_locals=stack)
@@ -154,13 +146,11 @@ class TestCodeActSessionLocalsInjection:
                 """Return 1."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_return_result(result=1)]),
-            ]
+        scripted_llm = fake_llm(
+            _resp("", tool_calls=[_return_result(result=1)]),
         )
         stack: dict[str, Any] = {}
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         await agent.compute(_session_locals=stack)
         assert "Out" not in stack
 
@@ -188,13 +178,11 @@ class TestPurePythonSessionLocalsInjection:
                 """Use injected_value."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _pure_resp("return injected_value + 10"),
-            ]
+        scripted_llm = fake_llm(
+            _pure_resp("return injected_value + 10"),
         )
         stack: dict[str, Any] = {"injected_value": 42}
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute(_session_locals=stack)
         assert result == 52
 
@@ -208,14 +196,12 @@ class TestPurePythonSessionLocalsInjection:
                 """Compute something."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _pure_resp("my_var = 123"),
-                _pure_resp("return my_var"),
-            ]
+        scripted_llm = fake_llm(
+            _pure_resp("my_var = 123"),
+            _pure_resp("return my_var"),
         )
         stack: dict[str, Any] = {}
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         await agent.compute(_session_locals=stack)
         assert "my_var" in stack
         assert stack["my_var"] == 123
@@ -232,7 +218,7 @@ class TestPurePythonArguments:
                 """Process {text}."""
                 ...
 
-        return ArgAgent(llm=FakeLLMClient.with_code_responses(codes))
+        return ArgAgent(llm=fake_llm(*codes))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -285,11 +271,9 @@ class TestCodeActSessionLocalsCollision:
                 """Return x + y."""
                 ...
 
-        llm = FakeLLMClient(
-            scripted_responses=[
-                _resp("", tool_calls=[_tool_call("total = x + y")]),
-                _resp("", tool_calls=[_return_result(result="total")]),
-            ]
+        llm = fake_llm(
+            _resp("", tool_calls=[_tool_call("total = x + y")]),
+            _resp("", tool_calls=[_return_result(result="total")]),
         )
         stack: dict[str, Any] = {"x": 99, "y": 5}
         assert await SeedAgent(llm=llm).compute(x=1, _session_locals=stack) == 6

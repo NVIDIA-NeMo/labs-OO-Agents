@@ -29,8 +29,8 @@ class DynamicContext(BaseModel):
     at each LLM turn. The expression is validated at creation time.
 
     Usage:
-        self.context.set_dynamic("status", "self.format_status()")
-        self.context.set_dynamic("progress", "self.todo.show_active()")
+        self.context.set("status", expr="self.format_status()")
+        self.context.set("progress", expr="self.todo.show_active()")
 
     The expression must be valid Python (compilable as an eval expression).
     """
@@ -311,7 +311,7 @@ class RenderedMessage(BaseModel):
         default=None,
         repr=False,
         exclude=True,
-        description="Plain reasoning carried to UnifiedLLM for replay as assistant text",
+        description="Plain reasoning carried to the model for replay as assistant text",
     )
     tool_call_id: str | None = Field(
         default=None, description="Tool-call id this message is a result for"

@@ -7,10 +7,10 @@ import asyncio
 import pytest
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class PlanWithBodyAgent(Agent, llm=_TEST_LLM):

@@ -13,8 +13,9 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.agent import _parent_agent_var
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -41,9 +42,9 @@ class TestLLMInheritanceContextVar:
 
     def test_subagent_inherits_llm_when_parent_set(self):
         """Subagent with llm parameter omitted inherits LLM from parent in context."""
-        fake_llm = FakeLLMClient([_resp("pass")])
+        scripted_llm = fake_llm(_resp("pass"))
 
-        class ParentAgent(Agent, llm=fake_llm):
+        class ParentAgent(Agent, llm=scripted_llm):
             pass
 
         class ChildAgent(Agent):
@@ -55,14 +56,14 @@ class TestLLMInheritanceContextVar:
         token = _parent_agent_var.set(parent)
         try:
             child = ChildAgent()
-            assert child._llm is fake_llm, "Child should inherit parent's LLM"
+            assert child._llm is scripted_llm, "Child should inherit parent's LLM"
         finally:
             _parent_agent_var.reset(token)
 
     def test_explicit_llm_overrides_inheritance(self):
         """Explicit llm= parameter should override inheritance."""
-        parent_llm = FakeLLMClient([_resp("parent")])
-        child_llm = FakeLLMClient([_resp("child")])
+        parent_llm = fake_llm(_resp("parent"))
+        child_llm = fake_llm(_resp("child"))
 
         class ParentAgent(Agent, llm=parent_llm):
             pass
@@ -82,8 +83,8 @@ class TestLLMInheritanceContextVar:
 
     def test_class_level_llm_overrides_inheritance(self):
         """Class with its own LLM should use that, not inherit."""
-        parent_llm = FakeLLMClient([_resp("parent")])
-        child_llm = FakeLLMClient([_resp("child")])
+        parent_llm = fake_llm(_resp("parent"))
+        child_llm = fake_llm(_resp("child"))
 
         class ParentAgent(Agent, llm=parent_llm):
             pass
@@ -149,14 +150,12 @@ class TestLLMInheritanceDuringExecution:
     async def test_child_inherits_llm_in_generated_code(self):
         """Child agent created in generated code should inherit parent's LLM."""
         # We need enough responses for both parent and child generations
-        fake_llm = FakeLLMClient(
-            [
-                # Parent's method generates code that creates a child
-                _resp("child = self.ChildAgent()\nreturn 'created'"),
-            ]
+        scripted_llm = fake_llm(
+            # Parent's method generates code that creates a child
+            _resp("child = self.ChildAgent()\nreturn 'created'"),
         )
 
-        class ParentAgent(Agent, llm=fake_llm):
+        class ParentAgent(Agent, llm=scripted_llm):
             """Parent agent that creates child in generated code."""
 
             ChildAgent = _ChildAgentForInheritTest
@@ -176,16 +175,14 @@ class TestLLMInheritanceDuringExecution:
     @pytest.mark.asyncio
     async def test_child_agent_can_run_methods(self):
         """Child agent with inherited LLM can execute its own methods."""
-        fake_llm = FakeLLMClient(
-            [
-                # Parent generates code to create and call child
-                _resp("child = self.ChildAgent()\nresult = await child.say_hello()\nreturn result"),
-                # Child's say_hello method response
-                _resp("return 'hello from child'"),
-            ]
+        scripted_llm = fake_llm(
+            # Parent generates code to create and call child
+            _resp("child = self.ChildAgent()\nresult = await child.say_hello()\nreturn result"),
+            # Child's say_hello method response
+            _resp("return 'hello from child'"),
         )
 
-        class ParentAgent(Agent, llm=fake_llm):
+        class ParentAgent(Agent, llm=scripted_llm):
             """Parent that creates and calls child."""
 
             ChildAgent = _ChildAgentWithMethod
@@ -202,13 +199,11 @@ class TestLLMInheritanceDuringExecution:
     @pytest.mark.asyncio
     async def test_multiple_children_share_parent_llm(self):
         """Multiple children created in same execution share parent's LLM."""
-        fake_llm = FakeLLMClient(
-            [
-                _resp("c1 = self.ChildAgent()\nc2 = self.ChildAgent()\nreturn c1._llm is c2._llm"),
-            ]
+        scripted_llm = fake_llm(
+            _resp("c1 = self.ChildAgent()\nc2 = self.ChildAgent()\nreturn c1._llm is c2._llm"),
         )
 
-        class ParentAgent(Agent, llm=fake_llm):
+        class ParentAgent(Agent, llm=scripted_llm):
             ChildAgent = _ChildAgentForSharingTest
 
             @strategy(PurePythonStrategy())
@@ -251,16 +246,14 @@ class TestNestedLLMInheritance:
     @pytest.mark.asyncio
     async def test_grandchild_inherits_from_grandparent(self):
         """Three-level nesting: grandchild should inherit grandparent's LLM."""
-        fake_llm = FakeLLMClient(
-            [
-                # Grandparent creates parent
-                _resp("parent = self.ParentAgent()\nreturn await parent.create_child()"),
-                # Parent creates child
-                _resp("child = self.ChildAgent()\nreturn 'grandchild created'"),
-            ]
+        scripted_llm = fake_llm(
+            # Grandparent creates parent
+            _resp("parent = self.ParentAgent()\nreturn await parent.create_child()"),
+            # Parent creates child
+            _resp("child = self.ChildAgent()\nreturn 'grandchild created'"),
         )
 
-        class GrandparentAgent(Agent, llm=fake_llm):
+        class GrandparentAgent(Agent, llm=scripted_llm):
             """Top level with LLM."""
 
             ParentAgent = _MiddleAgent

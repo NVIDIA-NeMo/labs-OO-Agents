@@ -7,7 +7,13 @@ import asyncio
 import pytest
 from acp import RequestError, text_block
 from acp.schema import AgentMessageChunk, CurrentModeUpdate
-from atom_test_agents import ModelFactory, ScriptedModels, reply
+from atom_test_agents import (
+    LeveledModelFactory,
+    ModelFactory,
+    ScriptedModels,
+    plain_agent_factory,
+    reply,
+)
 
 TIMEOUT = 30
 
@@ -104,6 +110,19 @@ async def test_a_model_that_cannot_be_built_is_invalid(make_adapter, workspace):
     assert "broken" in str(caught.value.data)
 
 
+async def test_a_new_session_whose_model_is_not_configured_is_invalid(make_adapter, workspace):
+    from nooa.llm import ConfigError
+
+    def factory(alias, workspace):
+        raise ConfigError(f"no model config entry named {alias!r}")
+
+    adapter = await make_adapter(ScriptedModels(), llm_factory=factory, model="missing")
+    with pytest.raises(RequestError) as caught:
+        await adapter.new_session(str(workspace))
+    assert caught.value.code == -32602  # invalid_params, as set_model reports it
+    assert "'missing'" in str(caught.value.data)
+
+
 async def test_unknown_config_options_are_invalid(make_adapter, workspace):
     adapter = await make_adapter(ScriptedModels(), llm_factory=ModelFactory(), model="fast")
     session_id = (await adapter.new_session(str(workspace))).session_id
@@ -111,38 +130,32 @@ async def test_unknown_config_options_are_invalid(make_adapter, workspace):
         await adapter.set_config_option("temperature", session_id, "hot")
 
 
-class _LeveledModels(ScriptedModels):
-    """Scripted agents whose client declares reasoning levels (low by default)."""
-
-    def __call__(self, options, storage):
-        from nooa.unifiedllm.reasoning import ReasoningConfig
-
-        agent = super().__call__(options, storage)
-        agent.llm._reasoning_config = ReasoningConfig(
-            levels={"low": {"reasoning_effort": "low"}, "high": {"reasoning_effort": "high"}},
-            default="low",
-        )
-        return agent
+async def _leveled_adapter(make_adapter):
+    """An adapter whose models declare the reasoning levels low and high."""
+    factory = LeveledModelFactory()
+    adapter = await make_adapter(plain_agent_factory, llm_factory=factory, model="fast")
+    return adapter, factory
 
 
-async def test_the_reasoning_option_lists_the_client_levels(make_adapter, workspace):
-    adapter = await make_adapter(_LeveledModels(), model="fast")
+async def test_the_reasoning_option_lists_the_model_levels(make_adapter, workspace):
+    adapter, _ = await _leveled_adapter(make_adapter)
     response = await adapter.new_session(str(workspace))
     by_id = {option.id: option for option in response.config_options or []}
     assert set(by_id) == {"model", "reasoning", "verbosity"}
     reasoning = by_id["reasoning"]
     assert reasoning.current_value == "default"
     assert [choice.value for choice in reasoning.options] == ["default", "low", "high"]
-    assert reasoning.options[0].name == "Model default (low)"
+    assert reasoning.options[0].name == "Model default"
 
 
-async def test_choosing_a_reasoning_level_applies_to_the_client(make_adapter, workspace):
-    adapter = await make_adapter(_LeveledModels(), model="fast")
+async def test_choosing_a_reasoning_level_reloads_the_model(make_adapter, workspace):
+    adapter, factory = await _leveled_adapter(make_adapter)
     session_id = (await adapter.new_session(str(workspace))).session_id
     response = await adapter.set_config_option("reasoning", session_id, "high")
     reasoning = next(option for option in response.config_options if option.id == "reasoning")
     assert reasoning.current_value == "high"
     assert adapter.session(session_id).model_info().reasoning_level == "high"
+    assert factory.loads[-1] == ("fast", {"reasoning_level": "high"})
     with pytest.raises(RequestError) as excinfo:
         await adapter.set_config_option("reasoning", session_id, "max")
     assert excinfo.value.code == -32602
@@ -157,31 +170,13 @@ async def test_no_reasoning_option_without_declared_levels(make_adapter, workspa
         await adapter.set_config_option("reasoning", response.session_id, "high")
 
 
-class _LeveledNoDefault(_LeveledModels):
-    """Levels declared, no default: the common connect entry shape."""
-
-    def __call__(self, options, storage):
-        from nooa.unifiedllm.reasoning import ReasoningConfig
-
-        agent = super().__call__(options, storage)
-        agent.llm._reasoning_config = ReasoningConfig(
-            levels={"low": {"reasoning_effort": "low"}, "high": {"reasoning_effort": "high"}}
-        )
-        return agent
-
-
-async def test_the_reasoning_option_is_offered_without_a_default_and_can_be_cleared(
-    make_adapter, workspace
-):
-    adapter = await make_adapter(_LeveledNoDefault(), model="fast")
+async def test_the_reasoning_level_can_be_cleared(make_adapter, workspace):
+    adapter, factory = await _leveled_adapter(make_adapter)
     session_id = (await adapter.new_session(str(workspace))).session_id
-    [option] = [
-        o for o in (await adapter.new_session(str(workspace))).config_options if o.id == "reasoning"
-    ]
-    assert option.current_value == "default" and option.options[0].name == "Model default"
     await adapter.set_config_option("reasoning", session_id, "high")
     assert adapter.session(session_id).model_info().reasoning_level == "high"
     response = await adapter.set_config_option("reasoning", session_id, "default")
     reasoning = next(o for o in response.config_options if o.id == "reasoning")
     assert reasoning.current_value == "default"
     assert adapter.session(session_id).model_info().reasoning_level is None
+    assert factory.loads[-1] == ("fast", {})  # loaded again with the model's own default

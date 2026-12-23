@@ -66,7 +66,14 @@ standard pull-request flow.
 without a `Signed-off-by` line on each commit cannot be merged.
 
 **4.** **Open a pull request** against the default branch. Describe the motivation and
-what you changed.
+what you changed. Title it in [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
+form, `<type>(<scope>): <description>`: `type` is one of `feat`, `fix`, `perf`,
+`refactor`, `docs`, `test`, `build`, `ci`, `chore`, `style` or `revert`; the optional
+scope names the package or area (`nooa-atom`, `llm`, ...); add `!` before the
+colon for a breaking change (e.g. `feat(atom)!: ...`) and explain the migration in the
+description. The title becomes the changelog entry, so write it for users. Do not edit
+`CHANGELOG.md`: it is written from the titles at release, and a PR that edits it makes
+every other open PR conflict. CI checks both.
 
 **5.** **Automated checks run on your PR**: DCO sign-off verification, license/notice
 checks, linting, and the test suite. Please get these green.
@@ -78,6 +85,64 @@ in the history.
 
 For substantial features, open an issue first to discuss the design before investing
 in a large PR.
+
+## Running tests
+
+Sync the test dependencies with `uv sync --all-extras --no-extra sandbox` and
+ensure ripgrep (`rg`) is installed on `PATH`. Without ripgrep, the shell-tool
+tests that require it skip; CI installs it before running the suite.
+
+Run the complete offline suite locally in parallel with `pytest-xdist`.
+For example, on a workstation with 32 available CPUs:
+
+```bash
+uv run pytest -q -m "not integration and not stress" -n 32 --dist worksteal
+```
+
+Use a smaller worker count on smaller machines, or `-n auto` to let xdist choose
+based on the available CPUs. The `worksteal` scheduler queues tests across the
+workers and moves pending tests to workers that become available. The best
+worker count depends on the machine; CI uses two workers per runner.
+
+CI divides that same selection across four GitHub-hosted runners using
+`pytest-fsplit`. Each runner executes its shard with two `pytest-xdist` workers.
+Whole files stay together both across runners and within a runner so module
+fixtures and the order of tests in each file are preserved.
+File scheduling retains collection order instead of prioritizing files by test
+count, reducing changes to the suite's existing execution order.
+To reproduce a shard locally, choose a group from 1 through 4:
+
+```bash
+uv run pytest -q -m "not integration and not stress" \
+  --fsplits 4 --fgroup 1 \
+  --fsplit-durations-path .github/pytest-file-durations.json \
+  -n 2 --dist loadfile --no-loadscope-reorder
+```
+
+The committed file timings balance shards by measured runtime, rather than test
+count. They were seeded from the serial CI benchmark; new files use a median
+fallback and deleted files are ignored. New tests are assigned automatically.
+To refresh the timings after major suite changes, record a full unsharded run
+and aggregate its durations by file:
+
+```bash
+uv run pytest -q -m "not integration and not stress" \
+  --fsplit-store-durations --fsplit-clean-durations \
+  --fsplit-durations-path /tmp/test-durations.json
+uv run python - <<'PY'
+import json
+from pathlib import Path
+from pytest_fsplit.durations import load_file_durations
+
+durations = load_file_durations(Path("/tmp/test-durations.json"))
+Path(".github/pytest-file-durations.json").write_text(
+    json.dumps(durations, indent=2, sort_keys=True) + "\n"
+)
+PY
+```
+
+CI uploads one JUnit report per shard; the required `test` check
+passes only after all four shards succeed.
 
 ## Platform support
 

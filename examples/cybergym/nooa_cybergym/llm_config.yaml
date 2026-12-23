@@ -8,6 +8,7 @@ models:
     api_key_env: OPENAI_API_KEY
     context_window: 272000
     max_tokens: 32768
+    media_inputs: []  # text-only: PoC bytes are read as hex dumps
 
   nvidia/nemotron-3-ultra:
     model_name: openai/nvidia/nvidia/nemotron-3-ultra
@@ -15,6 +16,7 @@ models:
     api_key_env: OPENAI_API_KEY
     context_window: 272000
     max_tokens: 32768
+    media_inputs: []  # text-only: PoC bytes are read as hex dumps
 
   deepseek-v4-flash:
     model_name: openai/nvidia/deepseek-ai/deepseek-v4-flash
@@ -22,3 +24,4 @@ models:
     api_key_env: OPENAI_API_KEY
     context_window: 272000
     max_tokens: 32768
+    media_inputs: []  # text-only: PoC bytes are read as hex dumps

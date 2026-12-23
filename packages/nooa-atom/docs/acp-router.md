@@ -30,11 +30,12 @@ client (permission, elicitation, file and terminal requests) use ids from `B`
 upwards, with `B = k << 32` for worker `k`. The router sends each reply to the
 worker whose id range contains the reply's id.
 
-The shared options are `NOOA_MODEL` (environment variable; default: the first model in the workspace's LLM configuration), `--client-type`,
+The shared options are `NOOA_MODEL` (environment variable; default: the first model in the workspace's LLM configuration),
 `--agent`, `--sessions-dir` (or `NOOA_SESSIONS_DIR`),
 `--keep-prompt-open-on-waiting` (or
 `NOOA_ATOM_KEEP_PROMPT_OPEN_ON_WAITING=1`; default off, see below) and
-`--tee`. The router starts
+`--tee`. Which API a model speaks is set by its `adapter:` entry in
+`.nooa/model_config.yaml`, not by an option. The router starts
 each worker by re-running its own command line (`sys.orig_argv`) with
 `--worker-fd` and `--id-base` added. A worker therefore runs the same
 installation with the same options. `--tee` on the router records the traffic

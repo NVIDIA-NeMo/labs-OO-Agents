@@ -8,7 +8,10 @@ selected with ``-m provider_compat_ollama`` etc. All rows are also marked
 ``integration``, so nothing here runs in the default suite.
 
 A row that cannot reach its server, or whose configured model isn't loaded,
-skips with a clear reason rather than failing.
+skips with a clear reason rather than failing. Both servers are called through
+their OpenAI-compatible endpoint (``openai-chat`` adapter). A model name may
+keep an old routing prefix (``ollama_chat/``, ``hosted_vllm/``, ``openai/``);
+it is stripped to the served name.
 """
 
 from __future__ import annotations
@@ -26,8 +29,8 @@ import pytest
 from pydantic import BaseModel
 
 from nooa import Agent, strategy
+from nooa.llm import load_llm
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import get_llm_client
 
 
 class ArithmeticReport(BaseModel):
@@ -72,7 +75,7 @@ OLLAMA = ProviderSpec(
     model_env="NOOA_TEST_OLLAMA_MODEL",
     api_key_env=None,
     default_base_url="http://localhost:11434",
-    default_model="ollama_chat/qwen3:1.7b",
+    default_model="qwen3:1.7b",
     model_prefixes=("ollama_chat/",),
     health_url=_ollama_health,
     parse_available=lambda payload: {e.get("name") for e in payload.get("models", [])},
@@ -84,7 +87,7 @@ VLLM = ProviderSpec(
     model_env="NOOA_TEST_VLLM_MODEL",
     api_key_env="NOOA_TEST_VLLM_API_KEY",
     default_base_url="http://localhost:8000/v1",
-    default_model="hosted_vllm/Qwen/Qwen3-1.7B",
+    default_model="Qwen/Qwen3-1.7B",
     model_prefixes=("hosted_vllm/", "openai/"),
     health_url=_openai_compat_health,
     parse_available=lambda payload: {e.get("id") for e in payload.get("data", [])},
@@ -102,6 +105,12 @@ def _served_model_name(model: str, prefixes: tuple[str, ...]) -> str:
         if model.startswith(prefix):
             return model[len(prefix) :]
     return model
+
+
+def _chat_base_url(base_url: str) -> str:
+    """The OpenAI-compatible address of the server: its ``/v1`` route."""
+    server = base_url.rstrip("/")
+    return server if server.endswith("/v1") else f"{server}/v1"
 
 
 def _require_model(spec: ProviderSpec, base_url: str, model: str, api_key: str | None) -> None:
@@ -132,14 +141,17 @@ def _build_llm(spec: ProviderSpec) -> tuple[object, float]:
 
     _require_model(spec, base_url, model, api_key)
 
-    extra: dict = {"api_key": api_key} if api_key else {}
-    llm = get_llm_client(
-        model,
-        api_base=base_url,
-        temperature=0.0,
-        max_tokens=max_tokens,
-        **extra,
-    )
+    entry = {
+        "adapter": "openai-chat",
+        "model": _served_model_name(model, spec.model_prefixes),
+        "base_url": _chat_base_url(base_url),
+        "api_key_env": spec.api_key_env if api_key else None,
+        "temperature": 0.0,
+        "max_output_tokens": max_tokens,
+        "timeout": timeout_seconds,
+        "capabilities": {"tools": True, "context_window": 32_768},
+    }
+    llm = load_llm(spec.id, config={spec.id: entry})
     return llm, timeout_seconds
 
 

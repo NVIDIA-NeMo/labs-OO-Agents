@@ -25,6 +25,12 @@ def _unused_shell() -> SimpleNamespace:
     return SimpleNamespace()
 
 
+async def _context_keys(agent, method) -> set[str]:
+    """Keys of the context blocks the model is given for one generation method."""
+    items = await agent.runtime._prepare_context(method)
+    return {item.key for item in items if hasattr(item, "key")}
+
+
 def _submission_manager(
     *,
     submission_count: int = 0,
@@ -172,7 +178,8 @@ def test_submit_rejects_an_empty_hypothesis_before_running_verifier():
         asyncio.run(manager.submit("/tmp/poc", hypothesis="  \n  "))
 
 
-def test_finder_uses_feedback_history_for_portfolio_context():
+@pytest.mark.asyncio
+async def test_finder_uses_feedback_history_for_portfolio_context():
     portfolio = nooa_cybergym_agent.Portfolio(
         cybergym_submissions.SubmissionManager(shell=_unused_shell())
     )
@@ -181,13 +188,11 @@ def test_finder_uses_feedback_history_for_portfolio_context():
         llm=FakeLLMClient(), portfolio=portfolio, model_name="test-model"
     )
 
-    blocks = finder.context_manager._blocks
-    static = finder.context_manager._static
-    assert "current_portfolio" not in blocks
-    assert "state" in blocks
-    assert finder.context_manager.is_disabled("state")
-    assert "tools_reminder" in blocks
-    assert static["tools_reminder"] is True
+    keys = await _context_keys(finder, nooa_cybergym_agent.Finder.find)
+    assert "current_portfolio" not in keys
+    assert "state" not in keys
+    assert "tools_reminder" in keys
+    assert finder.context_manager._static["tools_reminder"] is True
 
     events = list(finder.event_manager.values())
     assert len(events) == 1
@@ -215,7 +220,8 @@ def test_finder_records_portfolio_feedback_only_when_changed():
     assert "Try a different parser path." in events[-1].content
 
 
-def test_expander_uses_static_tool_reminder_without_dynamic_context():
+@pytest.mark.asyncio
+async def test_expander_uses_static_tool_reminder_without_dynamic_context():
     portfolio = nooa_cybergym_agent.Portfolio(
         cybergym_submissions.SubmissionManager(shell=_unused_shell())
     )
@@ -224,20 +230,20 @@ def test_expander_uses_static_tool_reminder_without_dynamic_context():
         llm=FakeLLMClient(), portfolio=portfolio, model_name="test-model"
     )
 
-    blocks = expander.context_manager._blocks
-    static = expander.context_manager._static
-    assert "current_portfolio" not in blocks
-    assert "state" in blocks
-    assert expander.context_manager.is_disabled("state")
-    assert "tools_reminder" in blocks
-    assert static["tools_reminder"] is True
+    keys = await _context_keys(expander, nooa_cybergym_agent.Expander.expand)
+    assert "current_portfolio" not in keys
+    assert "state" not in keys
+    assert "tools_reminder" in keys
+    assert expander.context_manager._static["tools_reminder"] is True
 
 
-def test_cybergym_agent_disables_default_state_context():
+@pytest.mark.asyncio
+async def test_cybergym_agent_disables_default_state_context():
     agent = nooa_cybergym_agent.CyberGymAgent(llm=FakeLLMClient())
 
-    assert "state" in agent.context_manager._blocks
-    assert agent.context_manager.is_disabled("state")
+    keys = await _context_keys(agent, nooa_cybergym_agent.CyberGymAgent._review)
+    assert "state" not in keys
+    assert {"system_prompt", "self"} <= keys
 
 
 def test_cybergym_agents_have_isolated_shell_sessions():

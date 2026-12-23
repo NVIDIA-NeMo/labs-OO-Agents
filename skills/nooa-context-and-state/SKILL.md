@@ -117,7 +117,7 @@ To see the full request a method would send, `await nooa.print_prompt(agent.anal
 
 Event history is what fills the LLM's conversation window. Key model-visible event types (names have no "Event" suffix): `Task`, `Message`, `Reasoning`, `Error`, `Feedback`, `LLMResponse`, `PythonOutput`, `Summary`, `Notification`. `LLMResponse` is both the canonical assistant turn and the home of its token/cost metadata; renderers expose only its conversational fields. Runtime-only events (never shown to the LLM) include `BeforeAgentCall`/`AfterAgentCall` and `LLMCallStart`/`LLMCallEnd`.
 
-`LLMResponse.reasoning` is provider-exposed text and remains useful across model switches, where UnifiedLLM replays it as ordinary assistant text. Opaque state lives on ordered `LLMResponse.parts`; UnifiedLLM alone interprets it and replays it through a matching provider/API/model gate.
+`LLMResponse.reasoning` is provider-exposed text and remains useful across model switches, where `nooa.llm` replays it as ordinary assistant text. Opaque state lives on ordered `LLMResponse.parts`; only the `nooa.llm` adapters interpret it, and it is replayed only to the model that produced it (`replay_scope`).
 
 Pass prior `LLMResponse` objects directly in the next call's message list.
 Responses expose read-only public mapping access (`response["content"]`,
@@ -165,6 +165,8 @@ TokenBudgetSummarizer.install(agent, config=TokenBudgetConfig(max_tokens=context
 
 Summarizers are themselves agents; they inherit the host agent's LLM by default. `agent.context_stats` reports context-window usage.
 
+`TokenBudgetConfig(summary_instructions=...)` adds task-specific text to the summary request; see `docs/summarizing-history.md`.
+
 Token-budget compaction summarizes stored events independently of the context view.
 Views may separately compress selected prompt content without replacing stored history.
 
@@ -196,15 +198,12 @@ See `examples/advanced/memory.py` and `examples/quickstart/12_memory.py`.
 - Reading an expression block returns its declaration, not a value:
   `self.context["progress"]` is `Context(expr="self.format_project_state()")`.
   Call `self.format_project_state()` for the current value.
-- `self.context["k"] = None` suppresses a user, skill, `@strategy(context=...)` or `ScopedContext`
-  block from prompt rendering. Use `del self.context["k"]` / `.pop("k")` to
-  remove a user block entirely.
+- `self.context["k"] = None` hides a block and discards its stored user value.
+  Restore a user block by assigning its value or expression and prefix again.
+- Host code can use `agent.context_manager.disable(key)` / `.enable(key)` to
+  temporarily hide skill or scoped blocks while preserving their evaluation owner.
 - A bare `self.context["k"] = value` is fixed content in the volatile suffix.
   Use `Context(value, prefix=True)` for stable, cache-friendly content.
-- Legacy APIs still work but emit `DeprecationWarning`:
-  `set_static("k", v)` → `self.context["k"] = Context(v, prefix=True)`;
-  `set_dynamic("k", e)` → `Context(expr=e)`; `disable("k")` →
-  `self.context["k"] = None`; `DynamicContext(e)` → `Context(expr=e)`.
 
 ## Related skills
 

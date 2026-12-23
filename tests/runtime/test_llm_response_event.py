@@ -16,10 +16,12 @@ from typing import Any
 import pytest
 
 from nooa import Agent, Context, DynamicContext, strategy
-from nooa.llm_types import AssistantReasoning, AssistantText
+from nooa.llm import Reasoning, Text, ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.event_manager import EventManager
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # These tests inspect live blocks in the assembled request: the dynamic policy.
 pytestmark = pytest.mark.usefixtures("dynamic_live_context")
@@ -48,8 +50,8 @@ def test_durable_response_excludes_ephemeral_views() -> None:
     response = LLMResponse(
         raw_response=object(),
         parts=(
-            AssistantText(text='{"value":42}'),
-            AssistantReasoning(text="plain reasoning", native={"opaque": "provider-state"}),
+            Text(text='{"value":42}'),
+            Reasoning(text="plain reasoning", native={"opaque": "provider-state"}),
         ),
         replay_scope="responses:openai:test",
         parsed={"value": 42},
@@ -76,8 +78,8 @@ def test_opaque_state_is_not_searchable() -> None:
     manager = EventManager()
     response = LLMResponse(
         parts=(
-            AssistantText(text="public answer"),
-            AssistantReasoning(native={"encrypted_content": "provider-secret"}),
+            Text(text="public answer"),
+            Reasoning(native={"encrypted_content": "provider-secret"}),
         ),
         replay_scope="responses:openai:test",
     )
@@ -92,7 +94,7 @@ class TestLLMResponseEvent:
 
     @pytest.mark.asyncio
     async def test_fires_exactly_once_per_generate(self) -> None:
-        """Runtime records the exact response object returned by UnifiedLLM once."""
+        """Runtime records the exact response object built from the model's reply once."""
         recorded: list[LLMResponse] = []
         response = _resp(
             content='{"answer":"hi"}',
@@ -101,7 +103,7 @@ class TestLLMResponseEvent:
 
         @strategy(
             PredictStrategy(),
-            llm=FakeLLMClient(scripted_responses=[response]),
+            llm=fake_llm(response),
         )
         async def predict_fn(prompt: str) -> dict:
             """{prompt}"""
@@ -126,7 +128,10 @@ class TestLLMResponseEvent:
             _atif_exporter_var.reset(token)
 
         assert len(recorded) == 1, f"expected exactly 1 LLMResponse, got {len(recorded)}"
-        assert recorded[0] is response
+        # The recorded event is the stored turn built from the scripted reply.
+        assert recorded[0].content == response.content
+        assert recorded[0].usage.input_tokens == response.usage.input_tokens
+        assert recorded[0].usage.output_tokens == response.usage.output_tokens
 
     @pytest.mark.asyncio
     async def test_payload_carries_model_tokens_cost_generation_id(self) -> None:
@@ -135,19 +140,17 @@ class TestLLMResponseEvent:
 
         @strategy(
             PredictStrategy(),
-            llm=FakeLLMClient(
-                scripted_responses=[
-                    _resp(
-                        content='{"v":1}',
-                        usage={
-                            "prompt_tokens": 100,
-                            "completion_tokens": 20,
-                            "cached_tokens": 30,
-                            "cost": 0.0042,
-                        },
-                        reasoning="I think...",
-                    )
-                ]
+            llm=fake_llm(
+                _resp(
+                    content='{"v":1}',
+                    usage={
+                        "prompt_tokens": 100,
+                        "completion_tokens": 20,
+                        "cached_tokens": 30,
+                        "cost": 0.0042,
+                    },
+                    reasoning="I think...",
+                ),
             ),
         )
         async def predict_fn(prompt: str) -> dict:
@@ -195,14 +198,12 @@ class TestLLMResponseEvent:
 
         @strategy(
             PredictStrategy(),
-            llm=FakeLLMClient(
-                scripted_responses=[
-                    _resp(
-                        content='{"ok":true}',
-                        tool_calls=tcs,
-                        usage={"prompt_tokens": 1, "completion_tokens": 1},
-                    )
-                ]
+            llm=fake_llm(
+                _resp(
+                    content='{"ok":true}',
+                    tool_calls=tcs,
+                    usage={"prompt_tokens": 1, "completion_tokens": 1},
+                ),
             ),
         )
         async def predict_fn() -> dict:
@@ -242,7 +243,7 @@ class TestLLMResponseEvent:
 
         @strategy(
             PredictStrategy(),
-            llm=FakeLLMClient(scripted_responses=[_resp(content='{"v":1}', usage=None)]),
+            llm=fake_llm(_resp(content='{"v":1}', usage=None)),
         )
         async def predict_fn() -> dict:
             """Do something."""
@@ -273,11 +274,11 @@ class TestLLMResponseEvent:
     ) -> None:
         """Trailing view blocks remain available to ATIF without changing prompts."""
         recorded: list[LLMResponse] = []
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(content='{"v":1}')])
+        scripted_llm = fake_llm(_resp(content='{"v":1}'))
 
         class TestAgent(
             Agent,
-            llm=fake_llm,
+            llm=scripted_llm,
             context={"live": DynamicContext("'current-value'")},
         ):
             @strategy(PredictStrategy())
@@ -296,15 +297,18 @@ class TestLLMResponseEvent:
         )
         assert "<context>" not in recorded[0].dynamic_context
         assert "</context>" not in recorded[0].dynamic_context
-        assert recorded[0].dynamic_context == fake_llm.last_messages[-1]["content"]
+        assert (
+            recorded[0].dynamic_context
+            == request_messages(scripted_llm.requests[-1].turns)[-1]["content"]
+        )
 
     @pytest.mark.asyncio
     async def test_block_named_context_does_not_replace_dynamic_context(self) -> None:
         """A user block keyed "context" is one trailing block among the others."""
         recorded: list[LLMResponse] = []
-        fake_llm = FakeLLMClient(scripted_responses=[_resp(content='{"v":1}')])
+        scripted_llm = fake_llm(_resp(content='{"v":1}'))
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             # Decorator Context blocks come last, so this one ends the request.
             @strategy(PredictStrategy(), context={"context": Context("only-me")})
             async def run(self) -> dict:
@@ -317,7 +321,10 @@ class TestLLMResponseEvent:
 
         assert recorded[0].dynamic_context.endswith("<context>\nonly-me\n</context>")
         assert "<state" in recorded[0].dynamic_context
-        assert recorded[0].dynamic_context == fake_llm.last_messages[-1]["content"]
+        assert (
+            recorded[0].dynamic_context
+            == request_messages(scripted_llm.requests[-1].turns)[-1]["content"]
+        )
 
 
 class TestAtifExporterContextVar:
@@ -346,7 +353,7 @@ class TestAtifExporterContextVar:
 
         @strategy(
             PredictStrategy(),
-            llm=FakeLLMClient(scripted_responses=[_resp(content='{"v":1}')]),
+            llm=fake_llm(_resp(content='{"v":1}')),
         )
         async def fn() -> dict:
             """Do something."""
@@ -379,11 +386,9 @@ class TestAtifExporterContextVar:
 
         @strategy(
             PredictStrategy(),
-            llm=FakeLLMClient(
-                scripted_responses=[
-                    _resp(content='{"v":1}'),
-                    _resp(content='{"v":2}'),
-                ]
+            llm=fake_llm(
+                _resp(content='{"v":1}'),
+                _resp(content='{"v":2}'),
             ),
         )
         async def fn() -> dict:

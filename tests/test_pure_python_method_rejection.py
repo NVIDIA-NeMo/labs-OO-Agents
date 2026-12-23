@@ -5,8 +5,8 @@
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
 class SampleAgent(Agent):
@@ -31,10 +31,9 @@ async def test_llm_defining_target_method_triggers_error_and_retry():
     2. System rejects it with error message (because of other non-function code)
     3. LLM sees error and provides correct implementation with return statement
     """
-    llm = FakeLLMClient.with_code_responses(
-        [
-            # First attempt: LLM defines target method WITH other non-function code (will be rejected)
-            """
+    llm = fake_llm(
+        # First attempt: LLM defines target method WITH other non-function code (will be rejected)
+        """
 
 
 async def _helper(self, item: str) -> str:
@@ -49,15 +48,14 @@ async def process_data(self, items: list[str]) -> list[str]:
 
 print("done")  # Other non-function code - causes rejection
 """,
-            # Second attempt: LLM sees error, provides correct inline implementation.
-            # call the helper as a plain callable — ``helper(self, item)``.
-            """
+        # Second attempt: LLM sees error, provides correct inline implementation.
+        # call the helper as a plain callable — ``helper(self, item)``.
+        """
 results = []
 for item in items:
     results.append(await _helper(self, item))
 return results
 """,
-        ]
     )
 
     my_agent = SampleAgent(llm=llm)
@@ -70,15 +68,14 @@ return results
     assert not hasattr(my_agent, "_helper")
 
     # Verify that both responses were used (first was rejected due to other code, second succeeded)
-    assert llm.call_count == 2, "Should have used both LLM responses (rejection + retry)"
+    assert len(llm.requests) == 2, "Should have used both LLM responses (rejection + retry)"
 
 
 @pytest.mark.asyncio
 async def test_helper_methods_are_not_rejected():
     """Test that helper methods with different names are installed correctly."""
-    llm = FakeLLMClient.with_code_responses(
-        [
-            """
+    llm = fake_llm(
+        """
 # Define helpers with different names (should be accepted).
 # helpers are plain callables — call as helper(self, ...), not self.helper(...).
 async def _helper1(self, x: str) -> str:
@@ -93,8 +90,7 @@ result = []
 result.append(await _helper1(self, items[0]))
 result.append(await _helper2(self, items[1]))
 return result
-"""
-        ]
+""",
     )
 
     my_agent = SampleAgent(llm=llm)
@@ -109,21 +105,19 @@ return result
 @pytest.mark.asyncio
 async def test_multiple_rejected_methods_in_error_message():
     """Test that when method is wrapped in function definition with other code, it gets rejected."""
-    llm = FakeLLMClient.with_code_responses(
-        [
-            # Try to define target method WITH other top-level code (will be rejected)
-            """
+    llm = fake_llm(
+        # Try to define target method WITH other top-level code (will be rejected)
+        """
 # Some comment
 async def process_data(self, items: list[str]) -> list[str]:
     return [item.upper() for item in items]
 # More code
 print("done")
 """,
-            # Retry with correct approach
-            """
+        # Retry with correct approach
+        """
 return [item.upper() for item in items]
 """,
-        ]
     )
 
     my_agent = SampleAgent(llm=llm)
@@ -132,7 +126,7 @@ return [item.upper() for item in items]
     assert result == ["TEST"]
 
     # Verify that both responses were used (first was rejected due to other top-level code, second succeeded)
-    assert llm.call_count == 2, "Should have used both LLM responses"
+    assert len(llm.requests) == 2, "Should have used both LLM responses"
 
 
 @pytest.mark.asyncio
@@ -159,7 +153,7 @@ async def test_function_body_extraction_when_wrapped_in_function_definition():
     return "Hello, world!"
 """
 
-    llm = FakeLLMClient.with_code_responses([wrapped_code])
+    llm = fake_llm(wrapped_code)
 
     agent_instance = TestAgent(llm=llm)
     result = await agent_instance.process()
@@ -213,7 +207,7 @@ async def find_negative_sentiment(self) -> str:
     return ""
 """
 
-    llm = FakeLLMClient.with_code_responses([wrapped_code])
+    llm = fake_llm(wrapped_code)
 
     agent_instance = SentimentAgent(llm=llm)
     result = await agent_instance.find_negative_sentiment()
@@ -259,21 +253,19 @@ async def test_llm_calling_current_method_is_rejected():
             ...
 
     # LLM first tries to call itself (rejected), then provides correct code
-    llm = FakeLLMClient.with_code_responses(
-        [
-            # First call - LLM wrongly tries to call itself (will be rejected)
-            """
+    llm = fake_llm(
+        # First call - LLM wrongly tries to call itself (will be rejected)
+        """
 self.call_count += 1
 # Wrong! This calls the same method we're implementing
 result = await self.calculate(x)
 return result
 """,
-            # Second call - LLM corrects itself after rejection feedback
-            """
+        # Second call - LLM corrects itself after rejection feedback
+        """
 self.call_count += 1
 return x * 2
 """,
-        ]
     )
 
     agent = RecursionTestAgent(llm=llm)
@@ -283,7 +275,7 @@ return x * 2
     assert agent.call_count == 1, "Should have executed once (after retry)"
     assert result == 10, f"Expected 10, got {result}"
     # LLM was called twice (first rejected, second succeeded)
-    assert llm.call_count == 2
+    assert len(llm.requests) == 2
 
 
 @pytest.mark.asyncio
@@ -308,20 +300,18 @@ async def test_recursive_call_rejected_with_clear_error():
             ...
 
     # First response has recursive call (rejected), second is correct
-    llm = FakeLLMClient.with_code_responses(
-        [
-            # First call - generates recursive call (will be rejected)
-            """
+    llm = fake_llm(
+        # First call - generates recursive call (will be rejected)
+        """
 self.generation_count += 1
 result = await self.double(x)  # Rejected - would cause infinite recursion
 return result
 """,
-            # Second call - correct implementation after feedback
-            """
+        # Second call - correct implementation after feedback
+        """
 self.generation_count += 1
 return x * 2
 """,
-        ]
     )
 
     agent = RecursionTestAgent(llm=llm)
@@ -332,7 +322,7 @@ return x * 2
     # Correct result
     assert result == 10, f"Expected 10, got {result}"
     # LLM was called twice (first rejected, second succeeded)
-    assert llm.call_count == 2
+    assert len(llm.requests) == 2
 
 
 if __name__ == "__main__":

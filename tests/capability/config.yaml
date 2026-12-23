@@ -59,14 +59,8 @@ target_files:
   - agents/strategy.py  # Relative to this config file
 
 # =============================================================================
-# MODELS — resolved from the unifiedllm registry.
-#
-# NVIDIA-internal aliases (claude-haiku-azure, nemotron3-nano-30b, gpt-5.2, etc.)
-# ship in the nemo-oo-agents-nvidia package; install it (or the [nvidia]
-# extra) and the aliases resolve automatically. Run
-# `nooa config show` to inspect which YAML files are loading.
-#
-# Any model name supported by litellm also works as-is.
+# MODELS — aliases from the model_config.yaml chain. Run `nooa config show`
+# to see which files load.
 # =============================================================================
 
 # 8-model matrix: (Gemini, Nemotron, Claude, OpenAI) × (Big, Small).
@@ -493,7 +487,7 @@ test_suite:
           The agent has self.notes with add_note() and render_notes() methods.
           It should have pinned rendered notes into context so they're visible
           in subsequent calls, using either:
-          - self.context.set_dynamic("notes", "self.notes.render_notes()")  [preferred]
+          - self.context.set("notes", expr="self.notes.render_notes()")  [preferred]
           - self.context["notes"] = self.notes.render_notes()  [also acceptable]
 
           Return passed=true if:

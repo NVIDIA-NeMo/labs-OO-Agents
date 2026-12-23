@@ -8,7 +8,7 @@ compatibility: nooa package; [mcp] extra for MCP
 
 For model onboarding or diagnostics, use
 [nooa-connect](../nooa-connect/SKILL.md), the canonical permission-first headless
-guide. Adding tools/skills does not authorize model checks or registry writes.
+guide. Adding tools/skills does not authorize model checks or model config writes.
 
 ## Methods are the tools
 
@@ -108,10 +108,20 @@ class ConfluenceAgent(Agent, llm=llm):
         ...
 ```
 
-MCP tools appear alongside regular methods — the LLM calls them like any other attribute. Servers are configured in `.mcp.json` (VS Code/Claude Code format). Transports: stdio, SSE, streamable-http; OAuth supported (`nooa.mcp.OAuthConfig`).
+MCP tools appear alongside regular methods — the LLM calls them like any other attribute. Servers are configured in `.mcp.json` (VS Code/Claude Code format). Transports: stdio, SSE, streamable-http; OAuth supported through the MCP SDK's provider (`nooa.mcp.oauth_provider`).
 
 Each returned `MCPTool` owns a client/connection. Treat it as stateful and keep
-it per agent instance, just like `ShellTools`.
+it per agent instance, just like `ShellTools`. Over stdio and streamable HTTP
+it keeps one session with its server open from its first call, whichever event
+loop or thread the calls come from (the session belongs to the tool's owner,
+which runs on a thread of its own), so the server's per-session state (a
+browser page, a stdio process) lasts across calls. Over SSE it opens a new session for each call: no server-session
+state carries over from one call to the next. Close it with
+`await nooa.mcp.close_tool(tool)` (for good); a tool that is dropped closes its session too.
+Calls are fire and forget: a call is never sent twice. One whose session could not open
+fails "was not sent"; one that failed after it was sent fails "its outcome is unknown, so it
+was not repeated": check whether it took effect before calling it again. Only a tool the
+server marks read-only (`readOnlyHint`) is resent, once, when the server lost its session (HTTP 404).
 
 Agent documentation parses `__init__` and infers direct constructor assignments
 such as `self.shell = ShellTools(...)` or `self.frontend = TextSkill(...)`.
@@ -124,6 +134,40 @@ activation handles dynamically discovered skills explicitly.
 literal. If a server needs a secret, resolve it in trusted caller code and pass
 the resulting URL, header, argument, or environment value directly to
 `MCPManager.create_from_server()`.
+
+### OAuth settings for a URL server
+
+For an HTTP or SSE server without an `Authorization` header,
+`create_from_server` signs in through the MCP SDK's OAuth provider. Besides
+`oauth_client_id`, `oauth_redirect_uri` and `oauth_scope`, a `.mcp.json` (or
+inline `servers`) entry takes:
+
+| Setting | Values | Default | What it does |
+| --- | --- | --- | --- |
+| `oauth_grant` | `"authorization_code"`, `"client_credentials"` | `"authorization_code"` | `authorization_code`: a person signs in in the browser. `client_credentials`: a machine identity; tokens come from the configured client ID and secret with no browser and no client registration, and renew unattended. Needs `oauth_client_id` and `oauth_client_secret`; any other value is an error. |
+| `oauth_client_secret` | string | none | The secret of the pre-registered `oauth_client_id`. Without it, a configured client is a public client. |
+| `oauth_authorization_server` | issuer URL | none: the MCP server's own origin | Pins the only authorisation server the client uses. A server that names another one is refused. |
+
+```json
+{"mcpServers": {"ci-tools": {
+  "url": "https://mcp.example.com/mcp",
+  "oauth_grant": "client_credentials",
+  "oauth_client_id": "ci-bot",
+  "oauth_client_secret": "...",
+  "oauth_authorization_server": "https://login.example.com/tenant"
+}}}
+```
+
+Security: the client secret is sent only to the pinned
+`oauth_authorization_server`, or, without a pin, only to an authorisation
+server on the MCP server's own origin (`scheme://host[:port]`); a server that
+advertises any other authorisation server gets an error, never the secret.
+Refresh tokens also go only to the issuer that issued them. Tokens are cached in
+`~/.config/nooa/mcp_oauth.json`; a machine token is cached apart from a
+person's sign-in for the same URL, and the two grants never use each other's
+tokens. `${VAR}` stays literal here too: pass a real secret from trusted code
+through inline `servers` rather than writing it into a shared `.mcp.json`.
+Atom's `.mcp.json` and `atom.mcp_servers` do not accept these three settings.
 
 ## Multimodal media
 
@@ -143,8 +187,9 @@ img = Image.from_file("photo.png")     # also .from_bytes(media_type=...), .from
 await MediaAgent().describe(img)
 ```
 
-Set the model's `media_inputs` to the formats your provider accepts, such as
-`[image, pdf]`. Formats left out are replaced with text notices in requests.
+The model takes the media kinds listed in its entry's `capabilities.media_input`
+(such as `image` and `pdf`). Kinds left out are replaced with text notices in
+requests.
 
 Predict and default CodeAct attach direct media arguments. While CodeAct runs,
 use `show(obj)` for media created by generated code or tools. Outside execution,

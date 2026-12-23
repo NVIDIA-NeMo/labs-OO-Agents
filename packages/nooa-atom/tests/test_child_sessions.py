@@ -914,7 +914,7 @@ async def test_a_queued_outcome_is_withdrawn_by_wait_after_a_reload(
     atom_models.scripts["kid"] = [_result("QUEUED")]
     # The parent is busy in a blocked turn, so the result stays queued on delegates.
     started, _block = fresh_events()
-    atom_models.llms[None]._response_queue.append(cell(BLOCKING))
+    atom_models.llms[None].fake.extend([cell(BLOCKING)])
     await root.submit("block")
     await asyncio.wait_for(started.wait(), TIMEOUT)
     ref = await root._agent.session.delegate("kid", "work", kept=True, name="kid")
@@ -1458,7 +1458,7 @@ async def test_wait_after_answering_a_queued_question_returns_the_next_outcome(
     root = await atom_registry.create(atom_options)
     atom_models.scripts["asker"] = [cell(ASK), work_done("used main")]
     started, block = fresh_events()
-    atom_models.llms[None]._response_queue.append(cell(BLOCKING))
+    atom_models.llms[None].fake.extend([cell(BLOCKING)])
     await root.submit("block")
     await asyncio.wait_for(started.wait(), TIMEOUT)
     port = root._agent.session
@@ -1483,7 +1483,7 @@ async def test_a_failed_answer_leaves_the_question_pending(
     root = await atom_registry.create(atom_options)
     atom_models.scripts["asker"] = [cell(ASK), work_done("used main")]
     started, block = fresh_events()
-    atom_models.llms[None]._response_queue.append(cell(BLOCKING))
+    atom_models.llms[None].fake.extend([cell(BLOCKING)])
     await root.submit("block")
     await asyncio.wait_for(started.wait(), TIMEOUT)
     port = root._agent.session

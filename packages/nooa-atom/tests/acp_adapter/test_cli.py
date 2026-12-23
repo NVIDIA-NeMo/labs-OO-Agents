@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The nooa-atom command line: model, agent, sessions directory, tee."""
 
+import pathlib
+import re
 import shutil
 import subprocess
 
@@ -26,11 +28,11 @@ def served(monkeypatch):
 def requested(monkeypatch):
     calls: list = []
 
-    def fake_client(name, workspace, **kwargs):
-        calls.append((name, kwargs))
+    def fake_load(name, workspace, **settings):
+        calls.append((name, settings))
         return name
 
-    monkeypatch.setattr("nooa_atom.workspace.models.workspace_llm_client", fake_client)
+    monkeypatch.setattr("nooa_atom.agent.factory.load_workspace_llm", fake_load)
     return calls
 
 
@@ -38,14 +40,22 @@ def _invoke(args, **kwargs):
     return click.testing.CliRunner().invoke(command, args, **kwargs)
 
 
+def _models(path, **aliases):
+    (path / ".nooa").mkdir(exist_ok=True)
+    lines = ["models:"]
+    for alias, model in aliases.items():
+        lines += [f"  {alias}:", "    adapter: openai-chat", f"    model: {model}"]
+    (path / ".nooa" / "model_config.yaml").write_text("\n".join(lines) + "\n")
+
+
+NO_SETTINGS = {"reasoning_level": None, "max_output_tokens": None}
+
+
 def test_without_a_model_the_first_configured_one_is_used(monkeypatch, served, requested, tmp_path):
     monkeypatch.delenv("NOOA_MODEL", raising=False)
     assert _invoke([]).exit_code == 0
     assert served["model"] is None
-    (tmp_path / ".nooa").mkdir()
-    (tmp_path / ".nooa" / "llm_config.yaml").write_text(
-        "models:\n  first:\n    model_name: openai/a\n  second:\n    model_name: openai/b\n"
-    )
+    _models(tmp_path, first="openai/a", second="openai/b")
     served["llm_factory"](None, tmp_path)
     assert requested[-1][0] == "first"
 
@@ -54,33 +64,25 @@ def test_the_model_comes_from_the_environment(monkeypatch, served, requested, tm
     monkeypatch.setenv("NOOA_MODEL", "env-model")
     assert _invoke([]).exit_code == 0
     assert served["model"] == "env-model"
-    # The factory builds the alias a session asks for, else the default.
+    # The factory loads the alias a session asks for, else the default.
     served["llm_factory"](None, tmp_path)
-    served["llm_factory"]("other", tmp_path)
-    assert requested == [("env-model", {"client_type": None}), ("other", {"client_type": None})]
-
-
-def test_client_type_and_the_nvidia_key_reach_the_client(monkeypatch, served, requested, tmp_path):
-    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test")
-    monkeypatch.setenv("NOOA_MODEL", "nvidia_nim/some/model")
-    result = _invoke(["--client-type", "responses"])
-    assert result.exit_code == 0, result.output
-    served["llm_factory"](None, tmp_path)
-    served["llm_factory"]("openai/gpt", tmp_path)
+    served["llm_factory"]("other", tmp_path, reasoning_level="high")
     assert requested == [
-        ("nvidia_nim/some/model", {"client_type": "responses", "api_key": "nvapi-test"}),
-        ("openai/gpt", {"client_type": "responses"}),
+        ("env-model", NO_SETTINGS),
+        ("other", {**NO_SETTINGS, "reasoning_level": "high"}),
     ]
 
 
+def test_the_old_client_type_option_is_gone(served):
+    assert _invoke(["--client-type", "responses"]).exit_code != 0
+
+
 def test_the_factory_reads_the_session_workspace_configuration(served, tmp_path, monkeypatch):
-    monkeypatch.delenv("NEMO_OO_LLM_CONFIG", raising=False)
-    (tmp_path / ".nooa").mkdir()
-    (tmp_path / ".nooa" / "llm_config.yaml").write_text(
-        "models:\n  mine:\n    model_name: openai/mine-model\n"
-    )
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    _models(tmp_path, mine="mine-model")
     assert _invoke([]).exit_code == 0
-    assert served["llm_factory"]("mine", tmp_path).model == "openai/mine-model"
+    assert served["llm_factory"]("mine", tmp_path).model == "mine-model"
 
 
 def test_a_relative_agent_file_is_resolved_where_the_command_runs(served, tmp_path, monkeypatch):
@@ -133,3 +135,12 @@ def test_nooa_atom_runs():
     result = subprocess.run([path, "atom", "--help"], capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stderr
     assert "Serve NOOA Atom over ACP" in result.stdout
+
+
+def test_the_router_guide_lists_only_real_shared_options():
+    guide = pathlib.Path(__file__).parents[2] / "docs" / "acp-router.md"
+    text = " ".join(guide.read_text().split())
+    shared = text.split("The shared options are", 1)[1].split("The router starts", 1)[0]
+    documented = set(re.findall(r"`(--[a-z-]+)`", shared))
+    accepted = {opt for param in command.params for opt in param.opts}
+    assert documented and documented <= accepted
