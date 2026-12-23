@@ -492,3 +492,24 @@ async def test_closing_the_adapter_removes_empty_sessions_and_keeps_used_ones(
     await adapter.close()
     assert store.path_for(used).exists()
     assert not store.path_for(empty).exists()
+
+
+async def test_closing_the_adapter_keeps_a_session_whose_turns_came_from_another_queue(
+    make_adapter, workspace
+):
+    """A session the client never wrote to is not empty when the agent replied in it.
+
+    An agent that takes its work from a skill's channel (a chat inbox) has
+    turns and replies but no user message. Deleting its file at shutdown lost
+    the whole conversation at every restart.
+    """
+    adapter = await make_adapter(ScriptedModels())
+    woken = (await adapter.new_session(cwd=str(workspace), mcp_servers=[])).session_id
+    empty = (await adapter.new_session(cwd=str(workspace), mcp_servers=[])).session_id
+    session, _bridge = adapter._followed(woken)
+    assert session.info.turn_count == 0
+    session.info.reply_count += 1  # as a turn woken by a notification channel leaves it
+    store = SessionStore(sessions_root(workspace))
+    await adapter.close()
+    assert store.path_for(woken).exists()
+    assert not store.path_for(empty).exists()

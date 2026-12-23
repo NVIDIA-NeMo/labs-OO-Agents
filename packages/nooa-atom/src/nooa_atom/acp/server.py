@@ -879,7 +879,7 @@ class AtomACPAgent:
             (registry, session.id)
             for registry in self._registries.values()
             for session in registry.sessions.values()
-            if session.parent_id is None and session.info.turn_count == 0
+            if session.parent_id is None and _never_used(session.info)
         ]
         await _close_in_order(
             *(registry.close_all for registry in self._registries.values()),
@@ -2205,8 +2205,18 @@ def _slash_invocation(text: str) -> tuple[str, str] | None:
     return name, parts[1] if len(parts) == 2 else ""
 
 
+def _never_used(info: Any) -> bool:
+    """Whether nothing ever happened in the session: no user message and no reply.
+
+    A user message alone is not the test. An agent that works from a queue
+    other than the client's, such as a skill's inbox channel, has turns and
+    replies in a session the client never wrote to.
+    """
+    return info.turn_count == 0 and info.reply_count == 0
+
+
 async def _discard_empty(registry: SessionRegistry, session_id: str) -> None:
-    """At shutdown, a root session the client never wrote to leaves no file.
+    """At shutdown, a root session nothing ever happened in leaves no file.
 
     Clients open sessions they then abandon (a picker, a restart); without
     this the store fills with files that list nothing. Only at shutdown: a
