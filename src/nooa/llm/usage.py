@@ -2,21 +2,26 @@
 # SPDX-License-Identifier: Apache-2.0
 """Counting the tokens that ``LLM`` calls use.
 
-Each ``LLM.acall`` and ``LLM.call`` adds its reply's usage to one
-``UsageCounter``: the ``usage`` counter the ``LLM`` was built with, else the
-current one set by ``counting_usage``, else none. An inner counter replaces
-the outer one for its calls; it does not add to it. A reply that ends in
-``OutputLimit``, ``Refused`` or ``InvalidOutput`` adds the usage of its
-partial response (it was still paid for); another failure adds nothing. A
-call is counted once, for its final reply, not for each retry.
+Each ``LLM.acall`` and ``LLM.call``, and each ``DecisionModel.adecide`` and
+``DecisionModel.decide``, adds its reply's usage to every active
+``UsageCounter``: the counters of all the ``counting_usage`` blocks it runs
+in. Nested counters are inclusive: an outer counter also counts the calls
+made inside an inner block. A counter active twice (the same object in two
+nested blocks) counts each reply once. A reply that ends in ``OutputLimit``,
+``Refused`` or ``InvalidOutput`` adds the usage of its partial response (it
+was still paid for); another failure adds nothing. A call is counted once,
+for its final reply, not for each retry.
 
-The current counter lives in a context variable: the asyncio tasks started
-inside the block share it, and concurrent runs with their own block stay
+The active counters live in a context variable: the asyncio tasks started
+inside a block share them, and concurrent runs with their own block stay
 apart::
 
     with counting_usage() as usage:
         await llm.acall(request)
-    usage.as_dict()  # {"input_tokens": 120, "output_tokens": 7}
+        with counting_usage() as inner:
+            await llm.acall(request)
+    usage.as_dict()  # both calls
+    inner.as_dict()  # the second call only
 """
 
 from __future__ import annotations
@@ -65,15 +70,27 @@ def _plus(total: int | None, value: int | None) -> int | None:
     return None if total is None or value is None else total + value
 
 
-_current: ContextVar[UsageCounter | None] = ContextVar("nooa_llm_usage_counter", default=None)
+_active: ContextVar[tuple[UsageCounter, ...]] = ContextVar("nooa_llm_usage_counters", default=())
 
 
 @contextmanager
 def counting_usage(counter: UsageCounter | None = None) -> Iterator[UsageCounter]:
-    """Make ``counter`` (default: a new one) the current counter inside the ``with`` block and yield it."""
+    """Add ``counter`` (default: a new one) to the active counters inside the ``with`` block and yield it.
+
+    The enclosing blocks' counters stay active: they count the block's calls too.
+    """
     counter = UsageCounter() if counter is None else counter
-    token = _current.set(counter)
+    token = _active.set((*_active.get(), counter))
     try:
         yield counter
     finally:
-        _current.reset(token)
+        _active.reset(token)
+
+
+def add_usage(usage: LLMUsage | None) -> None:
+    """Add one reply's usage to each active counter, once per counter object."""
+    seen: set[int] = set()
+    for counter in _active.get():
+        if id(counter) not in seen:
+            seen.add(id(counter))
+            counter.add(usage)

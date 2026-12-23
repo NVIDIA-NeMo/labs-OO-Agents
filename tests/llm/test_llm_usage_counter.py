@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""``LLM`` counts the token usage of its calls in a ``UsageCounter``.
+"""``LLM`` counts the token usage of its calls in the active ``UsageCounter``s.
 
-The counter is the one the ``LLM`` was built with, else the current one set
-with ``counting_usage``, else none.
+The active counters are those of every enclosing ``counting_usage`` block.
 """
 
 import asyncio
@@ -22,18 +21,13 @@ from nooa.llm import (
     UsageCounter,
     counting_usage,
 )
-from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
+from nooa.llm.testing import fake_llm
 
 REQUEST = LLMRequest(turns=(Input(parts=("hi",)),))
 
 
 def _usage(input_tokens, output_tokens):
     return LLMUsage(input_tokens=input_tokens, output_tokens=output_tokens)
-
-
-def _counted_llm(*script, usage, counter):
-    """A fake ``LLM`` built with its own ``usage`` counter."""
-    return FakeLLM(FakeAdapter(*script, usage=usage), usage=counter)
 
 
 def test_a_counter_adds_usage_and_an_unknown_part_makes_the_total_unknown():
@@ -48,36 +42,26 @@ def test_a_counter_adds_usage_and_an_unknown_part_makes_the_total_unknown():
     assert counter.as_dict() == {"input_tokens": None, "output_tokens": None}
 
 
-@pytest.mark.asyncio
-async def test_the_llm_counts_into_its_own_counter():
-    counter = UsageCounter()
-    llm = _counted_llm("a", "b", usage=_usage(10, 2), counter=counter)
-    await llm.acall(REQUEST)
-    await llm.acall(REQUEST)
-    assert counter.as_dict() == {"input_tokens": 20, "output_tokens": 4}
-
-
-def test_the_llm_counts_into_the_current_counter_and_an_inner_one_replaces_it():
-    llm = fake_llm("a", "b", "c", usage=_usage(5, 1))
+def test_an_outer_counter_also_counts_the_calls_of_an_inner_block():
+    llm = fake_llm("x", "a", "b", usage=_usage(10, 2))
+    nested = fake_llm("c", usage=_usage(12, 4))
     llm.call(REQUEST)  # no counter: not counted anywhere
     outer = UsageCounter()
     with counting_usage(outer) as given:
         assert given is outer
+        llm.call(REQUEST)
         with counting_usage() as inner:
-            llm.call(REQUEST)
-        llm.call(REQUEST)  # the outer counter is current again
-    assert inner.as_dict() == {"input_tokens": 5, "output_tokens": 1}
-    assert outer.as_dict() == {"input_tokens": 5, "output_tokens": 1}
+            nested.call(REQUEST)
+    assert inner.as_dict() == {"input_tokens": 12, "output_tokens": 4}
+    assert outer.as_dict() == {"input_tokens": 22, "output_tokens": 6}
 
 
 @pytest.mark.asyncio
-async def test_the_llm_s_own_counter_wins_over_the_current_one():
-    own = UsageCounter()
-    llm = _counted_llm("a", usage=_usage(7, 3), counter=own)
-    with counting_usage() as current:
+async def test_a_counter_active_twice_counts_each_reply_once():
+    llm = fake_llm("a", usage=_usage(7, 3))
+    with counting_usage() as counter, counting_usage(counter):
         await llm.acall(REQUEST)
-    assert own.as_dict() == {"input_tokens": 7, "output_tokens": 3}
-    assert current.as_dict() == {"input_tokens": 0, "output_tokens": 0}
+    assert counter.as_dict() == {"input_tokens": 7, "output_tokens": 3}
 
 
 @pytest.mark.asyncio

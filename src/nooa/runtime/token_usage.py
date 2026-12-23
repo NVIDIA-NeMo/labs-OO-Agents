@@ -19,21 +19,23 @@ from __future__ import annotations
 
 from typing_extensions import deprecated
 
-from nooa.llm.usage import UsageCounter
-from nooa.llm.usage import _current as _current_usage
+from nooa.llm.usage import UsageCounter, _active
 
 __all__ = ["get_task_tokens", "start_task_tokens"]
 
 
 @deprecated("use nooa.llm.counting_usage")
 def start_task_tokens() -> None:
-    """Make a new counter current for the rest of this context."""
-    _current_usage.set(UsageCounter())
+    """Add a new counter to the active counters for the rest of this context.
+
+    The counters already active stay active, as with ``counting_usage``.
+    """
+    _active.set((*_active.get(), UsageCounter()))
 
 
 @deprecated("use nooa.llm.counting_usage")
 def get_task_tokens() -> dict[str, int | None]:
-    """The current counter's totals as ``n_input_tokens`` / ``n_output_tokens`` (zeros when none is set)."""
-    counter = _current_usage.get()
-    totals = {"input_tokens": 0, "output_tokens": 0} if counter is None else counter.as_dict()
+    """The innermost active counter's totals as ``n_input_tokens`` / ``n_output_tokens`` (zeros when none is active)."""
+    counters = _active.get()
+    totals = counters[-1].as_dict() if counters else {"input_tokens": 0, "output_tokens": 0}
     return {"n_input_tokens": totals["input_tokens"], "n_output_tokens": totals["output_tokens"]}

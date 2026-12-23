@@ -28,6 +28,8 @@ from nooa.llm.capabilities import Capabilities, normalized_mime
 from nooa.llm.errors import BadRequest, MediaLimit, MediaRejected
 from nooa.llm.limiter import Limiter
 from nooa.llm.llm import RetrySettings
+from nooa.llm.types import LLMUsage
+from nooa.llm.usage import add_usage
 
 if TYPE_CHECKING:
     from nooa.decisions.requests import DecisionRequest, DecisionResponse
@@ -54,12 +56,20 @@ class DecisionModel:
 
     Before any call, the request is checked (see ``adecide``), so a request
     the model can't take fails without a network call.
+
+    Each ``adecide`` and ``decide`` adds the reply's ``input_tokens`` and
+    ``output_tokens`` to every active usage counter (see
+    ``nooa.llm.usage``); a count the reply doesn't report is unknown.
     """
 
     provides_probabilities: ClassVar[bool] = True
     """Whether the answers carry real probabilities: the decision adapters
     return the provider's; a decision model built on a chat model sets it
     ``False``."""
+
+    _counts_usage: ClassVar[bool] = True
+    """Whether this class adds its replies' usage to the active counters; a
+    decision model whose own ``LLM`` already counts its calls sets it ``False``."""
 
     def __init__(
         self,
@@ -120,7 +130,7 @@ class DecisionModel:
                 limiter=self._limiter,
                 limiter_key=self._limiter_key,
             )
-            return _checked(response)
+            return self._counted(_checked(response))
         except Exception as exc:
             raise_as_failure(exc)
 
@@ -138,9 +148,15 @@ class DecisionModel:
                 retry=self._retry,
                 sleep_sync=self._sleep_sync,
             )
-            return _checked(response)
+            return self._counted(_checked(response))
         except Exception as exc:
             raise_as_failure(exc)
+
+    def _counted(self, response: DecisionResponse) -> DecisionResponse:
+        """Add ``response``'s usage to the active counters (unless ``_counts_usage`` is off) and return it."""
+        if self._counts_usage:
+            add_usage(_usage(response.usage))
+        return response
 
     def _check(self, request: DecisionRequest) -> None:
         """Check ``request`` against the capabilities; see ``adecide``."""
@@ -309,6 +325,18 @@ def check_decision_images(request: DecisionRequest, capabilities: Capabilities) 
         media.validate_attachments(attachments)
     except ValueError as exc:  # the structure passed check_decision_attachments
         raise MediaRejected(f"invalid decision image: {exc}") from exc
+
+
+def _usage(usage: object) -> LLMUsage:
+    """The token counts of a decision reply's ``usage`` mapping; one not reported (or invalid) is unknown."""
+
+    def count(key: str) -> int | None:
+        value = usage.get(key) if isinstance(usage, dict) else None
+        return (
+            value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+        )
+
+    return LLMUsage(input_tokens=count("input_tokens"), output_tokens=count("output_tokens"))
 
 
 def _checked(response: object) -> DecisionResponse:

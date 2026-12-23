@@ -47,6 +47,39 @@ async def test_circular_debug_value_does_not_prevent_success_or_verifier_answer(
 
 
 @pytest.mark.asyncio
+async def test_tokens_counted_in_the_agent_s_own_usage_block_reach_the_result(
+    monkeypatch, tmp_path
+):
+    from nooa.llm import Input, LLMRequest, LLMUsage, counting_usage
+    from nooa.llm.testing import fake_llm
+    from nooa.runtime.event_manager import EventManager
+
+    results = []
+
+    class CountingAgent:
+        def __init__(self, llm):
+            self.event_manager = EventManager()
+
+        async def _run_evaluation(self, task_input):
+            llm = fake_llm("a", "b", usage=LLMUsage(input_tokens=10, output_tokens=3))
+            request = LLMRequest(turns=(Input(parts=("hi",)),))
+            await llm.acall(request)
+            with counting_usage() as own:
+                await llm.acall(request)
+            assert own.as_dict() == {"input_tokens": 10, "output_tokens": 3}
+            return {"success": True, "response": "done"}
+
+    monkeypatch.setattr(runner, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(runner, "_import_agent_class", lambda _: CountingAgent)
+    monkeypatch.setattr("nooa.llm.load_llm", lambda *args, **kwargs: fake_llm())
+    monkeypatch.setattr(runner, "_write_result", lambda result, *args: results.append(result))
+    monkeypatch.setattr(runner, "_write_answer", lambda result: None)
+    assert await runner._run("task", "model", "bench", None) == 0
+    assert results[0]["n_input_tokens"] == 20
+    assert results[0]["n_output_tokens"] == 6
+
+
+@pytest.mark.asyncio
 async def test_enable_atif_adds_atif_alongside_event_trajectory(monkeypatch, tmp_path):
     import json
 

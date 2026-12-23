@@ -396,14 +396,6 @@ def test_load_llm_from_a_mapping():
     assert built().settings.model == "m-1"
 
 
-def test_load_llm_gives_the_llm_its_usage_counter():
-    from nooa.llm import UsageCounter
-
-    counter = UsageCounter()
-    assert load_llm("m", config={"m": entry()}, usage=counter)._usage is counter
-    assert load_llm("m", config={"m": entry()})._usage is None
-
-
 def test_unknown_alias_lists_the_configured_models(tmp_path):
     message = failure(load_llm, "nope", config={"a": entry(), "b": entry()}).message
     assert message == "no model config entry named 'nope'; configured models: a, b"

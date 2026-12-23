@@ -119,7 +119,6 @@ from nooa.llm.registry import (
     load_connection_factory,
 )
 from nooa.llm.requirements import Need, Requirements, check_requirements
-from nooa.llm.usage import UsageCounter
 
 __all__ = [
     "MODEL_CONFIG_ENV",
@@ -686,7 +685,6 @@ def _load_entry(
     require: Requirements | Need | None = None,
     retry: RetrySettings | None = None,
     limiter: Limiter | None = None,
-    usage: UsageCounter | None = None,
     **settings: Any,
 ) -> LLM:
     """Build a checked ``LLM`` from one config entry; see ``load_llm``."""
@@ -703,7 +701,6 @@ def _load_entry(
             retry=retry,
             limiter=limiter,
             limiter_key=None if limiter is None else _limiter_key(parsed),
-            usage=usage,
         )
     except ModelError as exc:
         raise type(exc)(f"model {alias!r}: {exc.message}", retry_after=exc.retry_after) from exc
@@ -719,7 +716,6 @@ def load_llm(
     trust_project_config: bool = True,
     retry: RetrySettings | None = None,
     limiter: Limiter | None = None,
-    usage: UsageCounter | None = None,
     **settings: Any,
 ) -> LLM:
     """Load the model ``alias`` from the model config, checked against ``require``.
@@ -753,15 +749,11 @@ def load_llm(
     endpoint address. ``limiter`` (default ``None``: no admission limit) is
     shared admission control under a key made of the adapter, endpoint
     address (without credentials, query or fragment), provider model id
-    and a digest of the values of its ``connection_settings``. ``usage``
-    (default ``None``: the current counter, if any) is the ``UsageCounter``
-    the ``LLM`` adds the token usage of its replies to.
+    and a digest of the values of its ``connection_settings``.
     """
     entry = _find_entry(alias, config, trust_project_config)
     given = {key: value for key, value in settings.items() if value is not None}
-    return _load_entry(
-        entry, alias=alias, require=require, retry=retry, limiter=limiter, usage=usage, **given
-    )
+    return _load_entry(entry, alias=alias, require=require, retry=retry, limiter=limiter, **given)
 
 
 def _load_decision_entry(

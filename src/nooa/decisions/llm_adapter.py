@@ -89,6 +89,8 @@ class LLMDecisionModel(DecisionModel):
     provides_probabilities: ClassVar[bool] = False
     #: Recorded as ``DecisionRecord.decision_source`` for this model's calls.
     decision_source: ClassVar[Literal["native", "llm"]] = "llm"
+    # The chat model's ``LLM`` counts the usage of its calls already.
+    _counts_usage: ClassVar[bool] = False
 
     def __init__(self, llm: LLM, *, max_attempts: int = 2) -> None:
         from nooa.llm.llm import LLM

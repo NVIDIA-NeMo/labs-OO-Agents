@@ -26,8 +26,7 @@ from nooa.llm.errors import BadRequest, InvalidOutput, ModelError
 from nooa.llm.estimate import Part
 from nooa.llm.limiter import Limiter
 from nooa.llm.types import LLMRequest, LLMResponse, LLMUsage, Text, ToolCall, Turn
-from nooa.llm.usage import UsageCounter
-from nooa.llm.usage import _current as _current_usage
+from nooa.llm.usage import add_usage
 from nooa.media import Audio, Image, Video
 
 __all__ = ["LLM", "RetrySettings"]
@@ -116,8 +115,8 @@ class LLM:
     rule; when the known counts break it, it keeps them as reported and logs
     one warning per ``LLM`` naming the rule, the model and the numbers.
 
-    Each ``acall`` and ``call`` adds its reply's usage to the ``usage``
-    counter, else to the current one (see ``nooa.llm.usage``).
+    Each ``acall`` and ``call`` adds its reply's usage to every active
+    counter (see ``nooa.llm.usage``).
 
     ``limiter`` (with ``limiter_key``, which names the endpoint) admits
     each attempt of ``acall``: the ``LLM`` holds a slot around each send and
@@ -159,7 +158,6 @@ class LLM:
         sleep_sync: Callable[[float], object] = time.sleep,
         limiter: Limiter | None = None,
         limiter_key: str | None = None,
-        usage: UsageCounter | None = None,
     ) -> None:
         if limiter is not None and not limiter_key:
             raise ValueError("a limiter needs a limiter_key naming the endpoint")
@@ -175,7 +173,6 @@ class LLM:
         self._sleep = sleep
         self._sleep_sync = sleep_sync
         self._usage_warned = False
-        self._usage = usage
 
     @property
     def model(self) -> str:
@@ -308,15 +305,9 @@ class LLM:
         )
 
     def _counted(self, response: LLMResponse) -> LLMResponse:
-        """Add ``response``'s usage to the counter (see ``_add_usage``) and return it."""
-        self._add_usage(response.usage)
+        """Add ``response``'s usage to the active counters (``nooa.llm.usage``) and return it."""
+        add_usage(response.usage)
         return response
-
-    def _add_usage(self, usage: LLMUsage | None) -> None:
-        """Add ``usage`` to this ``LLM``'s ``usage`` counter, else to the current one (``nooa.llm.usage``)."""
-        counter = self._usage if self._usage is not None else _current_usage.get()
-        if counter is not None:
-            counter.add(usage)
 
     def _tag_partial(self, exc: Exception, request: LLMRequest) -> None:
         """Tag and count the partial response of a failure (``OutputLimit``, ``Refused``, ``InvalidOutput``).
@@ -330,7 +321,7 @@ class LLM:
             if request.tool_use == "must_not":
                 partial = _without_tool_calls(partial)
             exc.partial = self._tagged(partial)  # type: ignore[attr-defined]
-            self._add_usage(partial.usage)
+            add_usage(partial.usage)
 
 
 def _usage_problem(usage: LLMUsage) -> str | None:

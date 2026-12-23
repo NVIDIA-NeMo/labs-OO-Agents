@@ -85,3 +85,15 @@ def test_the_deprecated_task_token_helpers_still_count():
     )
     with pytest.deprecated_call():
         assert get_task_tokens() == {"n_input_tokens": 5, "n_output_tokens": 2}
+
+
+def test_the_deprecated_task_counter_keeps_the_enclosing_counters_active():
+    with counting_usage() as outer:
+        with pytest.deprecated_call():
+            start_task_tokens()
+        fake_llm("a", usage=LLMUsage(input_tokens=5, output_tokens=2)).call(
+            LLMRequest(turns=(Input(parts=("hi",)),))
+        )
+        with pytest.deprecated_call():
+            assert get_task_tokens() == {"n_input_tokens": 5, "n_output_tokens": 2}
+    assert outer.as_dict() == {"input_tokens": 5, "output_tokens": 2}
