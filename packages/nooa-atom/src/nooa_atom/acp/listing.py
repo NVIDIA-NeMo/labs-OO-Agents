@@ -81,12 +81,14 @@ async def list_sessions(
     def scan() -> list[tuple[Any, SessionStore, bool]]:
         # Pure filesystem work, one lock probe per session: off the loop.
         # A session the agent never answered and nobody named is noise from
-        # a failed first turn; it is not listed.
+        # a failed first turn; it is not listed. One the agent answered is
+        # listed also when the client never wrote to it: its turns came from
+        # another queue, such as a skill's inbox channel.
         infos = [
             (info, store)
             for store in stores
             for info in store.list(workspace=root, roots_only=True)
-            if info.turn_count > 0 and (info.reply_count > 0 or info.title_is_user_set)
+            if info.reply_count > 0 or (info.turn_count > 0 and info.title_is_user_set)
         ]
         infos.sort(key=lambda pair: pair[0].last_active, reverse=True)
         return [(info, store, store.is_active(info.id)) for info, store in infos]
