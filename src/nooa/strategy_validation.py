@@ -26,6 +26,23 @@ class InvariantError(ValueError):
     """
 
 
+_SEMANTIC_REJECTION = "_nooa_semantic_rejection"
+
+
+def mark_semantic_rejection(error: BaseException, generic: str) -> None:
+    """Mark ``error`` as a semantic-check rejection with its generic caller-facing text."""
+    setattr(error, _SEMANTIC_REJECTION, generic)
+
+
+def semantic_rejection_message(error: BaseException | None) -> str | None:
+    """Return the generic text of a marked semantic rejection, else None.
+
+    The generating model gets the full reason as retry feedback; once the
+    retries are used up, the caller (possibly another agent) gets only this.
+    """
+    return getattr(error, _SEMANTIC_REJECTION, None)
+
+
 def normalize_conditions(
     name: str, conditions: Iterable[Any] | None
 ) -> tuple[Callable[..., Any], ...]:

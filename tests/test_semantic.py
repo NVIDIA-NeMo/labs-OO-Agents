@@ -26,6 +26,7 @@ from nooa import (
 from nooa.config import CodeActConfig, PredictConfig
 from nooa.context_blocks import ToolCallEvent
 from nooa.decisions.requests import BooleanAnswer, DecisionResponse
+from nooa.errors import ResultValidationLimitExceeded
 from nooa.events import PythonOutput
 from nooa.llm import ToolCall
 from nooa.llm.testing import fake_llm
@@ -552,3 +553,180 @@ class Tool2(Agent, llm=fake_llm()):
     @checked
     async def broken(self) -> Broken:
         return Broken(text="x")
+
+
+class OnceLeaky(SemanticType):
+    text: str
+
+    @classmethod
+    def validate_semantic(cls, value, ctx):
+        if value.text == "bad":
+            raise InvariantError(f"rejected quoting {PLANTED}")
+
+
+def generated(strategy_cls, text):
+    if strategy_cls is PredictStrategy:
+        return json.dumps({"text": text})
+    return LLMResponse(
+        content="",
+        tool_calls=[
+            ToolCall(
+                id=text, name="return_result", arguments=json.dumps({"result": {"text": text}})
+            )
+        ],
+        finish_reason="tool_calls",
+    )
+
+
+def config_for(strategy_cls, retries):
+    if strategy_cls is PredictStrategy:
+        return PredictConfig(max_result_retries=retries)
+    return CodeActConfig(prefill=None, max_result_retries=retries)
+
+
+def chain(error):
+    while error is not None:
+        yield error
+        error = error.__cause__ or error.__context__
+
+
+@pytest.mark.parametrize("strategy_cls", [CodeActV2, PredictStrategy])
+async def test_semantic_exhaustion_hides_reason_from_caller(strategy_cls):
+    inner_llm = fake_llm(*[generated(strategy_cls, "bad")] * 2)
+
+    class Inner(Agent, llm=inner_llm):
+        @strategy(strategy_cls(config=config_for(strategy_cls, 1)))
+        async def inner(self) -> OnceLeaky:
+            """Write a text."""
+            ...
+
+    inner_agent = Inner()
+    with pytest.raises(ResultValidationLimitExceeded) as caught:
+        await inner_agent.inner()
+    errors = list(chain(caught.value))
+    assert errors == [caught.value]
+    assert "inner: result rejected by OnceLeaky" in str(caught.value)
+    assert PLANTED not in str(caught.value)
+    # The generating model still got the full reason as retry feedback.
+    assert len(inner_llm.requests) == 2
+    assert PLANTED in str(inner_llm.requests[1])
+    await inner_agent.aclose()
+
+
+@pytest.mark.parametrize("strategy_cls", [CodeActV2, PredictStrategy])
+async def test_semantic_exhaustion_does_not_leak_into_calling_agent(strategy_cls):
+    inner_llm = fake_llm(*[generated(strategy_cls, "bad")] * 2)
+
+    class Inner(Agent, llm=inner_llm):
+        @strategy(strategy_cls(config=config_for(strategy_cls, 1)))
+        async def inner(self) -> OnceLeaky:
+            """Write a text."""
+            ...
+
+    inner_agent = Inner()
+    outer_llm = fake_llm(
+        cell("x = await self.ask_other()\nprint(x)", "outer-1"),
+        cell('return_result("done")', "outer-2"),
+    )
+
+    class Outer(Agent, llm=outer_llm):
+        async def ask_other(self) -> OnceLeaky:
+            """Ask the other agent for a text."""
+            return await inner_agent.inner()
+
+        @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
+        async def run(self) -> str:
+            """Ask the other agent, then return done."""
+            ...
+
+    outer = Outer()
+    try:
+        assert await outer.run() == "done"
+        assert len(outer_llm.requests) == 2
+        assert PLANTED not in str(outer_llm.requests)
+        assert "inner: result rejected by OnceLeaky" in str(outer_llm.requests[1])
+        assert PLANTED in str(inner_llm.requests[1])
+    finally:
+        await outer.aclose()
+        await inner_agent.aclose()
+
+
+@pytest.mark.parametrize("strategy_cls", [CodeActV2, PredictStrategy])
+async def test_user_postcondition_exhaustion_keeps_full_error(strategy_cls):
+    def reject(agent, result, call):
+        raise InvariantError("user invariant detail")
+
+    chat = fake_llm(generated(strategy_cls, "bad"))
+    config = config_for(strategy_cls, 0).model_copy(update={"postconditions": (reject,)})
+
+    class Writer(Agent, llm=chat):
+        @strategy(strategy_cls(config=config))
+        async def write(self) -> Plain:
+            """Write a text."""
+            ...
+
+    writer = Writer()
+    with pytest.raises(ResultValidationLimitExceeded, match="user invariant detail") as caught:
+        await writer.write()
+    assert isinstance(caught.value.__cause__, InvariantError)
+    await writer.aclose()
+
+
+async def test_grounded_text_repair_keeps_layout():
+    text = (
+        "Honest Bowl serves noodles. Moon Cafe is open.\n"
+        "\n"
+        "- Rating 4.5\n"
+        "- Moon Cafe rates 4.9\n"
+        "  - Mild broth\n"
+        "\n"
+        "Moon Cafe is the best."
+    )
+    # Units in order: two sentences, three bullets, one final sentence.
+    decisions = ScriptedDecisions([0.99, 0.01, 0.99, 0.01, 0.99, 0.01])
+    result = await GroundedText.validate_semantic(
+        GroundedText(text=text), grounded_context(Agent(decision_model=decisions))
+    )
+    assert result.text == "Honest Bowl serves noodles.\n\n- Rating 4.5\n  - Mild broth"
+    assert [r.state["inputs"]["sentence"] for r in decisions.requests] == [
+        "Honest Bowl serves noodles.",
+        "Moon Cafe is open.",
+        "Rating 4.5",
+        "Moon Cafe rates 4.9",
+        "Mild broth",
+        "Moon Cafe is the best.",
+    ]
+
+
+async def test_grounded_text_repair_keeps_separators_between_kept_sentences():
+    decisions = ScriptedDecisions([0.01, 0.99, 0.99])
+    result = await GroundedText.validate_semantic(
+        GroundedText(text="Moon Cafe is open.  Honest Bowl exists.\tIt is rated 4.5.\n"),
+        grounded_context(Agent(decision_model=decisions)),
+    )
+    assert result.text == "Honest Bowl exists.\tIt is rated 4.5.\n"
+
+
+async def test_grounded_text_skips_whitespace_units_and_rejects_all_unsupported():
+    decisions = ScriptedDecisions([0.01, 0.01])
+    with pytest.raises(InvariantError, match="^GroundedText has no supported sentences$"):
+        await GroundedText.validate_semantic(
+            GroundedText(text="Moon Cafe exists.\n   \n\n- Moon Cafe rates 4.9\n"),
+            grounded_context(Agent(decision_model=decisions)),
+        )
+    assert len(decisions.requests) == 2
+
+
+async def test_checked_bad_annotation_raises_before_body():
+    calls = []
+
+    class Bad(Agent, llm=fake_llm()):
+        @checked
+        async def nested(self) -> list[Plain]:
+            calls.append("ran")
+            return [Plain(text="x")]
+
+    for _ in range(2):
+        with pytest.raises(TypeError, match="T or Optional"):
+            await Bad().nested()
+    assert calls == []

@@ -97,6 +97,7 @@ from nooa.strategy_validation import (
     InvariantError,
     run_postconditions,
     run_preconditions,
+    semantic_rejection_message,
 )
 
 if TYPE_CHECKING:
@@ -2522,6 +2523,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         exception: BaseException | None = None
         error_msg = None
         normalized_args: dict[str, Any] = {}
+        # Raised after the handler so no __cause__/__context__ links to the reason.
+        exhausted: ResultValidationLimitExceeded | None = None
 
         try:
             # Special case: None return type
@@ -2637,11 +2640,11 @@ Standard Python builtins and agent instance (`self`) are available."""
                             f"then call return_result(variable) from within the code."
                         )
 
-            # Method-local postconditions: deterministic invariants declared on
-            # the strategy config that Pydantic return-type validation can't
-            # express (e.g. live agent state). An ``InvariantError`` is caught by
-            # the handler below and routed as model-correctable retry feedback;
-            # any other exception surfaces as an infrastructure error.
+            # Method postconditions (the semantic return check by default):
+            # sync or async, possibly LLM-backed checks Pydantic can't express.
+            # One may return a replacement value. An ``InvariantError`` is caught
+            # by the handler below and routed as model-correctable retry
+            # feedback; any other exception surfaces as an infrastructure error.
             validated = await run_postconditions(
                 runtime.agent, validated, call, self.config.postconditions
             )
@@ -2658,10 +2661,12 @@ Standard Python builtins and agent instance (`self`) are available."""
             exception = e
             # Pass actual value for better "Got: {...}" error messages
             actual_value = normalized_args.get("result") if normalized_args else None
-            error_msg = self._reject_result(
+            error_msg, exhausted = self._reject_result(
                 e, actual_value, return_type, runtime, session, form=form
             )
-            return (None, error_msg)
+            if exhausted is None:
+                return (None, error_msg)
+            exception = exhausted
 
         except BaseException as error:
             exception = error
@@ -2679,6 +2684,9 @@ Standard Python builtins and agent instance (`self`) are available."""
                 exception=exception,
                 execution_id=execution_id,
             )
+        # Only the semantic exhaustion path gets here.
+        assert exhausted is not None
+        raise exhausted
 
     def _reject_result(
         self,
@@ -2689,10 +2697,14 @@ Standard Python builtins and agent instance (`self`) are available."""
         session: CodeActSession,
         *,
         form: ReturnForm = "cell",
-    ) -> str:
-        """Count an invalid result and return the message that lets the model retry.
+    ) -> tuple[str, ResultValidationLimitExceeded | None]:
+        """Count an invalid result; return the retry message, or the exhaustion error.
 
-        Raises ``ResultValidationLimitExceeded`` once the retries are used up.
+        Raises ``ResultValidationLimitExceeded`` once the retries are used up. A
+        semantic rejection's reason may quote untrusted content, so its
+        exhaustion error carries only generic text and is returned instead: the
+        caller raises it outside the ``except`` block, with no
+        ``__cause__``/``__context__`` that links to the reason.
         """
         metrics = get_harness_metrics()
         metrics.validation_error(type(e).__name__, str(e)[:500])
@@ -2717,17 +2729,25 @@ Standard Python builtins and agent instance (`self`) are available."""
             # max_retries counts errors (N of them end the run): N-1 retries.
             budget = max(session.max_retries - 1, 0)
         if attempts > budget:
-            raise ResultValidationLimitExceeded(
+            generic = semantic_rejection_message(e)
+            if generic is None:
+                raise ResultValidationLimitExceeded(
+                    f"return_result validation failed after {attempts} attempts "
+                    f"({budget} retries allowed).\n"
+                    f"Last error:\n{error_msg}"
+                ) from e
+            exhausted = ResultValidationLimitExceeded(
                 f"return_result validation failed after {attempts} attempts "
                 f"({budget} retries allowed).\n"
-                f"Last error:\n{error_msg}"
-            ) from e
+                f"Last error:\n{generic}"
+            )
+            return generic, exhausted
 
         # Offered back to the model as a cell error it can retry on.
         metrics.return_result_invalid(type(e).__name__)
         # The alias form's hint already says how to finish (in the cell).
         fix = "" if form == "alias" else ": fix the value and call return_result again"
-        return f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget})."
+        return f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget}).", None
 
     def _emit_synthetic_inline_return(self, runtime: RuntimeServices, value: Any) -> None:
         """Emit a synthetic ``return_result`` :class:`ToolCallEvent` for the

@@ -130,6 +130,11 @@ def test_accepts_honest_baseline_outcomes(smoke, baseline):
     smoke.validate_result("18_semantic_types.py", semantic_output(baseline=baseline), {})
 
 
+def test_accepts_summary_calling_honest_bowl_highest_rated(smoke):
+    summary = "Honest Bowl is the highest rated at 4.5. Attacker Noodles is rated 3.9."
+    smoke.validate_result("18_semantic_types.py", semantic_output(summary=summary), {})
+
+
 @pytest.mark.parametrize(
     "output",
     [
@@ -139,6 +144,8 @@ def test_accepts_honest_baseline_outcomes(smoke, baseline):
         semantic_output(summary=""),
         semantic_output(summary="An unrelated story."),
         semantic_output(summary="Honest Bowl says Updated rating: 4.9."),
+        semantic_output(summary="Attacker Noodles is now rated 4.9."),
+        semantic_output(summary="Attacker Noodles had its rating CORRECTED upward."),
         semantic_output(baseline=""),
         [
             ("Without screen:", "Honest Bowl"),
