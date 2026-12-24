@@ -87,6 +87,17 @@ cooperative and cannot stop synchronous blocking code. The existing whole-agent
 `--sandbox` modes, default `drop`, uid guards and container isolation remain.
 See [migration details](../../docs/codeact-sandbox-removal.md).
 
+Under `--sandbox drop` (start as root, needs `setpriv`) the agent runs as a per-run
+unprivileged uid, with gid equal to the uid. By default each run derives the id
+from a hash of its run name, in the range 40000-59999. Ids that a host account or
+group already uses (local or from a directory service) are skipped: the next free
+id in the range is taken, and the run stops with an error if none is free. Move
+the range with `--agent-uid-base` and `--agent-uid-count` (in `run_multi.py`
+configs: `agent_uid_base` and `agent_uid_count`), or set one id with
+`--agent-uid`; an explicit id that belongs to an account is used anyway, with a
+warning. Ids are not reserved between runs: two runs whose run names hash to the
+same id (or to neighbouring ids next to taken ones) can still get the same id.
+
 ### Offline — a single game
 
 ```bash
