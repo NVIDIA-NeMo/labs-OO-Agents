@@ -562,6 +562,7 @@ class SemanticCheckRecord(Metadata):
 
     Stored for inspection but never rendered into model context, so ``reason``
     may hold the full rejection text, including untrusted content it quotes.
+    ``reason`` is unbounded: it is stored as raised, without truncation.
     """
 
     _role: ClassVar[Role] = Role.METADATA
