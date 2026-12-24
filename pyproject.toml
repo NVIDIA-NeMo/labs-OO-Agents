@@ -29,7 +29,11 @@ dependencies = [
     # LiteLLM used to bring both in.
     "pyyaml>=6.0",
     "python-dotenv>=1.0.0",
-    "openinference-instrumentation-litellm>=0.1.30",
+    # nooa.tracing (imported by the runtime) needs the OpenTelemetry API/SDK and the
+    # OpenInference attribute names. The LiteLLM instrumentor is in the litellm extra.
+    "opentelemetry-api>=1.20.0",
+    "opentelemetry-sdk>=1.20.0",
+    "openinference-semantic-conventions>=0.1.9",
     # `nooa connect` locks its registry with fcntl on POSIX and with filelock on
     # native Windows (no fcntl there). Only filelock's Windows lock is used, so
     # CVE-2026-112940 (ReadWriteLock) and CVE-2026-112909 (UnixFileLock) do not apply.
@@ -128,6 +132,8 @@ litellm = [
         !=1.107.0.dev3,!=1.107.0rc1,!=1.107.0rc2,!=1.107.0rc3,\
         !=1.108.0rc1,!=1.108.0,!=1.108.1""",
     "openai>=2.45.0",
+    # Stamps message content onto LiteLLM's spans when tracing is on.
+    "openinference-instrumentation-litellm>=0.1.30",
 ]
 
 # Convenience aliases for the sibling distributions, so `uv add
@@ -157,7 +163,7 @@ tracing = [
     "opentelemetry-sdk>=1.20.0",
     "openinference-instrumentation>=0.1.42",
     "openinference-semantic-conventions>=0.1.9",
-    "openinference-instrumentation-litellm>=0.1.28",
+    "openinference-instrumentation-litellm>=0.1.30",
 ]
 viewer = [
     "fastapi>=0.100.0",

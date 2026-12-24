@@ -595,22 +595,31 @@ def _default_exporters() -> list[SpanExporter] | None:
 def _instrument_litellm(tracer_provider: TracerProvider) -> None:
     """Instrument LiteLLM with the OpenInference auto-instrumentor.
 
-    Required dep: ``openinference-instrumentation-litellm`` is what stamps
-    ``llm.input_messages.*`` / ``llm.output_messages.*`` onto LLM spans
-    at the source.  Without it, file exports silently lack message
-    content (the wire-strip-and-reconstruct path on the viewer side
-    can't recover what was never produced).  Listed in
-    ``pyproject.toml::project.dependencies`` so install failures surface
-    here rather than as missing message attrs at runtime.
+    ``openinference-instrumentation-litellm`` is what stamps
+    ``llm.input_messages.*`` / ``llm.output_messages.*`` onto LiteLLM's
+    spans at the source.  Without it, file exports lack message content
+    (the wire-strip-and-reconstruct path on the viewer side can't recover
+    what was never produced).
 
-    LiteLLM itself is the optional extra ``nooa[litellm]``: without it there
-    are no LiteLLM calls to instrument, and this does nothing.
+    Both LiteLLM and the instrumentor come with the optional extra
+    ``nooa[litellm]``: without LiteLLM there are no LiteLLM calls to
+    instrument, and this does nothing.  With LiteLLM but without the
+    instrumentor, a warning says how to install it.
     """
     try:
         import litellm  # noqa: F401
     except ImportError:
         return
-    from openinference.instrumentation.litellm import LiteLLMInstrumentor
+    try:
+        from openinference.instrumentation.litellm import LiteLLMInstrumentor
+    except ImportError:
+        logger.warning(
+            "openinference-instrumentation-litellm is not installed: LiteLLM "
+            "calls get no provider span, so traces keep only NOOA's call "
+            "metadata (no message content, and the viewer can't show those calls). "
+            'Install it with `uv add "nooa[litellm]"`.'
+        )
+        return
 
     from nooa.tracing._litellm_patch import apply_litellm_patch
 
