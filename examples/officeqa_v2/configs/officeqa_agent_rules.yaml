@@ -8,7 +8,9 @@
 
 agent: OfficeQAAgentWithRules   # or OfficeQAAgent
 concurrency: 8                  # questions at a time
-model: ${LLM_MODEL}             # a LiteLLM model name: openai/<model> for any OpenAI-compatible endpoint
-api_base: ${LLM_BASE_URL}       # OpenAI Responses API by default; set client_type: completion for Chat Completions
-reasoning_effort: xhigh         # omit for non-reasoning models
-max_tokens: 32768               # per model reply
+model: ${LLM_MODEL}             # the endpoint's model id, such as gpt-6.1-sol
+base_url: ${LLM_BASE_URL}       # the endpoint's API base URL
+adapter: openai-responses       # the OpenAI Responses API; openai-chat for Chat Completions
+reasoning_level: xhigh          # omit for non-reasoning models
+max_output_tokens: 32768        # per model reply
+# context_window: 400000        # the endpoint's limit in tokens: set it so a too-long history is archived, not fatal

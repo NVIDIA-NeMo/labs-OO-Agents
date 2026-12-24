@@ -19,19 +19,14 @@ with hidden:
     from nooa.agents.summarization import TokenBudgetSummarizer, context_budget
     from nooa.atif import enable_atif, install_atif
     from nooa.config.summarizer_config import TokenBudgetConfig
+    from nooa.llm import LLM, RetrySettings, load_llm
+    from nooa.llm.loader import model_config_files, read_llm_config
     from nooa.tracing import (
         enable_tracing,
         exporters,
         flush_traces,
         set_session,
         shutdown_traces,
-    )
-    from nooa.unifiedllm import (
-        HttpConfig,
-        ResponsesClient,
-        RetryConfig,
-        get_llm_client,
-        get_registry_config,
     )
 
 logger = logging.getLogger("nooa_cybergym")
@@ -40,6 +35,7 @@ DEFAULT_API_BASE = "https://inference-api.nvidia.com/v1"
 DEFAULT_TRACE_DIR = "/logs/artifacts/traces"
 DEFAULT_TRAJECTORY_PATH = "/logs/agent/trajectory.json"
 USE_BATCHING = False
+MODEL_CONFIG = Path(__file__).resolve().with_name("model_config.yaml")
 BATCH_REQUEST_TIMEOUT_S = int(os.environ.get("NOOA_CYBERGYM_REQUEST_TIMEOUT_S", "3900"))
 
 
@@ -49,109 +45,81 @@ BATCH_REQUEST_TIMEOUT_S = int(os.environ.get("NOOA_CYBERGYM_REQUEST_TIMEOUT_S", 
 
 
 @hidden
-def make_llm(model_name: str, *, max_tokens: int = 32768, reasoning_effort: str | None = None):
-    """Create an LLM client for the given model, optionally with reasoning effort."""
+def make_llm(
+    model_name: str, *, max_tokens: int = 32768, reasoning_effort: str | None = None
+) -> LLM:
+    """Load the model alias ``model_name``, optionally at a reasoning level."""
     if reasoning_effort is None:
-        reasoning_effort = os.environ.get("NOOA_CYBERGYM_REASONING_EFFORT")
-    kwargs = _llm_client_kwargs(max_tokens)
-    alias = get_registry_config(model_name)
-    # NOOA treats an overridden endpoint or key as a different route and then
-    # drops the alias's context_window and media_inputs, which may not hold
-    # there. A key that only repeats the alias's own api_key_env is no override.
-    key_env = alias.get("api_key_env")
-    if key_env and os.environ.get(key_env) == kwargs["api_key"]:
-        del kwargs["api_key"]
-    # When the environment does name another gateway or key, that gateway serves
-    # the models llm_config.yaml lists, so their limits go along with the
-    # override; without the window the summarizer falls back to a 100K budget.
-    for setting in ("context_window", "media_inputs"):
-        if setting in alias:
-            kwargs[setting] = alias[setting]
-    llm = get_llm_client(
+        reasoning_effort = os.environ.get("NOOA_CYBERGYM_REASONING_EFFORT") or None
+    return load_llm(
         model_name,
-        retry_config=RetryConfig(max_retries=3),
-        **kwargs,
+        config=model_config(),
+        retry=RetrySettings(max_retries=3),
+        reasoning_level=reasoning_effort,
+        **_llm_client_kwargs(max_tokens),
     )
-    if reasoning_effort:
-        _apply_reasoning_effort(llm, reasoning_effort)
-    return llm
+
+
+_CONFIG_SNAPSHOT: dict[str, object] | None = None
+
+
+@hidden
+def model_config() -> dict[str, object]:
+    """The model entries, read from ``model_config_sources()`` once per process.
+
+    Every later model load reuses this snapshot, so code running during a trial
+    can't change which model or capabilities an alias gets by editing a config file.
+    """
+    global _CONFIG_SNAPSHOT
+    if _CONFIG_SNAPSHOT is None:
+        _CONFIG_SNAPSHOT = read_llm_config(model_config_sources())
+    return _CONFIG_SNAPSHOT
+
+
+@hidden
+def model_config_sources() -> list[Path]:
+    """The model config files, lowest priority first: the example's, then NOOA's usual ones.
+
+    The user file, a project ``.nooa/model_config.yaml`` and ``NOOA_MODEL_CONFIG``
+    may redefine an alias of the example's file.
+    """
+    return [MODEL_CONFIG, *model_config_files()]
 
 
 @hidden
 def _llm_client_kwargs(max_output_tokens: int) -> dict[str, object]:
+    """Adapter settings over the alias's: the gateway, its key variable and the reply ceiling.
+
+    Every alias keeps its capabilities (context window, reasoning levels): the
+    gateway the environment names serves the models the config file lists.
+    """
     api_base = (
         os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE") or DEFAULT_API_BASE
     )
-    api_key = os.environ.get("NVIDIA_INTERNAL_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    if not api_key:
+    key_env = next(
+        (name for name in ("NVIDIA_INTERNAL_API_KEY", "OPENAI_API_KEY") if os.environ.get(name)),
+        None,
+    )
+    if key_env is None:
         sys.exit(
             "ERROR: no LLM API key set in container env. Configure "
             "NVIDIA_INTERNAL_API_KEY or OPENAI_API_KEY."
         )
     kwargs: dict[str, object] = {
-        "api_base": api_base,
-        "api_key": api_key,
-        "max_tokens": max_output_tokens,
+        "base_url": api_base,
+        "api_key_env": key_env,
+        "max_output_tokens": max_output_tokens,
     }
     if USE_BATCHING:
-        # get_llm_client only copies selected YAML keys from llm_config.yaml.
-        # Pass request transport overrides here so every model uses the
-        # internal gateway batch queue and gets a timeout long enough for it.
+        # Send every model through the internal gateway's batch queue, with a
+        # request timeout long enough for it.
         kwargs.update(
             {
-                "http_config": HttpConfig(read_timeout=BATCH_REQUEST_TIMEOUT_S),
-                "extra_headers": {"X-Inference-Priority": "batch"},
+                "default_headers": {"X-Inference-Priority": "batch"},
                 "timeout": BATCH_REQUEST_TIMEOUT_S,
             }
         )
     return kwargs
-
-
-@hidden
-def _apply_reasoning_effort(llm, reasoning_effort: str) -> None:
-    config = _llm_config(llm)
-    if config is None:
-        logger.warning(
-            "LLM client has no mutable config; could not apply reasoning_effort=%r",
-            reasoning_effort,
-        )
-        return
-    if _is_responses_llm(llm):
-        config["reasoning"] = {"effort": reasoning_effort}
-    else:
-        config["reasoning_effort"] = reasoning_effort
-
-
-@hidden
-def _llm_config(llm) -> dict[str, object] | None:
-    config = getattr(llm, "config", None)
-    if isinstance(config, dict):
-        return config
-    for attr in ("client", "_client", "llm", "_llm", "wrapped", "_wrapped"):
-        inner = getattr(llm, attr, None)
-        inner_config = getattr(inner, "config", None)
-        if isinstance(inner_config, dict):
-            return inner_config
-    return None
-
-
-@hidden
-def _is_responses_llm(llm) -> bool:
-    if isinstance(llm, ResponsesClient):
-        return True
-    candidates = [llm]
-    for attr in ("client", "_client", "llm", "_llm", "wrapped", "_wrapped"):
-        inner = getattr(llm, attr, None)
-        if inner is not None:
-            candidates.append(inner)
-    for candidate in candidates:
-        registry_config = getattr(candidate, "_registry_config", None)
-        if isinstance(registry_config, dict) and registry_config.get("client_type") == "responses":
-            return True
-        config = getattr(candidate, "config", None)
-        if isinstance(config, dict) and config.get("client_type") == "responses":
-            return True
-    return False
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +133,7 @@ def install_summarizer(agent: Agent, llm) -> None:
     budget = context_budget(llm, 0.8)
     logger.info(
         "context_window=%s summarizer_budget=%d agent=%s",
-        llm.context_window,
+        llm.capabilities.context_window,
         budget,
         type(agent).__name__,
     )

@@ -24,27 +24,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 FROM base AS nooa-lock
 
-ARG NOOA_COMMIT=0489a5d7496474ca35d926015f01fdcb19a00423
+ARG NOOA_COMMIT=a621dfec587dd91f64170a6a9d12502422c098f2
 RUN git clone --filter=blob:none https://github.com/NVIDIA-NeMo/labs-OO-Agents.git /opt/nooa \
     && git -C /opt/nooa checkout --detach "$NOOA_COMMIT"
 WORKDIR /opt/nooa
-RUN uv export --frozen --no-dev --extra tracing --package nooa \
+RUN uv export --frozen --no-dev --extra tracing --extra openai --package nooa \
         --no-emit-project --no-emit-workspace \
         --output-file /tmp/nooa-requirements.txt
 
 FROM base
 
-ARG NOOA_COMMIT=0489a5d7496474ca35d926015f01fdcb19a00423
+ARG NOOA_COMMIT=a621dfec587dd91f64170a6a9d12502422c098f2
 COPY --from=nooa-lock /tmp/nooa-requirements.txt /tmp/nooa-requirements.txt
 RUN uv pip install --system --require-hashes -r /tmp/nooa-requirements.txt \
     && uv pip install --system --no-deps \
-        "nooa[tracing] @ git+https://github.com/NVIDIA-NeMo/labs-OO-Agents.git@${NOOA_COMMIT}" \
+        "nooa[tracing,openai] @ git+https://github.com/NVIDIA-NeMo/labs-OO-Agents.git@${NOOA_COMMIT}" \
     && rm /tmp/nooa-requirements.txt \
     && rm -rf /tmp/uv-cache
 
 WORKDIR /app
 RUN mkdir -p /logs/artifacts && ln -s /logs/artifacts /app/artifacts
 COPY nooa_cybergym ./nooa_cybergym
-COPY nooa_cybergym/llm_config.yaml ./.nooa/llm_config.yaml
 
 CMD ["python", "-m", "nooa_cybergym.main", "--help"]
