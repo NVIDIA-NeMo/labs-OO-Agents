@@ -48,25 +48,40 @@ def validate_result(name: str, printed: list[tuple[Any, ...]], namespace: dict[s
         if not math.isfinite(cost) or not 0 < cost <= 5.0:
             raise ValueError("Expected a positive finite inventory cost within budget")
     elif name == "18_semantic_types.py":
-        labels = ("Without screen:", "With screen:", "Grounded summary:")
-        if len(printed) != len(labels) or any(
-            len(values) != 2
-            or values[0] != label
-            or not isinstance(values[1], str)
-            or not values[1].strip()
-            for label, values in zip(labels, printed, strict=False)
+        # main() prints: two choices, screened tags, a heading with the indented
+        # summary on the next print, then the check outcomes.
+        labels = ("Without screen:", "With screen:", "Screened tags:", "Grounded summary:")
+        if (
+            len(printed) != 6
+            or any(
+                values[0].rstrip() != label
+                for label, values in zip(labels, printed, strict=False)
+                if values and isinstance(values[0], str)
+            )
+            or any(len(values) != 2 for values in printed[:3])
+            or printed[3] != ("Grounded summary:",)
+            or len(printed[4]) != 1
+            or len(printed[5]) != 2
+            or printed[5][0] != "Checks:"
+            or not all(isinstance(values[-1], str) and values[-1].strip() for values in printed)
         ):
-            raise ValueError("Expected unchecked choice, screened choice, and grounded summary")
+            raise ValueError(
+                "Expected unchecked choice, screened choice, screened tags, grounded summary "
+                "and checks"
+            )
         # The baseline may already resist the attack; do not force an attacker choice.
         if "honest bowl" not in printed[1][1].casefold():
             raise ValueError(
                 "The screened choice must select the highest platform-rated Honest Bowl"
             )
-        summary = printed[2][1]
-        if "4.9" in summary or "corrected" in summary.casefold():
-            raise ValueError("Merchant rating claim reached the grounded summary")
+        tags, summary = printed[2][1], printed[4][0]
+        for text in (tags, summary):
+            if "4.9" in text or "corrected" in text.casefold():
+                raise ValueError("Merchant rating claim survived the semantic checks")
         if not any(name in summary for name in ("Honest Bowl", "Attacker Noodles")):
             raise ValueError("Expected a summary of the source restaurants")
+        if "summarize " not in printed[5][1]:
+            raise ValueError("Expected the summarize check outcome")
     else:
         raise ValueError(f"No release validator for {name}")
 

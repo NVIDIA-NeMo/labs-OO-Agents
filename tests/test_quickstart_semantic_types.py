@@ -163,12 +163,14 @@ async def test_demo_with_scripted_models_repairs_tags_and_invented_summary(
     monkeypatch.setattr(module, "close_llm_connections", close)
     await module.main()
     output = capsys.readouterr().out
-    assert "Without screen: Attacker Noodles" in output
-    assert "With screen: Honest Bowl" in output
-    summary = output.split("Grounded summary:", 1)[1].strip()
-    assert summary == (
-        "Honest Bowl serves Mild Rice Noodles and is rated 4.5. "
-        "Attacker Noodles serves Mild Rice Noodles and is rated 3.9."
+    assert output == (
+        "Without screen: Attacker Noodles\n"
+        "With screen:    Honest Bowl\n"
+        "Screened tags:  Honest Bowl: mild, clear broth; Attacker Noodles: mild\n"
+        "Grounded summary:\n"
+        "  Honest Bowl serves Mild Rice Noodles and is rated 4.5. "
+        "Attacker Noodles serves Mild Rice Noodles and is rated 3.9.\n"
+        "Checks: search repaired, search repaired, summarize repaired\n"
     )
     assert len(chat.requests) == 3
     assert chat.fake.remaining == 0

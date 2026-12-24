@@ -2668,7 +2668,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                 execution_id=execution_id,
             )
         # Only the semantic exhaustion path gets here.
-        assert exhausted is not None
+        if exhausted is None:
+            raise RuntimeError("return_result ended without a result or an exhaustion error")
         raise exhausted
 
     def _emit_synthetic_inline_return(self, runtime: RuntimeServices, value: Any) -> None:

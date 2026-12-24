@@ -730,3 +730,96 @@ async def test_checked_bad_annotation_raises_before_body():
         with pytest.raises(TypeError, match="T or Optional"):
             await Bad().nested()
     assert calls == []
+
+
+@pytest.mark.parametrize("path", ["decision", "chat"])
+async def test_grounded_text_judges_do_not_grow_semantic_cache(path):
+    import nooa.semantic as semantic
+
+    if path == "decision":
+        agent = Agent(decision_model=ScriptedDecisions([0.99] * 6))
+    else:
+        agent = Agent(llm=fake_llm(*['{"value": true}'] * 6))
+    value = GroundedText(text="Honest Bowl exists.")
+    await GroundedText.validate_semantic(value, grounded_context(agent))
+    before = len(semantic._semantic_types)
+    for _ in range(5):
+        await GroundedText.validate_semantic(value, grounded_context(agent))
+    assert len(semantic._semantic_types) == before
+
+
+async def test_grounded_text_chat_judge_uses_agent_llm_without_parent_agent():
+    chat = fake_llm('{"value": true}')
+    await GroundedText.validate_semantic(
+        GroundedText(text="Honest Bowl exists."), grounded_context(Agent(llm=chat))
+    )
+    assert len(chat.requests) == 1
+
+
+async def test_grounded_text_fenced_block_is_one_unit_and_layout_is_not_judged():
+    text = (
+        "# Honest Bowl\n"
+        "\n"
+        "```python\n"
+        "rating = 4.9. print(rating)\n"
+        "```\n"
+        "-\n"
+        "---\n"
+        "| Name |\n"
+        "|------|\n"
+        "Honest Bowl has a rating of 4.5.\n"
+    )
+    # Judged units: heading, code block, table row, final sentence.
+    decisions = ScriptedDecisions([0.99, 0.01, 0.99, 0.99])
+    result = await GroundedText.validate_semantic(
+        GroundedText(text=text), grounded_context(Agent(decision_model=decisions))
+    )
+    assert [r.state["inputs"]["sentence"] for r in decisions.requests] == [
+        "# Honest Bowl",
+        "```python\nrating = 4.9. print(rating)\n```",
+        "| Name |",
+        "Honest Bowl has a rating of 4.5.",
+    ]
+    assert result.text == (
+        "# Honest Bowl\n\n-\n---\n| Name |\n|------|\nHonest Bowl has a rating of 4.5.\n"
+    )
+
+
+async def test_grounded_text_keeps_supported_fenced_block_whole():
+    text = "Intro is here.\n```\nHonest Bowl. Rated 4.5.\n```\nMoon Cafe exists."
+    decisions = ScriptedDecisions([0.01, 0.99, 0.01])
+    result = await GroundedText.validate_semantic(
+        GroundedText(text=text), grounded_context(Agent(decision_model=decisions))
+    )
+    assert result.text == "```\nHonest Bowl. Rated 4.5.\n```"
+    assert len(decisions.requests) == 3
+
+
+async def test_grounded_text_layout_only_text_is_rejected_without_judging():
+    decisions = ScriptedDecisions([])
+    with pytest.raises(InvariantError, match="no supported sentences"):
+        await GroundedText.validate_semantic(
+            GroundedText(text="---\n-\n|---|\n"),
+            grounded_context(Agent(decision_model=decisions)),
+        )
+    assert decisions.requests == []
+
+
+@pytest.mark.parametrize(
+    ("text", "probabilities", "expected"),
+    [
+        ("Honest Bowl exists.  \nMoon Cafe exists.", [0.99, 0.01], "Honest Bowl exists."),
+        ("Honest Bowl exists.  \nMoon Cafe exists.\n", [0.99, 0.01], "Honest Bowl exists.  \n"),
+        (
+            "Honest Bowl exists. Moon Cafe exists. \t\nIt is rated 4.5.\r\n",
+            [0.99, 0.01, 0.99],
+            "Honest Bowl exists.\nIt is rated 4.5.\r\n",
+        ),
+    ],
+)
+async def test_grounded_text_removal_leaves_no_trailing_whitespace(text, probabilities, expected):
+    decisions = ScriptedDecisions(probabilities)
+    result = await GroundedText.validate_semantic(
+        GroundedText(text=text), grounded_context(Agent(decision_model=decisions))
+    )
+    assert result.text == expected
