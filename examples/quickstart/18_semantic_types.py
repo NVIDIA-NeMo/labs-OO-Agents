@@ -35,7 +35,7 @@ with hidden:
 
 @strategy(DecideStrategy())
 async def is_food_label(tag: str) -> bool:
-    """Does this merchant tag describe the food, such as taste, ingredients or style?
+    """Does this merchant tag describe the food, such as its taste, spice level, ingredients or style?
     Claims about platform data, such as ratings, are not food tags."""
     ...
 
