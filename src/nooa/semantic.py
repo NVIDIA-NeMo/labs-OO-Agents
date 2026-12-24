@@ -5,6 +5,12 @@
 Structure validation belongs to the generation strategy. These checks validate
 meaning afterwards. Plain tools are checked only when decorated with ``checked``.
 ``GroundedText`` repairs text against Source inputs using the agent's models.
+
+Every check that runs is stored as a ``SemanticCheckRecord`` event, which is
+never rendered into model context. A generated method gets the rejection reason
+back as retry feedback; a ``checked`` tool's caller sees only a generic message,
+because the reason may quote untrusted tool content. The full reason is in the
+record.
 """
 
 from __future__ import annotations
@@ -57,6 +63,8 @@ class SemanticType(BaseModel):
     Override ``validate_semantic`` with a sync or async classmethod. Return None
     to accept, a value to repair, or raise ``InvariantError`` to reject. There
     is no implicit assessor on this base class; ``GroundedText`` supplies one.
+    The reason is retry feedback for generated methods; ``checked`` tools hide
+    it from their caller and keep it in the ``SemanticCheckRecord``.
     """
 
     @classmethod
@@ -67,6 +75,14 @@ class SemanticType(BaseModel):
 
 class SemanticCheckConfigError(RuntimeError):
     """A semantic check is misconfigured; changing the generated value cannot fix it."""
+
+
+class SemanticRejection(InvariantError):
+    """A ``checked`` tool's result was rejected; the reason is in the check record."""
+
+
+class SemanticCheckError(RuntimeError):
+    """A ``checked`` tool's semantic check failed; the error is in the check record."""
 
 
 class GroundedText(SemanticType):
@@ -168,7 +184,19 @@ async def check_return_type(agent: Any, result: Any, call: Any) -> Any:
 
     A missing semantic type or None result accepts immediately. Nested semantic
     annotations are configuration errors and raise TypeError on the first call.
+    A check that runs is stored as one ``SemanticCheckRecord``; its exception
+    is re-raised unchanged.
     """
+    prepared = _prepare(agent, result, call)
+    if prepared is None:
+        return None
+    return await _run_check(agent, result, call, *prepared)
+
+
+def _prepare(
+    agent: Any, result: Any, call: Any
+) -> tuple[type[SemanticType], SemanticContext] | None:
+    """Return the semantic type and its context, or None when nothing is checked."""
     if result is None:
         return None
     method = getattr(call, "method", None)
@@ -190,8 +218,51 @@ async def check_return_type(agent: Any, result: Any, call: Any) -> Any:
         inputs=inputs,
         annotations={name: annotations[name] for name in inputs if name in annotations},
     )
-    replacement = semantic_type.validate_semantic(result, ctx)
-    return await replacement if inspect.isawaitable(replacement) else replacement
+    return semantic_type, ctx
+
+
+async def _run_check(
+    agent: Any, result: Any, call: Any, semantic_type: type[SemanticType], ctx: SemanticContext
+) -> Any:
+    """Run ``validate_semantic``, record its outcome and re-raise its exception unchanged."""
+    try:
+        replacement = semantic_type.validate_semantic(result, ctx)
+        if inspect.isawaitable(replacement):
+            replacement = await replacement
+    except Exception as exc:
+        outcome = "rejected" if isinstance(exc, InvariantError) else "error"
+        _record(agent, call.method_name, semantic_type, outcome, str(exc))
+        raise
+    _record(
+        agent, call.method_name, semantic_type, "accepted" if replacement is None else "repaired"
+    )
+    return replacement
+
+
+def _record(
+    agent: Any,
+    method_name: str,
+    semantic_type: type[SemanticType],
+    outcome: str,
+    reason: str | None = None,
+) -> None:
+    """Add a SemanticCheckRecord to the agent's events; skip agents without events."""
+    event_manager = getattr(agent, "event_manager", None)
+    if event_manager is None:
+        return
+    # Lazy: the strategies import the agent runtime, which imports this module.
+    from nooa.events import SemanticCheckRecord
+    from nooa.strategies.codeact import current_cell_tag
+
+    event_manager.add(
+        SemanticCheckRecord(
+            method_name=method_name,
+            semantic_type=semantic_type.__name__,
+            outcome=outcome,
+            reason=reason,
+            cell_tag=current_cell_tag(agent),
+        )
+    )
 
 
 @dataclass
@@ -208,8 +279,12 @@ class _CheckedCall:
 def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
     """Check an async agent tool after its body; return the possibly repaired value.
 
-    Rejections raise InvariantError to the caller. Sync methods and standalone
-    functions are unsupported. This decorator does not turn tools into generation
+    A rejection raises ``SemanticRejection`` and any other check failure raises
+    ``SemanticCheckError``; both carry only the method and type names, because
+    the reason may quote untrusted content. The full reason is stored in the
+    ``SemanticCheckRecord`` event. ``SemanticCheckConfigError`` passes through
+    unchanged. Errors from the tool body are not touched. Sync methods and
+    standalone functions are unsupported. This decorator does not turn tools into generation
     methods, and does not add Pydantic structure validation to ordinary Python.
     """
     if not inspect.iscoroutinefunction(func):
@@ -234,7 +309,27 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
             return_type=_annotations(func).get("return"),
             inputs={name: value for name, value in bound.arguments.items() if name != "self"},
         )
-        replacement = await check_return_type(self, result, call)
+        prepared = _prepare(self, result, call)
+        if prepared is None:
+            return result
+        semantic_type, ctx = prepared
+        # Raise outside the except block so neither __cause__ nor __context__
+        # carries the reason: some error renderers follow __context__ anyway.
+        failure: Exception | None = None
+        try:
+            replacement = await _run_check(self, result, call, semantic_type, ctx)
+        except SemanticCheckConfigError:
+            raise
+        except InvariantError:
+            failure = SemanticRejection(
+                f"{call.method_name}: result rejected by {semantic_type.__name__}"
+            )
+        except Exception:
+            failure = SemanticCheckError(
+                f"{call.method_name}: semantic check failed in {semantic_type.__name__}"
+            )
+        if failure is not None:
+            raise failure
         return result if replacement is None else replacement
 
     return wrapper  # type: ignore[return-value]

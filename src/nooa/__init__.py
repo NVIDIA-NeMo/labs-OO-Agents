@@ -90,6 +90,7 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
         StorageNotConfiguredError,
         ValidationError,
     )
+    from nooa.events import SemanticCheckRecord
     from nooa.library_manager import LibraryManager
     from nooa.llm_types import LLMResponse
     from nooa.media import Audio, File, Image, Media, Video
@@ -102,7 +103,9 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
     from nooa.semantic import (
         GroundedText,
         SemanticCheckConfigError,
+        SemanticCheckError,
         SemanticContext,
+        SemanticRejection,
         SemanticType,
         Source,
         check_return_type,
@@ -136,6 +139,9 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
 _LAZY = {
     "GroundedText": "nooa.semantic",
     "SemanticCheckConfigError": "nooa.semantic",
+    "SemanticCheckError": "nooa.semantic",
+    "SemanticCheckRecord": "nooa.events",
+    "SemanticRejection": "nooa.semantic",
     "SemanticType": "nooa.semantic",
     "SemanticContext": "nooa.semantic",
     "Source": "nooa.semantic",
@@ -305,6 +311,9 @@ __all__ = [
     # Semantic types
     "GroundedText",
     "SemanticCheckConfigError",
+    "SemanticCheckError",
+    "SemanticCheckRecord",
+    "SemanticRejection",
     "SemanticType",
     "SemanticContext",
     "Source",
