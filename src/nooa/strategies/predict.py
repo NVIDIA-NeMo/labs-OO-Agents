@@ -39,6 +39,7 @@ from nooa.strategies.base import (
     RuntimeServices,
 )
 from nooa.strategies.template import TemplateStrategy
+from nooa.strategy_validation import run_postconditions, semantic_rejection_message
 
 if TYPE_CHECKING:
     from nooa.config.strategy_config import PredictConfig
@@ -278,6 +279,7 @@ class PredictStrategy(GenerationStrategy):
         budget = self.config.max_result_retries
         if budget is None:
             budget = max(self.config.max_retries - 1, 0)
+        exhausted: ResultValidationLimitExceeded | None = None
         for attempt in range(1, budget + 2):
             raw_response_content = None  # Track raw response for error reporting
             llm_response = None  # Track raw LLM response
@@ -307,6 +309,10 @@ class PredictStrategy(GenerationStrategy):
                 # Step 4: Validate the parsed response (this may throw PydanticValidationError)
                 validated_data = self._validate_response(
                     parsed_response, response_model, return_type
+                )
+
+                validated_data = await run_postconditions(
+                    runtime.agent, validated_data, call, self.config.postconditions
                 )
 
                 logger.debug(f"[PREDICT attempt={attempt}] Validation successful")
@@ -367,11 +373,22 @@ class PredictStrategy(GenerationStrategy):
                 if attempt > budget:
                     # Add ALL failed attempts to span before raising
                     self._add_all_failed_attempts_to_span(failed_attempts)
-                    raise ResultValidationLimitExceeded(
+                    generic = semantic_rejection_message(e)
+                    if generic is None:
+                        raise ResultValidationLimitExceeded(
+                            f"Structured output validation failed after {attempt} attempts "
+                            f"({budget} retries allowed).\n"
+                            f"Last error:\n{error_msg}"
+                        ) from e
+                    # A semantic rejection's reason may quote untrusted content;
+                    # the caller gets only generic text. Raised after the handler
+                    # so no __cause__/__context__ links to the reason.
+                    exhausted = ResultValidationLimitExceeded(
                         f"Structured output validation failed after {attempt} attempts "
                         f"({budget} retries allowed).\n"
-                        f"Last error:\n{error_msg}"
-                    ) from e
+                        f"Last error:\n{generic}"
+                    )
+                    break
 
                 # The invalid answer stays in the conversation (the runtime
                 # kept the reply); the model is told what is wrong and which
@@ -383,6 +400,8 @@ class PredictStrategy(GenerationStrategy):
                     )
                 )
 
+        if exhausted is not None:
+            raise exhausted
         # Should never reach here
         raise GenerationError(f"Structured output generation failed after {budget + 1} attempts")
 

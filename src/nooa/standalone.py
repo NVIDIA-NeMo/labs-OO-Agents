@@ -192,6 +192,7 @@ def create_standalone_wrapper(
     _uses_decision_model = bool(getattr(strategy, "uses_decision_model", False))
     # A function parameter named decision_model shadows the call-site override.
     _has_user_decision_model_param = "decision_model" in inspect.signature(func).parameters
+    _has_user_llm_param = "llm" in inspect.signature(func).parameters
 
     @wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -249,7 +250,9 @@ def create_standalone_wrapper(
 
             subject = f"standalone function '{func.__name__}'"
             resolved_llm = llm
-            if isinstance(resolved_llm, str):
+            # The runtime resolves and checks a call-site llm=; it wins.
+            has_call_llm = not _has_user_llm_param and kwargs.get("llm") is not None
+            if isinstance(resolved_llm, str) and not has_call_llm:
                 resolved_llm = load_alias(
                     resolved_llm,
                     _alias_cache,
@@ -259,12 +262,16 @@ def create_standalone_wrapper(
                 )
             if resolved_llm is None and parent is not None:
                 resolved_llm = getattr(parent, "_llm", None)
-            if resolved_llm is None:
+            if has_call_llm:
+                pass
+            elif resolved_llm is None:
                 raise RuntimeError(
                     f"No LLM for standalone function '{func.__name__}'. Pass llm= (an "
-                    "LLM or a model alias) to @strategy or call it from an agent with an LLM."
+                    "LLM or a model alias) to @strategy, to the call, or call it from an "
+                    "agent with an LLM."
                 )
-            check_llm(resolved_llm, require, subject=subject)
+            else:
+                check_llm(resolved_llm, require, subject=subject)
 
         # Fresh agent per call — no shared state, history resets automatically
         agent_cls = _get_agent_cls(func.__module__)

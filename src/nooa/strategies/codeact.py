@@ -97,6 +97,7 @@ from nooa.strategy_validation import (
     InvariantError,
     run_postconditions,
     run_preconditions,
+    semantic_rejection_message,
 )
 
 if TYPE_CHECKING:
@@ -1324,7 +1325,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         # telemetry or passed to its string-only API.
                         result_preview = action.value if isinstance(action.value, str) else None
                         get_harness_metrics().stop_to_return_result(result_preview)
-                        validated, validation_error = self._handle_return_result(
+                        validated, validation_error = await self._handle_return_result(
                             runtime,
                             {"result": action.value},
                             return_type,
@@ -2013,7 +2014,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 args = alias
                 get_harness_metrics().return_result_tool_alias()
             try:
-                validated, error_msg = self._handle_return_result(
+                validated, error_msg = await self._handle_return_result(
                     runtime,
                     args,
                     return_type,
@@ -2241,7 +2242,7 @@ Standard Python builtins and agent instance (`self`) are available."""
 
             # Validate the return_result (called inline within execute_python, not as separate tool)
             try:
-                validated, validation_error = self._handle_return_result(
+                validated, validation_error = await self._handle_return_result(
                     runtime,
                     result.signal.result,  # Extract the result dict from the signal
                     return_type,
@@ -2429,7 +2430,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
-    def _handle_return_result(
+    async def _handle_return_result(
         self,
         runtime: RuntimeServices,
         args: dict[str, Any],
@@ -2475,6 +2476,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         exception: BaseException | None = None
         error_msg = None
         normalized_args: dict[str, Any] = {}
+        # Raised after the handler so no __cause__/__context__ links to the reason.
+        exhausted: ResultValidationLimitExceeded | None = None
 
         try:
             # Special case: None return type
@@ -2489,8 +2492,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                         f"Call return_result() with no arguments."
                     )
                     return (None, error_msg)
-                run_postconditions(runtime.agent, None, call, self.config.postconditions)
-                return (None, None)  # Success - return None
+                validated = await run_postconditions(
+                    runtime.agent, None, call, self.config.postconditions
+                )
+                return (validated, None)
 
             # Normalize args to always have "result" key
             # ── Return result normalization ──────────────────────────
@@ -2575,12 +2580,14 @@ Standard Python builtins and agent instance (`self`) are available."""
                         f"then call return_result(variable) from within the code."
                     )
 
-            # Method-local postconditions: deterministic invariants declared on
-            # the strategy config that Pydantic return-type validation can't
-            # express (e.g. live agent state). An ``InvariantError`` is caught by
-            # the handler below and routed as model-correctable retry feedback;
-            # any other exception surfaces as an infrastructure error.
-            run_postconditions(runtime.agent, validated, call, self.config.postconditions)
+            # Method postconditions (the semantic return check by default):
+            # sync or async, possibly LLM-backed checks Pydantic can't express.
+            # One may return a replacement value. An ``InvariantError`` is caught
+            # by the handler below and routed as model-correctable retry
+            # feedback; any other exception surfaces as an infrastructure error.
+            validated = await run_postconditions(
+                runtime.agent, validated, call, self.config.postconditions
+            )
 
             return (validated, None)
 
@@ -2619,17 +2626,30 @@ Standard Python builtins and agent instance (`self`) are available."""
                 # max_retries counts errors (N of them end the run): N-1 retries.
                 budget = max(session.max_retries - 1, 0)
             if attempts > budget:
-                raise ResultValidationLimitExceeded(
+                generic = semantic_rejection_message(e)
+                if generic is None:
+                    raise ResultValidationLimitExceeded(
+                        f"return_result validation failed after {attempts} attempts "
+                        f"({budget} retries allowed).\n"
+                        f"Last error:\n{error_msg}"
+                    ) from e
+                # A semantic rejection's reason may quote untrusted content; the
+                # caller (possibly another agent's model) gets only generic text.
+                exhausted = ResultValidationLimitExceeded(
                     f"return_result validation failed after {attempts} attempts "
                     f"({budget} retries allowed).\n"
-                    f"Last error:\n{error_msg}"
-                ) from e
-
-            # Offered back to the model as a cell error it can retry on.
-            metrics.return_result_invalid(type(e).__name__)
-            # The alias form's hint already says how to finish (in the cell).
-            fix = "" if form == "alias" else ": fix the value and call return_result again"
-            return (None, f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget}).")
+                    f"Last error:\n{generic}"
+                )
+                exception = exhausted
+            else:
+                # Offered back to the model as a cell error it can retry on.
+                metrics.return_result_invalid(type(e).__name__)
+                # The alias form's hint already says how to finish (in the cell).
+                fix = "" if form == "alias" else ": fix the value and call return_result again"
+                return (
+                    None,
+                    f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget}).",
+                )
 
         except BaseException as error:
             exception = error
@@ -2647,6 +2667,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                 exception=exception,
                 execution_id=execution_id,
             )
+        # Only the semantic exhaustion path gets here.
+        if exhausted is None:
+            raise RuntimeError("return_result ended without a result or an exhaustion error")
+        raise exhausted
 
     def _emit_synthetic_inline_return(self, runtime: RuntimeServices, value: Any) -> None:
         """Emit a synthetic ``return_result`` :class:`ToolCallEvent` for the

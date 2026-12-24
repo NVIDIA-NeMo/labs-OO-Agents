@@ -27,6 +27,7 @@ from pydantic_core import PydanticSerializationError, to_json
 from nooa._immutable_json import NativeJSON
 from nooa.agentdoc import spec
 from nooa.context_blocks import EventBase as EventBase
+from nooa.context_blocks import Metadata
 from nooa.context_blocks import ResultStatus as ResultStatus
 from nooa.context_blocks.models import Role
 from nooa.llm_types import LLMResponse as LLMResponse
@@ -554,6 +555,23 @@ class DecisionRecord(EventBase):  # type: ignore[misc]
     raw_response: NativeJSON | None = Field(default=None, repr=False)
     success: bool = False
     exception_type: str | None = None
+
+
+class SemanticCheckRecord(Metadata):
+    """Durable record of one semantic return check (``nooa.semantic``).
+
+    Stored for inspection but never rendered into model context, so ``reason``
+    may hold the full rejection text, including untrusted content it quotes.
+    ``reason`` is unbounded: it is stored as raised, without truncation.
+    """
+
+    _role: ClassVar[Role] = Role.METADATA
+
+    method_name: str
+    semantic_type: str
+    outcome: Literal["accepted", "repaired", "rejected", "error"]
+    reason: str | None = None
+    cell_tag: str | None = None
 
 
 class Notification(EventBase):  # type: ignore[misc]

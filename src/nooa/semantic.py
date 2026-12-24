@@ -1,0 +1,495 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Semantic return contracts for generated methods and opt-in async tools.
+
+Structure validation belongs to the generation strategy. These checks validate
+meaning afterwards. Plain tools are checked only when decorated with ``checked``.
+``GroundedText`` repairs text against Source inputs using the agent's models.
+
+When the agent has an event manager, every check that runs is stored as a
+``SemanticCheckRecord`` event, which is never rendered into model context.
+
+A generated method's rejection reason is retry feedback: it becomes part of
+this agent's history, and every model that reads that history sees it,
+including the model writing the calling code. Never quote untrusted content in
+a reason. A caller in another agent gets only a generic error once the retries
+are used up, and a ``checked`` tool hides the reason from its caller entirely.
+The full reason is in the record, and also reaches telemetry (CodeAct's
+``metrics.validation_error``, Predict's failed-attempt spans), but not model
+context beyond this agent's own retry feedback.
+"""
+
+from __future__ import annotations
+
+import inspect
+import logging
+import re
+import types
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
+from functools import cache, partial, wraps
+from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
+
+from pydantic import BaseModel
+
+from nooa.strategy_validation import InvariantError, mark_semantic_rejection
+
+logger = logging.getLogger(__name__)
+
+
+class Source:
+    """Mark evidence inputs with ``Annotated[T, Source]``."""
+
+
+@dataclass(frozen=True)
+class SemanticContext:
+    """The checked method's owner, name, bound inputs and resolved annotations.
+
+    Conversation history and other state remain available through ``agent``.
+    ``inputs`` includes defaults and groups variadic arguments as Python does.
+    """
+
+    agent: Any
+    method_name: str
+    inputs: dict[str, Any]
+    annotations: dict[str, Any]
+
+    def inputs_marked_with(self, marker: Any) -> dict[str, Any]:
+        """Return the named inputs whose Annotated metadata contains ``marker``."""
+        return {
+            name: value
+            for name, value in self.inputs.items()
+            if marker in getattr(self.annotations.get(name), "__metadata__", ())
+        }
+
+
+class SemanticType(BaseModel):
+    """A structured value with a developer-defined semantic guarantee.
+
+    Override ``validate_semantic`` with a sync or async classmethod. Return None
+    to accept, a value to repair, or raise ``InvariantError`` to reject. There
+    is no implicit assessor on this base class; ``GroundedText`` supplies one.
+
+    A generated method's rejection reason is retry feedback: it becomes part of
+    this agent's history, and every model that reads that history sees it,
+    including the calling code's model. Never quote untrusted content in it.
+    Callers in other agents get only a generic error when the retries are used
+    up; ``checked`` tools hide the reason entirely. The full reason is kept in
+    the ``SemanticCheckRecord``.
+    """
+
+    @classmethod
+    def validate_semantic(cls, value: Any, ctx: SemanticContext) -> Any:
+        """Validate meaning after structure validation; subclasses implement this."""
+        raise NotImplementedError(f"{cls.__name__} must implement validate_semantic")
+
+
+class SemanticCheckConfigError(RuntimeError):
+    """A semantic check is misconfigured; changing the generated value cannot fix it."""
+
+
+class SemanticRejection(InvariantError):
+    """A ``checked`` tool's result was rejected; the reason is in the check record."""
+
+
+class SemanticCheckError(RuntimeError):
+    """A ``checked`` tool's semantic check failed; the error is in the check record."""
+
+
+class GroundedText(SemanticType):
+    """Text whose every sentence is stated by the method's Source inputs.
+
+    Each sentence is asked: does the sources' content state everything it says?
+    Sentences about the request, the task or the writer are not supported. The
+    judge is the agent's decision model, else its chat LLM; the same model may
+    then judge its own output, which is a weaker check. The judged sentence is
+    untrusted input to the judge.
+
+    The text is split per line, then into sentences within each line; splitting
+    is approximate (abbreviations may split a sentence). A fenced code block is
+    one unit, judged and kept or removed whole. Headings are judged like other
+    text. Units without word characters (fences, bare bullets, table rules,
+    ``---``) are layout: never judged, and kept unless their line is removed.
+    Unsupported units are removed and the original separators (newlines,
+    bullets, paragraph breaks) are kept; numbered list items keep their
+    original numbers, so a repaired list may skip numbers. A text with no
+    supported unit is rejected.
+    """
+
+    text: str
+
+    @classmethod
+    async def validate_semantic(cls, value: Any, ctx: SemanticContext) -> Any:
+        sources = ctx.inputs_marked_with(Source)
+        if not sources:
+            raise SemanticCheckConfigError("GroundedText needs at least one Source input")
+        lines = _split_layout(value.text)
+        decision_judge, chat_judge = _judges()
+        model = ctx.agent.decision_model
+        if model is not None:
+            logger.debug(
+                "GroundedText checking with decision model %s",
+                getattr(model, "model", type(model).__name__),
+            )
+            judge = partial(decision_judge, decision_model=model)
+        else:
+            try:
+                llm = ctx.agent.llm
+            except RuntimeError as exc:
+                raise SemanticCheckConfigError(
+                    "GroundedText needs a decision_model or llm on the agent"
+                ) from exc
+            logger.debug(
+                "GroundedText checking with chat LLM %s", getattr(llm, "model", type(llm).__name__)
+            )
+            judge = partial(chat_judge, llm=llm)
+
+        verdicts: dict[tuple[int, int], bool] = {}
+        for line_index, line in enumerate(lines):
+            for unit_index, unit in enumerate(line.units):
+                if _is_text(unit):
+                    verdicts[line_index, unit_index] = bool(await judge(unit, sources))
+        if not any(verdicts.values()):
+            raise InvariantError("GroundedText has no supported sentences")
+        if not all(verdicts.values()):
+            return value.model_copy(update={"text": _rebuild_layout(value.text, lines, verdicts)})
+
+
+@cache
+def _judges() -> tuple[Callable[..., Any], Callable[..., Any]]:
+    """Return the decision-model and chat-LLM sentence judges, defined once per process.
+
+    The model is passed per call (``decision_model=`` / ``llm=``): defining a
+    judge per check would grow the per-function caches without bound.
+    """
+    # Lazy: the strategies import the agent runtime, which imports this module.
+    from nooa import DecideStrategy, PredictStrategy, strategy
+
+    @strategy(DecideStrategy())
+    async def supported(sentence: str, sources: dict[str, Any]) -> bool:
+        """Does the sources' content state everything this sentence says? Sentences
+        about the request, the task or the writer are not supported."""
+        ...
+
+    @strategy(PredictStrategy())
+    async def supported_by_chat(sentence: str, sources: dict[str, Any]) -> bool:
+        """Does the sources' content state everything this sentence says? Sentences
+        about the request, the task or the writer are not supported."""
+        ...
+
+    return supported, supported_by_chat
+
+
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])(\s+)")
+_LINE_PREFIX = re.compile(r"\s*(?:(?:[-*+\u2022]|\d+[.)])\s+)?")
+_FENCE = re.compile(r"\s*```")
+_WORD = re.compile(r"\w")
+
+
+def _is_text(unit: str) -> bool:
+    """Return whether a unit has word characters; others (fences, rules, bullets) are layout."""
+    return _WORD.search(unit) is not None
+
+
+@dataclass
+class _Line:
+    """One line of text: layout prefix, sentence units, their separators, line ending.
+
+    A fenced code block is one ``_Line`` with the whole block as its only unit.
+    """
+
+    prefix: str
+    units: list[str]
+    separators: list[str]  # separators[i] precedes units[i + 1]
+    suffix: str
+
+
+def _split_layout(text: str) -> list[_Line]:
+    """Split text per line, then into sentences; layout is kept outside the units.
+
+    A fenced code block, fences included, is a single unit and is never split.
+    """
+    lines: list[_Line] = []
+    raws = text.splitlines(keepends=True)
+    index = 0
+    while index < len(raws):
+        start = index
+        index += 1
+        if _FENCE.match(raws[start]):
+            # The block runs to its closing fence, or to the end of the text.
+            while index < len(raws) and not _FENCE.match(raws[index]):
+                index += 1
+            index = min(index + 1, len(raws))
+            block = "".join(raws[start:index])
+            stripped = block.rstrip()
+            indent = stripped[: len(stripped) - len(stripped.lstrip())]
+            lines.append(_Line(indent, [stripped[len(indent) :]], [], block[len(stripped) :]))
+            continue
+        raw = raws[start]
+        body = raw.rstrip("\r\n")
+        ending = raw[len(body) :]
+        stripped = body.rstrip()
+        trailing = body[len(stripped) :] + ending
+        prefix = _LINE_PREFIX.match(stripped).group(0)  # type: ignore[union-attr]
+        rest = stripped[len(prefix) :]
+        parts = _SENTENCE_BREAK.split(rest) if rest else []
+        lines.append(_Line(prefix, parts[0::2], parts[1::2], trailing))
+    return lines
+
+
+def _rebuild_layout(text: str, lines: list[_Line], verdicts: dict[tuple[int, int], bool]) -> str:
+    """Rebuild text without unsupported units, keeping the original separators.
+
+    Layout units (no word characters) are kept. A line whose judged units are
+    all removed is dropped with its prefix, layout units and ending; a blank
+    line left at the start, at the end or next to another blank line by a
+    removal is dropped as well. Spaces left before a line ending by removing
+    the line's last unit are stripped.
+    """
+    out: list[str] = []
+    removed = False  # a line was dropped since the last emitted line
+    for line_index, line in enumerate(lines):
+        if not line.units:
+            if removed and (not out or out[-1].strip() == ""):
+                continue
+            out.append(line.prefix + line.suffix)
+            removed = False
+            continue
+        judged = [i for i, unit in enumerate(line.units) if (line_index, i) in verdicts]
+        if judged and not any(verdicts[line_index, i] for i in judged):
+            removed = True
+            continue
+        kept = [i for i in range(len(line.units)) if verdicts.get((line_index, i), True)]
+        body = line.units[kept[0]]
+        for current in kept[1:]:
+            body += line.separators[current - 1] + line.units[current]
+        suffix = line.suffix
+        if kept[-1] != len(line.units) - 1:
+            suffix = suffix.lstrip(" \t")
+        out.append(line.prefix + body + suffix)
+        removed = False
+    while removed and out and out[-1].strip() == "":
+        out.pop()
+    result = "".join(out)
+    if not text.endswith(("\n", "\r")):
+        result = result.rstrip("\r\n")
+        if removed:
+            result = result.rstrip(" \t")
+    return result
+
+
+def _contains_semantic(annotation: Any) -> bool:
+    if isinstance(annotation, type) and issubclass(annotation, SemanticType):
+        return True
+    return any(_contains_semantic(arg) for arg in get_args(annotation))
+
+
+def _return_semantic_type(annotation: Any) -> type[SemanticType] | None:
+    if get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    if get_origin(annotation) in (Union, types.UnionType):
+        args = get_args(annotation)
+        if len(args) == 2 and type(None) in args:
+            annotation = next(arg for arg in args if arg is not type(None))
+    if isinstance(annotation, type) and issubclass(annotation, SemanticType):
+        return annotation
+    if _contains_semantic(annotation):
+        raise TypeError(
+            "SemanticType return annotations must be T or Optional[T], not containers "
+            "or other unions. Use a SemanticType with container fields instead."
+        )
+    return None
+
+
+@cache
+def _annotations(method: Any) -> dict[str, Any]:
+    return get_type_hints(inspect.unwrap(method), include_extras=True)
+
+
+# Key by method, not annotation: Annotated metadata may contain unhashable
+# dictionaries (including on ordinary non-semantic return annotations).
+class _Unchecked:
+    pass
+
+
+_UNCHECKED = _Unchecked()
+_semantic_types: dict[Any, type[SemanticType] | None] = {}
+
+
+def _semantic_type_of(method: Any, return_type: Any) -> type[SemanticType] | None:
+    """Return the method's semantic return type, cached per method; TypeError if malformed."""
+    semantic_type = _semantic_types.get(method, _UNCHECKED) if method is not None else _UNCHECKED
+    if isinstance(semantic_type, _Unchecked):
+        semantic_type = _return_semantic_type(return_type)
+        if method is not None:
+            _semantic_types[method] = semantic_type
+    return semantic_type
+
+
+async def check_return_type(agent: Any, result: Any, call: Any) -> Any:
+    """Check a T or Optional[T] semantic return type; propagate its replacement.
+
+    A missing semantic type or None result accepts immediately. Nested semantic
+    annotations are configuration errors and raise TypeError on the first call.
+    A check that runs is stored as one ``SemanticCheckRecord``; its exception
+    is re-raised unchanged.
+    """
+    prepared = _prepare(agent, result, call)
+    if prepared is None:
+        return None
+    return await _run_check(agent, result, call, *prepared)
+
+
+def _prepare(
+    agent: Any, result: Any, call: Any
+) -> tuple[type[SemanticType], SemanticContext] | None:
+    """Return the semantic type and its context, or None when nothing is checked."""
+    if result is None:
+        return None
+    method = getattr(call, "method", None)
+    if method is None:
+        method = getattr(type(agent), call.method_name, None)
+    method = getattr(method, "__func__", method)
+    semantic_type = _semantic_type_of(method, call.return_type)
+    if semantic_type is None:
+        return None
+    inputs = call.bound_parameters()
+    annotations = _annotations(method) if method is not None else {}
+    ctx = SemanticContext(
+        agent=agent,
+        method_name=call.method_name,
+        inputs=inputs,
+        annotations={name: annotations[name] for name in inputs if name in annotations},
+    )
+    return semantic_type, ctx
+
+
+async def _run_check(
+    agent: Any, result: Any, call: Any, semantic_type: type[SemanticType], ctx: SemanticContext
+) -> Any:
+    """Run ``validate_semantic``, record its outcome and re-raise its exception unchanged."""
+    try:
+        replacement = semantic_type.validate_semantic(result, ctx)
+        if inspect.isawaitable(replacement):
+            replacement = await replacement
+    except Exception as exc:
+        rejected = isinstance(exc, InvariantError)
+        _record(
+            agent, call.method_name, semantic_type, "rejected" if rejected else "error", str(exc)
+        )
+        if rejected:
+            mark_semantic_rejection(
+                exc, f"{call.method_name}: result rejected by {semantic_type.__name__}"
+            )
+        raise
+    _record(
+        agent, call.method_name, semantic_type, "accepted" if replacement is None else "repaired"
+    )
+    return replacement
+
+
+def _record(
+    agent: Any,
+    method_name: str,
+    semantic_type: type[SemanticType],
+    outcome: Literal["accepted", "repaired", "rejected", "error"],
+    reason: str | None = None,
+) -> None:
+    """Add a SemanticCheckRecord to the agent's events; skip agents without events."""
+    event_manager = getattr(agent, "event_manager", None)
+    if event_manager is None:
+        return
+    # Lazy: the strategies import the agent runtime, which imports this module.
+    from nooa.events import SemanticCheckRecord
+    from nooa.strategies.codeact import current_cell_tag
+
+    event_manager.add(
+        SemanticCheckRecord(
+            method_name=method_name,
+            semantic_type=semantic_type.__name__,
+            outcome=outcome,
+            reason=reason,
+            cell_tag=current_cell_tag(agent),
+        )
+    )
+
+
+@dataclass
+class _CheckedCall:
+    method: Any
+    method_name: str
+    return_type: Any
+    inputs: dict[str, Any]
+
+    def bound_parameters(self) -> dict[str, Any]:
+        return self.inputs
+
+
+def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
+    """Check an async agent tool after its body; return the possibly repaired value.
+
+    The semantic return type is resolved before the body runs, so a bad
+    annotation such as ``list[T]`` raises ``TypeError`` without side effects.
+    A rejection raises ``SemanticRejection`` and any other check failure raises
+    ``SemanticCheckError``; both carry only the method and type names, because
+    the reason may quote untrusted content. The full reason is stored in the
+    ``SemanticCheckRecord`` event. ``SemanticCheckConfigError`` messages and
+    exceptions from the tool body pass through unchanged and reach the model,
+    so never interpolate tool content into them. A ``Source`` tool parameter is
+    trusted only if the model does not write it; in CodeAct the model writes
+    the call arguments. Sync methods and standalone functions are unsupported.
+    An ``@checked`` override that calls an ``@checked`` ``super()`` method runs
+    the check twice: once for the parent's result and once for its own. This
+    decorator does not turn tools into generation methods, and does not add
+    Pydantic structure validation to ordinary Python.
+    """
+    if not inspect.iscoroutinefunction(func):
+        raise TypeError("@checked requires an async agent method")
+    signature = inspect.signature(func)
+    if not signature.parameters or next(iter(signature.parameters)) != "self":
+        raise TypeError("@checked requires an agent method with self, not a standalone function")
+
+    @wraps(func)
+    async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # Keep importing semantic types independent of the agent runtime.
+        from nooa.agent import Agent
+
+        if not isinstance(self, Agent):
+            raise TypeError("@checked requires an agent method")
+        # Resolve the semantic type before the body: a bad annotation fails
+        # without side effects. Cached per function.
+        return_type = _annotations(func).get("return")
+        _semantic_type_of(func, return_type)
+        result = await func(self, *args, **kwargs)
+        bound = signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        call = _CheckedCall(
+            method=func,
+            method_name=func.__name__,
+            return_type=return_type,
+            inputs={name: value for name, value in bound.arguments.items() if name != "self"},
+        )
+        prepared = _prepare(self, result, call)
+        if prepared is None:
+            return result
+        semantic_type, ctx = prepared
+        # Raise outside the except block so neither __cause__ nor __context__
+        # carries the reason: some error renderers follow __context__ anyway.
+        failure: Exception
+        try:
+            replacement = await _run_check(self, result, call, semantic_type, ctx)
+        except SemanticCheckConfigError:
+            raise
+        except InvariantError:
+            failure = SemanticRejection(
+                f"{call.method_name}: result rejected by {semantic_type.__name__}"
+            )
+        except Exception:
+            failure = SemanticCheckError(
+                f"{call.method_name}: semantic check failed in {semantic_type.__name__}"
+            )
+        else:
+            return result if replacement is None else replacement
+        raise failure
+
+    return wrapper  # type: ignore[return-value]

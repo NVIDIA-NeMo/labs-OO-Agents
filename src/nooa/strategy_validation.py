@@ -9,6 +9,7 @@ process invariants.
 """
 
 from collections.abc import Callable, Iterable
+from inspect import isawaitable
 from typing import Any
 
 MethodPrecondition = Callable[..., Any]
@@ -23,6 +24,23 @@ class InvariantError(ValueError):
     generation and fail fast. Other condition exceptions propagate as normal
     infrastructure/programming errors.
     """
+
+
+_SEMANTIC_REJECTION = "_nooa_semantic_rejection"
+
+
+def mark_semantic_rejection(error: BaseException, generic: str) -> None:
+    """Mark ``error`` as a semantic-check rejection with its generic caller-facing text."""
+    setattr(error, _SEMANTIC_REJECTION, generic)
+
+
+def semantic_rejection_message(error: BaseException | None) -> str | None:
+    """Return the generic text of a marked semantic rejection, else None.
+
+    The generating model gets the full reason as retry feedback; once the
+    retries are used up, the caller (possibly another agent) gets only this.
+    """
+    return getattr(error, _SEMANTIC_REJECTION, None)
 
 
 def normalize_conditions(
@@ -59,8 +77,23 @@ def run_preconditions(agent: Any, call: Any, preconditions: Iterable[Any]) -> No
         _run_condition("precondition", precondition, agent, call)
 
 
-def run_postconditions(agent: Any, result: Any, call: Any, postconditions: Iterable[Any]) -> None:
-    """Run post-result conditions for ``result``."""
+async def run_postconditions(
+    agent: Any, result: Any, call: Any, postconditions: Iterable[Any]
+) -> Any:
+    """Run ordered sync/async checks, returning the last non-None replacement.
 
+    ``None`` accepts the current value; ``InvariantError`` requests a retry.
+    Other exceptions are programming errors and are wrapped in ``RuntimeError``.
+    """
     for postcondition in normalize_conditions("postconditions", postconditions):
-        _run_condition("postcondition", postcondition, agent, result, call)
+        try:
+            replacement = postcondition(agent, result, call)
+            if isawaitable(replacement):
+                replacement = await replacement
+            if replacement is not None:
+                result = replacement
+        except InvariantError:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"method postcondition {postcondition.__name__!r} failed") from e
+    return result

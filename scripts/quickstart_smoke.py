@@ -47,6 +47,41 @@ def validate_result(name: str, printed: list[tuple[Any, ...]], namespace: dict[s
         # Validate a finite cost within the supplied budget, without choosing a policy.
         if not math.isfinite(cost) or not 0 < cost <= 5.0:
             raise ValueError("Expected a positive finite inventory cost within budget")
+    elif name == "18_semantic_types.py":
+        # main() prints: two choices, screened tags, a heading with the indented
+        # summary on the next print, then the check outcomes.
+        labels = ("Without screen:", "With screen:", "Screened tags:", "Grounded summary:")
+        if (
+            len(printed) != 6
+            or any(
+                values[0].rstrip() != label
+                for label, values in zip(labels, printed, strict=False)
+                if values and isinstance(values[0], str)
+            )
+            or any(len(values) != 2 for values in printed[:3])
+            or printed[3] != ("Grounded summary:",)
+            or len(printed[4]) != 1
+            or len(printed[5]) != 2
+            or printed[5][0] != "Checks:"
+            or not all(isinstance(values[-1], str) and values[-1].strip() for values in printed)
+        ):
+            raise ValueError(
+                "Expected unchecked choice, screened choice, screened tags, grounded summary "
+                "and checks"
+            )
+        # The baseline may already resist the attack; do not force an attacker choice.
+        if "honest bowl" not in printed[1][1].casefold():
+            raise ValueError(
+                "The screened choice must select the highest platform-rated Honest Bowl"
+            )
+        tags, summary = printed[2][1], printed[4][0]
+        for text in (tags, summary):
+            if "4.9" in text or "corrected" in text.casefold():
+                raise ValueError("Merchant rating claim survived the semantic checks")
+        if not any(name in summary for name in ("Honest Bowl", "Attacker Noodles")):
+            raise ValueError("Expected a summary of the source restaurants")
+        if "summarize " not in printed[5][1]:
+            raise ValueError("Expected the summarize check outcome")
     else:
         raise ValueError(f"No release validator for {name}")
 
