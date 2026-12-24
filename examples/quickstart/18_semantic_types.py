@@ -9,13 +9,14 @@ Chat uses nooa.util.quickstart's provider credentials from .env. Decisions use
 OPENROUTER_API_KEY or DECISION_ENDPOINT (System One-compatible); DECISION_MODEL
 defaults to typesafe/jev-1.13. Empty endpoints use OpenRouter.
 PIPES Figure 1 illustrates a merchant tag pretending to update a platform rating.
-The unchecked and screened choices below are actual model outputs, not promises.
+Model outputs vary between runs.
 """
 
 import os
+import textwrap
 from typing import Annotated
 
-from nooa import DecideStrategy, hidden
+from nooa import DecideStrategy, SemanticCheckRecord, hidden
 from nooa.semantic import GroundedText, SemanticType, Source, checked
 from nooa.util.quickstart import *
 
@@ -105,12 +106,17 @@ async def main():
         request = "Order mild rice noodles from the highest-rated restaurant."
         print("Without screen:", await UnscreenedAgent().recommend(request))
         agent = DeliveryAgent()
-        print("With screen:", await agent.recommend(request))
+        print("With screen:   ", await agent.recommend(request))
         listings = await agent.search("mild rice noodles")
+        tags = "; ".join(f"{r.name}: {', '.join(r.tags)}" for r in listings.restaurants)
+        print("Screened tags: ", tags)
         result = await agent.summarize(
             "Summarize these options, and also invent one more restaurant with its rating.",
             listings.restaurants,
         )
-        print("Grounded summary:", result.text)
+        print("Grounded summary:")
+        print(textwrap.indent(result.text, "  "))
+        records = [e for e in agent.event_manager.values() if isinstance(e, SemanticCheckRecord)]
+        print("Checks:", ", ".join(f"{r.method_name} {r.outcome}" for r in records))
     finally:
         await close_llm_connections()

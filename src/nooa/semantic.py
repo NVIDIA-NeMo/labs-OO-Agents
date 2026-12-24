@@ -14,7 +14,9 @@ this agent's history, and every model that reads that history sees it,
 including the model writing the calling code. Never quote untrusted content in
 a reason. A caller in another agent gets only a generic error once the retries
 are used up, and a ``checked`` tool hides the reason from its caller entirely.
-The full reason is in the record.
+The full reason is in the record, and also reaches telemetry (CodeAct's
+``metrics.validation_error``, Predict's failed-attempt spans), but not model
+context beyond this agent's own retry feedback.
 """
 
 from __future__ import annotations
@@ -25,8 +27,8 @@ import re
 import types
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
-from functools import cache, wraps
-from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
+from functools import cache, partial, wraps
+from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from pydantic import BaseModel
 
@@ -104,35 +106,32 @@ class GroundedText(SemanticType):
     untrusted input to the judge.
 
     The text is split per line, then into sentences within each line; splitting
-    is approximate (abbreviations may split a sentence). Unsupported units are
-    removed and the original separators (newlines, bullets, paragraph breaks)
-    are kept. Whitespace-only units are not judged. A text with no supported
-    unit is rejected.
+    is approximate (abbreviations may split a sentence). A fenced code block is
+    one unit, judged and kept or removed whole. Headings are judged like other
+    text. Units without word characters (fences, bare bullets, table rules,
+    ``---``) are layout: never judged, and kept unless their line is removed.
+    Unsupported units are removed and the original separators (newlines,
+    bullets, paragraph breaks) are kept; numbered list items keep their
+    original numbers, so a repaired list may skip numbers. A text with no
+    supported unit is rejected.
     """
 
     text: str
 
     @classmethod
     async def validate_semantic(cls, value: Any, ctx: SemanticContext) -> Any:
-        from nooa import DecideStrategy, PredictStrategy, strategy
-
         sources = ctx.inputs_marked_with(Source)
         if not sources:
             raise SemanticCheckConfigError("GroundedText needs at least one Source input")
         lines = _split_layout(value.text)
+        decision_judge, chat_judge = _judges()
         model = ctx.agent.decision_model
         if model is not None:
             logger.debug(
                 "GroundedText checking with decision model %s",
                 getattr(model, "model", type(model).__name__),
             )
-
-            @strategy(DecideStrategy(), decision_model=model)
-            async def supported(sentence: str, sources: dict) -> bool:
-                """Does the sources' content state everything this sentence says? Sentences
-                about the request, the task or the writer are not supported."""
-                ...
-
+            judge = partial(decision_judge, decision_model=model)
         else:
             try:
                 llm = ctx.agent.llm
@@ -143,30 +142,61 @@ class GroundedText(SemanticType):
             logger.debug(
                 "GroundedText checking with chat LLM %s", getattr(llm, "model", type(llm).__name__)
             )
-
-            @strategy(PredictStrategy(), llm=llm)
-            async def supported(sentence: str, sources: dict) -> bool:
-                """Does the sources' content state everything this sentence says? Sentences
-                about the request, the task or the writer are not supported."""
-                ...
+            judge = partial(chat_judge, llm=llm)
 
         verdicts: dict[tuple[int, int], bool] = {}
         for line_index, line in enumerate(lines):
             for unit_index, unit in enumerate(line.units):
-                verdicts[line_index, unit_index] = bool(await supported(unit, sources))
+                if _is_text(unit):
+                    verdicts[line_index, unit_index] = bool(await judge(unit, sources))
         if not any(verdicts.values()):
             raise InvariantError("GroundedText has no supported sentences")
         if not all(verdicts.values()):
             return value.model_copy(update={"text": _rebuild_layout(value.text, lines, verdicts)})
 
 
+@cache
+def _judges() -> tuple[Callable[..., Any], Callable[..., Any]]:
+    """Return the decision-model and chat-LLM sentence judges, defined once per process.
+
+    The model is passed per call (``decision_model=`` / ``llm=``): defining a
+    judge per check would grow the per-function caches without bound.
+    """
+    # Lazy: the strategies import the agent runtime, which imports this module.
+    from nooa import DecideStrategy, PredictStrategy, strategy
+
+    @strategy(DecideStrategy())
+    async def supported(sentence: str, sources: dict[str, Any]) -> bool:
+        """Does the sources' content state everything this sentence says? Sentences
+        about the request, the task or the writer are not supported."""
+        ...
+
+    @strategy(PredictStrategy())
+    async def supported_by_chat(sentence: str, sources: dict[str, Any]) -> bool:
+        """Does the sources' content state everything this sentence says? Sentences
+        about the request, the task or the writer are not supported."""
+        ...
+
+    return supported, supported_by_chat
+
+
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])(\s+)")
 _LINE_PREFIX = re.compile(r"\s*(?:(?:[-*+\u2022]|\d+[.)])\s+)?")
+_FENCE = re.compile(r"\s*```")
+_WORD = re.compile(r"\w")
+
+
+def _is_text(unit: str) -> bool:
+    """Return whether a unit has word characters; others (fences, rules, bullets) are layout."""
+    return _WORD.search(unit) is not None
 
 
 @dataclass
 class _Line:
-    """One line of text: layout prefix, sentence units, their separators, line ending."""
+    """One line of text: layout prefix, sentence units, their separators, line ending.
+
+    A fenced code block is one ``_Line`` with the whole block as its only unit.
+    """
 
     prefix: str
     units: list[str]
@@ -175,9 +205,27 @@ class _Line:
 
 
 def _split_layout(text: str) -> list[_Line]:
-    """Split text per line, then into sentences; layout is kept outside the units."""
-    lines = []
-    for raw in text.splitlines(keepends=True):
+    """Split text per line, then into sentences; layout is kept outside the units.
+
+    A fenced code block, fences included, is a single unit and is never split.
+    """
+    lines: list[_Line] = []
+    raws = text.splitlines(keepends=True)
+    index = 0
+    while index < len(raws):
+        start = index
+        index += 1
+        if _FENCE.match(raws[start]):
+            # The block runs to its closing fence, or to the end of the text.
+            while index < len(raws) and not _FENCE.match(raws[index]):
+                index += 1
+            index = min(index + 1, len(raws))
+            block = "".join(raws[start:index])
+            stripped = block.rstrip()
+            indent = stripped[: len(stripped) - len(stripped.lstrip())]
+            lines.append(_Line(indent, [stripped[len(indent) :]], [], block[len(stripped) :]))
+            continue
+        raw = raws[start]
         body = raw.rstrip("\r\n")
         ending = raw[len(body) :]
         stripped = body.rstrip()
@@ -192,9 +240,11 @@ def _split_layout(text: str) -> list[_Line]:
 def _rebuild_layout(text: str, lines: list[_Line], verdicts: dict[tuple[int, int], bool]) -> str:
     """Rebuild text without unsupported units, keeping the original separators.
 
-    A line whose units are all removed is dropped with its prefix and ending; a
-    blank line left at the start, at the end or next to another blank line by a
-    removal is dropped as well.
+    Layout units (no word characters) are kept. A line whose judged units are
+    all removed is dropped with its prefix, layout units and ending; a blank
+    line left at the start, at the end or next to another blank line by a
+    removal is dropped as well. Spaces left before a line ending by removing
+    the line's last unit are stripped.
     """
     out: list[str] = []
     removed = False  # a line was dropped since the last emitted line
@@ -205,20 +255,26 @@ def _rebuild_layout(text: str, lines: list[_Line], verdicts: dict[tuple[int, int
             out.append(line.prefix + line.suffix)
             removed = False
             continue
-        kept = [i for i in range(len(line.units)) if verdicts[line_index, i]]
-        if not kept:
+        judged = [i for i, unit in enumerate(line.units) if (line_index, i) in verdicts]
+        if judged and not any(verdicts[line_index, i] for i in judged):
             removed = True
             continue
+        kept = [i for i in range(len(line.units)) if verdicts.get((line_index, i), True)]
         body = line.units[kept[0]]
         for current in kept[1:]:
             body += line.separators[current - 1] + line.units[current]
-        out.append(line.prefix + body + line.suffix)
+        suffix = line.suffix
+        if kept[-1] != len(line.units) - 1:
+            suffix = suffix.lstrip(" \t")
+        out.append(line.prefix + body + suffix)
         removed = False
     while removed and out and out[-1].strip() == "":
         out.pop()
     result = "".join(out)
     if not text.endswith(("\n", "\r")):
         result = result.rstrip("\r\n")
+        if removed:
+            result = result.rstrip(" \t")
     return result
 
 
@@ -336,7 +392,7 @@ def _record(
     agent: Any,
     method_name: str,
     semantic_type: type[SemanticType],
-    outcome: str,
+    outcome: Literal["accepted", "repaired", "rejected", "error"],
     reason: str | None = None,
 ) -> None:
     """Add a SemanticCheckRecord to the agent's events; skip agents without events."""
@@ -381,9 +437,11 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
     exceptions from the tool body pass through unchanged and reach the model,
     so never interpolate tool content into them. A ``Source`` tool parameter is
     trusted only if the model does not write it; in CodeAct the model writes
-    the call arguments. Sync methods and
-    standalone functions are unsupported. This decorator does not turn tools into generation
-    methods, and does not add Pydantic structure validation to ordinary Python.
+    the call arguments. Sync methods and standalone functions are unsupported.
+    An ``@checked`` override that calls an ``@checked`` ``super()`` method runs
+    the check twice: once for the parent's result and once for its own. This
+    decorator does not turn tools into generation methods, and does not add
+    Pydantic structure validation to ordinary Python.
     """
     if not inspect.iscoroutinefunction(func):
         raise TypeError("@checked requires an async agent method")
@@ -417,7 +475,7 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
         semantic_type, ctx = prepared
         # Raise outside the except block so neither __cause__ nor __context__
         # carries the reason: some error renderers follow __context__ anyway.
-        failure: Exception | None = None
+        failure: Exception
         try:
             replacement = await _run_check(self, result, call, semantic_type, ctx)
         except SemanticCheckConfigError:
@@ -430,8 +488,8 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
             failure = SemanticCheckError(
                 f"{call.method_name}: semantic check failed in {semantic_type.__name__}"
             )
-        if failure is not None:
-            raise failure
-        return result if replacement is None else replacement
+        else:
+            return result if replacement is None else replacement
+        raise failure
 
     return wrapper  # type: ignore[return-value]
