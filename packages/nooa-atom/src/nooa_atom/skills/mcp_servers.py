@@ -55,6 +55,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
+from mcp.client.auth.exceptions import OAuthFlowError
 from mcp.shared.exceptions import MCPError
 
 from nooa.agentdoc import spec
@@ -246,11 +247,69 @@ def pasted_callback(text: str) -> tuple[str, str] | None:
     return code, state
 
 
+_OAUTH_STATUS = re.compile(r"\((\d{3})\)|Registration failed: (\d{3})\b|\bHTTP (\d{3})\b")
+_OAUTH_ERROR_CODE = re.compile(r"[\x20-\x21\x23-\x5b\x5d-\x7e]{1,64}")  # RFC 6749 §5.2
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_OAUTH_DESCRIPTION_LIMIT = 300
+
+
+def _oauth_error_body(message: str) -> dict[str, Any] | None:
+    """The JSON object that ends ``message`` (an SDK error's quoted response body), else ``None``."""
+    decoder = json.JSONDecoder()
+    text = message.rstrip()
+    start = text.find("{")
+    while start != -1:
+        try:
+            body, end = decoder.raw_decode(text, start)
+        except ValueError:
+            pass
+        else:
+            if end == len(text) and isinstance(body, dict):
+                return body
+        start = text.find("{", start + 1)
+    return None
+
+
+def _oauth_failure(exc: OAuthFlowError) -> str:
+    """``exc``'s type, HTTP status and RFC 6749 §5.2 ``error``/``error_description`` only.
+
+    The SDK quotes the whole response body in the message; a body can carry
+    tokens, so nothing else from it is shown, and a non-JSON body adds nothing.
+    """
+    message = str(exc)
+    text = type(exc).__name__
+    status = _OAUTH_STATUS.search(message)
+    if status is not None:
+        text += f" (HTTP status {next(group for group in status.groups() if group)})"
+    body = _oauth_error_body(message)
+    if body is None:
+        return text
+    details: list[str] = []
+    code = body.get("error")
+    if isinstance(code, str) and _OAUTH_ERROR_CODE.fullmatch(code):
+        details.append(code)
+    description = body.get("error_description")
+    if isinstance(description, str):
+        description = _CONTROL_CHARS.sub(" ", description).strip()
+        if len(description) > _OAUTH_DESCRIPTION_LIMIT:
+            description = description[: _OAUTH_DESCRIPTION_LIMIT - 3].rstrip() + "..."
+        if description:
+            details.append(description)
+    return ": ".join([text, *details])
+
+
 def _connection_error(
     request: MCPApprovalRequest, error: BaseException, environment: dict[str, str]
 ) -> str:
-    """Show transport/auth leaf types/codes, never their potentially secret messages."""
-    if not isinstance(error, BaseExceptionGroup | httpx2.HTTPError | MCPError | SignInTimeoutError):
+    """Show transport/auth leaf types/codes, never their potentially secret messages.
+
+    OAuth errors add their HTTP status and the server's RFC 6749 §5.2 ``error``
+    and ``error_description`` (``_oauth_failure``): why the sign-in failed.
+    """
+    if not isinstance(
+        error,
+        BaseExceptionGroup | httpx2.HTTPError | MCPError | SignInTimeoutError | OAuthFlowError,
+    ):
         return redact_approved_environment(request, error, environment)
     leaves: list[str] = []
 
@@ -258,6 +317,9 @@ def _connection_error(
         if isinstance(exc, BaseExceptionGroup):
             for child in exc.exceptions:
                 visit(child)
+            return
+        if isinstance(exc, OAuthFlowError):
+            leaves.append(_oauth_failure(exc))
             return
         name = type(exc).__name__
         code = getattr(getattr(exc, "error", None), "code", None)
