@@ -203,8 +203,23 @@ specific query; spontaneous recall covers the passive "what's relevant right now
 |---|---|
 | `last_message` *(default)* | the most recent user-text message |
 | `recent_events` | the last `recent_events_n` events, concatenated |
-| `working_state` | recent `PythonOutput`/`LLMResponse` (the agent's scratch state) |
+| `working_state` | recent Python execution error, stderr, stdout and assistant text, bounded by `working_state_query_char_budget` (default 4000 characters) |
 | `distilled` | LLM-distilled query — falls back to `recent_events` with no LLM |
+
+`working_state` considers recent events newest first. Within each Python execution
+it uses error text, then stderr, then stdout, sharing the query budget across
+events and their nonempty fields. Text that fits is preserved in full; otherwise,
+unused shares from short entries are redistributed before cutting longer ones.
+Oversized text retains its head and tail.
+Returned Python objects, images, and raw provider responses are not query sources.
+
+Execution output can contain sensitive data; `working_state` sends its selected text
+as a retrieval query to the configured embedding backend.
+
+The default appended live-context policy refreshes periodically, so newly recalled
+memories can appear in a later model request. To expose them on every request,
+configure the agent with `render_config={"live_context": "dynamic"}` (or an
+appended policy with `every_n_turns=1`), considering the prompt-caching tradeoff.
 
 If no anchor can be derived (e.g. empty turn) **nothing is injected** — it never
 "retrieves from nothing". Spontaneous recall uses **`touch=False`**: passively surfaced
@@ -247,6 +262,7 @@ MemoryManager.install(agent, config=MemoryConfig(
         context_char_budget=2000,           # hard cap on the injected block
         context_block_key="recalled_memories",
         recent_events_n=5,                  # window for recent_events / working_state
+        working_state_query_char_budget=4000,  # positive cap for working_state queries
     ),
 ))
 ```

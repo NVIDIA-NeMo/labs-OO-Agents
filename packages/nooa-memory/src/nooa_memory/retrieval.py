@@ -16,9 +16,11 @@ first, then weighted) plus an associative-spread term over the graph:
 from __future__ import annotations
 
 import math
+from typing import cast
 
 import numpy as np
 
+from nooa.snapshot import cut
 from nooa_memory.config import RetrievalConfig
 from nooa_memory.embeddings import _TOKEN_RE, Embedder
 from nooa_memory.schema import (
@@ -342,14 +344,68 @@ def _strategy_recent_events(agent: object, cfg) -> list[str]:
     return [joined] if joined else []
 
 
+def _bounded_working_text(text: str, limit: int) -> str:
+    """Keep both ends of a text, without exceeding the character allowance."""
+    if len(text) <= limit:
+        return text
+    # snapshot: allow embedding-query size cap; fragments are not rendered output.
+    # Preserve a separator to avoid merging unrelated words at the cut.
+    if limit < 3:
+        return text[:limit]
+    kept = cut(text, head=limit // 2, tail=limit - limit // 2 - 1)
+    # cut preserves the input type (str here; Text also supports bytes).
+    return cast(str, kept.head) + " " + cast(str, kept.tail)
+
+
+def _working_state_allowances(lengths: list[int], budget: int) -> list[int]:
+    """Share query space by demand, reserving newlines and keeping earlier entries."""
+    # Each kept entry needs at least one character, plus the joining newlines.
+    lengths = lengths[: (budget + 1) // 2]
+    allowances = [0] * len(lengths)
+    remaining = budget - max(0, len(lengths) - 1)
+    # Satisfy short entries first so their unused shares can go to longer ones
+    # before any text is cut. If everything fits, every allowance is its length.
+    for rank, index in enumerate(sorted(range(len(lengths)), key=lengths.__getitem__)):
+        allowance = min(lengths[index], remaining // (len(lengths) - rank))
+        allowances[index] = allowance
+        remaining -= allowance
+    return allowances
+
+
 def _strategy_working_state(agent: object, cfg) -> list[str]:
-    texts = []
+    """Build a bounded query from recent execution diagnostics and assistant text."""
+    if cfg.recent_events_n <= 0:
+        return []
+    events = []
     for ev in _recent_events(agent, cfg.recent_events_n * 2):
-        if type(ev).__name__ in ("PythonOutput", "LLMResponse"):
-            txt = _event_text(ev) or getattr(ev, "output", "")
-            if isinstance(txt, str) and txt:
-                texts.append(txt)
-    joined = "\n".join(texts[: cfg.recent_events_n])
+        if type(ev).__name__ == "PythonOutput":
+            # Errors are often most actionable, followed by stderr and stdout.
+            fields = [getattr(ev, name, "") for name in ("error", "stderr", "stdout")]
+            fields = [value.strip() for value in fields if isinstance(value, str) and value.strip()]
+        elif type(ev).__name__ == "LLMResponse":
+            value = _event_text(ev)
+            fields = [value] if value else []
+        else:
+            continue
+        if fields:
+            events.append(fields)
+        if len(events) >= cfg.recent_events_n:
+            break
+
+    # Allocate from actual lengths at both levels before truncating any text.
+    # Earlier events/fields win when the budget cannot include all entries.
+    event_lengths = [sum(map(len, fields)) + len(fields) - 1 for fields in events]
+    event_allowances = _working_state_allowances(event_lengths, cfg.working_state_query_char_budget)
+    parts = []
+    for fields, event_budget in zip(events, event_allowances, strict=False):
+        field_allowances = _working_state_allowances(list(map(len, fields)), event_budget)
+        parts.append(
+            "\n".join(
+                _bounded_working_text(value, allowance)
+                for value, allowance in zip(fields, field_allowances, strict=False)
+            )
+        )
+    joined = "\n".join(parts)
     return [joined] if joined else []
 
 
