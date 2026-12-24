@@ -6,6 +6,9 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
+- `nooa.runtime.producers.monitor()` no longer stops with `ValueError` when
+  the command prints a line longer than 64 KiB. The line now arrives in
+  pieces, and the output after it keeps streaming.
 - Gym episodes (`nooa_bench.gym`): an applied history summary names the model call it came
   from also when the summarizer read the text from a tool call (a `return_result` call or
   a code cell that returns a string literal). Before, such a summary was recorded with no

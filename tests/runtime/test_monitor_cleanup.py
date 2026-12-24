@@ -30,6 +30,7 @@ with open(sys.argv[1], "a", buffering=1) as heartbeat:
         heartbeat.write("tick\\n")
         time.sleep(0.01)
 """
+
 _PARENT = """
 import subprocess
 import sys
@@ -38,6 +39,16 @@ child = subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
 if sys.argv[3] == "wait":
     child.wait()
 """
+
+
+def _stdout(*chunks: bytes, eof: bool = True) -> asyncio.StreamReader:
+    """A real pipe reader already holding ``chunks``, read as monitor() reads it."""
+    reader = asyncio.StreamReader()
+    for chunk in chunks:
+        reader.feed_data(chunk)
+    if eof:
+        reader.feed_eof()
+    return reader
 
 
 @pytest.mark.parametrize("leader_exited", [False, True])
@@ -120,11 +131,8 @@ async def test_monitor_stops_descendants(tmp_path, monkeypatch, leader_exited, s
 async def test_early_close_signals_group_and_reaps(monkeypatch, returncode, signal_error):
     """Signal an exited leader's group, preserving the live-leader fallback."""
 
-    async def stdout():
-        """Suspend the monitor after one public output line."""
-        yield b"ready\n"
-
-    proc = Mock(pid=12345, returncode=returncode, stdout=stdout())
+    # Suspend the monitor after one public output line.
+    proc = Mock(pid=12345, returncode=returncode, stdout=_stdout(b"ready\n", eof=False))
     proc.wait = AsyncMock()
     killpg = Mock(side_effect=signal_error)
     monkeypatch.setattr(asyncio, "create_subprocess_shell", AsyncMock(return_value=proc))
@@ -145,12 +153,8 @@ async def test_early_close_signals_group_and_reaps(monkeypatch, returncode, sign
 async def test_normal_exhaustion_does_not_signal_finished_group(monkeypatch, returncode, chunks):
     """Successful exhaustion only waits; it must not signal an old process ID."""
 
-    async def stdout():
-        """Provide a complete, successfully decoded output stream."""
-        for chunk in chunks:
-            yield chunk
-
-    proc = Mock(pid=12345, returncode=returncode, stdout=stdout())
+    # A complete, successfully decoded output stream.
+    proc = Mock(pid=12345, returncode=returncode, stdout=_stdout(*chunks))
     proc.wait = AsyncMock()
     killpg = Mock()
     monkeypatch.setattr(asyncio, "create_subprocess_shell", AsyncMock(return_value=proc))
@@ -168,18 +172,15 @@ async def test_read_failure_preserves_error_and_cleans_group(monkeypatch, return
     """A reader failure must still clean descendants without replacing the error."""
     original = ValueError("reader failed")
 
-    async def stdout():
-        """Fail after the first output, as a subprocess stream may do."""
-        yield b"ready\n"
-        raise original
-
-    proc = Mock(pid=12345, returncode=returncode, stdout=stdout())
+    proc = Mock(pid=12345, returncode=returncode, stdout=_stdout(b"ready\n", eof=False))
     proc.wait = AsyncMock()
     killpg = Mock()
     monkeypatch.setattr(asyncio, "create_subprocess_shell", AsyncMock(return_value=proc))
     monkeypatch.setattr(os, "killpg", killpg)
     stream = monitor("unused")
     assert await anext(stream) == "ready"
+    # Fail after the first output, as a subprocess stream may do.
+    proc.stdout.set_exception(original)
     with pytest.raises(ValueError) as caught:
         await anext(stream)
     assert caught.value is original
@@ -190,11 +191,8 @@ async def test_read_failure_preserves_error_and_cleans_group(monkeypatch, return
 async def test_fallback_tolerates_leader_exiting_before_direct_kill(monkeypatch):
     """A process disappearing during fallback must not replace early close."""
 
-    async def stdout():
-        """Leave one buffered output before the explicit close."""
-        yield b"ready\n"
-
-    proc = Mock(pid=12345, returncode=None, stdout=stdout())
+    # Leave one buffered output before the explicit close.
+    proc = Mock(pid=12345, returncode=None, stdout=_stdout(b"ready\n", eof=False))
     proc.wait = AsyncMock()
     proc.kill.side_effect = ProcessLookupError
     killpg = Mock(side_effect=ProcessLookupError)

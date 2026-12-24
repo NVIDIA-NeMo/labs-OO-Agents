@@ -182,3 +182,29 @@ async def test_monitor_cancel_kills_subprocess():
     await asyncio.wait_for(ch.get(), timeout=1.0)
     await h.cancel()
     assert h.state == "cancelled"
+
+
+async def _monitored(cmd: str) -> list[str]:
+    return [line async for line in monitor(cmd)]
+
+
+@pytest.mark.asyncio
+async def test_monitor_survives_a_line_longer_than_the_reader_limit():
+    lines = await _monitored(
+        """python3 -c "print('before'); print('x' * 200_000); print('after')\""""
+    )
+    assert lines[0] == "before"
+    assert lines[-1] == "after"
+    assert "".join(lines[1:-1]) == "x" * 200_000
+
+
+@pytest.mark.asyncio
+async def test_monitor_keeps_characters_whole_across_long_line_pieces():
+    lines = await _monitored("""python3 -c "print('\u00e9' * 100_000); print('end')\"""")
+    assert lines[-1] == "end"
+    assert "".join(lines[:-1]) == "\u00e9" * 100_000
+
+
+@pytest.mark.asyncio
+async def test_monitor_yields_a_last_line_without_a_newline():
+    assert await _monitored("printf 'one\\ntwo'") == ["one", "two"]
