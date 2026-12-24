@@ -64,6 +64,7 @@ from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.session import _CleanupErrors
 from nooa_atom.session.store import SessionStore, sessions_root
 from nooa_atom.session.tracing import trace_under_caller
+from nooa_atom.skills.workbook_pivots import WorkbookPivots
 
 if TYPE_CHECKING:
     from nooa_bench.harness import TaskSetup
@@ -418,10 +419,14 @@ class AtomHarness(Agent):
         additional_skills_dirs: Sequence[str | Path] | None = None,
         trust_workspace: bool | None = None,
         task_tools_presentation: str = "prefix",
+        workbook_pivots: bool = False,
         **extra: Any,
     ) -> None:
         if turn_method not in TURN_METHODS:
             raise ValueError(f"turn_method must be one of {TURN_METHODS}, got {turn_method!r}")
+        if type(workbook_pivots) is not bool:
+            raise ValueError("workbook_pivots must be True or False")
+        self._workbook_pivots = workbook_pivots
         misplaced = sorted(name for name in extra if name in _SETUP_ARGUMENTS)
         if misplaced:
             raise ValueError(
@@ -491,6 +496,8 @@ class AtomHarness(Agent):
                     inputs["additional_skills_dirs"] = [str(p) for p in parsed_skills_dirs]
                 if task_skills_dir is not None:
                     inputs["skills_dir"] = str(task_skills_dir)
+                if workbook_pivots:
+                    inputs["workbook_pivots"] = True
                 self.benchmark_guard.record_inputs(**inputs)
             except BaseException:
                 self.benchmark_guard.violate("construction_configuration_invalid")
@@ -621,9 +628,16 @@ class AtomHarness(Agent):
     async def _prepare_root(self, session: Any) -> None:
         """The root's ``prepare`` step: trace under the harness, attach tools, connect MCP grants."""
         await _trace_root_under_harness(session)
+        agent = session._agent
+        if self._workbook_pivots:
+            agent.skills.registry.activate({"workbook_pivots": WorkbookPivots()})
+            agent.context["workbook_pivots"] = Context(
+                "If this task requires native Excel PivotTables, read the workbook skill with "
+                "print(self.skills.doc('workbook_pivots')) before choosing workbook tooling.",
+                prefix=True,
+            )
         if self._gym_skill is not None:
             skill, attr = self._gym_skill
-            agent = session._agent
             if hasattr(agent, attr):
                 raise ValueError(
                     f"cannot bind the task's tools as self.{attr}: Atom already defines it"
