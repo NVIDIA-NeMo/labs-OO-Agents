@@ -536,6 +536,9 @@ def main() -> int:
             f"steps={result.get('total_steps')} "
             f"wall={result.get('wall_time_seconds')}s"
         )
+        from llm_usage import game_summary_line
+
+        print(f"[run] {game_summary_line(run_dir, result)}")
     else:
         print(
             "[run] harness exited without result.json — check "

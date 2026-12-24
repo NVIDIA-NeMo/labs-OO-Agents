@@ -127,14 +127,85 @@ Each run creates a container directory:
 results/arc_agi_3/nemo_solver/<timestamp>_<config-name>/
 ├── manifest.json          # run metadata (model, parallelism, scorecard id, …)
 ├── status.json            # live per-game status (the viewer reads this)
+├── summary.json           # per-game results and run totals (written at the end)
 ├── scorecard.json         # competition scorecard summary (written at the end)
 └── <game>/<variant>/<ts>_<game>_<variant>/
     ├── gameplay.json       # steps, levels completed, outcome
     ├── ipc/                # states.jsonl / actions.jsonl (the agent↔harness channel)
     ├── agent_logs/…/events.jsonl   # llm_call / repl_execute / round / RHAE events
+    ├── agent_logs/llm_usage.json   # LLM calls and tokens of this game's agent process
     ├── team_nemo/shared/   # the agent's workspace: helpers/, knowledge/, memory.sqlite
     └── traces/             # JSONL traces
 ```
+
+### `summary.json`
+
+`run_multi` writes `summary.json` when the fleet ends. `results` has one row per
+game × variant, and `aggregate` has the run totals.
+
+A *turn* is one harness turn: one batch of game actions played for the agent, or
+one reminder the harness sends when the agent stays silent (see
+`--nudge-after` and `--agent-turn-timeout`). Reminders and the default action
+the harness forces after a long silence therefore add to `turns`: they lower
+`llm_calls_per_turn` and raise `avg_turns_per_game`. A *step* is one game
+action. Under a fixed time or token budget, the score depends on how many turns
+and steps the agent gets and on what each one costs, so the summary reports the
+LLM work per turn and per step.
+
+Per-game fields:
+
+| Field | Meaning |
+|---|---|
+| `levels`, `steps`, `outcome`, `wall_time`, `rhae_game_pct` | levels completed, game actions, termination reason, seconds, RHAE % |
+| `turns` | harness turns (from `result.json`, also for runs made before this field was summarized; from the last game state for a game stopped before its result) |
+| `llm_calls` | LLM responses the client returned to the game's agent process |
+| `llm_calls_without_usage` | responses that reported none of the four token fields (see below) |
+| `prompt_tokens`, `cached_prompt_tokens`, `completion_tokens`, `reasoning_tokens` | token sums as the provider reports them |
+| `llm_calls_per_turn`, `llm_calls_per_step`, `completion_tokens_per_step` | ratios of the fields above |
+
+`aggregate` keeps `total_games`, `completed`, `total_levels_completed`,
+`avg_steps_per_game`, `avg_wall_time_per_game` and `avg_rhae_pct` (over the games
+that have a step count). It adds `total_turns`, `total_steps`, `total_llm_calls`,
+`total_llm_calls_without_usage`, `total_prompt_tokens`,
+`total_cached_prompt_tokens`, `total_completion_tokens` and
+`total_reasoning_tokens`, each summed over every game that reports the field
+(also a game stopped before its first step), `avg_turns_per_game`, and the three
+ratios, computed from the totals of the games that report both numbers.
+
+The calls and tokens come from `agent_logs/llm_usage.json`, which the launcher
+rewrites after each LLM response (`llm_usage.py`) with a temporary file and an
+atomic rename. It needs no trace collector, and it also counts the calls of a
+game that the fleet stops early. The file holds the totals as of the last write
+that succeeded: if writes fail (a full disk), the totals stay in memory for the
+next write, and calls after the last successful write are lost when the game
+ends. A failed write never fails the LLM call. `run_solver` prints the same
+per-game figures after its `[run] finished` line. When `run_multi` cannot read
+the file or finds it gone (at game end `run_solver` copies `agent_logs` back),
+it keeps the totals it read before. A malformed file (not a regular file of
+at most 64 KiB holding a JSON object of integer counts from 0 to below 2**63)
+makes the game's LLM figures `null`; the other games are summarized as usual.
+A symbolic link at the usage path is not followed and counts as malformed.
+A `turns` or `steps` value that is not such a count is taken as unknown.
+
+- A value is `null` when it is not known: a token field the provider does not
+  report (many do not report cached or reasoning tokens), a run without
+  `llm_usage.json` (older runs still have `steps`, `total_steps` and, from
+  `result.json`, `turns`), or a ratio whose denominator is 0.
+- Each token field is checked on its own: it counts when the provider's usage
+  has it. On the chat completions route, LiteLLM writes 0 for a prompt or
+  completion count that the provider did not send, so after the client
+  returns, a real 0 there cannot be told from a missing count. On that route a
+  prompt or completion count of 0 is taken as not reported (`null`); a reply
+  with none of the four fields counts in `llm_calls_without_usage`. The cost:
+  a real 0 (for example a filtered reply that generated nothing) is dropped
+  too, and a game whose only completion counts were such zeros leaves the
+  run's pooled `completion_tokens_per_step` together with its steps. The Responses API route keeps a
+  missing count missing, so its zeros are kept, and so are cached and reasoning
+  zeros.
+- A request that fails is not counted. A reply that the client retries by
+  itself (for example an empty reply with `retry_on_empty_content`) is not
+  counted either: only the final reply of that call counts, so the figures can
+  be lower than the provider's own count.
 
 Watch a run live (also launched automatically by `run_multi`):
 
@@ -169,6 +240,7 @@ default action after prolonged agent silence.
 | `harness.py` | the game side of the IPC loop (drives `arc_agi_3/`) |
 | `arc_agi_3/` | vendored wrapper over the public ARC-AGI-3 SDK (`environment`, `rhae`, …) |
 | `run_solver.py` / `run_multi.py` | single-game / fleet orchestration |
+| `llm_usage.py` | per-game LLM call and token counter (`agent_logs/llm_usage.json`) |
 | `viewer.py` | live TUI dashboard |
 | `scorecard_broker.py` | competition shared-scorecard broker |
 | `sandbox.py` | optional OS sandbox for the agent process |
