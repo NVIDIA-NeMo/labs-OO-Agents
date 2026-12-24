@@ -296,25 +296,31 @@ async def _run(
         # All agents share the same interface: {"user_message": instruction}.
         # Benchmark-specific parsing (system prompts, data paths, etc.) happens
         # inside the agent's _run_evaluation method.
-        from nooa.runtime.token_usage import get_task_tokens, start_task_tokens
+        from nooa.llm import counting_usage
 
         logger.info("Running agent %s (model=%s)...", agent_type, model)
-        start_task_tokens()
         task_input: dict[str, Any] = {"user_message": instruction}
         if working_dir:
             task_input["working_dir"] = working_dir
-        if enable_atif:
-            async with atif_scope(
-                agent,
-                path=LOGS_DIR / "trajectory.json",
-                agent_model_name=model,
-            ):
+        with counting_usage() as usage:
+            if enable_atif:
+                async with atif_scope(
+                    agent,
+                    path=LOGS_DIR / "trajectory.json",
+                    agent_model_name=model,
+                ):
+                    result = await agent._run_evaluation(task_input)
+            else:
                 result = await agent._run_evaluation(task_input)
-        else:
-            result = await agent._run_evaluation(task_input)
         # Counts an agent reports win: turns run in a session's own context
         # (the Atom agent) are invisible to this task's token counter.
-        result = {**get_task_tokens(), **result}
+        tokens = usage.as_dict()
+        result = {
+            "n_input_tokens": tokens["input_tokens"],
+            "n_output_tokens": tokens["output_tokens"],
+            **result,
+        }
+
         _write_result(result, model, agent_type)
         nooa_trajectory_filename = "trajectory.nooa.json" if enable_atif else "trajectory.json"
         if _write_trajectory(agent, filename=nooa_trajectory_filename):

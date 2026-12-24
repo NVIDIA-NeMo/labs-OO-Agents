@@ -26,6 +26,7 @@ from nooa.llm.errors import BadRequest, InvalidOutput, ModelError
 from nooa.llm.estimate import Part
 from nooa.llm.limiter import Limiter
 from nooa.llm.types import LLMRequest, LLMResponse, LLMUsage, Text, ToolCall, Turn
+from nooa.llm.usage import add_usage
 from nooa.media import Audio, Image, Video
 
 __all__ = ["LLM", "RetrySettings"]
@@ -113,6 +114,9 @@ class LLM:
     The ``LLM`` checks each reply's usage against the ``LLMUsage`` counting
     rule; when the known counts break it, it keeps them as reported and logs
     one warning per ``LLM`` naming the rule, the model and the numbers.
+
+    Each ``acall`` and ``call`` adds its reply's usage to every active
+    counter (see ``nooa.llm.usage``).
 
     ``limiter`` (with ``limiter_key``, which names the endpoint) admits
     each attempt of ``acall``: the ``LLM`` holds a slot around each send and
@@ -212,7 +216,7 @@ class LLM:
                 limiter=self._limiter,
                 limiter_key=self._limiter_key,
             )
-            return self._tagged(_held_to(sent, _checked(response)))
+            return self._counted(self._tagged(_held_to(sent, _checked(response))))
         except Exception as exc:
             self._tag_partial(exc, request)
             raise_as_failure(exc)
@@ -230,7 +234,7 @@ class LLM:
                 retry=self._retry,
                 sleep_sync=self._sleep_sync,
             )
-            return self._tagged(_held_to(sent, _checked(response)))
+            return self._counted(self._tagged(_held_to(sent, _checked(response))))
         except Exception as exc:
             self._tag_partial(exc, request)
             raise_as_failure(exc)
@@ -300,17 +304,24 @@ class LLM:
             problem,
         )
 
+    def _counted(self, response: LLMResponse) -> LLMResponse:
+        """Add ``response``'s usage to the active counters (``nooa.llm.usage``) and return it."""
+        add_usage(response.usage)
+        return response
+
     def _tag_partial(self, exc: Exception, request: LLMRequest) -> None:
-        """Tag the partial response of a failure (``OutputLimit``, ``Refused``, ``InvalidOutput``) like a response.
+        """Tag and count the partial response of a failure (``OutputLimit``, ``Refused``, ``InvalidOutput``).
 
         The partial loses its tool calls when ``request`` says the model must
-        not call one, and keeps its failure type even with no part left.
+        not call one, and keeps its failure type even with no part left. Its
+        usage is counted: the reply was still paid for.
         """
         partial = getattr(exc, "partial", None)
         if isinstance(exc, ModelError) and isinstance(partial, LLMResponse):
             if request.tool_use == "must_not":
                 partial = _without_tool_calls(partial)
             exc.partial = self._tagged(partial)  # type: ignore[attr-defined]
+            add_usage(partial.usage)
 
 
 def _usage_problem(usage: LLMUsage) -> str | None:
