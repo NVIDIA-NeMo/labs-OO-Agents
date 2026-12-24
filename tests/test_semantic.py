@@ -14,19 +14,24 @@ from nooa import (
     GroundedText,
     InvariantError,
     SemanticCheckConfigError,
+    SemanticCheckError,
+    SemanticCheckRecord,
     SemanticContext,
+    SemanticRejection,
     SemanticType,
     Source,
     checked,
     strategy,
 )
 from nooa.config import CodeActConfig, PredictConfig
+from nooa.context_blocks import ToolCallEvent
 from nooa.decisions.requests import BooleanAnswer, DecisionResponse
+from nooa.events import PythonOutput
 from nooa.llm import ToolCall
 from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse
 from nooa.semantic import check_return_type
-from nooa.strategies import CodeActStrategy, PredictStrategy
+from nooa.strategies import CodeActStrategy, CodeActV2, PredictStrategy
 from nooa.strategies.current_call import CurrentCall
 
 
@@ -71,8 +76,10 @@ async def test_checked_accept_replace_reject_and_plain_method():
     tool = Tools()
     assert (await tool.tool("good")).text == "good"
     assert (await tool.tool(" good ")).text == "good"
-    with pytest.raises(InvariantError, match="Use the source"):
+    with pytest.raises(SemanticRejection, match="^tool: result rejected by Grounded$") as rejected:
         await tool.tool("bad")
+    assert isinstance(rejected.value, InvariantError)
+    assert "Use the source" not in str(rejected.value)
     assert not getattr(Tools.tool, "_needs_generation", False)
     assert (await tool.optional()).text == "good"
     assert await tool.empty() is None
@@ -366,3 +373,182 @@ async def test_grounded_text_missing_source_is_not_retried(strategy_cls):
         await Writer().summarize()
     assert isinstance(raised.value.__cause__, SemanticCheckConfigError)
     assert len(chat.requests) == 1
+
+
+PLANTED = "PLANTED-untrusted-7f3a"
+
+
+class Leaky(SemanticType):
+    text: str
+
+    @classmethod
+    def validate_semantic(cls, value, ctx):
+        raise InvariantError(f"tool output quoted: {PLANTED}-rejected")
+
+
+class Broken(SemanticType):
+    text: str
+
+    @classmethod
+    def validate_semantic(cls, value, ctx):
+        raise ValueError(f"check crashed on: {PLANTED}-error")
+
+
+class Misconfigured(SemanticType):
+    text: str
+
+    @classmethod
+    def validate_semantic(cls, value, ctx):
+        raise SemanticCheckConfigError("Misconfigured needs a Source input")
+
+
+class Plain(SemanticType):
+    text: str
+
+    @classmethod
+    def validate_semantic(cls, value, ctx):
+        return None
+
+
+def records(agent):
+    return [e for e in agent.event_manager.values() if isinstance(e, SemanticCheckRecord)]
+
+
+def cell(code, call_id):
+    return LLMResponse(
+        content="",
+        tool_calls=[ToolCall(id=call_id, name="python_cell", arguments=json.dumps({"code": code}))],
+        finish_reason="tool_calls",
+    )
+
+
+async def test_checked_tool_rejection_reason_stays_out_of_cell_output_and_context():
+    fake = fake_llm(
+        cell("await self.leaky()", "leaky-cell"),
+        cell("await self.broken()", "broken-cell"),
+        cell('return_result("done")', "done-cell"),
+    )
+
+    class Worker(Agent, llm=fake):
+        @checked
+        async def leaky(self) -> Leaky:
+            return Leaky(text="x")
+
+        @checked
+        async def broken(self) -> Broken:
+            return Broken(text="x")
+
+        @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
+        async def run(self) -> str:
+            """Call the tools, then return done."""
+            ...
+
+    agent = Worker()
+    try:
+        assert await agent.run() == "done"
+        outputs = {
+            e.tool_call_id: e for e in agent.event_manager.values() if isinstance(e, PythonOutput)
+        }
+        for call_id, message in (
+            ("leaky-cell", "SemanticRejection: leaky: result rejected by Leaky"),
+            ("broken-cell", "SemanticCheckError: broken: semantic check failed in Broken"),
+        ):
+            output = outputs[call_id]
+            assert message in output.error
+            for text in (output.error, output.stdout, output.stderr, repr(output.value)):
+                assert PLANTED not in text
+        assert len(fake.requests) == 3
+        assert PLANTED not in str(fake.requests)
+        assert "result rejected by Leaky" in str(fake.requests[1])
+
+        tags = {
+            e.tool_call_id: tag
+            for tag, e in agent.event_manager.items()
+            if isinstance(e, ToolCallEvent)
+        }
+        assert [
+            (r.method_name, r.semantic_type, r.outcome, r.reason, r.cell_tag)
+            for r in records(agent)
+        ] == [
+            (
+                "leaky",
+                "Leaky",
+                "rejected",
+                f"tool output quoted: {PLANTED}-rejected",
+                tags["leaky-cell"],
+            ),
+            (
+                "broken",
+                "Broken",
+                "error",
+                f"check crashed on: {PLANTED}-error",
+                tags["broken-cell"],
+            ),
+        ]
+    finally:
+        await agent.aclose()
+
+
+async def test_check_records_accept_repair_outside_cell_and_skip_plain_returns():
+    tool = Tools()
+    await tool.tool("good")
+    await tool.tool(" good ")
+    await tool.empty()
+    assert [
+        (r.method_name, r.semantic_type, r.outcome, r.reason, r.cell_tag) for r in records(tool)
+    ] == [
+        ("tool", "Grounded", "accepted", None, None),
+        ("tool", "Grounded", "repaired", None, None),
+    ]
+
+    class Mixed(Agent, llm=fake_llm()):
+        @checked
+        async def plain(self) -> str:
+            return "plain"
+
+    mixed = Mixed()
+    assert await mixed.plain() == "plain"
+    assert records(mixed) == []
+
+
+async def test_check_record_skipped_without_event_manager():
+    call = CurrentCall(id="test", method_name="test", decorator="plan", return_type=Plain)
+    assert await check_return_type(object(), Plain(text="x"), call) is None
+
+
+async def test_checked_passes_config_errors_and_body_errors_through():
+    class Tool(Agent, llm=fake_llm()):
+        @checked
+        async def misconfigured(self) -> Misconfigured:
+            return Misconfigured(text="x")
+
+        @checked
+        async def failing_body(self) -> Leaky:
+            raise InvariantError(f"body says {PLANTED}")
+
+    tool = Tool()
+    with pytest.raises(SemanticCheckConfigError, match="^Misconfigured needs a Source input$"):
+        await tool.misconfigured()
+    with pytest.raises(InvariantError, match=PLANTED) as body:
+        await tool.failing_body()
+    assert not isinstance(body.value, SemanticRejection)
+    assert [r.outcome for r in records(tool)] == ["error"]
+
+
+async def test_checked_rewritten_errors_carry_no_chained_reason():
+    tool = Tool2()
+    for method, error_type in ((tool.leaky, SemanticRejection), (tool.broken, SemanticCheckError)):
+        with pytest.raises(error_type) as caught:
+            await method()
+        assert caught.value.__cause__ is None
+        assert caught.value.__context__ is None
+
+
+class Tool2(Agent, llm=fake_llm()):
+    @checked
+    async def leaky(self) -> Leaky:
+        return Leaky(text="x")
+
+    @checked
+    async def broken(self) -> Broken:
+        return Broken(text="x")
