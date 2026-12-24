@@ -51,6 +51,7 @@ from nooa._pinned_directory import (
 from nooa.agentdoc import hidden, spec
 from nooa.errors.hints import RUN_COMMAND, has_own_hint, register_hint
 from nooa.skill import Skill
+from nooa.snapshot import Text, render_output
 from nooa.tools._bash_session import BashSession
 from nooa.tools._bounded_io import (
     DEFAULT_MAX_FILE_BYTES,
@@ -287,10 +288,18 @@ class ShellResult(str):
 
     ``.matches`` is a ``list[Match]`` when the command was a pure search and the
     anchors are trustworthy; otherwise ``None``.
+
+    ``.stdout_text`` / ``.stderr_text`` are the same output as a ``Text``
+    (``nooa.snapshot``): the kept head and tail and the original ``length``,
+    or ``None`` when the result was built from strings alone. Code that
+    shortens the output again should cut this ``Text``, never the rendered
+    string, so its omitted count stays true to what the command printed.
     """
 
     stdout: str
     stderr: str
+    stdout_text: Text | None
+    stderr_text: Text | None
     returncode: int
     timed_out: bool
     timeout_seconds: float | None
@@ -306,10 +315,14 @@ class ShellResult(str):
         timed_out: bool = False,
         *,
         timeout_seconds: float | None = None,
+        stdout_text: Text | None = None,
+        stderr_text: Text | None = None,
     ):
         obj = super().__new__(cls, stdout)
         obj.stdout = stdout
         obj.stderr = stderr
+        obj.stdout_text = stdout_text
+        obj.stderr_text = stderr_text
         obj.returncode = returncode
         obj.timed_out = timed_out
         obj.timeout_seconds = timeout_seconds
@@ -1039,9 +1052,10 @@ class ShellTools(Skill):
         timeout = self.default_timeout if timeout is None else timeout
         session = await self._get_session()
         run_cmd = self._with_stdin(self._in_directory(command, cwd), stdin)
-        stdout, stderr, code, timed_out = await session.run_with_timeout_flag(
+        out_text, err_text, code, timed_out = await session.run_texts_with_timeout_flag(
             run_cmd, timeout=timeout
         )
+        stdout, stderr = render_output(out_text).strip(), render_output(err_text).strip()
         if note := self._ended_shell_note(session):
             stderr = f"{stderr}\n{note}" if stderr else note
         # Track cwd changes for read/replace/write_file path resolution
@@ -1074,6 +1088,8 @@ class ShellTools(Skill):
             timed_out=timed_out,
             timeout_seconds=timeout,
             matches=matches,
+            stdout_text=out_text,
+            stderr_text=err_text,
         )
 
     async def run_stream(
