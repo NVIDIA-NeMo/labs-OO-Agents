@@ -606,8 +606,35 @@ def test_structured_output_json_object_and_no_format() -> None:
         body = replay.bodies[0]
         assert body.get("text", {}).get("format") == expected
         last = body["input"][-1]
-        assert last["role"] == "developer" and "JSON schema" in last["content"]
-        assert '"population"' in last["content"]
+        assert last["role"] == "user" and last["content"][0]["text"] == "Q"
+        [_, instruction] = last["content"]
+        assert instruction["type"] == "input_text" and '"population"' in instruction["text"]
+        assert all(item.get("role") != "developer" for item in body["input"])
+
+
+def test_the_schema_instruction_joins_a_last_user_message_with_parts() -> None:
+    image = Image.from_bytes(PNG, media_type="image/png")
+    adapter, replay = make(answer(ANSWER), text_format=None)
+    adapter.send(LLMRequest(turns=[Input(parts=["Look:", image])], output_type=Answer))
+    [item] = replay.bodies[0]["input"]
+    assert item["role"] == "user"
+    kinds = [part["type"] for part in item["content"]]
+    assert kinds == ["input_text", "input_image", "input_text"]
+    assert '"population"' in item["content"][-1]["text"]
+
+
+def test_the_schema_instruction_after_a_tool_output_is_a_new_user_message() -> None:
+    adapter, replay = make(answer(ANSWER), text_format="json_object")
+    turns = [
+        Input(parts=["Q"]),
+        Output(parts=(ToolCall(id="call_1", name="lookup", arguments="{}"),)),
+        Input(parts=[ToolResult(tool_call_id="call_1", content="2.1 million")]),
+    ]
+    adapter.send(LLMRequest(turns=turns, tools=[LOOKUP], output_type=Answer))
+    items = replay.bodies[0]["input"]
+    assert items[-2]["type"] == "function_call_output"
+    assert items[-1]["type"] == "message" and items[-1]["role"] == "user"
+    assert items[-1]["content"].startswith("Answer with only one JSON value")
 
 
 def test_structured_output_failures() -> None:
@@ -1302,7 +1329,7 @@ def test_a_non_object_output_type_is_asked_for_inside_an_object(text_format: str
         assert body["text"]["format"]["strict"] is True
         schema = body["text"]["format"]["schema"]
     else:
-        schema = json.loads(body["input"][-1]["content"].split("\n", 1)[1])
+        schema = json.loads(body["input"][-1]["content"][-1]["text"].split("\n", 1)[1])
     assert schema["type"] == "object" and schema["required"] == ["value"]
     assert schema["properties"]["value"]["type"] == "array"
 

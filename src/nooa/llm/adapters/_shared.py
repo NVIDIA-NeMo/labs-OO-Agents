@@ -13,7 +13,8 @@ level applied (``effective_settings``); the request fields an entry sets
 (``read_api_key``); tool names (``check_tool_name``, OpenAI's function-name
 rule); tool parameter schemas without Pydantic's titles (``tool_schema``);
 the instruction that asks for a JSON answer (``json_instruction``) and
-user text put at the end of Chat Completions messages (``add_user_text``); usage
+user text put at the end of Chat Completions messages (``add_user_text``) and
+of Responses input items (``add_input_text``); usage
 counts read from a reply (``usage_count``); the failure for an answer
 that does not fit the output type (``invalid_output``); extra
 request fields that would replace one the adapter sets
@@ -82,6 +83,7 @@ from nooa.snapshot import cut, render_output
 __all__ = [
     "RejectedMedia",
     "StandardSettings",
+    "add_input_text",
     "add_user_text",
     "check_extra_fields",
     "check_standard_settings",
@@ -384,6 +386,28 @@ def add_user_text(messages: list[dict[str, Any]], text: str) -> None:
     content = last.get("content")
     if isinstance(content, list):
         content.append({"type": "text", "text": text})
+    elif content:
+        last["content"] = f"{content}\n\n{text}"
+    else:
+        last["content"] = text
+
+
+def add_input_text(items: list[dict[str, Any]], text: str) -> None:
+    """Put ``text`` at the end of Responses ``input`` items, as user content.
+
+    Like ``add_user_text``: it joins the last item when that is a user
+    message (as an ``input_text`` part when its content is a list), else it
+    is a new user message, for example after a ``function_call_output``. A
+    trailing developer or system message is not an option: some servers
+    take those only at the start.
+    """
+    last = items[-1] if items else None
+    if last is None or last.get("type", "message") != "message" or last.get("role") != "user":
+        items.append({"type": "message", "role": "user", "content": text})
+        return
+    content = last.get("content")
+    if isinstance(content, list):
+        content.append({"type": "input_text", "text": text})
     elif content:
         last["content"] = f"{content}\n\n{text}"
     else:

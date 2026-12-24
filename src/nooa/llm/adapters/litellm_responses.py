@@ -24,6 +24,10 @@ chat bridge (Chat Completions behind the scenes); it works, but
   ``BadRequest``.
 - Instructions become ``developer`` (or ``system``) messages at their place;
   the one-text ``instructions`` field is not used.
+- Without a ``json_schema`` text format, an ``output_type``'s schema goes in
+  an instruction at the end of the last user input (a new user message when
+  the input ends otherwise), not in a trailing ``developer`` message, which
+  some servers take only at the start.
 - With ``store`` off (the default) the request asks for encrypted reasoning
   content; on a native route, reasoning without it can't be sent back and is
   left out. Outputs this adapter made go back as the exact items LiteLLM
@@ -70,6 +74,7 @@ from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
     RejectedMedia,
     StandardSettings,
+    add_input_text,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
@@ -520,7 +525,7 @@ class LiteLLMResponsesAdapter(LLMAdapterBase):
             return
         if text_format == "json_object":
             text["format"] = {"type": "json_object"}
-        items.append(_message(self.settings.instruction_role, json_instruction(schema)))
+        add_input_text(items, json_instruction(schema))
 
     # ---- response ----
 

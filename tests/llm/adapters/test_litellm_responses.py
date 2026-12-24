@@ -830,7 +830,42 @@ async def test_json_object_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     reply = await wire.adapter.asend(request(output_type=Answer))
     assert reply.parsed == Answer(city="P", population=1)
     assert wire.body["text"]["format"] == {"type": "json_object"}
-    assert "population" in wire.body["input"][-1]["content"]
+    last = wire.body["input"][-1]
+    assert last["role"] == "user" and last["content"][0]["text"] == "Say hello."
+    [_, instruction] = last["content"]
+    assert instruction["type"] == "input_text" and "population" in instruction["text"]
+    assert all(item.get("role") != "developer" for item in wire.body["input"])
+
+
+async def test_the_schema_instruction_joins_a_last_user_message_with_parts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image = Image.from_bytes(PNG, media_type="image/png")
+    answer = output_text(json.dumps({"city": "P", "population": 1}))
+    wire = Wire(monkeypatch, OPENAI, [response(answer)], text_format=None)
+    await wire.adapter.asend(request(ask("Look:", image), output_type=Answer))
+    [item] = wire.body["input"]
+    assert item["role"] == "user"
+    kinds = [part["type"] for part in item["content"]]
+    assert kinds == ["input_text", "input_image", "input_text"]
+    assert "population" in item["content"][-1]["text"]
+
+
+async def test_the_schema_instruction_after_a_tool_output_is_a_new_user_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = output_text(json.dumps({"city": "P", "population": 1}))
+    wire = Wire(monkeypatch, OPENAI, [response(answer)], text_format="json_object")
+    turns = [
+        ask("Q"),
+        Output(parts=(ToolCall(id="call_1", name="lookup", arguments="{}"),)),
+        Input(parts=[ToolResult(tool_call_id="call_1", content="2.1 million")]),
+    ]
+    await wire.adapter.asend(request(*turns, tools=[LOOKUP], output_type=Answer))
+    items = wire.body["input"]
+    assert items[-2]["type"] == "function_call_output"
+    assert items[-1]["type"] == "message" and items[-1]["role"] == "user"
+    assert items[-1]["content"].startswith("Answer with only one JSON value")
 
 
 async def test_schema_in_instructions_through_the_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -841,7 +876,8 @@ async def test_schema_in_instructions_through_the_bridge(monkeypatch: pytest.Mon
     reply = await wire.adapter.asend(request(output_type=Answer))
     assert reply.parsed == Answer(city="P", population=1)
     assert "output_format" not in wire.body
-    assert "population" in json.dumps(wire.body["system"])
+    assert "population" not in json.dumps(wire.body.get("system"))
+    assert "population" in json.dumps(wire.body["messages"][-1])
 
 
 async def test_json_schema_through_the_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
