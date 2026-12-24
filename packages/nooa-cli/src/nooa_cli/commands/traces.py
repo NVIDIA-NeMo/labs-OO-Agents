@@ -10,8 +10,8 @@ Usage:
     nooa traces stats                           # Show trace file statistics
 """
 
+import json
 import os
-import re
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,8 +19,6 @@ from pathlib import Path
 import click
 
 from nooa_cli._common import find_project_root, format_size
-
-SESSION_ID_RE = re.compile(r'"session\.id"\s*:\s*"[^"]+"')
 
 # Directories to skip when scanning for trace files
 EXCLUDE_DIRS = {
@@ -103,13 +101,29 @@ def _collect_files(root: Path, pattern: str, out: list[Path], *, exclude_non_tra
 
 
 def _has_session_id(file_path: Path) -> bool:
-    """Check if a trace file has session.id in the first 4KB."""
+    """Check if a resource or a span in a trace file has a session.id."""
     try:
-        with open(file_path, encoding="utf-8") as f:
-            chunk = f.read(4096)
-    except OSError:
-        return True  # Conservatively keep
-    return bool(SESSION_ID_RE.search(chunk))
+        with open(file_path, encoding="utf-8", errors="replace") as f:
+            # Parse only the lines that can match, so that large files stay fast.
+            return any(
+                _record_has_session_id(json.loads(line)) for line in f if '"session.id"' in line
+            )
+    except (OSError, ValueError, TypeError, AttributeError):
+        return True  # Unreadable or malformed: conservatively keep
+
+
+def _record_has_session_id(record: dict) -> bool:
+    """Check resource and span attributes, not events, journal calls or annotations."""
+    if "resourceSpans" not in record:
+        # Legacy flat span: attributes is a plain dict
+        return bool(record.get("attributes", {}).get("session.id"))
+    for rs in record["resourceSpans"]:
+        spans = [span for ss in rs.get("scopeSpans", []) for span in ss.get("spans", [])]
+        for owner in [rs.get("resource", {}), *spans]:
+            for attr in owner.get("attributes", []):
+                if attr.get("key") == "session.id" and any(attr.get("value", {}).values()):
+                    return True
+    return False
 
 
 # ---------------------------------------------------------------------------
