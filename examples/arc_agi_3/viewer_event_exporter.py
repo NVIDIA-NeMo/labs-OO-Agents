@@ -18,8 +18,9 @@ It never re-emits ``env_step`` / ``solver_start`` (those come from the harness r
 
 Span -> event mapping (viewer.py handler line numbers are as of this writing):
 
-  LLM spans  (``aresponses`` / ``responses`` / ``acompletion`` / ``completion``, with
-              ``llm.input_messages.*`` present)
+  LLM spans  (NOOA's ``llm_call``, which has the token counts but no message text; or
+              LiteLLM's ``aresponses`` / ``responses`` / ``acompletion`` / ``completion``,
+              with ``llm.input_messages.*`` present)
     -> ``llm_call``        consumed at viewer.py ~2238  (drives total_llm_calls,
                            input_tokens, output_tokens, current_depth_round and, via
                            ``_read_assistant_file(state, depth_round, step)`` @~1908, the
@@ -46,11 +47,12 @@ Span -> event mapping (viewer.py handler line numbers are as of this writing):
                            the turn -> total_rounds / total_round_time / round_timing).
     -> ``step_complete``   consumed at viewer.py ~2345  (once per turn -> completed_steps /
                            total_step_time / status "★ answer" line).
-      A "round" is an agent LLM span (``aresponses`` with ``llm.tools.*`` and a system
-      message) whose start falls inside the handle's [start, end] window; memory/embedding
-      LLM calls (no tools) are excluded from the round count. Timings are derived from the
-      buffered child span durations (children always end -- and export -- before the
-      parent handle span, so they are already buffered by the time a handle arrives).
+      A "round" is an agent LLM span (an ``llm_call`` of the CodeAct strategy, or an
+      ``aresponses`` with ``llm.tools.*`` and a system message) whose start falls inside
+      the handle's [start, end] window; memory/embedding LLM calls (no tools) are excluded
+      from the round count. Timings are derived from the buffered child span durations
+      (children always end -- and export -- before the parent handle span, so they are
+      already buffered by the time a handle arrives).
 
 Every emitted event carries a ``step`` mapped to the env-step in progress at the span's
 start time, using the harness-written ``env_step`` timestamps exactly like
@@ -69,6 +71,9 @@ from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 # LLM span names -- identical set to viewer_trace_exporter.ViewerMessageExporter so the
 # per-step round counter stays in lockstep with the messages/*.md files it writes.
 LLM_SPANS = {"aresponses", "responses", "acompletion", "completion"}
+# The runtime's own record of a call. The ``nooa.llm`` adapters this example uses emit
+# only this one.
+LLM_CALL_SPAN = "llm_call"
 CODE_SPAN = "code_execution"
 HANDLE_SPAN = "method.handle"
 
@@ -256,8 +261,8 @@ class ViewerEventExporter(SpanExporter):
                 at = dict(getattr(sp, "attributes", None) or {})
                 start_ns = int(getattr(sp, "start_time", 0) or 0)
                 end_ns = int(getattr(sp, "end_time", 0) or start_ns)
-                if name in LLM_SPANS:
-                    self._handle_llm_span(pending, at, start_ns, end_ns)
+                if name == LLM_CALL_SPAN or name in LLM_SPANS:
+                    self._handle_llm_span(pending, name, at, start_ns, end_ns)
                 elif name == CODE_SPAN:
                     self._handle_code_span(pending, at, start_ns, end_ns)
 
@@ -280,9 +285,10 @@ class ViewerEventExporter(SpanExporter):
 
     # ------------------------------------------------------- span handlers
 
-    def _handle_llm_span(self, pending, at: dict, start_ns: int, end_ns: int) -> None:
+    def _handle_llm_span(self, pending, name: str, at: dict, start_ns: int, end_ns: int) -> None:
         # Match the sibling's filter so the per-step round counter stays in lockstep.
-        if not any(k.startswith("llm.input_messages") for k in at):
+        is_llm_call = name == LLM_CALL_SPAN
+        if not is_llm_call and not any(k.startswith("llm.input_messages") for k in at):
             return
         step = self._step_for(start_ns / 1e9)
         dr = self._round_by_step.get(step, 0)
@@ -293,13 +299,17 @@ class ViewerEventExporter(SpanExporter):
         has_tools = any(k.startswith("llm.tools.") for k in at)
         inputs = _indexed(at, "input")
         has_system = any(r == "system" for r, _ in inputs)
-        self._llm_records.append(
-            {"start": start_ns, "end": end_ns, "agent_round": has_tools and has_system}
-        )
+        agent_round = has_tools and has_system
+        n_tool, n_py, has_text = _count_output(at)
+        if is_llm_call:  # no messages or tool schemas on this span, but their summary
+            agent_round = at.get("generation.strategy") == "CodeActStrategy"
+            n_tool = int(at.get("nooa.llm.tool_calls.count", 0) or 0)
+            n_py = list(at.get("nooa.llm.tool_calls.names") or ()).count("execute_python")
+            has_text = bool(at.get("nooa.llm.output.chars"))
+        self._llm_records.append({"start": start_ns, "end": end_ns, "agent_round": agent_round})
 
         inp = int(at.get("llm.token_count.prompt", 0) or 0)
         out = int(at.get("llm.token_count.completion", 0) or 0)
-        n_tool, n_py, has_text = _count_output(at)
         latency_s = max((end_ns - start_ns) / 1e9, 0.0)
 
         # system_prompt + user_message once, on the first LLM span with a system message.
