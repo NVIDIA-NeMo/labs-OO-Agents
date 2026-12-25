@@ -8,6 +8,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
 from nooa import Agent, strategy
 from nooa.llm import LLMUsage
@@ -134,3 +137,57 @@ async def test_the_dashboard_shows_calls_tokens_rounds_and_cost(tmp_path, monkey
     assert stats.total_rounds == 2  # the summary call has no tools, so it is no round
     # Per call at the viewer's gpt-5.5 prices: 1.2M x $5 + 0.8M x $0.50 + 0.1M x $30 = $9.40
     assert stats.cost() == pytest.approx(3 * 9.40)
+
+
+def _dashboard_calls(run: Path, monkeypatch, *calls: tuple[str, str, int, int]) -> int:
+    """Record ``(name, generation, start, end)`` spans; return the calls the dashboard gets."""
+    exporter = _load(monkeypatch, "viewer_event_exporter").ViewerEventExporter(run)
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))  # each span is its own batch
+    tracer = provider.get_tracer("test")
+    turn = trace.set_span_in_context(tracer.start_span("method.handle", start_time=1))
+    parents = {
+        generation: trace.set_span_in_context(tracer.start_span("generation", turn, start_time=1))
+        for generation in sorted({call[1] for call in calls})
+    }
+    for name, generation, start, end in calls:
+        span = tracer.start_span(name, parents[generation], start_time=start)
+        span.set_attributes({f"llm.token_count.{key}": value for key, value in TOKENS.items()})
+        if name != "llm_call":
+            span.set_attribute("llm.input_messages.0.message.role", "system")
+        span.end(end_time=end)
+    lines = exporter.events_path.read_text().splitlines()
+    events = [event for event in map(json.loads, lines) if event["event"] == "llm_call"]
+    assert [event["depth_round"] for event in events] == list(range(len(events)))
+    assert all(event["input_tokens"] == TOKENS["prompt"] for event in events)
+    return len(events)
+
+
+@pytest.mark.parametrize("name", ["aresponses", "responses", "acompletion", "completion"])
+def test_the_dashboard_counts_a_call_that_litellm_also_recorded_once(tmp_path, monkeypatch, name):
+    turn_1 = (name, "a", 20, 30), ("llm_call", "a", 10, 40)
+    turn_2 = (name, "a", 60, 70), ("llm_call", "a", 50, 80)
+    assert _dashboard_calls(tmp_path, monkeypatch, *turn_1, *turn_2) == 2
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        [("acompletion", "a", 20, 30), ("acompletion", "a", 60, 70)],
+        [("llm_call", "a", 10, 40), ("llm_call", "a", 50, 80)],
+        [("acompletion", "a", 20, 30), ("llm_call", "a", 50, 80)],
+        [("acompletion", "a", 20, 30), ("llm_call", "b", 10, 40)],
+        [("acompletion", "a", 20, 30), ("acompletion", "a", 10, 40)],
+        [("llm_call", "a", 20, 30), ("llm_call", "a", 10, 40)],
+    ],
+    ids=[
+        "only-litellm",
+        "only-llm-call",
+        "one-after-the-other",
+        "two-generations-at-once",
+        "only-litellm-at-once",
+        "only-llm-call-at-once",
+    ],
+)
+def test_the_dashboard_counts_separate_calls_separately(tmp_path, monkeypatch, calls):
+    assert _dashboard_calls(tmp_path, monkeypatch, *calls) == 2

@@ -20,7 +20,8 @@ Span -> event mapping (viewer.py handler line numbers are as of this writing):
 
   LLM spans  (NOOA's ``llm_call``, which has the token counts but no message text; or
               LiteLLM's ``aresponses`` / ``responses`` / ``acompletion`` / ``completion``,
-              with ``llm.input_messages.*`` present)
+              with ``llm.input_messages.*`` present. When both record a call, only
+              LiteLLM's span counts)
     -> ``llm_call``        consumed at viewer.py ~2238  (drives total_llm_calls,
                            input_tokens, output_tokens, current_depth_round and, via
                            ``_read_assistant_file(state, depth_round, step)`` @~1908, the
@@ -189,6 +190,8 @@ class ViewerEventExporter(SpanExporter):
         self._block_by_step: dict[int, int] = {}
         # Guard against processing the same span twice across overlapping batches.
         self._seen: set[tuple[int, int]] = set()
+        # Start of the latest LiteLLM span under each parent span, see _litellm_recorded.
+        self._litellm_starts: dict[tuple[int, int], int] = {}
         # Buffered child-span timings, needed to derive round_complete/step_complete from
         # a method.handle span (children export before their parent handle).
         # Each: {"start": ns, "end": ns, "agent_round": bool}
@@ -208,6 +211,18 @@ class ViewerEventExporter(SpanExporter):
             return (ctx.trace_id, ctx.span_id)
         except AttributeError:
             return None
+
+    def _litellm_recorded(self, sp, start_ns: int, end_ns: int) -> bool:
+        """Whether a LiteLLM span already counted the call of this ``llm_call`` span.
+
+        LiteLLM's span has the same parent and starts inside the ``llm_call`` span's time
+        range. It ends first, so it is exported first, possibly in an earlier batch.
+        """
+        parent = getattr(sp, "parent", None)
+        if parent is None:
+            return False
+        started = self._litellm_starts.get((parent.trace_id, parent.span_id))
+        return started is not None and start_ns <= started <= end_ns
 
     def _step_for(self, call_start_s: float) -> int:
         """env-step in progress at ``call_start_s`` (mirrors viewer_trace_exporter)."""
@@ -262,7 +277,12 @@ class ViewerEventExporter(SpanExporter):
                 start_ns = int(getattr(sp, "start_time", 0) or 0)
                 end_ns = int(getattr(sp, "end_time", 0) or start_ns)
                 if name == LLM_CALL_SPAN or name in LLM_SPANS:
+                    if name == LLM_CALL_SPAN and self._litellm_recorded(sp, start_ns, end_ns):
+                        continue
                     self._handle_llm_span(pending, name, at, start_ns, end_ns)
+                    parent = getattr(sp, "parent", None)
+                    if name in LLM_SPANS and parent is not None:
+                        self._litellm_starts[parent.trace_id, parent.span_id] = start_ns
                 elif name == CODE_SPAN:
                     self._handle_code_span(pending, at, start_ns, end_ns)
 
