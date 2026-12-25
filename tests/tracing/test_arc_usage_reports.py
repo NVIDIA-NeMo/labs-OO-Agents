@@ -112,6 +112,11 @@ def test_a_failed_call_without_usage_is_not_counted(tmp_path, monkeypatch):
     assert _load(monkeypatch, "cost_report").run_tokens(tmp_path) == ONE_CALL
 
 
+def test_litellm_spans_without_usage_do_not_replace_llm_call(tmp_path, monkeypatch):
+    _write_trace(tmp_path, _span("acompletion", 2, {}), _span("llm_call", 1, TOKENS))
+    assert _load(monkeypatch, "cost_report").run_tokens(tmp_path) == ONE_CALL
+
+
 async def test_the_dashboard_shows_calls_tokens_rounds_and_cost(tmp_path, monkeypatch):
     pytest.importorskip("rich")
     exporter = _load(monkeypatch, "viewer_event_exporter").ViewerEventExporter(tmp_path)
@@ -139,7 +144,9 @@ async def test_the_dashboard_shows_calls_tokens_rounds_and_cost(tmp_path, monkey
     assert stats.cost() == pytest.approx(3 * 9.40)
 
 
-def _dashboard_calls(run: Path, monkeypatch, *calls: tuple[str, str, int, int]) -> int:
+def _dashboard_calls(
+    run: Path, monkeypatch, *calls: tuple[str, str, int, int], hide_inputs: bool = False
+) -> int:
     """Record ``(name, generation, start, end)`` spans; return the calls the dashboard gets."""
     exporter = _load(monkeypatch, "viewer_event_exporter").ViewerEventExporter(run)
     provider = TracerProvider()
@@ -153,7 +160,7 @@ def _dashboard_calls(run: Path, monkeypatch, *calls: tuple[str, str, int, int]) 
     for name, generation, start, end in calls:
         span = tracer.start_span(name, parents[generation], start_time=start)
         span.set_attributes({f"llm.token_count.{key}": value for key, value in TOKENS.items()})
-        if name != "llm_call":
+        if name != "llm_call" and not hide_inputs:
             span.set_attribute("llm.input_messages.0.message.role", "system")
         span.end(end_time=end)
     lines = exporter.events_path.read_text().splitlines()
@@ -168,6 +175,22 @@ def test_the_dashboard_counts_a_call_that_litellm_also_recorded_once(tmp_path, m
     turn_1 = (name, "a", 20, 30), ("llm_call", "a", 10, 40)
     turn_2 = (name, "a", 60, 70), ("llm_call", "a", 50, 80)
     assert _dashboard_calls(tmp_path, monkeypatch, *turn_1, *turn_2) == 2
+
+
+def test_the_dashboard_counts_a_call_whose_litellm_span_hides_its_inputs(tmp_path, monkeypatch):
+    # OPENINFERENCE_HIDE_INPUTS: LiteLLM's span has no messages, so it is not counted
+    call = ("acompletion", "a", 20, 30), ("llm_call", "a", 10, 40)
+    assert _dashboard_calls(tmp_path, monkeypatch, *call, hide_inputs=True) == 1
+
+
+def test_the_dashboard_counts_two_overlapping_calls_of_a_generation(tmp_path, monkeypatch):
+    calls = [
+        ("acompletion", "a", 11, 30),
+        ("acompletion", "a", 2, 40),
+        ("llm_call", "a", 10, 70),
+        ("llm_call", "a", 1, 80),
+    ]
+    assert _dashboard_calls(tmp_path, monkeypatch, *calls) == 2
 
 
 @pytest.mark.parametrize(

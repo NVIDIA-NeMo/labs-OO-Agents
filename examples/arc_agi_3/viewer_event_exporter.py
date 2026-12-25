@@ -190,8 +190,8 @@ class ViewerEventExporter(SpanExporter):
         self._block_by_step: dict[int, int] = {}
         # Guard against processing the same span twice across overlapping batches.
         self._seen: set[tuple[int, int]] = set()
-        # Start of the latest LiteLLM span under each parent span, see _litellm_recorded.
-        self._litellm_starts: dict[tuple[int, int], int] = {}
+        # Starts of the counted LiteLLM spans under each parent span, see _litellm_recorded.
+        self._litellm_starts: dict[tuple[int, int], list[int]] = {}
         # Buffered child-span timings, needed to derive round_complete/step_complete from
         # a method.handle span (children export before their parent handle).
         # Each: {"start": ns, "end": ns, "agent_round": bool}
@@ -221,8 +221,8 @@ class ViewerEventExporter(SpanExporter):
         parent = getattr(sp, "parent", None)
         if parent is None:
             return False
-        started = self._litellm_starts.get((parent.trace_id, parent.span_id))
-        return started is not None and start_ns <= started <= end_ns
+        starts = self._litellm_starts.get((parent.trace_id, parent.span_id), [])
+        return any(start_ns <= start <= end_ns for start in starts)
 
     def _step_for(self, call_start_s: float) -> int:
         """env-step in progress at ``call_start_s`` (mirrors viewer_trace_exporter)."""
@@ -279,10 +279,11 @@ class ViewerEventExporter(SpanExporter):
                 if name == LLM_CALL_SPAN or name in LLM_SPANS:
                     if name == LLM_CALL_SPAN and self._litellm_recorded(sp, start_ns, end_ns):
                         continue
-                    self._handle_llm_span(pending, name, at, start_ns, end_ns)
+                    counted = self._handle_llm_span(pending, name, at, start_ns, end_ns)
                     parent = getattr(sp, "parent", None)
-                    if name in LLM_SPANS and parent is not None:
-                        self._litellm_starts[parent.trace_id, parent.span_id] = start_ns
+                    if counted and name in LLM_SPANS and parent is not None:
+                        key = (parent.trace_id, parent.span_id)
+                        self._litellm_starts.setdefault(key, []).append(start_ns)
                 elif name == CODE_SPAN:
                     self._handle_code_span(pending, at, start_ns, end_ns)
 
@@ -305,11 +306,12 @@ class ViewerEventExporter(SpanExporter):
 
     # ------------------------------------------------------- span handlers
 
-    def _handle_llm_span(self, pending, name: str, at: dict, start_ns: int, end_ns: int) -> None:
+    def _handle_llm_span(self, pending, name: str, at: dict, start_ns: int, end_ns: int) -> bool:
+        """Emit the call's events; False when the span is not counted as a call."""
         # Match the sibling's filter so the per-step round counter stays in lockstep.
         is_llm_call = name == LLM_CALL_SPAN
         if not is_llm_call and not any(k.startswith("llm.input_messages") for k in at):
-            return
+            return False
         step = self._step_for(start_ns / 1e9)
         dr = self._round_by_step.get(step, 0)
         self._round_by_step[step] = dr + 1
@@ -377,6 +379,7 @@ class ViewerEventExporter(SpanExporter):
             # (a required llm_call field there); pricing-resolvable key.
             model_uri=_pricing_key(model),
         )
+        return True
 
     def _handle_code_span(self, pending, at: dict, start_ns: int, end_ns: int) -> None:
         step = self._step_for(start_ns / 1e9)
