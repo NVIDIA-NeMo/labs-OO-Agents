@@ -9,6 +9,7 @@ The SDK client gets ``httpx2`` clients on a ``MockTransport`` that replays
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Mapping
 from typing import Any
@@ -25,6 +26,20 @@ from tests.llm.contract.llm_suite import (
 )
 
 KEY_ENV = "NOOA_TEST_GEMINI_KEY"
+
+
+def _standard_base64(payload: Any) -> Any:
+    """``payload`` with each ``inlineData.data`` re-encoded from URL-safe to standard base64."""
+    if isinstance(payload, Mapping):
+        out = {key: _standard_base64(value) for key, value in payload.items()}
+        inline = out.get("inlineData")
+        if isinstance(inline, dict) and isinstance(inline.get("data"), str):
+            raw = base64.urlsafe_b64decode(inline["data"])
+            out["inlineData"] = {**inline, "data": base64.b64encode(raw).decode("ascii")}
+        return out
+    if isinstance(payload, list):
+        return [_standard_base64(item) for item in payload]
+    return payload
 
 
 def _tool_configs(payload: Any) -> list[Any]:
@@ -62,7 +77,8 @@ class TestGoogleGenAIContract(LLMAdapterContract):
         )
 
     def wire_requests(self) -> list[Any]:
-        return self.replay.bodies
+        # the SDK sends inline bytes as URL-safe base64; the suite looks for the standard form
+        return [_standard_base64(body) for body in self.replay.bodies]
 
     def reasoning_wire_values(self, native: Any) -> list[str]:
         assert isinstance(native, Mapping)

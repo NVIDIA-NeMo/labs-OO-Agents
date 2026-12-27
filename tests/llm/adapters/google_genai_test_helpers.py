@@ -29,7 +29,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.llm_suite import error_case
+from tests.llm.contract.llm_suite import error_case, media_rejected_recordings
 
 MODEL = "gemini-4-neon"
 SIGNATURE = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9g"
@@ -180,6 +180,7 @@ RECORDINGS: dict[str, list[dict[str, Any]]] = {
     "error_connection": [{"raise": "connection"}, reply()],
     "error_transport_timeout": [{"raise": "timeout"}, reply()],
     **{error_case(cls): [recording, reply()] for cls, recording in ERRORS.items()},
+    "media_rejected": media_rejected_recordings(ERRORS[MediaRejected], reply()),
 }
 
 

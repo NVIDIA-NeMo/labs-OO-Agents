@@ -120,7 +120,9 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
+    RejectedMedia,
     StandardSettings,
     check_extra_fields,
     check_standard_settings,
@@ -142,6 +144,7 @@ from nooa.llm.errors import (
     CallTimeout,
     ConfigError,
     ContextExceeded,
+    InvalidOutput,
     MediaLimit,
     MediaRejected,
     ModelError,
@@ -323,7 +326,7 @@ def connection_options() -> dict[str, Any]:
     return {"http_client": httpx2.AsyncClient(), "sync_http_client": httpx2.Client()}
 
 
-class GoogleGenAIAdapter:
+class GoogleGenAIAdapter(LLMAdapterBase):
     """Adapter for Gemini ``generateContent`` through ``google-genai``; see the module docstring.
 
     The key (or access token) is read here, once; a missing one raises
@@ -398,10 +401,19 @@ class GoogleGenAIAdapter:
         self.settings = settings
         self.capabilities = capabilities
         self.max_output_tokens: int | None = settings.max_output_tokens
+        self._rejected = RejectedMedia()  # the attachments this model refused
         self._client = genai.Client(**client_options)
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one ``generateContent`` call."""
+        return self._rejected.send(request, self._calibrating(self._send_once))
+
+    async def asend(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``send``."""
+        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
+
+    def _send_once(self, request: LLMRequest) -> LLMResponse:
+        """One ``generateContent`` call for ``request``."""
         contents, config = self._call(request)
         try:
             reply = self._client.models.generate_content(
@@ -415,8 +427,8 @@ class GoogleGenAIAdapter:
             raise _unexpected(exc) from exc
         return self._response(request, reply)
 
-    async def asend(self, request: LLMRequest) -> LLMResponse:
-        """Async twin of ``send``."""
+    async def _asend_once(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``_send_once``."""
         contents, config = self._call(request)
         try:
             reply = await self._client.aio.models.generate_content(
@@ -500,7 +512,7 @@ class GoogleGenAIAdapter:
         has_text = any(isinstance(p, Text) for p in parts)
         if has_calls and (request.tool_use != "must_not" or not has_text):
             return response  # a turn that calls tools is not the answer yet
-        return response.model_copy(update={"parsed": _parse(request.output_type, parts)})
+        return response.model_copy(update={"parsed": _parse(request.output_type, parts, response)})
 
 
 # ---- capabilities ----
@@ -787,14 +799,21 @@ def _name(value: Any) -> str:
     return str(getattr(value, "value", value) or "")
 
 
-def _parse(output_type: type[BaseModel], parts: list[Text | ToolCall | Reasoning]) -> BaseModel:
+def _parse(
+    output_type: type[BaseModel],
+    parts: list[Text | ToolCall | Reasoning],
+    response: LLMResponse,
+) -> BaseModel:
+    """The answer parsed as ``output_type``; ``InvalidOutput`` (with ``response``) when it does not fit."""
     text = "".join(part.text for part in parts if isinstance(part, Text))
     try:
         return output_type.model_validate_json(strip_fence(text))
     except ValidationError as exc:
-        raise BadRequest(
+        raise InvalidOutput(
             f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
             f"{exc.error_count()} validation error(s)",
+            partial=response,
+            validation_error=str(exc),
         ) from exc
 
 
