@@ -91,10 +91,6 @@ is read from `api_key_env` (default `GEMINI_API_KEY`); with
 sent as `Authorization: Bearer` (Vertex AI), and with neither, Vertex AI
 uses Google's application default credentials.
 
-Set `base_url` when you have both a Gemini API entry and a Vertex AI entry
-for the same model: without it both get the same rate-limit key, so their
-separate quotas share one limiter.
-
 Two things to know for prompt caching:
 
 - `instructions_placement` says where the system prompt goes.

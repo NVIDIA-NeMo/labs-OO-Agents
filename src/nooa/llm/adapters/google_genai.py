@@ -272,7 +272,7 @@ class GoogleGenAISettings(StandardSettings, GoogleGenAIRequestFields):
         "googleapis.com/, or the Vertex AI endpoint of the location)",
     )
     api_version: str | None = Field(
-        default=None, min_length=1, description="None: the SDK's (v1beta; v1beta1 on Vertex AI)"
+        default=None, min_length=1, description="None: the SDK's (v1; v1beta1 on Vertex AI)"
     )
     api_key_env: str | None = Field(
         default="GEMINI_API_KEY",
@@ -386,9 +386,13 @@ class GoogleGenAIAdapter(LLMAdapterBase):
             httpx_async_client=http_client,
             extra_body=settings.extra_body,
         )
-        client_options: dict[str, Any] = {"http_options": http_options}
+        # vertexai is always passed: an explicit False keeps the SDK from reading
+        # GOOGLE_GENAI_USE_VERTEXAI for a Gemini API entry
+        client_options: dict[str, Any] = {
+            "http_options": http_options,
+            "vertexai": settings.vertexai,
+        }
         if settings.vertexai:
-            client_options["vertexai"] = True
             if api_key is None:
                 client_options["project"] = settings.project
                 client_options["location"] = settings.location
@@ -671,6 +675,12 @@ def _content_part(item: Content) -> dict[str, Any] | None:
     if isinstance(item, str):
         return {"text": item} if item else None
     mime = normalized_mime(item.media_type)
+    if not mime and item.data_url[:5].lower() != "data:":
+        # a link with no media type: Gemini needs one, so leave it out (the
+        # rejected-media retry sends the request again without it)
+        raise MediaRejected(
+            f"{ADAPTER_NAME} can't send a {type(item).__name__} link without a media type"
+        )
     if not (mime.startswith(_KINDS) or mime in _DOCUMENT_TYPES):
         raise _unsendable(item, "the API takes images, audio, video, PDFs and plain text")
     if item.data_url[:5].lower() != "data:":
@@ -890,6 +900,8 @@ def _status_failure(code: int, status: str, message: str, request: LLMRequest) -
         return Transient
     if code in (401, 403) or status in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
         return AuthError
+    if "api key not valid" in text or "api_key_invalid" in text:
+        return AuthError  # the Gemini API reports a bad key as 400 INVALID_ARGUMENT
     if code == 404 or status == "NOT_FOUND":
         return ConfigError
     if code == 413:

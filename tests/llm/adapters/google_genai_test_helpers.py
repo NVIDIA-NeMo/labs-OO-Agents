@@ -141,7 +141,8 @@ ERRORS: dict[type[ModelError], dict[str, Any]] = {
         "Please ensure that function call turn comes immediately after a user turn or after a "
         "function response turn.",
     ),
-    AuthError: error(401, "UNAUTHENTICATED", "API key not valid. Please pass a valid API key."),
+    # the Gemini API reports a bad key as 400 INVALID_ARGUMENT (reason API_KEY_INVALID)
+    AuthError: error(400, "INVALID_ARGUMENT", "API key not valid. Please pass a valid API key."),
     ConfigError: error(
         404, "NOT_FOUND", "models/gemini-9-nonexistent is not found for API version v1beta."
     ),

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import gc
 import json
 from typing import Any
 
@@ -683,11 +684,25 @@ def test_a_too_high_ceiling_is_a_config_error() -> None:
 
 
 async def test_borrowed_http_clients_are_not_closed() -> None:
-    adapter, replay = make([reply(), reply()])
-    await adapter.asend(LLMRequest(turns=[ask("x")]))
-    adapter.send(LLMRequest(turns=[ask("x")]))
-    del adapter
-    assert len(replay.bodies) == 2
+    replay = Replay([reply(), reply()])
+    async_client, sync_client = replay.async_client(), replay.sync_client()
+    adapter = GoogleGenAIAdapter(
+        GoogleGenAISettings(model=MODEL, api_key_env=KEY_ENV),
+        CAPS,
+        http_client=async_client,
+        sync_http_client=sync_client,
+    )
+    try:
+        await adapter.asend(LLMRequest(turns=[ask("x")]))
+        adapter.send(LLMRequest(turns=[ask("x")]))
+        assert not async_client.is_closed and not sync_client.is_closed
+        del adapter
+        gc.collect()
+        assert not async_client.is_closed and not sync_client.is_closed
+        assert len(replay.bodies) == 2
+    finally:
+        await async_client.aclose()
+        sync_client.close()
 
 
 async def test_connection_options_are_httpx2_clients() -> None:
