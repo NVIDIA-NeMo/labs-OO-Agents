@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Cell names come from one provider registry, shared by the in-process and sandbox backends."""
+"""Cell names come from one provider registry, used by in-process cells."""
 
 import pytest
 
 from nooa import Agent
 from nooa.agentdoc.visibility import filter_mro_module_globals
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # The framework names a default agent's cell saw before the registry (#558 L9).
 FRAMEWORK_NAMES = frozenset(
@@ -21,7 +21,7 @@ FRAMEWORK_NAMES = frozenset(
 )  # fmt: skip
 
 
-class Plain(Agent, llm=FakeLLMClient()):
+class Plain(Agent, llm=fake_llm()):
     pass
 
 
@@ -44,14 +44,6 @@ async def test_a_default_agent_cell_sees_the_same_framework_names(monkeypatch):
     seen = _spy(monkeypatch)
     await Plain().runtime.execute_code("x = 1")
     names = seen[0] - set(filter_mro_module_globals(Plain))
-    assert names == FRAMEWORK_NAMES
-
-
-def test_the_sandbox_worker_reads_the_same_registry():
-    from nooa.runtime.sandbox.worker import build_namespace
-
-    agent = Plain()
-    names = set(build_namespace(agent, {}, object(), None)) - set(filter_mro_module_globals(Plain))
     assert names == FRAMEWORK_NAMES
 
 

@@ -12,8 +12,9 @@ These test that:
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -27,7 +28,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 @pytest.mark.asyncio
@@ -90,9 +91,9 @@ async def test_nested_implemented_plan_methods():
             """Inner computation (needs generation)."""
             ...
 
-    fake_llm = FakeLLMClient(scripted_responses=[_resp("return x + 10")])
+    scripted_llm = fake_llm(_resp("return x + 10"))
 
-    agent_instance = TestAgent(llm=fake_llm)
+    agent_instance = TestAgent(llm=scripted_llm)
 
     result = await agent_instance.outer_method(5)
 

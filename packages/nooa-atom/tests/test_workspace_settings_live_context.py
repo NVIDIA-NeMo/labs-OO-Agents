@@ -13,8 +13,8 @@ from nooa_atom.workspace.options import AtomOptions
 from nooa_atom.workspace.workspace_settings import WorkspaceSettings
 
 from nooa.context_blocks import AppendedLiveContext, NoLiveContext, RenderConfig
+from nooa.llm.testing import fake_llm
 from nooa.storage import InMemoryStorageManager
-from nooa.unifiedllm import FakeLLMClient
 
 
 @pytest.fixture
@@ -100,7 +100,7 @@ async def test_the_live_context_slash_command_is_listed_and_sets_the_policy(tmp_
     monkeypatch.delenv("NEMO_OO_SETTINGS", raising=False)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         agent.slash_commands.refresh_skill_commands()

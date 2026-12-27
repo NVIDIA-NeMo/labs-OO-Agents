@@ -23,10 +23,9 @@ from pydantic import BaseModel, ConfigDict
 from nooa import Agent
 from nooa.decorators import strategy
 from nooa.errors import GenerationError
+from nooa.llm.testing import fake_llm
 from nooa.strategies import PredictStrategy
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient
-from nooa.unifiedllm.unifiedllm import _resolve_schema_refs, _schema_strict_compatible
 
 np = pytest.importorskip("numpy")
 pd = pytest.importorskip("pandas")
@@ -92,8 +91,8 @@ class TestPredictNonSerializable:
     async def test_model_with_dataframe_field_raises(self):
         # A Pydantic model with a non-serializable field passes _create_response_model
         # (returned as-is) but the runtime schema probe in _execute_inner must reject it
-        # with the clear error — before any LLM call (FakeLLMClient has no scripts).
-        class DFAgent(Agent, llm=FakeLLMClient()):
+        # with the clear error — before any LLM call (fake_llm has no scripts).
+        class DFAgent(Agent, llm=fake_llm()):
             @strategy(PredictStrategy())
             async def build(self) -> Report:
                 """Return a report."""
@@ -104,25 +103,6 @@ class TestPredictNonSerializable:
         assert "CodeActStrategy" in str(ei.value)
 
 
-class TestNestedSchemaRouting:
-    """Nested/reused models stay strict-compatible; free-form dicts do not."""
-
-    def _schema(self, return_type):
-        m = PredictStrategy()._create_response_model(return_type, "m")
-        return _resolve_schema_refs(m.model_json_schema())
-
-    def test_nested_model_strict_compatible(self):
-        assert _schema_strict_compatible(self._schema(Person))
-
-    def test_reused_subtype_strict_compatible(self):
-        assert _schema_strict_compatible(self._schema(Route))
-
-    def test_dict_of_models_not_strict_compatible(self):
-        # free-form object (additionalProperties) → routed to non-strict
-        assert not _schema_strict_compatible(self._schema(dict[str, Person]))
-
-
-# ── CodeActStrategy ───────────────────────────────────────────────────────
 class TestCodeActPydanticCompat:
     """The return_result tool must fall back to Any for non-serializable types."""
 
@@ -144,7 +124,7 @@ class TestCodeActPydanticCompat:
     def test_build_return_result_tool_for_nested_df_does_not_crash(self):
         s = CodeActStrategy()
         tool = s._build_return_result_tool(Report, "m")
-        schema = tool.get_parameter_schema()  # must not raise
+        schema = tool.parameters_model.model_json_schema()  # must not raise
         # falls back to Any → the result property carries no nested DataFrame schema
         assert "result" in schema["properties"]
         assert f"{Report.__name__}" in tool.description  # type hint still surfaced
@@ -154,9 +134,12 @@ class TestCodeActPydanticCompat:
 
         s = CodeActStrategy()
         tool = s._build_return_result_tool(Person, "m")
-        schema = tool.get_parameter_schema()
+        schema = tool.parameters_model.model_json_schema()
         # serializable nested model keeps a typed result schema
-        assert schema["properties"]["result"].get("type") == "object"
+        result = schema["properties"]["result"]
+        if "$ref" in result:
+            result = schema["$defs"][result["$ref"].rsplit("/", 1)[-1]]
+        assert result.get("type") == "object"
         # and the tool schema fully expands the nested type (Person -> address -> street/city),
         # i.e. nested structure was never hidden in this channel (only the prefill was).
         flat = json.dumps(schema)

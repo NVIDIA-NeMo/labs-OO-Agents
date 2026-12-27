@@ -20,8 +20,9 @@ from typing import Any
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -34,11 +35,11 @@ def _resp(content: str) -> LLMResponse:
     )
 
 
-class GatedFakeLLM(FakeLLMClient):
+class GatedFakeLLM(FakeLLM):
     """FakeLLM that blocks inside acall until ``gate`` is set.
 
     Lets tests schedule concurrent "signal" work while a generation session
-    is still open (stock FakeLLMClient returns instantly).
+    is still open (stock fake_llm returns instantly).
 
     ``acall_entries`` counts how many times ``acall`` has been entered (before
     waiting on ``gate``), so tests can assert a nested generation is still
@@ -51,27 +52,21 @@ class GatedFakeLLM(FakeLLMClient):
         *,
         gate: asyncio.Event | None = None,
     ):
-        super().__init__(scripted_responses=scripted_responses)
+        super().__init__(FakeAdapter(*(scripted_responses or ()), strict=False))
         self.entered = asyncio.Event()
         self.acall_entries = 0
         self.gate = gate if gate is not None else asyncio.Event()
         if gate is None:
             self.gate.set()
 
-    async def acall(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list | None = None,
-        output_model: type | None = None,
-        **kwargs: Any,
-    ) -> LLMResponse:
+    async def acall(self, request: Any, *args: Any, **kwargs: Any) -> Any:
         self.acall_entries += 1
         self.entered.set()
         await self.gate.wait()
-        return await super().acall(messages, tools=tools, output_model=output_model, **kwargs)
+        return await super().acall(request, *args, **kwargs)
 
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class SignalAgent(Agent, llm=_TEST_LLM):
@@ -146,7 +141,7 @@ async def test_signal_queued_during_generation_session():
 
     gate.set()
     assert await gen_task == "done"
-    assert fake.call_count == 1
+    assert len(fake.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -173,7 +168,7 @@ async def test_signal_that_calls_strategy_method_needing_generation():
     gate.set()
     assert await gen_task == "outer"
     assert await sig_task == "from-sig"
-    assert fake.call_count == 2
+    assert len(fake.requests) == 2
     assert fake.acall_entries == 2
     assert agent.order == ["signal-enter", "signal-exit"]
 
@@ -197,7 +192,7 @@ async def test_multiple_signals_queued_during_long_generation():
 
     gate.set()
     assert await gen_task == "done"
-    assert fake.call_count == 1
+    assert len(fake.requests) == 1
 
 
 @pytest.mark.asyncio

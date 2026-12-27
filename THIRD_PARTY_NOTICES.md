@@ -26,11 +26,6 @@ Attribution Statements: NVIDIA includes `litellm` under the MIT License for use 
 License Text(https://spdx.org/licenses/MIT.html)
 Source/Homepage: https://github.com/BerriAI/litellm
 
-msgpack - Apache License 2.0
-Attribution Statements: NVIDIA includes `msgpack` under the Apache License 2.0 for use with NVIDIA OO Agents.
-License Text(https://spdx.org/licenses/Apache-2.0.html)
-Source/Homepage: https://github.com/msgpack/msgpack-python
-
 openinference-instrumentation-litellm - Apache License 2.0
 Attribution Statements: NVIDIA includes `openinference-instrumentation-litellm` under the Apache License 2.0 for use with NVIDIA OO Agents.
 License Text(https://spdx.org/licenses/Apache-2.0.html)
@@ -635,6 +630,75 @@ xmltodict - MIT License
 Attribution Statements: NVIDIA includes `xmltodict` under the MIT License for use with NVIDIA OO Agents.
 License Text(https://spdx.org/licenses/MIT.html)
 Source/Homepage: https://github.com/martinblech/xmltodict
+
+---
+
+## `examples/officeqa_v2` (`nooa-officeqa`)
+
+databricks/officeqa (`reward.py`) - Apache License 2.0
+Attribution Statements: Copyright (2025) Databricks, Inc. NVIDIA includes `reward.py` verbatim (below its provenance header) from `databricks/officeqa` (revision `7b9a3c154ef9fb40215bb67934afc43e6799de16`) under the Apache License 2.0; upstream attribution notices are preserved in `examples/officeqa_v2/nooa_officeqa/official/NOTICE`.
+License Text(https://spdx.org/licenses/Apache-2.0.html)
+Source/Homepage: https://github.com/databricks/officeqa
+
+harbor - Apache License 2.0
+Attribution Statements: NVIDIA includes `harbor` under the Apache License 2.0 for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/Apache-2.0.html)
+Source/Homepage: https://github.com/laude-institute/harbor
+
+httpx - BSD 3-Clause License
+Attribution Statements: NVIDIA includes `httpx` under the BSD 3-Clause License for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/BSD-3-Clause.html)
+Source/Homepage: https://github.com/encode/httpx
+
+huggingface-hub - Apache License 2.0
+Attribution Statements: NVIDIA includes `huggingface-hub` under the Apache License 2.0 for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/Apache-2.0.html)
+Source/Homepage: https://github.com/huggingface/huggingface_hub
+
+lancedb - Apache License 2.0
+Attribution Statements: NVIDIA includes `lancedb` under the Apache License 2.0 for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/Apache-2.0.html)
+Source/Homepage: https://github.com/lancedb/lancedb
+
+nemo-retriever - Apache License 2.0
+Attribution Statements: NVIDIA includes `nemo-retriever` (NVIDIA open source) under the Apache License 2.0 for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/Apache-2.0.html)
+Source/Homepage: https://github.com/NVIDIA/NeMo-Retriever
+
+numpy - BSD 3-Clause License
+Attribution Statements: NVIDIA includes `numpy` under the BSD 3-Clause License for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/BSD-3-Clause.html)
+Source/Homepage: https://github.com/numpy/numpy
+
+pandas - BSD 3-Clause License
+Attribution Statements: NVIDIA includes `pandas` under the BSD 3-Clause License for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/BSD-3-Clause.html)
+Source/Homepage: https://github.com/pandas-dev/pandas
+
+pyarrow - Apache License 2.0
+Attribution Statements: Apache Arrow, Copyright 2016-2026 The Apache Software Foundation. NVIDIA includes `pyarrow` under the Apache License 2.0 for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/Apache-2.0.html)
+Source/Homepage: https://github.com/apache/arrow
+
+pydantic - MIT License
+Attribution Statements: NVIDIA includes `pydantic` under the MIT License for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/MIT.html)
+Source/Homepage: https://github.com/pydantic/pydantic
+
+pylance - Apache License 2.0
+Attribution Statements: NVIDIA includes `pylance` under the Apache License 2.0 for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/Apache-2.0.html)
+Source/Homepage: https://github.com/lance-format/lance
+
+pyyaml - MIT License
+Attribution Statements: NVIDIA includes `pyyaml` under the MIT License for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/MIT.html)
+Source/Homepage: https://github.com/yaml/pyyaml
+
+scipy - BSD 3-Clause License
+Attribution Statements: NVIDIA includes `scipy` under the BSD 3-Clause License for use with NVIDIA OO Agents (`examples/officeqa_v2`).
+License Text(https://spdx.org/licenses/BSD-3-Clause.html)
+Source/Homepage: https://github.com/scipy/scipy
 
 ---
 

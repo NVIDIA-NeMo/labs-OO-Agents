@@ -19,6 +19,7 @@ from threading import RLock
 from nooa._platform import require_posix
 from nooa.runtime.event_manager import EventManager
 from nooa.storage import read_lock_owner
+from nooa.storage.git_ignore import ignore_in_git
 from nooa.storage.sqlite import (
     SessionAlreadyActiveError,
     SQLiteStorageManager,
@@ -41,6 +42,7 @@ from nooa_atom.session.items import (
     TranscriptEntry,
     Usage,
 )
+from nooa_atom.session.media_items import media_marker
 
 logger = logging.getLogger(__name__)
 
@@ -141,13 +143,16 @@ def _connect_read_only(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def _item_text(item_json: str) -> str:
-    """Text of an admitted item: the string itself, else its JSON."""
+def _item_text(item_json: str, item_type: str = "") -> str:
+    """Text of an admitted item: the string itself, a short line for a medium, else its JSON."""
     try:
         value = json.loads(item_json)
     except (TypeError, json.JSONDecodeError):
         return item_json
-    return value if isinstance(value, str) else item_json
+    if isinstance(value, str):
+        return value
+    # A picture reads as its kind and type, not as its data.
+    return media_marker(value, item_type) or item_json
 
 
 def _optional_str(value: object) -> str | None:
@@ -170,16 +175,22 @@ def _utc_offset(start: dict[str, object]) -> float | None:
     return float(value)
 
 
-_USAGE_SUMS = ", ".join(
-    f"COALESCE(SUM(json_extract(data, '$.usage.{name}')), 0)" for name in USAGE_FIELDS
-)
+def _usage_sum(name: str) -> str:
+    total = f"COALESCE(SUM(json_extract(data, '$.usage.{name}')), 0)"
+    # A value recorded as unknown (JSON null) makes the total unknown (NULL).
+    unknown = f"SUM(json_type(data, '$.usage.{name}') = 'null') > 0"
+    return f"CASE WHEN {unknown} THEN NULL ELSE {total} END"
+
+
+_USAGE_SUMS = ", ".join(_usage_sum(name) for name in USAGE_FIELDS)
 
 
 def _stored_usage(connection: sqlite3.Connection) -> Usage:
     """Usage over the whole session, from its records.
 
     Own totals are the sum of each ``TurnEnded``'s usage; attributed totals
-    the sum of the ``UsageAttributed`` records its children's turns left.
+    the sum of the ``UsageAttributed`` records its children's turns left. A
+    total is ``None`` (unknown) if any record's value is unknown.
     """
     own = connection.execute(
         f"SELECT {_USAGE_SUMS} FROM events WHERE event_type = 'TurnEnded'"
@@ -187,11 +198,13 @@ def _stored_usage(connection: sqlite3.Connection) -> Usage:
     attributed = connection.execute(
         f"SELECT {_USAGE_SUMS} FROM events WHERE event_type = 'UsageAttributed'"
     ).fetchone()
-    values: dict[str, float] = {}
+    values: dict[str, float | None] = {}
     for index, name in enumerate(USAGE_FIELDS):
-        cast = float if name == "cost_usd" else int
-        values[name] = cast(own[index] or 0)
-        values[f"attributed_{name}"] = cast(attributed[index] or 0)
+        kind = float if name == "cost_usd" else int
+        values[name] = None if own[index] is None else kind(own[index])  # None: unknown
+        values[f"attributed_{name}"] = (
+            None if attributed[index] is None else kind(attributed[index])
+        )
     return Usage.model_validate(values)
 
 
@@ -388,7 +401,7 @@ def _recovery_note(
     if pending:
         lines.append("These queued items had not been read and were not carried over:")
         lines += [
-            f"- [{raw.get('channel', '')}] {_preview(_item_text(str(raw.get('item_json', ''))))}"
+            f"- [{raw.get('channel', '')}] {_preview(_item_text(str(raw.get('item_json', '')), str(raw.get('item_type', ''))))}"
             for raw in pending.values()
         ]
     if children:
@@ -509,13 +522,17 @@ class SessionHandle:
         with self._metadata_lock:
             self._info = self._info.model_copy(update={"mode": mode})
 
-    def set_model(self, model: str) -> None:
-        """Persist a model alias and update this handle's current metadata."""
+    def set_model(self, model: str, *, reasoning: str | None = None) -> None:
+        """Persist a model alias and update this handle's current metadata.
+
+        ``reasoning`` is saved in the same record: the alias and its level are
+        saved together or not at all. Without it the model starts from its own
+        default level.
+        """
         self._ensure_open()
-        self._events.add(SessionModelChanged(model=model))
+        self._events.add(SessionModelChanged(model=model, reasoning=reasoning))
         with self._metadata_lock:
-            # A new model starts from its own reasoning default.
-            self._info = self._info.model_copy(update={"model": model, "reasoning": None})
+            self._info = self._info.model_copy(update={"model": model, "reasoning": reasoning})
 
     def set_reasoning(self, level: str | None) -> None:
         """Persist a reasoning level (``None`` clears it) and update this handle's metadata."""
@@ -600,6 +617,7 @@ class SessionStore:
         # older hosts wrote) names no directory once the process has moved.
         workspace = _normalise_workspace(workspace)
         self.root.mkdir(parents=True, exist_ok=True)
+        ignore_in_git(self.root)
         path = self.path_for(session_id)
         if path.exists():
             raise FileExistsError(f"Session {session_id!r} already exists")
@@ -655,6 +673,7 @@ class SessionStore:
         info = self._read_info(path)
         if info is None:
             raise SessionNotFoundError(f"Session {session_id!r} was not found or is invalid")
+        ignore_in_git(self.root)
         foreign = self.foreign_owner(session_id)
         if foreign is not None:
             pid, host = foreign
@@ -769,7 +788,9 @@ class SessionStore:
                 entries.append(
                     TranscriptEntry(
                         role="user",
-                        content=_item_text(str(raw.get("item_json", ""))),
+                        content=_item_text(
+                            str(raw.get("item_json", "")), str(raw.get("item_type", ""))
+                        ),
                         item_id=item_id,
                         timestamp=timestamp,
                     )
@@ -802,16 +823,14 @@ class SessionStore:
                     )
                 )
             elif event_type == "SnapshotRestoreFailed":
-                entries.append(
-                    TranscriptEntry(
-                        role="note",
-                        content=(
-                            f"The saved agent state could not be restored "
-                            f"({raw.get('error', '')}); the session went on from an empty state."
-                        ),
-                        timestamp=timestamp,
-                    )
+                content = (
+                    f"The saved agent state was restored only in part ({raw.get('error', '')}); "
+                    "the session went on without the skipped parts."
+                    if raw.get("partial")
+                    else f"The saved agent state could not be restored "
+                    f"({raw.get('error', '')}); the session went on from an empty state."
                 )
+                entries.append(TranscriptEntry(role="note", content=content, timestamp=timestamp))
         return entries
 
     def is_active(self, session_id: str) -> bool:
@@ -1075,9 +1094,10 @@ class SessionStore:
                 mode = str(raw["mode"])
             elif event_type == "SessionModelChanged" and raw.get("model"):
                 model = str(raw["model"])
-                reasoning = None
-            elif event_type == "SessionReasoningChanged" and raw.get("level"):
-                reasoning = str(raw["level"])
+                reasoning = _optional_str(raw.get("reasoning") or None)
+            elif event_type == "SessionReasoningChanged":
+                # ``None`` is a record too: the level was cleared.
+                reasoning = _optional_str(raw.get("level") or None)
 
         forked_from: str | None = None
         if recovered_row is not None:

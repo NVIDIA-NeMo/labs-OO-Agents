@@ -81,6 +81,16 @@ from nooa.runtime.restrictions import (
 
 logger = logging.getLogger(__name__)
 
+
+def byte_col_to_char_index(line: str, col: int) -> int:
+    """Return the ``str`` index in ``line`` of the ``ast`` column ``col``.
+
+    ``ast`` ``col_offset``/``end_col_offset`` count UTF-8 bytes, but ``str``
+    slicing counts code points; they differ once ``line`` holds non-ASCII text.
+    """
+    return len(line.encode("utf-8")[:col].decode("utf-8", errors="ignore"))
+
+
 # Re-export ValidationError for convenience
 __all__ = [
     "UnifiedCodeValidator",
@@ -1710,6 +1720,7 @@ def strip_redundant_imports(
     # the physical line — this picks up any trailing comment as well as the
     # opening of a multi-line expression.  For preceding nodes we take the exact
     # character range [col_offset:end_col_offset] to avoid including the import.
+    # ast columns count UTF-8 bytes; byte_col_to_char_index maps them to str indexes.
     # Multi-line kept nodes: only the first line is reconstructed here;
     # continuation lines are not in lines_to_remove so they emit normally below.
     reconstructed: dict[int, list[str]] = {}
@@ -1720,7 +1731,9 @@ def strip_redundant_imports(
         # Effective end column on this line: multi-line nodes extend to EOL.
         def eff_end(n: ast.stmt, line: str) -> int:
             end_lineno = n.end_lineno or n.lineno
-            return len(line) if end_lineno > n.lineno else (n.end_col_offset or 0)
+            if end_lineno > n.lineno:
+                return len(line)
+            return byte_col_to_char_index(line, n.end_col_offset or 0)
 
         max_end = max(eff_end(n, raw_line) for n in tree.body if n.lineno == mixed_line)
 
@@ -1730,10 +1743,12 @@ def strip_redundant_imports(
             if is_rightmost_last or (node.end_lineno or node.lineno) > node.lineno:
                 # Take to end of physical line: captures trailing comment and
                 # the opening of any parenthesised multi-line expression.
-                parts.append(raw_line[node.col_offset :])
+                parts.append(raw_line[byte_col_to_char_index(raw_line, node.col_offset) :])
             else:
                 # Exact range only — more nodes follow on this line.
-                parts.append(raw_line[node.col_offset : node.end_col_offset])
+                start = byte_col_to_char_index(raw_line, node.col_offset)
+                end = byte_col_to_char_index(raw_line, node.end_col_offset or 0)
+                parts.append(raw_line[start:end])
         reconstructed[mixed_line] = parts
 
     # Reconstruct source by dropping only removed lines, preserving comments,

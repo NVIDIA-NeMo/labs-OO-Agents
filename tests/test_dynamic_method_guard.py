@@ -19,9 +19,9 @@ import pytest
 
 from nooa import Agent
 from nooa.errors import DynamicMethodAdditionError
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class _A(Agent, llm=_TEST_LLM):

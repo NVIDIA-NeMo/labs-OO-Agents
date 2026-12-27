@@ -173,7 +173,7 @@ resolve view
 - Helpers and nested views provide explicit contributions; the selected view decides their inclusion and placement.
 - Source-specific helpers translate existing state APIs; they do not choose global placement.
 - The renderer expands items in place and emits no boundary text. A canonical assistant tool-call turn and its linked results form one atomic replay group; a boundary cannot split it.
-- Provider formatting preserves a cache marker when its output can carry one and otherwise removes it. UnifiedLLM maps explicit boundaries to provider annotations or removes them when unsupported. Without a boundary, NOOA emits no explicit `cache_control` annotation.
+- Provider formatting preserves a cache marker when its output can carry one and otherwise removes it. The `nooa.llm` adapters map explicit boundaries to provider annotations or remove them when unsupported. Without a boundary, NOOA emits no explicit `cache_control` annotation.
 - The selected view owns cache placement and places at most one `CacheBoundary`; rendering a second raises `UnsupportedContextLayout`. The CodeAct example adds a boundary after visible history and before trailing context; custom views receive none implicitly.
 - Provider-managed automatic caching and transport-routing hints such as `prompt_cache_key` are independent of explicit cache breakpoints.
 - Bounded serialization is formatting; recovery for missing data or other invented content belongs to event production or view policy.
@@ -190,16 +190,20 @@ These are the default application's context APIs, not requirements of `ContextVi
 
 Legacy implicit policy is removed: `cache_control_injection_points` raises `ValueError`; `CachedBlockFormatter` is removed (views choose placement; `XMLBlockFormatter` is the default); and `render_context()` takes no context limit: it counts blocks the view marked evicted and never evicts.
 
-Direct UnifiedLLM callers place boundaries explicitly; without one, NOOA adds no explicit cache marker:
+Direct `nooa.llm` callers place boundaries explicitly; without one, NOOA adds no explicit cache marker:
 
 ```python
-from nooa import CacheBoundary
+from nooa.llm import CacheBoundary, Input, Instructions, LLMRequest
 
-response = await client.acall([
-    {"role": "system", "content": "Stable instructions"},
-    CacheBoundary(),
-    {"role": "user", "content": "Current task"},
-])
+response = await llm.acall(
+    LLMRequest(
+        turns=(
+            Instructions(text="Stable instructions"),
+            CacheBoundary(),
+            Input(parts=("Current task",)),
+        )
+    )
+)
 ```
 
 `EventQuery`, agent `event_query=`, `ScopedContext(events=...)`, and manager query overrides are removed. Event membership is view code; event inspection and context-block overrides remain available.

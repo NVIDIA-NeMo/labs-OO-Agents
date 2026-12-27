@@ -17,13 +17,15 @@ from nooa_atom.session.store import SessionStore
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.interactive import Done
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.harness_metrics import (
     HarnessMetrics,
     get_span_schema,
     harness_metrics_session,
 )
 from nooa.strategies import CodeActV2
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # Gym/HCB analysis reads these names (namespaced harness.atom.* since #558).
 ATOM_KEYS = {
@@ -44,6 +46,8 @@ ATOM_KEYS = {
     "harness.atom.mcp_tool_name_hint.calls": ("Code Validation", True),
     "harness.atom.module_not_found_hint.count": ("Code Validation", False),
     "harness.atom.module_not_found_hint.modules": ("Code Validation", True),
+    "harness.atom.preload_failure.count": ("Code Validation", False),
+    "harness.atom.preload_failure.entries": ("Code Validation", True),
 }
 
 RECORD_ALL = (
@@ -53,7 +57,8 @@ RECORD_ALL = (
     "m.shell_detached(); m.shell_long_await()\n"
     "m.waiting_on_person_rejected('child'); m.shell_exit_hint(5)\n"
     "m.shell_cwd_fallback('/gone -> /ws'); m.name_error_hint('sh')\n"
-    "m.mcp_tool_name_hint('srv.tool'); m.module_not_found_hint('cv2')"
+    "m.mcp_tool_name_hint('srv.tool'); m.module_not_found_hint('cv2')\n"
+    "m.preload_failed('import cv2')"
 )
 
 EXPECTED = {
@@ -74,6 +79,8 @@ EXPECTED = {
     "harness.atom.mcp_tool_name_hint.calls": ["srv.tool"],
     "harness.atom.module_not_found_hint.count": 1,
     "harness.atom.module_not_found_hint.modules": ["cv2"],
+    "harness.atom.preload_failure.count": 1,
+    "harness.atom.preload_failure.entries": ["import cv2"],
 }
 
 
@@ -109,6 +116,7 @@ def test_recorders_emit_the_same_attributes():
         atom_metrics().name_error_hint("sh")
         atom_metrics().mcp_tool_name_hint("srv.tool")
         atom_metrics().module_not_found_hint("cv2")
+        atom_metrics().preload_failed("import cv2")
     assert metrics.extension(AtomHarnessMetrics).shell_exit_hints == [5]
     assert metrics.to_span_attributes() == EXPECTED
 
@@ -163,7 +171,7 @@ async def test_an_atom_turns_harness_span_has_the_nine_counters(tmp_path, flushe
 
 async def test_a_plain_core_agents_harness_span_has_none_of_them(flushed):
     call = ToolCall(id="r", name="python_cell", arguments=json.dumps({"code": "return_result(42)"}))
-    llm = FakeLLMClient(scripted_responses=[LLMResponse(parts=(call,), finish_reason="tool_calls")])
+    llm = fake_llm(LLMResponse(parts=(call,), finish_reason="tool_calls"))
 
     class Plain(Agent, llm=llm):
         @strategy(CodeActV2(config=CodeActConfig(prefill=None)))

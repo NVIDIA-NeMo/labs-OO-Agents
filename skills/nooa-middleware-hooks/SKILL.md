@@ -29,14 +29,15 @@ Each middleware is `async def mw(ctx, nxt) -> ctx` — a typed context object an
 ```python
 from nooa.runtime.middleware import LLMCallContext, LLMCallNext
 
-async def redact_secrets(ctx: LLMCallContext, nxt: LLMCallNext) -> LLMCallContext:
-    for m in ctx.messages:                          # transform inputs
-        if isinstance(m.get("content"), str):
-            m["content"] = m["content"].replace(SECRET, "[redacted]")
+async def log_turns(ctx: LLMCallContext, nxt: LLMCallNext) -> LLMCallContext:
+    # ctx.request is the nooa.llm.LLMRequest about to be sent (turns, tools,
+    # output_type). It is immutable: to change it, assign a new one, e.g.
+    # ctx.request = ctx.request.model_copy(update={"turns": new_turns}).
+    print(len(ctx.request.turns), "turns")          # inspect inputs
     ctx = await nxt(ctx)                            # run the rest of the chain + the real call
     return ctx                                      # (could also inspect/patch ctx.response here)
 
-unsubscribe = agent.event_manager.intercept("llm_call", redact_secrets)
+unsubscribe = agent.event_manager.intercept("llm_call", log_turns)
 ...
 unsubscribe()                                       # intercept() returns a remover
 ```
@@ -44,7 +45,7 @@ unsubscribe()                                       # intercept() returns a remo
 Verified semantics:
 
 - **Order**: registration order = execution order; first registered is outermost. Nesting across kinds: `agent_call` → per-turn `llm_call` → per-cell `execute_python`.
-- **Short-circuiting** (don't call `nxt`) is allowed for guardrails/caching, but you MUST set the output slot (`ctx.result` / `ctx.response`) — the runtime raises `RuntimeError` if middleware returns without it. To fake an LLM turn, return a fresh `LLMResponse(content=..., tool_calls=[], finish_reason="stop")`; response instances cannot be reused across turns because runtime correlation data is stamped onto the same object that is recorded.
+- **Short-circuiting** (don't call `nxt`) is allowed for guardrails/caching, but you MUST set the output slot (`ctx.result` / `ctx.response`) — the runtime raises `RuntimeError` if middleware returns without it. To fake an LLM turn, set `ctx.response` to a fresh `nooa.llm.LLMResponse(output=Output(parts=(Text(text="..."),)), model_name="...")` (`Output`, `Text` from `nooa.llm`); response instances cannot be reused across turns because runtime correlation data is stamped onto the same object that is recorded.
 - **Blocking**: raise from the middleware — the exception propagates to the caller exactly like a failure of the wrapped operation (for `llm_call`, CodeAct counts it against its session error budget).
 - **`agent_call` coverage is narrower than "every agent method"**: it runs only in the wrapper the metaclass builds for traced async methods. Sync (`def`) methods, `@no_trace` methods the metaclass leaves unwrapped (a `@no_trace` method that is generated or carries `@strategy` keeps its async wrapper and stays covered), `staticmethod`/`classmethod`, and methods inherited from non-Agent bases all execute with no `AgentCallContext` at all — so a guard will not block them, including when generated CodeAct Python calls them. This matters most for sync deterministic capabilities, which are the usual way to expose functionality to CodeAct. Declare such a capability as a traced `async def` method, or enforce the policy in the method body. With `agent_call` middleware registered, a `RuntimeWarning` names the uncovered methods the first time a covered method runs, and each traced sync method warns on its own first call.
 - **Exceptions are NOT swallowed** — middleware is control flow, unlike hooks.

@@ -14,51 +14,18 @@ from __future__ import annotations
 
 import importlib
 import json
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import yaml
 
-from nooa.unifiedllm import CompletionClient, RetryConfig
-
 from .eval_types import ModelSpec, Tier
+from .llm import configured_entries, llm_from_spec
 from .models import Task
 
 if TYPE_CHECKING:
     from .evaluator import Evaluator
-
-# Track if error capture has been enabled (only enable once globally)
-_error_capture_enabled = False
-
-
-def _enable_error_capture_if_requested():
-    """Enable HTTP error capture if CAPTURE_LLM_ERRORS env var is set.
-
-    This function is idempotent - will only enable once even if called multiple times.
-    """
-    global _error_capture_enabled
-    if not _error_capture_enabled and os.getenv("CAPTURE_LLM_ERRORS"):
-        from nooa.unifiedllm.http_logging import enable_http_request_logging
-
-        # Determine output directory - use CAPTURE_LLM_ERRORS value if it's a path
-        capture_setting = os.getenv("CAPTURE_LLM_ERRORS")
-        if capture_setting and capture_setting.lower() not in ["1", "true", "yes"]:
-            output_dir = Path(capture_setting)
-        else:
-            output_dir = Path("eval_errors")
-
-        enable_http_request_logging(
-            output_dir=output_dir,
-            errors_only=True,
-            save_responses=True,
-            verbose=os.getenv("CAPTURE_LLM_ERRORS_VERBOSE", "false").lower()
-            in ["1", "true", "yes"],
-        )
-        _error_capture_enabled = True
-        print(f"✓ LLM error capture enabled - writing to: {output_dir / 'llm_errors.jsonl'}")
-
 
 # =============================================================================
 # Config Dataclasses
@@ -136,63 +103,35 @@ class EvalConfig:
 
 
 def _resolve_registry_model(registry_name: str, overrides: dict | None = None) -> dict:
-    """Resolve a model from the unifiedllm registry into ModelSpec fields.
+    """Resolve a model of the nooa model config (``model_config.yaml``) into ModelSpec fields.
 
-    Args:
-        registry_name: Registry key (e.g., "claude-sonnet-4-5")
-        overrides: Optional dict of field overrides (max_tokens, reasoning_effort, etc.)
-
-    Returns:
-        Dict of ModelSpec fields ready for construction.
+    The spec names the entry (``config_alias``); its model, endpoint and key
+    variable are copied for the eval metadata. ``overrides`` (max_tokens,
+    reasoning_effort, temperature, ...) are the spec's own fields, applied
+    when the model is loaded.
 
     Raises:
-        ValueError: If the registry name is not found.
+        ValueError: If no entry has that alias.
     """
-    # eval_pipeline is launched as a standalone CLI without an interactive host
-    # bootstrap, so the registry would otherwise be empty. Trigger the
-    # lazy auto-load before reading MODELS.
-    from nooa.unifiedllm.registry import MODELS, _registry_lock, ensure_loaded
-
-    ensure_loaded()
-
-    # Snapshot under the lock so a concurrent reload_registry() can't
-    # make us observe a half-cleared MODELS dict.
-    with _registry_lock:
-        config = dict(MODELS.get(registry_name)) if registry_name in MODELS else None
-        available_keys = sorted(MODELS.keys())[:10]
-
-    if config is None:
-        available = ", ".join(available_keys)
+    entries = configured_entries()
+    entry = entries.get(registry_name)
+    if not isinstance(entry, dict):
+        available = ", ".join(sorted(entries)[:10])
         raise ValueError(
-            f"Model '{registry_name}' not found in unifiedllm registry. "
+            f"Model '{registry_name}' not found in the nooa model config (model_config.yaml). "
             f"Available (first 10): {available}"
         )
 
-    # Build ModelSpec fields from registry config
-    # model_name from config is the litellm-ready string; fall back to registry key
     fields: dict = {
-        "model_name": config.get("model_name", registry_name),
+        "model_name": entry.get("model", registry_name),
+        "config_alias": registry_name,
     }
-    if "api_base" in config:
-        fields["endpoint"] = config["api_base"]
-    if "api_key_env" in config:
-        fields["api_key_env"] = config["api_key_env"]
+    endpoint = entry.get("base_url") or entry.get("api_base")
+    if endpoint:
+        fields["endpoint"] = endpoint
+    if entry.get("api_key_env"):
+        fields["api_key_env"] = entry["api_key_env"]
 
-    # Copy optional fields from registry
-    for key in (
-        "max_tokens",
-        "temperature",
-        "top_p",
-        "reasoning_effort",
-        "max_thinking_tokens",
-        "max_retries",
-        "retry_on_empty_content",
-        "client_type",
-    ):
-        if key in config:
-            fields[key] = config[key]
-
-    # Apply overrides (from config YAML)
     if overrides:
         fields.update(overrides)
 
@@ -212,20 +151,21 @@ def load_config(config_path: Path) -> EvalConfig:
             api_key_env: NVIDIA_INFERENCE_API_KEY
             max_tokens: 16384
 
-    2. Registry reference (new - string value):
+    2. Model config reference (string value: an alias of the nooa
+       model config, model_config.yaml):
         models:
-          claude-haiku: azure/anthropic/claude-haiku-4-5
+          claude-haiku: claude-haiku-4-5
 
-    3. Registry reference with overrides (new - dict with 'registry' key):
+    3. Model config reference with overrides (dict with 'registry' key):
         models:
           claude-haiku:
-            registry: azure/anthropic/claude-haiku-4-5
+            registry: claude-haiku-4-5
             max_tokens: 64000
-            reasoning_effort: medium
+            reasoning_effort: medium  # one of the entry's reasoning levels
 
-    4. Auto-resolve from agent_models (new):
+    4. Auto-resolve from agent_models:
         If agent_models lists an ID not in models, it's treated as a
-        registry name and auto-resolved.
+        model config alias and auto-resolved.
 
     Scorers can reference models by ID:
         scorers:
@@ -269,8 +209,8 @@ def load_config(config_path: Path) -> EvalConfig:
                 reasoning_effort=model_cfg.get("reasoning_effort"),
                 max_thinking_tokens=model_cfg.get("max_thinking_tokens"),
                 max_retries=model_cfg.get("max_retries"),
-                retry_on_empty_content=model_cfg.get("retry_on_empty_content", False),
                 no_cache=model_cfg.get("no_cache", False),
+                client_type=model_cfg.get("client_type"),
             )
         else:
             raise TypeError(
@@ -407,98 +347,31 @@ def evaluator_from_config(
     config = load_config(config_path)
     config_dir = config_path.parent
 
-    # Enable error capture if CAPTURE_LLM_ERRORS is set (global, once)
-    _enable_error_capture_if_requested()
-
-    # Drop unsupported params (e.g., tool_choice for some Azure models via NVIDIA)
-    import litellm
-
-    litellm.drop_params = True
-
-    # Create LLM client factories from ModelSpecs (fresh client per sample for parallelism)
+    # LLM factories from ModelSpecs (a fresh LLM per sample for parallelism)
     models = {}
     model_factories = {}
     model_metadata = {}
 
     for model_id, spec in config.models.items():
-        # Create a factory that produces fresh clients
-        def make_client_factory(s=spec):
+        # NVIDIA inference API caching (bad for pass@k diversity).
+        # Priority: CLI override > per-model > config-level
+        use_no_cache = (
+            no_cache_override
+            if no_cache_override is not None
+            else (spec.no_cache or config.no_cache)
+        )
+        resolved = spec.model_copy(update={"no_cache": use_no_cache})
+
+        def make_llm_factory(s=resolved):
             def factory():
-                # Build retry config if any retry options specified
-                retry_config = None
-                if s.max_retries is not None or s.retry_on_empty_content:
-                    retry_config = RetryConfig(
-                        max_retries=s.max_retries if s.max_retries is not None else 3,
-                        retry_on_empty_content=s.retry_on_empty_content,
-                    )
-
-                # Build config dict
-                # Guard against api_key_env=None (public registry models that
-                # delegate API key resolution to litellm)
-                api_key = os.getenv(s.api_key_env, "") if s.api_key_env else ""
-                config_dict = {
-                    "model": s.model_name,
-                    "api_base": s.endpoint,
-                    "api_key": api_key,
-                    "max_tokens": s.max_tokens,
-                }
-
-                # Forward sampling params from the registry / config so
-                # models.yaml temperature/top_p actually reach the client.
-                if s.temperature is not None:
-                    config_dict["temperature"] = s.temperature
-                if s.top_p is not None:
-                    config_dict["top_p"] = s.top_p
-
-                # Add reasoning support for Claude and other models
-                if s.reasoning_effort:
-                    config_dict["reasoning_effort"] = s.reasoning_effort
-                    # Tell litellm to allow reasoning_effort through for OpenAI-compatible endpoints
-                    config_dict["allowed_openai_params"] = ["reasoning_effort"]
-
-                # Build extra_body for litellm passthrough
-                extra_body: dict = {}
-                if s.max_thinking_tokens:
-                    extra_body["nvext"] = {"max_thinking_tokens": s.max_thinking_tokens}
-
-                # Disable NVIDIA inference API caching (important for pass@k diversity)
-                # Priority: CLI override > per-model > config-level
-                use_no_cache = (
-                    no_cache_override
-                    if no_cache_override is not None
-                    else (s.no_cache or config.no_cache)
-                )
-                if use_no_cache:
-                    extra_body["cache"] = {"no-cache": True}
-
-                if extra_body:
-                    config_dict["extra_body"] = extra_body
-
-                # Dispatch based on client_type from registry config
-                if getattr(s, "client_type", None) == "responses":
-                    from nooa.unifiedllm import ResponsesClient
-
-                    return ResponsesClient(retry_config=retry_config, **config_dict)
-                return CompletionClient(retry_config=retry_config, **config_dict)
+                return llm_from_spec(s)
 
             return factory
 
-        # Store both: shared client (for backwards compat) and factory (for parallelism)
-        model_factories[model_id] = make_client_factory()
-        models[model_id] = model_factories[model_id]()  # Create one for backwards compat
-
-        model_metadata[model_id] = {
-            "id": model_id,
-            "model_name": spec.model_name,
-            "endpoint": spec.endpoint,
-            "api_key_env": spec.api_key_env,
-            "max_tokens": spec.max_tokens,
-            "max_retries": spec.max_retries,
-            "retry_on_empty_content": spec.retry_on_empty_content,
-            "reasoning_effort": spec.reasoning_effort,
-            "max_thinking_tokens": spec.max_thinking_tokens,
-            "no_cache": spec.no_cache,
-        }
+        # Store both: one shared LLM and the factory (for per-sample LLMs)
+        model_factories[model_id] = make_llm_factory()
+        models[model_id] = model_factories[model_id]()
+        model_metadata[model_id] = resolved.model_dump(exclude_none=True)
 
     # Create evaluator
     evaluator = Evaluator(
@@ -557,7 +430,7 @@ def _resolve_model_spec(
 
     Resolution order:
     1. Key in config file's models dict
-    2. Registry key in unifiedllm registry
+    2. Alias in the nooa model config (model_config.yaml)
     3. Raise ValueError
 
     Args:
@@ -572,7 +445,7 @@ def _resolve_model_spec(
     if model_id in model_specs:
         return model_specs[model_id]
 
-    # 2. Registry fallback
+    # 2. Model config fallback
     try:
         fields = _resolve_registry_model(model_id)
         spec = ModelSpec(id=model_id, **fields)

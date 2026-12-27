@@ -139,25 +139,15 @@ def test_harness_truncation_note_empty_when_nothing_dropped():
 # --------------------------------------------------------------------------- #
 def _codeact_response(code: str):
     """One scripted assistant turn: an execute_python tool call with *code*."""
-    from nooa.unifiedllm.unifiedllm import LLMResponse, ToolCall
+    from nooa.llm.testing import tool_reply
 
-    args = json.dumps({"code": code})
-    return LLMResponse(
-        raw_response=None,
-        content="",
-        tool_calls=[
-            ToolCall(id=f"call_{abs(hash(code)) & 0xFFFF}", name="execute_python", arguments=args)
-        ],
-        finish_reason="tool_calls",
-        reasoning=None,
-        usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-    )
+    return tool_reply("execute_python", {"code": code}, call_id=f"call_{abs(hash(code)) & 0xFFFF}")
 
 
 def _build_agent(tmp_path, *, cap: int, scripted_cells: list[str]):
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    llm = FakeLLMClient(scripted_responses=[_codeact_response(c) for c in scripted_cells])
+    llm = fake_llm(*[_codeact_response(c) for c in scripted_cells], strict=False)
     agent = sa.MdArcSolverAgent(
         llm=llm,
         run_dir=tmp_path,
@@ -184,7 +174,7 @@ async def test_fake_llm_submits_26_actions_with_no_cap(tmp_path):
     assert entries[0]["actions"] == BIG_BATCH  # all 26, uncapped, in order
     assert entries[0]["turn"] == 0
     # the submit auto-yielded the turn (Waiting), consuming exactly one LLM call
-    assert llm.call_count == 1
+    assert len(llm.requests) == 1
     assert isinstance(result, sa.Waiting)
 
 
@@ -202,4 +192,4 @@ async def test_fake_llm_oversized_batch_executes_first_20_with_warning(tmp_path)
     assert len(entries) == 1
     assert entries[0]["actions"] == BIG_BATCH[:20]  # useful prefix plays this turn
     assert entries[0]["truncated_from"] == len(BIG_BATCH)
-    assert llm.call_count == 1  # no rejection round-trip — the turn is not wasted
+    assert len(llm.requests) == 1  # no rejection round-trip — the turn is not wasted

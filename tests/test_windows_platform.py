@@ -141,7 +141,14 @@ def test_every_module_imports_under_windows_simulation() -> None:
     result = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "winsim.py"), "-c", _IMPORT_ALL],
         cwd=REPO,
-        env={**os.environ, "NOOA_SKIP_PLATFORM_CHECK": "1"},
+        env={
+            **os.environ,
+            "NOOA_SKIP_PLATFORM_CHECK": "1",
+            # nooa.util.quickstart loads its model from the examples' config
+            # at import; a fake key lets it load offline.
+            "NOOA_MODEL_CONFIG": str(REPO / "examples" / "quickstart" / "model_config.yaml"),
+            "NVIDIA_INFERENCE_API_KEY": "fake-key",
+        },
         capture_output=True,
         text=True,
         timeout=600,
@@ -177,6 +184,20 @@ def test_bash_session_start_raises_before_spawning(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(os, "pipe", no_pipe)
     with pytest.raises(PosixOnlyFeatureError, match="bash session"):
         asyncio.run(BashSession().start())
+
+
+def test_drain_output_pipes_raises_before_reading_descriptors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from nooa.tools import drain_output_pipes
+
+    transport = Mock(spec=asyncio.BaseTransport)
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(PosixOnlyFeatureError, match="output pipe"):
+        drain_output_pipes([transport])
+    transport.get_extra_info.assert_not_called()
 
 
 def test_file_sqlite_raises_but_memory_works(
@@ -230,6 +251,6 @@ def test_core_runs_under_windows_simulation() -> None:
     assert "platform: win32" in result.stdout
     assert "predict: hello" in result.stdout
     assert "codeact: 5" in result.stdout
-    for feature in ("sqlite", "bash", "monitor", "sandbox"):
+    for feature in ("sqlite", "bash", "monitor"):
         assert f"clear error [{feature}]" in result.stdout
     assert "SMOKE OK" in result.stdout

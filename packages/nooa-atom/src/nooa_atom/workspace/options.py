@@ -10,7 +10,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from nooa.context_blocks import RenderConfig
-from nooa.interactive import DEFAULT_MODEL, SummarizationConfig
+from nooa.interactive import SummarizationConfig
 from nooa_atom.skills.reflection import ReflectionConfig
 from nooa_atom.workspace.settings import load_skills_dirs
 
@@ -29,7 +29,9 @@ class AtomOptions(BaseModel):
     agent_spec: str | None = None
     skills_dirs: list[Path] = Field(default_factory=list)
     additional_skills_dirs: list[Path] = Field(default_factory=list)
-    default_model: str = DEFAULT_MODEL
+    default_model: str | None = None
+    """The model alias a session uses when none is named (``NOOA_MODEL`` wins);
+    ``None``: the first configured alias."""
     active_skills: list[str] = Field(default_factory=list)
     inactive_skills: list[str] = Field(default_factory=list)
     mcp_file: Path = Path(".mcp.json")
@@ -41,6 +43,11 @@ class AtomOptions(BaseModel):
     ``{live_context: {kind: off}}`` to change how the live ``<context>`` reaches the
     model; ``None`` keeps the agent class's default. A session's
     ``SessionOptions.render_config`` overrides it."""
+    preload: list[str] | dict[str, str] | None = None
+    """Libraries every ``python_cell`` sees and its "Already in scope" block lists
+    (``atom.preload`` in settings.yaml): import statements such as
+    ``["import numpy as np", "from pxr import Usd"]`` or ``{cell name: dotted path}``.
+    See ``nooa_atom.agent.preload``. A session's ``SessionOptions.preload`` overrides it."""
 
     @classmethod
     def load(cls, workspace: str | Path, **overrides: Any) -> AtomOptions:
@@ -48,7 +55,8 @@ class AtomOptions(BaseModel):
 
         Invalid settings are reported and replaced by the defaults. An
         untrusted workspace (``nooa.workspace_trust``) adds no skill
-        directories, and its own settings file chooses no ``active_skills``.
+        directories, and its own settings file chooses no ``active_skills``
+        and no ``preload`` (which the host would import).
         """
         root = Path(workspace).expanduser().resolve()
         from nooa.workspace_trust import is_trusted
@@ -60,6 +68,7 @@ class AtomOptions(BaseModel):
         if not trusted:
             user = load_behavior_settings(root, include_project=False)
             values["active_skills"] = user.get("active_skills", [])
+            values["preload"] = user.get("preload")
         values.update({key: value for key, value in overrides.items() if value is not None})
         values["working_dir"] = str(root)
         values["skills_dirs"] = load_skills_dirs(root, trusted=trusted)

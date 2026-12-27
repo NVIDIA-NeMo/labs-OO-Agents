@@ -13,17 +13,30 @@ correctly support:
 - ATIF trajectory export
 """
 
+import contextlib
 import json
 
 import pytest
 
 nemo_relay = pytest.importorskip("nemo_relay", reason="nemo_relay not installed")
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import MagicMock
 
-from nooa.llm_types import LLMResponse
+from nooa.events import ExecutionResult
+from nooa.llm import (
+    CacheBoundary,
+    Input,
+    LLMRequest,
+    LLMResponse,
+    LLMUsage,
+    Output,
+    Reasoning,
+    Text,
+)
+from nooa.llm.testing import fake_llm
 from nooa.nemo_relay_middleware import (
     install_nemo_relay,
     nemo_relay_agent_call_middleware,
@@ -37,7 +50,7 @@ from nooa.runtime.middleware import (
     ExecutePythonContext,
     LLMCallContext,
 )
-from nooa.unifiedllm import CacheBoundary
+from nooa.runtime.request_view import request_messages
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -52,13 +65,16 @@ def _nemo_relay_scope():
 
 
 # ---------------------------------------------------------------------------
-# Fake LLMResponse (mirrors unifiedllm.LLMResponse dataclass)
+# Fake model reply (nooa.llm.LLMResponse)
 # ---------------------------------------------------------------------------
 
 
 def FakeLLMResponse(content: str = "hello") -> LLMResponse:
+    # no model name of its own: Relay gets the one of the LLM the call goes to
     return LLMResponse(
-        content=content, finish_reason="stop", usage={"input_tokens": 10, "output_tokens": 5}
+        output=Output(parts=(Text(text=content),)),
+        usage=LLMUsage(input_tokens=10, output_tokens=5),
+        model_name="",
     )
 
 
@@ -82,27 +98,21 @@ class FakeExecutionResult:
 
 
 def _make_real_agent(model_name: str = "test-model"):
-    """Create a real Agent with a mock LLM for model_name extraction."""
-    from unittest.mock import MagicMock
-
+    """Create a real Agent whose LLM is a fake with ``model_name``."""
     from nooa.agent import Agent
 
-    mock_llm = MagicMock()
-    mock_llm.model = model_name
-
-    class _TestAgent(Agent, llm=mock_llm):
+    class _TestAgent(Agent, llm=fake_llm(model=model_name)):
         pass
 
     return _TestAgent()
 
 
 def _make_llm_ctx(
-    messages: list[dict[str, Any]] | None = None,
+    turns: tuple[Any, ...] | None = None,
     agent: Any = None,
 ) -> LLMCallContext:
     return LLMCallContext(
-        messages=messages or [{"role": "user", "content": "hi"}],
-        params={},
+        request=LLMRequest(turns=turns or (Input(parts=("hi",)),)),
         agent=agent,
         runtime=None,
     )
@@ -128,22 +138,17 @@ class TestLLMRequestIntercepts:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "first",
-        [
-            {"role": "user", "content": "Start"},
-            CacheBoundary(),
-        ],
+        [Input(parts=("Start",)), CacheBoundary()],
     )
     async def test_noop_relay_roundtrip_preserves_response_identity(self, first):
-        """The downstream client receives the original response after relay JSON."""
-        from nooa.llm_types import AssistantReasoning, LLMResponse
-
-        turn = LLMResponse(
-            parts=(AssistantReasoning(native={"encrypted_content": "opaque"}),),
+        """The downstream client receives the request as it was after relay JSON."""
+        turn = Output(
+            parts=(Reasoning(native={"encrypted_content": "opaque"}),),
             replay_scope="responses:openai:test",
         )
-        messages = [first, turn]
-        ctx = _make_llm_ctx(messages=messages)
-        seen: list[list[dict[str, Any]]] = []
+        ctx = _make_llm_ctx(turns=(first, turn))
+        original = ctx.request
+        seen: list[LLMRequest] = []
         intercepted = []
 
         def inspect_request(name, request, annotated):
@@ -151,7 +156,7 @@ class TestLLMRequestIntercepts:
             return nemo_relay.LLMRequestInterceptOutcome(request, annotated)
 
         async def nxt(c):
-            seen.append(c.messages)
+            seen.append(c.request)
             c.response = FakeLLMResponse()
             return c
 
@@ -161,14 +166,10 @@ class TestLLMRequestIntercepts:
         finally:
             nemo_relay.intercepts.deregister_llm_request("roundtrip-spy")
 
-        assert intercepted == [[dict(first), dict(turn)]]
-        if isinstance(first, CacheBoundary):
-            assert ctx.messages[0] is first
-            assert seen[0][0] is first
-        assert len(seen[0]) == len(messages)
-        assert seen[0] == messages
-        assert seen[0][1] is turn
-        assert "opaque" not in json.dumps([dict(message) for message in seen[0]])
+        assert intercepted == [request_messages(original.turns)]
+        assert len(seen) == 1 and seen[0] is original
+        assert seen[0].turns[1] is turn
+        assert "opaque" not in json.dumps(intercepted)
 
     @pytest.mark.asyncio
     async def test_request_intercept_injects_header(self):
@@ -219,7 +220,7 @@ class TestLLMRequestIntercepts:
         """A request intercept that modifies messages is propagated to nxt().
 
         This verifies that the modified LLMRequest from NeMo Relay request intercepts
-        is applied back to ctx.messages before calling the rest of the middleware
+        is applied back to ctx.request before calling the rest of the middleware
         chain, so the actual LLM call sees the intercepted messages.
         """
         nxt_saw_messages: list[list] = []
@@ -239,11 +240,11 @@ class TestLLMRequestIntercepts:
 
         nemo_relay.intercepts.register_llm_request("test-inject", 1, False, _intercept)
         try:
-            ctx = _make_llm_ctx(messages=[{"role": "user", "content": "hello"}])
+            ctx = _make_llm_ctx(turns=(Input(parts=("hello",)),))
 
             async def nxt(c):
                 # Capture what nxt() actually sees
-                nxt_saw_messages.append(list(c.messages))
+                nxt_saw_messages.append(request_messages(c.request.turns))
                 c.response = FakeLLMResponse()
                 return c
 
@@ -340,7 +341,7 @@ class TestLLMSanitizeResponse:
             result = await nemo_relay_llm_middleware(ctx, nxt)
 
             # Caller gets original (NeMo Relay design: sanitize is for observability)
-            assert result.response.content == "hello world"
+            assert result.response is fake_resp
 
             # Subscriber should see the sanitized version
             await nemo_relay.subscribers.flush_async()  # event dispatch is async in nemo_relay
@@ -367,7 +368,8 @@ class TestLLMSanitizeResponse:
             return c
 
         result = await nemo_relay_llm_middleware(ctx, nxt)
-        assert result.response.content == "original text"
+        assert result.response is fake_resp
+        assert result.response.output.parts == (Text(text="original text"),)
 
 
 # ===================================================================
@@ -965,6 +967,170 @@ class TestToolMiddlewareEdgeCases:
         assert result.result.returned_value is None
 
 
+class _BadStr(Exception):
+    def __str__(self) -> str:
+        raise RuntimeError("no str")
+
+
+async def _pass_through(context: Any, next_call: Any) -> Any:
+    result = await next_call(context.args)
+    return nemo_relay.ToolExecutionInterceptOutcome(result.result, annotation=result.annotation)
+
+
+async def _raise_in_finally(context: Any, next_call: Any) -> Any:
+    try:
+        return await _pass_through(context, next_call)
+    finally:
+        raise OSError("audit sink unavailable")
+
+
+async def _replace_with_same_message(context: Any, next_call: Any) -> Any:
+    try:
+        return await _pass_through(context, next_call)
+    except RuntimeError as e:
+        raise RuntimeError(str(e)) from e
+
+
+async def _wrap_the_error(context: Any, next_call: Any) -> Any:
+    try:
+        return await _pass_through(context, next_call)
+    except RuntimeError as e:
+        raise PermissionError(f"audit sink unavailable: {e}") from e
+
+
+class TestFailedCellSpan:
+    @staticmethod
+    @contextlib.contextmanager
+    def _intercepts(*fns: Any) -> Iterator[None]:
+        for i, fn in enumerate(fns):
+            nemo_relay.intercepts.register_tool_execution(f"failed-cell-{i}", i, fn)
+        try:
+            yield
+        finally:
+            for i in range(len(fns)):
+                nemo_relay.intercepts.deregister_tool_execution(f"failed-cell-{i}")
+
+    @staticmethod
+    async def _run(nxt: Any) -> tuple[ExecutePythonContext, Any]:
+        ends: list[Any] = []
+
+        def _spy(event: Any):
+            if isinstance(event, nemo_relay.ScopeEvent) and event.category == "tool":
+                if event.scope_category == "end":
+                    ends.append(event)
+
+        nemo_relay.subscribers.register("failed-cell-spy", _spy)
+        try:
+            out = await nemo_relay_tool_middleware(_make_exec_ctx(), nxt)
+            await nemo_relay.subscribers.flush_async()
+        finally:
+            nemo_relay.subscribers.deregister("failed-cell-spy")
+        [end] = ends
+        return out, end
+
+    @staticmethod
+    def _returning(result: ExecutionResult) -> Any:
+        async def nxt(c):
+            c.result = result
+            return c
+
+        return nxt
+
+    @pytest.mark.asyncio
+    async def test_a_failed_cell_ends_as_an_error(self):
+        error = ZeroDivisionError("division by zero")
+        result = ExecutionResult(stdout="partial\n", stderr="about to divide\n", error=error)
+
+        out, end = await self._run(self._returning(result))
+
+        assert end.metadata["otel.status_code"] == "ERROR"
+        assert end.metadata["exception.type"] == "ZeroDivisionError"
+        assert "division by zero" in end.metadata["otel.status_description"]
+        assert out.result is result
+        assert result.error is error and error.__traceback__ is None
+
+    @pytest.mark.asyncio
+    async def test_a_failed_cells_output_stays_out_of_the_span(self):
+        error = ZeroDivisionError("division by zero")
+        result = ExecutionResult(stdout="partial\n", stderr="about to divide\n", error=error)
+
+        _, end = await self._run(self._returning(result))
+
+        for text in ("partial", "about to divide"):
+            assert text not in end.metadata["otel.status_description"]
+        assert end.data is None
+
+    @pytest.mark.asyncio
+    async def test_a_successful_cell_ends_ok(self):
+        result = ExecutionResult(stdout="2\n", stderr="a warning\n")
+
+        out, end = await self._run(self._returning(result))
+
+        assert end.metadata["otel.status_code"] == "OK"
+        assert out.result is result
+
+    @pytest.mark.asyncio
+    async def test_an_error_after_a_failed_attempt_still_raises(self):
+        attempts: list[str] = []
+
+        async def nxt(c):
+            attempts.append(c.code)
+            if len(attempts) > 1:
+                raise ValueError("middleware broke")
+            c.result = ExecutionResult(error=ZeroDivisionError("division by zero"))
+            return c
+
+        async def retry(context, next_call):
+            try:
+                result = await next_call(context.args)
+            except RuntimeError:
+                result = await next_call(context.args)
+            return nemo_relay.ToolExecutionInterceptOutcome(
+                result.result, annotation=result.annotation
+            )
+
+        with self._intercepts(retry), pytest.raises(RuntimeError, match="middleware broke"):
+            await self._run(nxt)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("intercepts", [0, 1, 2])
+    @pytest.mark.parametrize(
+        "error",
+        [ZeroDivisionError("division by zero"), ValueError("caf\udce9"), _BadStr()],
+        ids=["plain", "lone-surrogate", "str-raises"],
+    )
+    async def test_a_failed_cell_returns_its_result_through_intercepts(self, error, intercepts):
+        result = ExecutionResult(error=error)
+
+        with self._intercepts(*[_pass_through] * intercepts):
+            out, end = await self._run(self._returning(result))
+
+        assert out.result is result
+        assert end.metadata["otel.status_code"] == "ERROR"
+
+    @pytest.mark.asyncio
+    async def test_a_same_message_replacement_is_treated_as_relays_propagation(self):
+        # Relay 0.9 keeps no cause, so RuntimeError(str(error)) is identical to its own wrapping.
+        result = ExecutionResult(error=ZeroDivisionError("division by zero"))
+
+        with self._intercepts(_replace_with_same_message):
+            out, end = await self._run(self._returning(result))
+
+        assert out.result is result
+        assert end.metadata["otel.status_code"] == "ERROR"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("intercept", [_raise_in_finally, _wrap_the_error])
+    async def test_an_intercepts_own_error_after_a_failed_cell_still_raises(self, intercept):
+        result = ExecutionResult(error=ZeroDivisionError("division by zero"))
+
+        with (
+            self._intercepts(intercept),
+            pytest.raises(RuntimeError, match="audit sink unavailable"),
+        ):
+            await self._run(self._returning(result))
+
+
 class TestRelayEventProfiles:
     @pytest.mark.asyncio
     async def test_tool_call_id_is_the_calls_not_an_argument(self):
@@ -1153,76 +1319,6 @@ class TestAgentCallNoneReturn:
 
         # The sentinel should still be there
         assert ctx.result is _AGENT_RESULT_NOT_SET
-
-
-# ===================================================================
-# Regression: LLM intercepts propagate non-message params
-# ===================================================================
-
-
-class TestLLMRequestInterceptParamPropagation:
-    """Verify that LLM request intercepts can modify params beyond messages."""
-
-    @pytest.mark.asyncio
-    async def test_temperature_intercept_propagated(self):
-        """A request intercept that changes temperature is seen by nxt()."""
-        nxt_saw_params: list[dict] = []
-
-        def _intercept(
-            name: str, req: nemo_relay.LLMRequest, annotated: nemo_relay.AnnotatedLLMRequest | None
-        ) -> nemo_relay.LLMRequestInterceptOutcome:
-            new_content = dict(req.content)
-            new_content["temperature"] = 0.0
-            return nemo_relay.LLMRequestInterceptOutcome(
-                nemo_relay.LLMRequest(req.headers, new_content), annotated
-            )
-
-        nemo_relay.intercepts.register_llm_request("test-temp", 1, False, _intercept)
-        try:
-            ctx = _make_llm_ctx()
-            ctx.params["temperature"] = 0.7  # original value
-
-            async def nxt(c):
-                nxt_saw_params.append(dict(c.params))
-                c.response = FakeLLMResponse()
-                return c
-
-            await nemo_relay_llm_middleware(ctx, nxt)
-
-            assert len(nxt_saw_params) == 1
-            assert nxt_saw_params[0]["temperature"] == 0.0
-        finally:
-            nemo_relay.intercepts.deregister_llm_request("test-temp")
-
-    @pytest.mark.asyncio
-    async def test_max_tokens_intercept_propagated(self):
-        """A request intercept that limits max_tokens is seen by nxt()."""
-        nxt_saw_params: list[dict] = []
-
-        def _intercept(
-            name: str, req: nemo_relay.LLMRequest, annotated: nemo_relay.AnnotatedLLMRequest | None
-        ) -> nemo_relay.LLMRequestInterceptOutcome:
-            new_content = dict(req.content)
-            new_content["max_tokens"] = 100
-            return nemo_relay.LLMRequestInterceptOutcome(
-                nemo_relay.LLMRequest(req.headers, new_content), annotated
-            )
-
-        nemo_relay.intercepts.register_llm_request("test-maxtok", 1, False, _intercept)
-        try:
-            ctx = _make_llm_ctx()
-            ctx.params["max_tokens"] = 4096
-
-            async def nxt(c):
-                nxt_saw_params.append(dict(c.params))
-                c.response = FakeLLMResponse()
-                return c
-
-            await nemo_relay_llm_middleware(ctx, nxt)
-
-            assert nxt_saw_params[0]["max_tokens"] == 100
-        finally:
-            nemo_relay.intercepts.deregister_llm_request("test-maxtok")
 
 
 # ===================================================================

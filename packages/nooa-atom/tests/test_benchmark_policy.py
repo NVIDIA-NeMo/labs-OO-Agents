@@ -5,20 +5,22 @@
 import asyncio
 import inspect
 import json
+import shutil
 
 import pytest
-from atom_test_agents import CellLLM, cell
+from atom_test_agents import CellLLM, atom_harness, cell
 from nooa_atom.agent.base import AtomAgentBase
 from nooa_atom.agent.done_reflection import DoneReflectionPlan
 from nooa_atom.benchmark_policy import POLICY, BenchmarkPolicyGuard, BenchmarkPolicyViolation
-from nooa_atom.gym import AtomHarness
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
+from nooa_atom.session.session import TurnFailedError
 from nooa_bench.gym import _current_invocation, _RecordingClient, _ToolHooks
 
+from nooa.llm import Input, LLMRequest
 from nooa.runtime.hooks import hooks_scope
 
-DONE = "return_result(Done(explanation='done', result=TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted')))"
+DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='accepted'))"
 
 
 class PolicyFake(CellLLM):
@@ -28,17 +30,17 @@ class PolicyFake(CellLLM):
     def __init__(self, responses):
         super().__init__(responses)
         self._episode_policy_guard = self._required_episode_policy = None
-        self.requests = []
+        self.policy_calls = []
 
-    async def acall(self, *args, **kwargs):
-        self._check_episode_policy(kwargs.get("output_model"))
-        self.requests.append((_current_invocation.get(), kwargs.get("output_model")))
-        return await super().acall(*args, **kwargs)
+    async def acall(self, request):
+        self._check_episode_policy(request.output_type)
+        self.policy_calls.append((_current_invocation.get(), request.output_type))
+        return await super().acall(request)
 
 
 def harness(tmp_path, responses, **kwargs):
     client = PolicyFake(responses)
-    result = AtomHarness(
+    result = atom_harness(
         llm=client,
         workdir=tmp_path,
         sessions_dir=tmp_path / "sessions",
@@ -75,8 +77,8 @@ async def test_ordinary_harness_has_explicit_coverage_and_persisted_invocation_m
     assert session["effective_options"]["benchmark_allow_session_titles"] is False
     assert session["initial"] == session["final"]
     mapping = {row["invocation_id"]: row["session_id"] for row in receipt["invocations"]}
-    assert len(client.requests) == 1
-    invocation, schema = client.requests[0]
+    assert len(client.policy_calls) == 1
+    invocation, schema = client.policy_calls[0]
     assert schema is None and mapping[invocation] == session["session_id"]
     assert invocation != session["session_id"]
     assert not h.benchmark_guard._unsubscribe
@@ -107,7 +109,7 @@ async def test_caught_forbidden_attempt_cannot_be_overridden_by_successful_done(
     receipt = h.benchmark_policy_receipt()
     assert receipt["verdict"] == "fail"
     assert operation in {row["code"] for row in receipt["violations"]}
-    assert len(client.requests) == 1 and client.requests[0][1] is None
+    assert len(client.policy_calls) == 1 and client.policy_calls[0][1] is None
     assert all(row["initial"] == row["final"] for row in receipt["sessions"])
 
 
@@ -138,7 +140,7 @@ async def test_child_description_never_becomes_title_and_child_is_covered(tmp_pa
         for row in receipt["sessions"]
     )
     mapping = {row["invocation_id"]: row["session_id"] for row in receipt["invocations"]}
-    assert {mapping[call_id] for call_id, _ in client.requests} == {
+    assert {mapping[call_id] for call_id, _ in client.policy_calls} == {
         root["session_id"],
         child["session_id"],
     }
@@ -157,10 +159,10 @@ def test_missing_explicit_configuration_is_rejected_by_constructor_and_options(t
     client = PolicyFake([])
     path = tmp_path / "policy.json"
     with pytest.raises(ValueError):
-        AtomHarness(llm=client, benchmark_policy_path=path, **config)
+        atom_harness(llm=client, benchmark_policy_path=path, **config)
     receipt = json.loads(path.read_text())
     assert receipt["phase"] == "final" and receipt["verdict"] == "fail"
-    assert not client.requests
+    assert not client.policy_calls
     with pytest.raises((TypeError, ValueError)):
         SessionOptions(workspace=tmp_path, agent_spec="unused", **config)
 
@@ -186,7 +188,7 @@ def test_invalid_policy_is_not_coerced_or_ignored(tmp_path, key, value):
     config = {**CONFIG, key: value}
     path = tmp_path / "policy.json"
     with pytest.raises(ValueError):
-        AtomHarness(llm=PolicyFake([]), benchmark_policy_path=path, **config)
+        atom_harness(llm=PolicyFake([]), benchmark_policy_path=path, **config)
     assert json.loads(path.read_text())["verdict"] == "fail"
     with pytest.raises((TypeError, ValueError)):
         SessionOptions(workspace=tmp_path, agent_spec="unused", **config)
@@ -213,7 +215,7 @@ def test_policy_inheritance_is_explicit_and_preserves_routing_names(tmp_path):
 def test_worker_only_extras_remain_compatible_but_experiment_typos_fail(tmp_path):
     client = PolicyFake([])
     with pytest.raises(ValueError, match="unknown benchmark/experiment keys"):
-        AtomHarness(
+        atom_harness(
             llm=client,
             benchmark_policy_path=tmp_path / "policy.json",
             experimental_unknown=False,
@@ -243,7 +245,9 @@ async def test_child_forbidden_generation_is_counted_before_predict(tmp_path, me
         await solve(h)
     receipt = h.benchmark_policy_receipt()
     assert receipt["observed_attempt_counts"][operation] == 1
-    assert all(schema is None for _, schema in client.requests) and len(client.requests) == 2
+    assert (
+        all(schema is None for _, schema in client.policy_calls) and len(client.policy_calls) == 2
+    )
     [child] = [row for row in receipt["sessions"] if row["parent_id"]]
     assert any(
         row["session_id"] == child["session_id"] and row["code"] == operation
@@ -302,7 +306,7 @@ async def test_missing_installation_and_drift_fail_before_inference_and_close_ha
     h, client = harness(tmp_path, [cell(code)])
     with pytest.raises(BenchmarkPolicyViolation):
         await solve(h)
-    assert len(client.requests) == int(child_only)
+    assert len(client.policy_calls) == int(child_only)
     receipt = h.benchmark_policy_receipt()
     assert receipt["verdict"] == "fail"
     assert all(row["closed"] for row in receipt["sessions"])
@@ -314,7 +318,7 @@ async def test_missing_fresh_context_readiness_blocks_first_generation(tmp_path,
     h, client = harness(tmp_path, [cell(DONE)])
     with pytest.raises(BenchmarkPolicyViolation):
         await solve(h)
-    assert not client.requests
+    assert not client.policy_calls
     assert not h.benchmark_policy_receipt()["sessions"][0]["ready"]
 
 
@@ -322,7 +326,7 @@ async def test_missing_outer_invocation_hook_fails_closed(tmp_path):
     h, client = harness(tmp_path, [cell(DONE)])
     with pytest.raises(BenchmarkPolicyViolation):
         await h.solve("no outer correlation hook")
-    assert not client.requests
+    assert not client.policy_calls
     assert "model_invocation_uncovered" in {
         row["code"] for row in h.benchmark_policy_receipt()["violations"]
     }
@@ -342,7 +346,7 @@ async def test_done_cannot_hide_runtime_drift_after_last_model_call(tmp_path, mu
     with pytest.raises(BenchmarkPolicyViolation):
         await solve(h)
     assert h.benchmark_policy_receipt()["verdict"] == "fail"
-    assert len(client.requests) == 1
+    assert len(client.policy_calls) == 1
 
 
 async def test_low_level_title_mutation_and_restore_are_observed_not_just_final_equality(
@@ -400,7 +404,7 @@ async def test_pre_first_turn_automatic_title_attempt_is_not_an_initialization_l
         await solve(h)
     receipt = h.benchmark_policy_receipt()
     assert receipt["observed_attempt_counts"]["rename"] == 1
-    assert len(client.requests) == 1
+    assert len(client.policy_calls) == 1
     assert all(
         row["initial"]["title"] is row["final"]["title"] is None for row in receipt["sessions"]
     )
@@ -476,7 +480,7 @@ async def test_cancellation_closes_owned_tree_and_preserves_cancellation(tmp_pat
     task = asyncio.create_task(solve(h))
     try:
         async with asyncio.timeout(20):
-            while not client.requests:
+            while not client.policy_calls:
                 await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -498,9 +502,11 @@ class DirectRoutes:
         await inspect.unwrap(AtomAgentBase.rename_session)(agent, "unwrapped title")
 
     async def raw_prediction(self, agent):
-        await agent.llm.acall(
-            [{"role": "user", "content": "direct plan request"}], output_model=DoneReflectionPlan
+        request = LLMRequest(
+            turns=(Input(parts=("direct plan request",)),),
+            output_type=DoneReflectionPlan,
         )
+        await agent.llm.acall(request)
 
     async def disabled_maintenance(self, agent):
         from nooa.interactive import Done
@@ -527,7 +533,7 @@ async def test_unwrapped_routes_use_owner_or_client_boundaries_not_swallowed_hoo
         await solve(h)
     receipt = h.benchmark_policy_receipt()
     assert receipt["observed_attempt_counts"][kind] == 1
-    assert len(client.requests) == 1 and client.requests[0][1] is None
+    assert len(client.policy_calls) == 1 and client.policy_calls[0][1] is None
     # There was no wrapped dispatch under these forbidden method names.
     assert not {"rename_session", "_reflect_done_plan"} & {
         row["method"] for row in receipt["invocations"]
@@ -547,7 +553,7 @@ async def test_unwrapped_maintenance_is_disabled_without_generation_or_mutation(
     h, client = harness(tmp_path, [cell("await self.probe.disabled_maintenance(self)\n" + DONE)])
     assert (await solve(h)).report == "accepted"
     receipt = h.benchmark_policy_receipt()
-    assert receipt["verdict"] == "pass" and len(client.requests) == 1
+    assert receipt["verdict"] == "pass" and len(client.policy_calls) == 1
     assert all(count == 0 for count in receipt["observed_attempt_counts"].values())
 
 
@@ -575,7 +581,7 @@ async def test_unregistered_child_fails_closed_and_is_closed_before_publication(
     )
     with pytest.raises(BenchmarkPolicyViolation):
         await solve(h)
-    assert len(client.requests) == 1 and len(missed) == 1 and missed[0]._closed
+    assert len(client.policy_calls) == 1 and len(missed) == 1 and missed[0]._closed
     assert h.benchmark_policy_receipt()["verdict"] == "fail"
     assert any(not row["registered"] for row in h.benchmark_policy_receipt()["sessions"])
 
@@ -622,7 +628,7 @@ async def test_repeated_cancellation_does_not_orphan_teardown(tmp_path, monkeypa
     task = asyncio.create_task(solve(h))
     try:
         async with asyncio.timeout(20):
-            while not client.requests:
+            while not client.policy_calls:
                 await asyncio.sleep(0.01)
         task.cancel()
         await asyncio.wait_for(closing.wait(), 20)
@@ -642,6 +648,101 @@ async def test_repeated_cancellation_does_not_orphan_teardown(tmp_path, monkeypa
     assert not h.benchmark_guard._unsubscribe
 
 
+@pytest.mark.parametrize(
+    "ending", ["done", "episode_error", "registry_error", "cancel_cleanup", "retry_succeeds"]
+)
+async def test_guard_waits_for_scope_only_shell_before_sealing_evidence(
+    tmp_path, monkeypatch, ending
+):
+    from nooa.tools._bash_session import BashSession
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    attempts = 0
+    primary = ValueError("episode failed")
+    failure = OSError("private shell cleanup failure")
+
+    async def close():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            entered.set()
+            await release.wait()
+            if ending == "retry_succeeds":
+                return
+        raise failure
+
+    from nooa_atom.gym import AtomHarness
+
+    class Harness(AtomHarness):
+        async def episode(self, root, task):
+            # The invocation scope owns this extra shell, not SessionRegistry.
+            monkeypatch.setattr(BashSession(), "close", close)
+            if ending == "episode_error":
+                raise primary
+            return await super().episode(root, task)
+
+    if ending == "registry_error":
+        close_all = SessionRegistry.close_all
+
+        async def fail_registry(registry):
+            await close_all(registry)
+            raise primary
+
+        monkeypatch.setattr(SessionRegistry, "close_all", fail_registry)
+
+    h = atom_harness(
+        harness=Harness,
+        llm=PolicyFake([cell(DONE)]),
+        workdir=tmp_path,
+        benchmark_policy_path=tmp_path / "policy.json",
+        **CONFIG,
+    )
+    owned = h._owned_root
+    running = asyncio.create_task(solve(h))
+    try:
+        await asyncio.wait_for(entered.wait(), 20)
+        assert all(entry["session"]._closed for entry in h.benchmark_guard.sessions.values())
+        assert json.loads(h.benchmark_guard.path.read_text())["phase"] == "pending"
+        assert owned.exists()
+        if ending == "cancel_cleanup":
+            for _ in range(2):
+                running.cancel("caller cancelled cleanup")
+                await asyncio.sleep(0)
+                assert not running.done()
+        release.set()
+        if ending == "retry_succeeds":
+            assert (await running).report == "accepted"
+            assert h.benchmark_policy_receipt()["verdict"] == "pass"
+            assert not owned.exists()
+        else:
+            if ending == "cancel_cleanup":
+                with pytest.raises(asyncio.CancelledError, match="caller cancelled cleanup"):
+                    await running
+            elif ending == "registry_error":
+                with pytest.raises(BenchmarkPolicyViolation) as raised:
+                    await running
+                assert raised.value.__cause__ is primary
+            else:
+                expected = primary if ending == "episode_error" else failure
+                with pytest.raises(type(expected)) as raised:
+                    await running
+                assert raised.value is expected
+            receipt = h.benchmark_policy_receipt()
+            assert receipt["phase"] == "final" and receipt["verdict"] == "fail"
+            assert receipt["outcome"] == ("cancelled" if ending == "cancel_cleanup" else "error")
+            codes = {"shell_scope_close_failed"}
+            if ending == "registry_error":
+                codes.add("close_failed")
+            assert {v["code"] for v in receipt["violations"]} == codes
+            assert str(failure) not in json.dumps(receipt)
+            assert owned.exists()
+        assert attempts == 2
+    finally:
+        release.set()
+        await asyncio.gather(running, return_exceptions=True)
+        shutil.rmtree(owned, ignore_errors=True)
+
+
 async def test_opaque_runtime_drift_still_has_bounded_final_failure_receipt(tmp_path):
     h, client = harness(tmp_path, [cell("self._done_reflection = object()\n" + DONE)])
     with pytest.raises(BenchmarkPolicyViolation):
@@ -649,7 +750,7 @@ async def test_opaque_runtime_drift_still_has_bounded_final_failure_receipt(tmp_
     receipt = h.benchmark_policy_receipt()
     assert receipt["phase"] == "final" and receipt["verdict"] == "fail"
     assert receipt["sessions"][0]["runtime_reflection"] == "<invalid-or-over-bound>"
-    assert len(client.requests) == 1
+    assert len(client.policy_calls) == 1
 
 
 @pytest.mark.parametrize("phase", ["install", "readback", "prepare"])
@@ -721,7 +822,7 @@ async def test_cancel_joins_unpublished_close_before_final_receipt(
         receipt = h.benchmark_policy_receipt()
         assert receipt["phase"] == "final" and receipt["verdict"] == "fail"
         assert receipt["outcome"] == "cancelled"
-        assert len(client.requests) == int(child)
+        assert len(client.policy_calls) == int(child)
         assert all(session._closed and session._close_task.done() for session in seen)
         assert all(session.id not in h.benchmark_guard.published_ids for session in seen)
         assert all(not registry._reserved and not registry.sessions for registry in registries)
@@ -741,7 +842,6 @@ async def test_cancel_joins_unpublished_close_before_final_receipt(
     [
         "closing the agent",
         "stopping the agent's jobs",
-        "closing its model client",
         "waiting for the checkpoint",
     ],
 )
@@ -790,7 +890,7 @@ async def test_swallowed_cleanup_error_fails_policy_and_still_finishes_later_ste
         await session.close()
         assert session._cleanup_errors.report() == before  # no reset/retry on idempotent close
         assert h.benchmark_policy_receipt() == receipt
-        assert len(client.requests) == 1 + int(child)
+        assert len(client.policy_calls) == 1 + int(child)
     finally:
         if operation == "closing the agent":
             for session in seen:
@@ -860,7 +960,7 @@ async def test_generic_close_keeps_best_effort_and_lock_release_with_cleanup_evi
     try:
         await session.close()  # generic interactive close still continues instead of raising
         assert session._closed and not SessionStore(sessions_dir).is_active(session.id)
-        assert "closing its model client" in steps and "closing its record" in steps
+        assert "closing its record" in steps
         evidence = session._cleanup_errors.report()
         assert evidence["error_count"] == 1
         await session.close()
@@ -949,7 +1049,7 @@ async def test_cleanup_failure_is_latched_for_a_registered_unpublished_session(
         with pytest.raises(BenchmarkPolicyViolation):
             await solve(h)
         receipt = h.benchmark_policy_receipt()
-        assert receipt["verdict"] == "fail" and client.requests == []
+        assert receipt["verdict"] == "fail" and client.policy_calls == []
         assert receipt["sessions"][0]["cleanup"]["error_count"] == 1
         assert any(item["code"] == "session_cleanup_failed" for item in receipt["violations"])
     finally:
@@ -981,7 +1081,7 @@ async def test_caller_cancellation_survives_a_latched_cleanup_failure(
     task = asyncio.create_task(solve(h))
     try:
         async with asyncio.timeout(20):
-            while not client.requests:
+            while not client.policy_calls:
                 await asyncio.sleep(0.01)
         task.cancel("caller cancellation")
         with pytest.raises(asyncio.CancelledError, match="caller cancellation"):
@@ -1017,24 +1117,6 @@ def test_cleanup_error_type_metadata_does_not_invoke_custom_metaclass():
     assert called == []
     assert state.report()["errors"] == [
         {"operation": "closing the agent", "exception_type": "NamedError"}
-    ]
-
-
-async def test_owned_model_client_failure_is_recorded_by_the_real_inner_close_step(
-    make_session, sessions_dir
-):
-    from nooa_atom.session.store import SessionStore
-
-    class FailingClient:
-        async def aclose(self):
-            raise OSError("SECRET_CLIENT_CLOSE")
-
-    session, _ = make_session(start=False)
-    session._owned_llm = FailingClient()
-    await session.close()
-    assert session._closed and not SessionStore(sessions_dir).is_active(session.id)
-    assert session._cleanup_errors.report()["errors"] == [
-        {"operation": "closing a model client", "exception_type": "OSError"}
     ]
 
 
@@ -1157,7 +1239,7 @@ async def test_a_model_call_refused_for_a_closing_session_does_not_fail_the_epis
     assert result.report == "accepted"
     receipt = h.benchmark_policy_receipt()
     assert receipt["verdict"] == "pass" and receipt["violations"] == []
-    assert len(client.requests) == 3  # the closing child's next call was never sent
+    assert len(client.policy_calls) == 3  # the closing child's next call was never sent
     assert all(row["closed"] for row in receipt["sessions"])
 
 
@@ -1203,7 +1285,7 @@ async def test_an_episode_that_ends_on_a_closing_refusal_keeps_its_session_recor
     # The root session is closing and asks for its next model call. The verdict passes, but the
     # episode is an error: what the harness recorded for it must stay for diagnosis.
     client = PolicyFake([cell("self.session._session._closing = True\n")])
-    h = AtomHarness(
+    h = atom_harness(
         llm=client,
         workdir=tmp_path,
         benchmark_policy=POLICY,
@@ -1229,14 +1311,15 @@ async def test_an_episode_that_ends_on_a_closing_refusal_keeps_its_session_recor
 
 async def test_records_are_kept_when_a_refusal_was_handled_but_no_result_came(tmp_path):
     # A child was refused while closing and the parent handled it, but the root then ended
-    # without a TaskResult. No exception was captured, yet the rollout did not succeed.
+    # without a TaskResult. Its Done is not what an unattended turn returns (TaskResult |
+    # Waiting), so the agent rejects it and, with no further scripted reply, the turn fails.
     parent = (
         "job = self.jobs.launch(Subagent('work').run('task'), name='kid')\n"
         "try:\n await job\nexcept BaseException:\n pass\n"
         "return_result(Done(explanation='no result', result='text, not a TaskResult'))\n"
     )
     client = PolicyFake([cell(parent), cell("self.session._session._closing = True\n")])
-    h = AtomHarness(
+    h = atom_harness(
         llm=client,
         workdir=tmp_path,
         benchmark_policy=POLICY,
@@ -1248,7 +1331,7 @@ async def test_records_are_kept_when_a_refusal_was_handled_but_no_result_came(tm
     )
     owned = h._owned_root
     try:
-        with pytest.raises(RuntimeError, match="without a TaskResult"):
+        with pytest.raises(TurnFailedError):
             await solve(h)
         assert h.benchmark_guard.closing_refusals > 0
         assert owned.exists()
@@ -1267,7 +1350,7 @@ async def test_records_are_kept_when_a_rollout_with_a_handled_refusal_succeeds(t
         "try:\n await job\nexcept BaseException:\n pass\n"
     )
     client = PolicyFake([cell(parent), cell("self.session._session._closing = True\n"), cell(DONE)])
-    h = AtomHarness(
+    h = atom_harness(
         llm=client,
         workdir=tmp_path,
         benchmark_policy=POLICY,
@@ -1285,3 +1368,21 @@ async def test_records_are_kept_when_a_rollout_with_a_handled_refusal_succeeds(t
         import shutil
 
         shutil.rmtree(owned, ignore_errors=True)
+
+
+async def test_a_task_with_images_runs_under_the_policy_and_the_receipt_counts_them(tmp_path):
+    from nooa.media import Image
+
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+    )
+    h, client = harness(tmp_path, [cell(DONE)])
+    with hooks_scope(_ToolHooks([])):
+        result = await h.solve(
+            "describe it", attachments=[Image.from_bytes(png, media_type="image/png")]
+        )
+    assert result.report == "accepted"
+    receipt = h.benchmark_policy_receipt()
+    assert receipt["verdict"] == "pass" and receipt["violations"] == []
+    assert receipt["inputs"]["task_attachments"] == 1

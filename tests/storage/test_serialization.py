@@ -15,7 +15,6 @@ from typing import Any
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from nooa.config.model_config import ModelConfig
 from nooa.errors.storage import DeserializationError, SerializationError
 from nooa.storage.markers import snapshotable
 from nooa.storage.serialization import SKIP, deserialize, serialize
@@ -46,6 +45,13 @@ class HookedExtraModel(BaseModel):
     @classmethod
     def __restore_snapshot__(cls, data):
         return cls(name=data["saved_name"], restored=True)
+
+
+class ExtrasModel(BaseModel):
+    """A frozen model that keeps undeclared keys (provider options, say) as extras."""
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+    model_name: str | None = None
 
 
 @dataclasses.dataclass
@@ -194,9 +200,9 @@ class TestPydantic:
         assert restored.name == "test"
         assert restored.model_extra == {"restored": True}
 
-    def test_model_config_preserves_provider_extras(self):
+    def test_extras_model_preserves_provider_extras(self):
         """Snapshot round trips retain provider options stored as allowed model extras."""
-        model = ModelConfig(model_name="test", num_retries=7, custom={"stops": ("a", "b")})
+        model = ExtrasModel(model_name="test", num_retries=7, custom={"stops": ("a", "b")})
         blob, allowlist = serialize(model)
         restored = deserialize(blob, allowlist)
         assert restored == model
@@ -204,7 +210,7 @@ class TestPydantic:
 
     def test_extra_values_use_recursive_serialization(self):
         """Nested dataclasses and snapshotable values in extras retain their types."""
-        model = ModelConfig(custom={"point": Point(1, 2), "config": Config("localhost")})
+        model = ExtrasModel(custom={"point": Point(1, 2), "config": Config("localhost")})
         blob, allowlist = serialize(model)
         restored = deserialize(blob, allowlist)
         assert restored.model_extra["custom"]["point"] == Point(1, 2)
@@ -214,14 +220,14 @@ class TestPydantic:
 
     def test_nested_extra_class_requires_allowlist(self):
         """Allowing extra fields does not bypass the nested-class restoration allowlist."""
-        model = ModelConfig(custom=Point(1, 2))
+        model = ExtrasModel(custom=Point(1, 2))
         blob, allowlist = serialize(model)
         with pytest.raises(DeserializationError, match="not in the allowlist"):
             deserialize(blob, allowlist - {f"{Point.__module__}.Point"})
 
     def test_nosnapshot_extra_is_skipped(self):
         """Opted-out extra values are skipped without losing serializable sibling options."""
-        model = ModelConfig(custom=_NoSnapshotThing(), num_retries=7)
+        model = ExtrasModel(custom=_NoSnapshotThing(), num_retries=7)
         blob, allowlist = serialize(model)
         assert deserialize(blob, allowlist).model_extra == {"num_retries": 7}
 
@@ -231,7 +237,7 @@ class TestPydantic:
         marked_type = type("PrivateCollection", (type(value),), {"__nosnapshot__": True})
         marked = marked_type(value)
         assert serialize(marked)[0] is SKIP
-        model = ModelConfig(custom={"hidden": marked, "visible": value}, private=marked)
+        model = ExtrasModel(custom={"hidden": marked, "visible": value}, private=marked)
         blob, allowlist = serialize(model)
         assert deserialize(blob, allowlist).model_extra == {"custom": {"visible": value}}
 

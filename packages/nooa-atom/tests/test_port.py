@@ -267,7 +267,8 @@ async def test_usage_rolls_up_to_every_ancestor(registry, root_options, models):
         cell(
             "c = await self.session.delegate('Mid', 'm', name='mid')\n"
             "await c.wait()\n"
-            "return_result(Done(explanation='ok'))"
+            "return_result(Done(explanation='ok'))",
+            usage=LLMUsage(),  # a reply without usage would make the own totals unknown
         )
     ]
     models.scripts["mid"] = [
@@ -285,8 +286,9 @@ async def test_usage_rolls_up_to_every_ancestor(registry, root_options, models):
     await asyncio.wait_for(root.prompt("go"), TIMEOUT)
     assert root.info.usage.attributed_input_tokens == 10
     assert root.info.usage.input_tokens == 0
-    # One update per child turn that carried usage: the leaf's, then Mid's.
-    assert [u.attributed_input_tokens for u in changes] == [5, 10]
+    # The root's own call, then one update per child turn that carried usage:
+    # the leaf's, then Mid's.
+    assert [u.attributed_input_tokens for u in changes] == [0, 5, 10]
 
 
 async def test_child_ref_methods_need_a_turn():

@@ -6,21 +6,23 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 
 import pytest
-from atom_test_agents import CellLLM, cell
+from atom_test_agents import CellLLM, atom_harness, cell
 from fake_oauth_mcp import FakeHeaderMCPServer
 from nooa_atom.benchmark_policy import POLICY
 from nooa_atom.gym import AtomHarness, MCPGrantError
 from nooa_atom.skills.reflection import Reflection
 
 from nooa.runtime.hooks import hooks_scope
+from nooa.setup_log import collect_setup
 
 FINISH = (
     "open('hello.txt', 'w').write('hello gym')\n"
-    "return_result(Done(explanation='wrote the file', result=TaskResult("
+    "return_result(TaskResult("
     "solution_description='created hello.txt', evidence='file exists', "
-    "how_to_verify='cat hello.txt', report='done')))"
+    "how_to_verify='cat hello.txt', report='done'))"
 )
 
 
@@ -55,13 +57,14 @@ async def test_plain_client_without_policy_hooks_solves_with_defaults(tmp_path):
     target = repr(str(tmp_path / "hello.txt"))
     llm = CellLLM([cell(FINISH.replace("'hello.txt'", target))])
     assert not hasattr(llm, "bind_episode_policy")
-    harness = AtomHarness(llm, turn_method="handle_batch", workdir=tmp_path)
+    harness = atom_harness(llm, turn_method="handle_batch", workdir=tmp_path)
     assert harness.benchmark_guard is None
     assert harness.options.experimental_done_reflection is False
     assert harness.options.benchmark_policy is None
     hooks = _Hooks()
-    with hooks_scope(hooks):
+    with hooks_scope(hooks), collect_setup() as events:
         result = await harness.solve("write hello.txt")
+    assert [e["outcome"] for e in events if e["item"] == "nemo.reflection"] == ["loaded"]
     assert result.report == "done"
     assert (tmp_path / "hello.txt").read_text() == "hello gym"
     assert harness.benchmark_policy_receipt() is None
@@ -73,7 +76,7 @@ async def test_plain_client_without_policy_hooks_solves_with_defaults(tmp_path):
 
 async def test_plain_harness_runs_one_episode(tmp_path):
     target = repr(str(tmp_path / "hello.txt"))
-    harness = AtomHarness(CellLLM([cell(FINISH.replace("'hello.txt'", target))]), workdir=tmp_path)
+    harness = atom_harness(CellLLM([cell(FINISH.replace("'hello.txt'", target))]), workdir=tmp_path)
     await harness.solve("once")
     with pytest.raises(RuntimeError, match="one episode"):
         await harness.solve("twice")
@@ -105,7 +108,7 @@ async def test_plain_harness_traces_the_root_session_under_the_harness_call(tmp_
         tracing.set_session("episode-1")
         tracing.register_hooks_in_current_context()
         target = repr(str(tmp_path / "hello.txt"))
-        harness = AtomHarness(
+        harness = atom_harness(
             CellLLM([cell(FINISH.replace("'hello.txt'", target))]), workdir=tmp_path
         )
         await harness.solve("write hello.txt")
@@ -143,13 +146,13 @@ async def test_plain_harness_traces_the_root_session_under_the_harness_call(tmp_
 )
 def test_partial_benchmark_configuration_without_receipt_path_fails_closed(tmp_path, keys):
     with pytest.raises(ValueError):
-        AtomHarness(CellLLM([]), workdir=tmp_path, **keys)
+        atom_harness(CellLLM([]), workdir=tmp_path, **keys)
 
 
 def test_receipt_path_with_plain_client_fails_closed_and_records_failure(tmp_path):
     path = tmp_path / "episode.atom-policy.json"
     with pytest.raises(ValueError, match="instrumented Gym policy client"):
-        AtomHarness(
+        atom_harness(
             CellLLM([]),
             workdir=tmp_path,
             benchmark_policy=POLICY,
@@ -166,18 +169,18 @@ def test_receipt_path_with_plain_client_fails_closed_and_records_failure(tmp_pat
 )
 def test_plain_harness_rejects_unknown_experiment_keys(tmp_path, key):
     with pytest.raises(ValueError, match="unknown benchmark/experiment keys"):
-        AtomHarness(CellLLM([]), workdir=tmp_path, **{key: "session"})
+        atom_harness(CellLLM([]), workdir=tmp_path, **{key: "session"})
 
 
 def test_plain_harness_ignores_other_harness_supplied_arguments(tmp_path):
-    harness = AtomHarness(CellLLM([]), workdir=tmp_path, run_command=object())
+    harness = atom_harness(CellLLM([]), workdir=tmp_path, run_command=object())
     assert harness.benchmark_guard is None
 
 
 def test_plain_harness_leaves_reflection_off_unless_an_arm_turns_it_on(tmp_path):
-    plain = AtomHarness(CellLLM([]), workdir=tmp_path)
+    plain = atom_harness(CellLLM([]), workdir=tmp_path)
     assert (plain.options.host, plain.options.reflection) == ("headless", None)
-    arm = AtomHarness(CellLLM([]), workdir=tmp_path, reflection=True)
+    arm = atom_harness(CellLLM([]), workdir=tmp_path, reflection=True)
     assert arm.options.reflection is True
     for options, expected in ((plain.options, False), (arm.options, True)):
         assert Reflection(host=options.host, override=options.reflection).enabled() is expected
@@ -223,8 +226,8 @@ def _files_mentioning(root, *needles):
 
 def _done(report):
     return (
-        "return_result(Done(explanation='ok', result=TaskResult(solution_description='s', "
-        f"evidence='e', how_to_verify='h', report={report!r})))"
+        "return_result(TaskResult(solution_description='s', "
+        f"evidence='e', how_to_verify='h', report={report!r}))"
     )
 
 
@@ -240,7 +243,7 @@ async def test_a_required_grant_is_connected_and_active_before_the_first_turn(tm
             )
         ]
     )
-    harness = AtomHarness(llm, workdir=workdir, mcp_servers=_grant(granted))
+    harness = atom_harness(llm, workdir=workdir, mcp_servers=_grant(granted))
     result = await harness.solve("use the granted server")
     assert result.report == "granted"
     # The first prompt already lists the server as self.tools in the skills block.
@@ -252,6 +255,54 @@ async def test_a_required_grant_is_connected_and_active_before_the_first_turn(tm
     assert _files_mentioning(tmp_path / "user", granted.url, SECRET) == []
     assert _files_mentioning(workdir, granted.url, SECRET) == []
     assert not (tmp_path / "user" / "mcp_approvals.json").exists()
+
+
+# An MCP server over stdio that counts the calls one process has answered.
+_COUNTING_STDIO_SERVER = """
+from mcp.server.mcpserver import MCPServer
+
+app = MCPServer("counter", log_level="WARNING")
+calls = 0
+
+
+@app.tool()
+def count(label: str) -> str:
+    global calls
+    calls += 1
+    return f"{label} {calls}"
+
+
+app.run(transport="stdio")
+"""
+
+
+async def test_a_grant_given_as_a_command_is_started_and_keeps_one_session(tmp_path, granted):
+    """A task may bring a server that is started as a command where the agent runs. Atom starts
+    it, the model calls it as ``self.<name>``, and one process answers every call."""
+    import sys
+
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    script = tmp_path / "counting_mcp_server.py"
+    script.write_text(_COUNTING_STDIO_SERVER, encoding="utf-8")
+    llm = CellLLM(
+        [
+            cell(
+                "assert self.skills.mcp.state('task_counter') == 'active'\n"
+                "first = await self.task_counter.count(label='a')\n"
+                "second = await self.task_counter.count(label='b')\n"
+                "report = f'{first} | {second}'\n" + _done("ECHO").replace("'ECHO'", "report")
+            )
+        ]
+    )
+    harness = atom_harness(
+        llm,
+        workdir=workdir,
+        mcp_servers={"task_counter": {"command": sys.executable, "args": [str(script)]}},
+    )
+    result = await harness.solve("use the task's own server")
+    assert result.report == "a 1 | b 2"
+    assert "self.task_counter" in str(llm.calls[0].messages)
 
 
 async def test_an_orchestrating_roots_child_inherits_the_grant(tmp_path, granted):
@@ -268,7 +319,7 @@ async def test_an_orchestrating_roots_child_inherits_the_grant(tmp_path, granted
         + _done("X").replace("'X'", "done.report")
     )
     llm = CellLLM([cell(root), cell(child)])
-    harness = AtomHarness(
+    harness = atom_harness(
         llm, turn_method="handle_orchestrate", workdir=workdir, mcp_servers=_grant(granted)
     )
     result = await harness.solve("delegate the echo")
@@ -286,7 +337,7 @@ async def test_an_optional_grant_that_fails_is_a_warning_and_the_run_goes_on(
         "tools": {"url": granted.url, "headers": {"X-Api-Key": "wrong-key"}, "required": False}
     }
     llm = CellLLM([cell("assert not hasattr(self, 'tools')\n" + _done("WITHOUT"))])
-    harness = AtomHarness(llm, workdir=workdir, mcp_servers=wrong)
+    harness = atom_harness(llm, workdir=workdir, mcp_servers=wrong)
     with caplog.at_level(logging.WARNING, logger="nooa_atom.gym"):
         result = await harness.solve("go on without it")
     assert result.report == "WITHOUT"
@@ -300,7 +351,7 @@ async def test_a_required_grant_that_fails_fails_the_solve_naming_the_server(tmp
     workdir.mkdir()
     wrong = {"tools": {"url": granted.url, "headers": {"X-Api-Key": "wrong-key"}}}
     llm = CellLLM([])
-    harness = AtomHarness(llm, workdir=workdir, mcp_servers=wrong)
+    harness = atom_harness(llm, workdir=workdir, mcp_servers=wrong)
     root = harness._owned_root
     with pytest.raises(MCPGrantError, match="required MCP server 'tools'") as raised:
         await harness.solve("needs the server")
@@ -316,6 +367,14 @@ async def test_a_required_grant_that_fails_fails_the_solve_naming_the_server(tmp
         ({"tools": {}}, "'url'"),
         ({"tools": {"url": "file:///etc/passwd"}}, "'url'"),
         ({"tools": {"url": "https://x/mcp", "transport": "stdio"}}, "'transport'"),
+        ({"tools": {"url": "https://x/mcp", "args": ["--x"]}}, "belong to a 'command' server"),
+        ({"tools": {"command": "server", "url": "https://x/mcp"}}, "not both"),
+        ({"tools": {"command": "server", "transport": "sse"}}, "'transport' 'stdio'"),
+        ({"tools": {"command": ""}}, "'command'"),
+        ({"tools": {"command": "server", "args": "--x"}}, "'args'"),
+        ({"tools": {"command": "server", "env": {"A": 1}}}, "'env'"),
+        ({"tools": {"command": "server", "env": {"A": "${HOME}"}}}, "placeholders"),
+        ({"tools": {"command": "${SHELL}"}}, "placeholders"),
         ({"tools": {"url": "https://x/mcp", "required": "yes"}}, "'required'"),
         ({"tools": {"url": "https://x/mcp", "headers": {"A": 1}}}, "'headers'"),
         ({"tools": {"url": "https://x/mcp", "headers": {"A": "${HOME}"}}}, "placeholders"),
@@ -326,12 +385,12 @@ async def test_a_required_grant_that_fails_fails_the_solve_naming_the_server(tmp
 )
 def test_invalid_grants_are_rejected_at_construction(tmp_path, grants, match):
     with pytest.raises(ValueError, match=match):
-        AtomHarness(CellLLM([]), workdir=tmp_path, mcp_servers=grants)
+        atom_harness(CellLLM([]), workdir=tmp_path, mcp_servers=grants)
 
 
 def test_grant_errors_do_not_echo_header_values(tmp_path):
     with pytest.raises(ValueError) as raised:
-        AtomHarness(
+        atom_harness(
             CellLLM([]),
             workdir=tmp_path,
             mcp_servers={"tools": {"url": "https://x/mcp", "headers": {"A": "${" + SECRET + "}"}}},
@@ -366,7 +425,7 @@ async def test_the_harness_trusts_its_workspace_only_while_it_runs(
             )
         ]
     )
-    harness = AtomHarness(llm, workdir=workdir, trust_workspace=trust_workspace)
+    harness = atom_harness(llm, workdir=workdir, trust_workspace=trust_workspace)
     assert not is_trusted(workdir)
     result = await harness.solve("check the workspace")
     assert result.report == expected
@@ -386,10 +445,30 @@ async def test_a_grant_named_like_a_configured_server_is_refused_and_leaves_it_a
         json.dumps({"mcpServers": {"tools": {"url": "https://configured.example.com/mcp"}}})
     )
     llm = CellLLM([cell(_done("unreachable"))])
-    harness = AtomHarness(llm, workdir=workdir, mcp_servers=_grant(granted))
+    harness = atom_harness(llm, workdir=workdir, mcp_servers=_grant(granted))
     with pytest.raises(MCPGrantError, match="already used by a configured MCP server"):
         await harness.solve("use the granted server")
     assert granted.seen == []  # the grant never connected under the configured name
+
+
+async def test_a_refused_grant_stops_an_earlier_grants_command_from_running(tmp_path):
+    """Every granted name is checked before any server is started, so no command runs first."""
+    workdir = tmp_path / "work"
+    (workdir / ".nooa").mkdir(parents=True)
+    (workdir / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"tools": {"url": "https://configured.example.com/mcp"}}})
+    )
+    marker = tmp_path / "started"
+    grants = {
+        "first": {"command": sys.executable, "args": ["-c", f"open({str(marker)!r}, 'w').close()"]},
+        "tools": {"url": "https://granted.example.com/mcp"},
+    }
+    harness = atom_harness(
+        CellLLM([cell(_done("unreachable"))]), workdir=workdir, mcp_servers=grants
+    )
+    with pytest.raises(MCPGrantError, match="already used by a configured MCP server"):
+        await harness.solve("use the granted servers")
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize(
@@ -404,19 +483,19 @@ async def test_a_grant_named_like_a_configured_server_is_refused_and_leaves_it_a
 )
 def test_malformed_grants_are_refused_at_construction(tmp_path, grant, message):
     with pytest.raises(ValueError, match=message):
-        AtomHarness(CellLLM([]), workdir=tmp_path, mcp_servers={"tools": grant})
+        atom_harness(CellLLM([]), workdir=tmp_path, mcp_servers={"tools": grant})
 
 
 def test_grants_that_would_share_an_attribute_are_refused_at_construction(tmp_path):
     grants = {"a-b": {"url": "https://one/mcp"}, "a_b": {"url": "https://two/mcp"}}
     with pytest.raises(ValueError, match="would both be self.a_b"):
-        AtomHarness(CellLLM([]), workdir=tmp_path, mcp_servers=grants)
+        atom_harness(CellLLM([]), workdir=tmp_path, mcp_servers=grants)
 
 
 async def test_a_grant_named_like_an_agent_attribute_says_why(tmp_path, granted):
     workdir = tmp_path / "work"
     workdir.mkdir()
-    harness = AtomHarness(
+    harness = atom_harness(
         CellLLM([cell(_done("unreachable"))]),
         workdir=workdir,
         mcp_servers={"skills": {"url": granted.url, "headers": {"X-Api-Key": SECRET}}},
@@ -426,21 +505,23 @@ async def test_a_grant_named_like_an_agent_attribute_says_why(tmp_path, granted)
 
 
 async def test_a_failed_grant_never_quotes_its_credentials(tmp_path, granted, monkeypatch):
-    import httpx
+    import httpx2
 
     from nooa.mcp import MCPManager
 
     async def leaky(name, url, *, headers, **kwargs):
-        request = httpx.Request("POST", url, headers=headers)
-        response = httpx.Response(403, request=request, text=f"rejected key {headers['X-Api-Key']}")
-        raise RuntimeError(f"discovery failed: {response.text}") from httpx.HTTPStatusError(
+        request = httpx2.Request("POST", url, headers=headers)
+        response = httpx2.Response(
+            403, request=request, text=f"rejected key {headers['X-Api-Key']}"
+        )
+        raise RuntimeError(f"discovery failed: {response.text}") from httpx2.HTTPStatusError(
             f"403 for key {headers['X-Api-Key']}", request=request, response=response
         )
 
     monkeypatch.setattr(MCPManager, "create_url_server", leaky)
     workdir = tmp_path / "work"
     workdir.mkdir()
-    harness = AtomHarness(CellLLM([]), workdir=workdir, mcp_servers=_grant(granted))
+    harness = atom_harness(CellLLM([]), workdir=workdir, mcp_servers=_grant(granted))
     with pytest.raises(MCPGrantError) as failure:
         await harness.solve("use it")
     assert SECRET not in str(failure.value)
@@ -467,8 +548,36 @@ async def test_the_home_folder_is_never_trusted(tmp_path, monkeypatch, untrusted
             )
         ]
     )
-    harness = AtomHarness(llm, workdir=home)
+    harness = atom_harness(llm, workdir=home)
     with caplog.at_level(logging.WARNING):
         result = await harness.solve("check")
     assert result.report == "no"
     assert "Not trusting the workspace" in caplog.text
+
+
+async def test_plain_harness_episode_hook_sends_several_messages_into_one_session(tmp_path):
+    """A subclass's ``episode`` sends further messages into the same live root session."""
+    first = (
+        "kept = 41\n"
+        "return_result(TaskResult(solution_description='first', evidence='e', "
+        "how_to_verify='v', report='first'))"
+    )
+    second = (
+        "return_result(TaskResult(solution_description='second', evidence=str(kept + 1), "
+        "how_to_verify='v', report='second'))"
+    )
+    llm = CellLLM([cell(first), cell(second)])
+    seen: list[str] = []
+
+    class TwoMessages(AtomHarness):
+        async def episode(self, root, task):
+            seen.append((await root.prompt(task)).result.report)
+            return await root.prompt("the next input")
+
+    harness = atom_harness(llm, harness=TwoMessages, workdir=tmp_path)
+    result = await harness.solve("start")
+    assert seen == ["first"]
+    assert result.report == "second"
+    # The second turn saw the first turn's Python state: one live session.
+    assert result.evidence == "42"
+    assert len(llm.calls) == 2

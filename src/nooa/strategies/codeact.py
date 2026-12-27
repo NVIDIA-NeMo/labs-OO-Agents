@@ -18,7 +18,6 @@ Reference: "Executable Code Actions Elicit Better LLM Agents" (Wang et al.)
 
 import ast
 import asyncio
-import contextlib
 import contextvars
 import inspect
 import json
@@ -51,8 +50,10 @@ from nooa.errors import (
     GenerationError,
     IterationLimitExceeded,
     LoopDetectedError,
-    ProviderRefusalError,
+    OutputTokensExhausted,
+    ResultValidationLimitExceeded,
     RetryLimitExceeded,
+    TextOnlyLimitExceeded,
 )
 from nooa.events import (
     AfterTurn,
@@ -66,6 +67,8 @@ from nooa.events import (
     Task,
     TextOnlyReply,
 )
+from nooa.llm import OutputLimit, Tool, ToolCall
+from nooa.llm_types import LLMResponse
 from nooa.runtime.execution_namespace import (
     ExecutionNamespace,
     enter_call_namespace,
@@ -73,9 +76,9 @@ from nooa.runtime.execution_namespace import (
 )
 from nooa.runtime.harness_metrics import get_harness_metrics
 from nooa.runtime.hooks import call_after_hook, call_before_hook
-from nooa.runtime.sandbox.errors import SandboxExecutionError
 from nooa.strategies._completion_guard import completion_binding_errors
-from nooa.strategies.base import RuntimeServices, build_sampling_kwargs
+from nooa.strategies._llm_errors import TERMINAL_LLM_ERRORS
+from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import (
     ReturnForm,
     format_validation_error,
@@ -94,13 +97,6 @@ from nooa.strategy_validation import (
     InvariantError,
     run_postconditions,
     run_preconditions,
-)
-from nooa.unifiedllm import (
-    TERMINAL_LLM_ERRORS,
-    AdmissionQueueFullError,
-    LLMResponse,
-    Tool,
-    ToolCall,
 )
 
 if TYPE_CHECKING:
@@ -134,16 +130,10 @@ def current_cell_tag(agent: Any | None = None) -> str | None:
 
 OUTPUT_TOKENS_EXHAUSTED_MESSAGE = (
     "The model used all available output tokens before completing a tool call. "
-    "Increase `max_tokens` (16384 or more is often needed for reasoning models)."
+    "The model's reply limit is set on its model entry (`max_output_tokens`); "
+    "reasoning models often need 16384 or more."
 )
-"""The ``GenerationError`` message when a response stops at its output-token limit."""
-
-PROVIDER_REFUSAL_MESSAGE = (
-    "The model provider refused this request (finish reason {reason!r}). "
-    "Sending the same conversation again will be refused again: change the history "
-    "(for example, undo the last collapse or remove the newest events) before continuing."
-)
-"""The ``ProviderRefusalError`` message when the provider refuses or filters the context."""
+"""The message of the ``OutputTokensExhausted`` raised when a response stops at its output-token limit."""
 
 MAX_LENGTH_RECOVERIES = 2
 """Cut-off replies per call that get a recovery nudge before the call fails."""
@@ -156,7 +146,7 @@ OUTPUT_LIMIT_NUDGE = (
     "return it)."
 )
 """Feedback after a tool call (code cell or ``return_result``) was cut off at its
-output-token limit (finish_reason=length). The half-written call never runs."""
+output-token limit (``OutputLimit``). The half-written call never runs."""
 
 LENGTH_CONTINUATION_NUDGE = (
     "Your last reply was cut off at the output-token limit. Continue exactly "
@@ -176,12 +166,27 @@ than repeated as literals.
 """
 
 
-def _raise_if_admission_queue_full(error: Exception | None) -> None:
-    """Propagate policy rejections, including authenticated sandbox originals."""
-    if isinstance(error, SandboxExecutionError):
-        error = error.original_error
-    if isinstance(error, AdmissionQueueFullError):
-        raise error
+TOOL_FAILURE_TEXT_LIMIT = 2000
+"""Characters of a failed tool call's error text kept in the model's history."""
+
+
+def exception_chain(exc: BaseException, *, limit: int | None = None) -> str:
+    """``exc`` and its causes as ``"Type: message <- Cause: message"``, cut to ``limit`` characters.
+
+    Follows ``__cause__``, else ``__context__``, once per exception, so a
+    wrapper (a postcondition failure, a retry error) shows what went wrong.
+    """
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(f"{type(current).__name__}: {current}")
+        current = current.__cause__ or current.__context__
+    text = " <- ".join(parts)
+    if limit is not None and len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text
 
 
 @dataclass(frozen=True)
@@ -422,24 +427,23 @@ def _handler_name(handler: TextOnlyResponseHandler) -> str:
     return getattr(handler, "__qualname__", type(handler).__qualname__)
 
 
+def _cut_off_reply(error: OutputLimit) -> LLMResponse:
+    """The cut-off reply of ``error`` as an (unrecorded) incomplete turn."""
+    if error.partial is None:
+        return LLMResponse(finish_reason="length")
+    response = LLMResponse.from_response(error.partial)
+    response.finish_reason = "length"
+    return response
+
+
 def _response_debug_details(response: LLMResponse) -> str:
     """Summarize an incomplete provider response for internal diagnostics."""
     parts = [
         f"finish_reason={response.finish_reason!r}",
-        f"provider_finish_reason={response.provider_finish_reason!r}",
         f"content={response.content!r}",
         f"tool_calls={response.tool_calls!r}",
+        f"output_parts={[type(part).__name__ for part in response.parts]!r}",
     ]
-    raw = getattr(response, "raw_response", None)
-    if raw is not None and (output := getattr(raw, "output", None)) is not None:
-        if isinstance(output, (list, tuple)):
-            item_types = [
-                item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
-                for item in output
-            ]
-            parts.append(f"raw_response.output_count={len(output)}; output_types={item_types!r}")
-        else:
-            parts.append(f"raw_response.output_type={type(output).__name__!r}")
     return "; ".join(parts)
 
 
@@ -506,15 +510,13 @@ class CodeActSession:
     iteration: int = 0
     error_count: int = 0
     result_error_count: int = 0  # invalid return_result values (max_result_retries or max_retries)
-    consecutive_api_errors: int = 0
     consecutive_text_only: int = 0
-    length_recoveries: int = 0  # Cut-off (finish_reason=length) replies nudged so far
+    length_recoveries: int = 0  # Cut-off (OutputLimit) replies nudged so far
     # A cut-off text-only reply is being continued; the reply that finishes it is
     # marked output_continued for the text-only handler (all parts stay in history).
     length_text_continued: bool = False
     session_locals: dict[str, Any] = field(default_factory=dict)
     out_accessor: Any = field(default=None)  # OutAccessor instance, created lazily
-    sandbox_executor: Any = field(default=None)  # SandboxedExecutor when backend="sandbox"
     # The namespace the cells run in (CurrentCall.execution_namespace), else None.
     execution_namespace: ExecutionNamespace | None = field(default=None)
     execution_count: int = 0
@@ -544,17 +546,9 @@ class CodeActSession:
     def record_error(self) -> None:
         self.error_count += 1
 
-    def record_api_error(self) -> None:
-        """Count an LLM API error toward the consecutive-failure budget."""
-        self.consecutive_api_errors += 1
-
-    def reset_api_errors(self) -> None:
-        """Clear the API-error count after the model responds."""
-        self.consecutive_api_errors = 0
-
-    def api_errors_exhausted(self) -> bool:
-        """Whether consecutive LLM API errors have used up ``max_retries``."""
-        return self.consecutive_api_errors >= self.max_retries
+    def reset_errors(self) -> None:
+        """Clear the error count after the harness runs a model's code cell."""
+        self.error_count = 0
 
     def record_text_only(self) -> None:
         self.consecutive_text_only += 1
@@ -608,8 +602,6 @@ class CodeActSession:
         except Exception as exc:
             if state.exception is None:  # Don't overwrite caller-set value
                 state.exception = type(exc).__name__
-            if isinstance(exc, AdmissionQueueFullError):
-                state.is_final = True
             raise
         finally:
             event_manager.add(
@@ -666,7 +658,7 @@ class CodeActStrategy(CompositeStrategy):
 
     Configuration (fields of CodeActConfig, passed via config=):
         max_iterations: Maximum number of tool call iterations
-        max_retries: Error budget; LLM API errors count only while consecutive
+        max_retries: Error budget; errors count only while consecutive
 
     Example:
         @strategy(CodeActStrategy())
@@ -719,14 +711,17 @@ class CodeActStrategy(CompositeStrategy):
         self.error_formatter = error_formatter
         self.on_text_only = on_text_only
 
-    def _build_sampling_kwargs(self) -> dict[str, Any]:
-        """Build sampling kwargs for llm calls, excluding None values."""
-        return build_sampling_kwargs(self.config)
-
     @property
     def name(self) -> str:
         """Strategy name."""
         return "CODEACT"
+
+    @property
+    def llm_requirements(self) -> Any:
+        """CodeAct passes its tools on every call, so the model must support tools."""
+        from nooa.llm.requirements import Need
+
+        return Need.TOOLS
 
     def _get_truncation_config(self, runtime: RuntimeServices) -> Any:
         """Get the active runtime config, including method-level overrides."""
@@ -737,12 +732,6 @@ class CodeActStrategy(CompositeStrategy):
         from nooa.default_context_view import CodeActView
 
         return CodeActView()
-
-    async def sandbox_context(self, runtime: RuntimeServices) -> str:
-        """Render the active sandbox constraints as an agent-facing context block."""
-        from nooa.runtime.sandbox.context_block import render_sandbox_block
-
-        return render_sandbox_block(self.config.sandbox, cell_timeout=self.config.cell_timeout)
 
     async def execution_context(self, runtime: RuntimeServices) -> str:
         """Generate execution context block showing available imports and types.
@@ -1074,42 +1063,6 @@ Standard Python builtins and agent instance (`self`) are available."""
         """
         ...
 
-    def _create_sandbox_executor(
-        self, runtime: RuntimeServices, call: "CurrentCall", builtins: dict[str, Any]
-    ) -> Any:
-        """Build the per-session sandboxed executor (fails closed on unavailable guards)."""
-        from nooa.runtime.sandbox.executor import SandboxedExecutor
-
-        # ``_call`` is referenced by prefill/introspection cells (doc(_call.return_type));
-        # inject it alongside the framework builtins so the worker namespace has it.
-        framework_builtins = {**builtins, "_call": call}
-        max_media = getattr(
-            getattr(runtime.truncation_config, "media_capture", None),
-            "max_attachments_per_execution",
-            None,
-        )
-        return SandboxedExecutor(
-            runtime.agent,
-            self.config.sandbox,
-            cell_timeout=self.config.cell_timeout,
-            framework_builtins=framework_builtins,
-            restrictions=self.config.restrictions,
-            max_error=runtime.truncation_config.capture.max_error,
-            error_tail=runtime.truncation_config.capture.tail,
-            max_media_attachments=max_media,
-        )
-
-    async def _close_sandbox(self, session: "CodeActSession") -> None:
-        """Tear down the session's sandbox worker, if any."""
-        executor = getattr(session, "sandbox_executor", None)
-        if executor is None:
-            return
-        session.sandbox_executor = None
-        try:
-            await executor.aclose()
-        except Exception as exc:  # noqa: BLE001 - teardown must not mask the result
-            logger.debug(f"[CODEACT] sandbox teardown error (ignored): {exc}")
-
     async def execute(self, runtime: RuntimeServices, call: "CurrentCall") -> Any:
         """Execute CodeAct strategy with two-tool approach.
 
@@ -1131,33 +1084,21 @@ Standard Python builtins and agent instance (`self`) are available."""
         owned :class:`~nooa.runtime.execution_namespace.ExecutionNamespace`
         from :meth:`Agent.execution_namespace_for(call)
         <nooa.agent.Agent.execution_namespace_for>` (called once per call; a
-        fresh namespace per call by default). The sandbox backend keeps its
-        worker's namespace.
+        fresh namespace per call by default).
         """
-        # Guarantee the sandbox worker is torn down on EVERY exit — including the
-        # GenerationError paths inside the loop — not just the success returns.
-        session_holder: dict[str, Any] = {}
-        # The sandbox backend keeps its worker's namespace.
-        inprocess = self.config.execution_backend == "inprocess"
-        call.execution_namespace = None
-        try:
-            with (
-                enter_call_namespace(runtime.agent, call) if inprocess else contextlib.nullcontext()
-            ) as namespace:
-                call.execution_namespace = namespace
-                return await self._run_generation(runtime, call, session_holder)
-        finally:
-            session = session_holder.get("session")
-            if session is not None:
-                await self._close_sandbox(session)
+        # model_construct/model_copy can bypass Pydantic validation.
+        # Never turn a retained legacy isolation request into in-process execution.
+        self.config._check_removed_sandbox_options(vars(self.config))
+        with enter_call_namespace(runtime.agent, call) as namespace:
+            call.execution_namespace = namespace
+            return await self._run_generation(runtime, call)
 
     async def _run_generation(
         self,
         runtime: RuntimeServices,
         call: "CurrentCall",
-        session_holder: dict[str, Any],
     ) -> Any:
-        """Body of :meth:`execute`; ``session_holder`` receives the session for teardown."""
+        """Body of :meth:`execute` within the call's owned namespace."""
         # Return type is pre-resolved by _execute_with_generation (handles PEP 563).
         return_type = call.return_type
         if return_type is None:
@@ -1176,17 +1117,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                 LoopGuard(self.config.loop_guard) if self.config.loop_guard is not None else None
             ),
         )
-        # Publish to the caller so execute()'s finally can tear down the worker.
-        session_holder["session"] = session
-
         session.execution_namespace = call.execution_namespace
         if session.execution_namespace is not None:
             # The cells' globals (seeded with the caller's session_locals).
             session.session_locals = session.execution_namespace.globals
-        elif call.session_locals is not None:
-            # Sandbox: the worker owns the cells' namespace; the parent-side
-            # lookups (tool names, a return_result variable name) read the seed.
-            session.session_locals.update(call.session_locals)
         # Expose this live dictionary to dynamic context renderers. Unlike
         # call.session_locals, this also receives names defined by model cells.
         call.execution_locals = session.session_locals
@@ -1198,12 +1132,6 @@ Standard Python builtins and agent instance (`self`) are available."""
             if session.execution_namespace is not None:
                 builtins["Out"] = session.out_accessor
                 session.execution_namespace.update_framework(self._framework_bindings(runtime))
-
-            # Sandbox backend: create the per-session guarded executor. Fails
-            # closed here (before any cell) if a requested guardrail can't be
-            # enforced; the worker itself is forked lazily on the first cell.
-            if self.config.execution_backend == "sandbox":
-                session.sandbox_executor = self._create_sandbox_executor(runtime, call, builtins)
 
             tools = self._build_tools(return_type, call.method_name)
 
@@ -1253,15 +1181,9 @@ Standard Python builtins and agent instance (`self`) are available."""
                 parent_generation_id,
                 turn_number,
             ) as turn_state:
-                # Use "auto" for tool_choice - "required" can cause 500 errors
-                # on some models (e.g., Nemotron) when there's conversation events
-                tool_choice = "auto"
-
                 logger.debug(
                     f"[CODEACT] Loop iteration: iter={session.iteration}/{session.max_iterations}, "
-                    f"err={session.error_count}/{session.max_retries}, "
-                    f"api_err={session.consecutive_api_errors}/{session.max_retries}, "
-                    f"tool_choice={tool_choice}"
+                    f"err={session.error_count}/{session.max_retries}"
                 )
 
                 response = None
@@ -1271,67 +1193,26 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # so events added in prior iterations change what the LLM sees.
                     response, event_id = await runtime.generate(
                         tools=tools,
-                        tool_choice=tool_choice,
-                        **self._build_sampling_kwargs(),
                     )
-                except TERMINAL_LLM_ERRORS:
-                    # Admission rejections (including queue overflow) are
-                    # application policy decisions, not provider faults that
-                    # another strategy retry can repair.
-                    turn_state.is_final = True
-                    # The call ends here, so keep what its cells changed.
-                    write_back_session_locals(call)
-                    raise
+                except OutputLimit as e:
+                    # The reply was cut off; the runtime keeps its partial text
+                    # in history. Handled with the cut-off replies below.
+                    response = _cut_off_reply(e)
                 except ContextAssemblyError:
                     # Assembly is deterministic local code; retrying repeats the failure.
                     turn_state.is_final = True
                     raise
+                except Exception:
+                    # A model failure (the LLM class already retried what can
+                    # be retried) or local code such as middleware: another
+                    # strategy turn repeats it, so the call ends here and
+                    # keeps what its cells changed.
+                    turn_state.is_final = True
+                    write_back_session_locals(call)
+                    raise
 
-                except Exception as e:
-                    # LLM API errors (rate limits, connection errors, timeouts, etc.)
-                    # Note: unifiedllm already has retry logic with exponential backoff
-                    # for 429, 500, 502, 503, 504 errors. This handles cases where
-                    # all retries are exhausted or the error is not retryable.
-                    # Only consecutive failures count: a transient endpoint error
-                    # followed by a successful call must not eat into the budget
-                    # for the rest of a long turn.
-                    session.record_api_error()
-                    error_name = type(e).__name__
-                    cause_parts = []
-                    exc: BaseException | None = e
-                    seen_ids: set[int] = set()
-                    while exc is not None and id(exc) not in seen_ids:
-                        seen_ids.add(id(exc))
-                        cause_parts.append(f"{type(exc).__name__}: {exc}")
-                        exc = exc.__cause__ or exc.__context__
-                    cause_chain = " <- ".join(cause_parts)
-                    error_msg = (
-                        f"LLM API error (attempt {session.consecutive_api_errors}/{session.max_retries}): "
-                        f"{cause_chain}"
-                    )
-                    get_harness_metrics().llm_api_error(cause_chain[:500])
-                    runtime.event_manager.add(Error(content=error_msg))
-                    logger.warning(
-                        f"[CODEACT] LLM API error (iter={session.iteration}, "
-                        f"api_err={session.consecutive_api_errors}): "
-                        f"{cause_chain}",
-                        exc_info=True,
-                    )
-                    turn_state.exception = error_name
-                    if session.api_errors_exhausted():
-                        turn_state.is_final = True
-                        raise GenerationError(
-                            f"LLM API error after {session.max_retries} retries. "
-                            f"Original error: {error_name}: {e}"
-                        ) from e
-
-                # Skip rest of turn if LLM call failed
-                if response is None:
-                    continue
-                session.reset_api_errors()
-
-                # Output-limit responses are incomplete even when they carry
-                # partial text. Preserve the exact LLMResponse in history, but
+                # Cut-off replies (``OutputLimit``) are incomplete even when they carry
+                # partial text. The partial turn stays in history, but
                 # never run a cut-off tool call or let a text-only handler
                 # accept cut-off text as a result. Empty turns are filtered
                 # from provider projection.
@@ -1363,25 +1244,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         runtime.event_manager.add(Feedback(content=nudge))
                         continue
                     turn_state.is_final = True
-                    raise GenerationError(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
-
-                # A provider-declared error is incomplete even if it includes
-                # partial text. Preserve that output for diagnostics, but do
-                # not let a text-only handler turn it into a successful result.
-                if response.finish_reason == "error":
-                    session.record_error()
-                    if not response.content and not response.tool_calls:
-                        get_harness_metrics().empty_response()
-                    runtime.event_manager.add(
-                        DebugTrace(content=f"Failed response: {_response_debug_details(response)}")
-                    )
-                    turn_state.is_final = True
-                    if response.refused:
-                        raise ProviderRefusalError(
-                            PROVIDER_REFUSAL_MESSAGE.format(reason=response.provider_finish_reason),
-                            provider_finish_reason=response.provider_finish_reason,
-                        )
-                    raise GenerationError("The model returned an incomplete response.")
+                    raise OutputTokensExhausted(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
 
                 # A plain-text reply that finishes cut-off text is marked, so the
                 # text-only handler knows the earlier parts are in history (they
@@ -1504,7 +1367,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         get_harness_metrics().text_only_loop_abort()
                         preview = _text if _has_text else "(empty)"
                         turn_state.is_final = True
-                        raise GenerationError(
+                        raise TextOnlyLimitExceeded(
                             f"CodeAct aborted: LLM returned plain text without a tool call "
                             f"{session.consecutive_text_only} times in a row "
                             f"(max_consecutive_text_only={max_text_only}) for "
@@ -1736,8 +1599,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         if num_tool_calls > 1:
             logger.debug(f"[CODEACT] Processing {num_tool_calls} tool calls sequentially")
 
-        llm_response = runtime.event_manager.get(event_id) if not preserve_llm_response else None
-        llm_response_id = getattr(llm_response, "id", None)
+        llm_response = runtime.event_manager.get(event_id)
+        llm_response_id = llm_response.id if llm_response and not preserve_llm_response else None
 
         # Process each tool call in order, stopping at the first error.
         # If one cell fails, subsequent cells likely depend on its output
@@ -1748,6 +1611,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                 result = await self._process_guarded_tool_call(
                     tool_call, runtime, builtins, session, call, return_type, llm_response_id
                 )
+            except TERMINAL_LLM_ERRORS:
+                raise
             except GenerationError:
                 # An exhausted return_result ends the generation from inside
                 # this call (which records its own error result); the calls
@@ -1756,6 +1621,18 @@ Standard Python builtins and agent instance (`self`) are available."""
                     _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
                 )
                 raise
+            except Exception:
+                # Infrastructure errors must still propagate, but leave a
+                # complete account of this response before doing so.
+                try:
+                    # A reset discards the response and its pending calls together.
+                    if llm_response is not None and runtime.event_manager.get(llm_response.id):
+                        self._skip_remaining_tool_calls(
+                            _ToolCallsResult(), tool_calls, index, runtime, llm_response_id
+                        )
+                except Exception:
+                    logger.exception("Failed to record tool-call failure")
+                raise
             if result is not None:  # failed or finished: the calls after it do not run
                 return self._skip_remaining_tool_calls(
                     result, tool_calls, index, runtime, llm_response_id
@@ -1763,6 +1640,27 @@ Standard Python builtins and agent instance (`self`) are available."""
 
         # All tool calls processed without completion or error-break
         return _ToolCallsResult()
+
+    @staticmethod
+    def _record_tool_call_failure(runtime: RuntimeServices, event_id: str, exc: Exception) -> None:
+        """Record an escaping error without rewriting a visible cell receipt."""
+        manager = runtime.event_manager
+        event = manager.get(event_id)
+        if event is None:
+            return  # History was cleared while the call was running.
+        assert isinstance(event, ToolCallEvent)
+        content = f"Tool call failed: {exception_chain(exc, limit=TOOL_FAILURE_TEXT_LIMIT)}"
+        receipt = event.result
+        manager.update(
+            event_id,
+            result=ToolResult(
+                tool_call_id=event.tool_call_id,
+                content=receipt.content if receipt is not None else content,
+                result_status=ResultStatus.ERROR,
+            ),
+        )
+        if receipt is not None:
+            manager.add(Error(content=content))
 
     async def _process_guarded_tool_call(
         self,
@@ -2038,16 +1936,41 @@ Standard Python builtins and agent instance (`self`) are available."""
             return _ToolCallsResult()
 
         # Add ToolCallEvent to record the tool call (result will be nested later)
-        tool_call_event_id = runtime.event_manager.add(
-            ToolCallEvent(
-                tool_call_id=tool_call.id,
-                name=tool_call.name,
-                arguments=args,
-                llm_response_id=llm_response_id,
-                result=None,  # Will be updated after execution
-            )
+        event = ToolCallEvent(
+            tool_call_id=tool_call.id,
+            name=tool_call.name,
+            arguments=args,
+            llm_response_id=llm_response_id,
+            result=None,
         )
+        tool_call_event_id = runtime.event_manager.add(event)
 
+        try:
+            return await self._execute_recorded_tool_call(
+                tool_call, args, runtime, builtins, session, call, return_type, tool_call_event_id
+            )
+        except TERMINAL_LLM_ERRORS:
+            raise
+        except GenerationError:
+            raise  # The exhausted call already recorded its result.
+        except Exception as exc:
+            try:
+                self._record_tool_call_failure(runtime, event.id, exc)
+            except Exception:
+                logger.exception("Failed to record tool-call failure")
+            raise
+
+    async def _execute_recorded_tool_call(
+        self,
+        tool_call: Any,
+        args: dict[str, Any],
+        runtime: RuntimeServices,
+        builtins: dict[str, Any],
+        session: CodeActSession,
+        call: "CurrentCall",
+        return_type: Any,
+        tool_call_event_id: str,
+    ) -> _ToolCallsResult | None:
         # A provider return_result call without such a tool: the builtin's arguments.
         alias = (
             self._return_result_alias(args, return_type)
@@ -2285,6 +2208,12 @@ Standard Python builtins and agent instance (`self`) are available."""
             finally:
                 _current_cell.reset(token)
 
+        # The harness accepted and ran this cell, so the error budget starts
+        # again: max_retries counts errors in a row, and a few invalid calls
+        # far apart in a long run must not end it. An error raised by the code
+        # is the cell's output, not a harness error.
+        session.reset_errors()
+
         # Determine final status
         final_status = ResultStatus.ERROR if result.error else ResultStatus.COMPLETE
 
@@ -2292,11 +2221,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         hm = get_harness_metrics()
         hm.exec_python(success=not result.error)
         if result.error:
-            error_type = (
-                result.error.original_type
-                if isinstance(result.error, SandboxExecutionError)
-                else type(result.error).__name__
-            )
+            error_type = type(result.error).__name__
             hm.exec_error(error_type, str(result.error)[:500], session.iteration, code[:200])
 
         # Preserve the already-rendered receipt and update only lifecycle status.
@@ -2452,10 +2377,6 @@ Standard Python builtins and agent instance (`self`) are available."""
                 images=result.images,
             )
         )
-
-        # Nested generation can return a policy error inside ExecutionResult.
-        # Keep the cell trace, but do not ask the model to retry an overload.
-        _raise_if_admission_queue_full(result.error)
 
         logger.debug(
             f"[CODEACT] execute_python complete. "
@@ -2698,7 +2619,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 # max_retries counts errors (N of them end the run): N-1 retries.
                 budget = max(session.max_retries - 1, 0)
             if attempts > budget:
-                raise GenerationError(
+                raise ResultValidationLimitExceeded(
                     f"return_result validation failed after {attempts} attempts "
                     f"({budget} retries allowed).\n"
                     f"Last error:\n{error_msg}"
@@ -3133,7 +3054,8 @@ Standard Python builtins and agent instance (`self`) are available."""
             """
             return ""
 
-        return Tool(
+        return Tool.from_callable(
+            execute_python,
             name=self._python_tool_name(),
             description=(
                 "Execute Python code in the agent's environment. "
@@ -3142,8 +3064,6 @@ Standard Python builtins and agent instance (`self`) are available."""
                 "(see Execution Context). "
                 "Use `return <value>` to capture results."
             ),
-            callable=execute_python,
-            parameters_model=None,  # Auto-generate from callable signature
         )
 
     def _is_pydantic_compatible(self, return_type: Any) -> bool:
@@ -3340,10 +3260,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                     f"to pass computed results directly."
                 )
 
-        return Tool(
+        return Tool.from_callable(
+            return_result,
             name="return_result",
             description=description,
-            callable=return_result,
             parameters_model=ReturnResultModel,
         )
 
@@ -3374,7 +3294,11 @@ Standard Python builtins and agent instance (`self`) are available."""
         prefill = self.config.prefill
         if prefill is not None:
             truncation_config = self._get_truncation_config(runtime)
-            inspect_code = prefill.get_code(call, config=truncation_config)
+            from nooa.strategies.prefill import with_agent
+
+            inspect_code = prefill.get_code(
+                with_agent(call, runtime.agent), config=truncation_config
+            )
 
             if inspect_code:
                 from nooa.strategies.prefill import warn_on_prefill_truncation
@@ -3497,7 +3421,6 @@ Standard Python builtins and agent instance (`self`) are available."""
             raise result.error
         if result.error:
             logger.warning(f"[CODEACT] Prefill ({prefill_type}) execution error: {result.error}")
-        _raise_if_admission_queue_full(result.error)
 
     async def _execute_code(
         self,
@@ -3550,21 +3473,12 @@ Standard Python builtins and agent instance (`self`) are available."""
             logger.warning(f"[CODEACT] Validation errors: {validation_errors}")
             return ExecutionResult(stdout="", error=Exception(error_msg), defined_methods={})
 
-        # Sandbox backend: the worker owns the persistent namespace and compiles
-        # its own helpers, so the cell goes to the guarded worker process. Routing
-        # through execute_code (rather than the executor directly) keeps the
-        # execute_python middleware, before/after_code_execution hooks and events.
-        run_kwargs: dict[str, Any]
-        if session.sandbox_executor is not None:
-            # Validation of restrictions and the cell guard still runs on the parent.
-            run_kwargs = {"sandbox_executor": session.sandbox_executor}
-        else:
-            # One compiler executes definitions once in the owned namespace.
-            run_kwargs = {
-                "builtins": builtins,
-                "execution_namespace": session.execution_namespace,
-                "framework_bindings": self._framework_bindings(runtime),
-            }
+        # One compiler executes definitions once in the owned namespace.
+        run_kwargs = {
+            "builtins": builtins,
+            "execution_namespace": session.execution_namespace,
+            "framework_bindings": self._framework_bindings(runtime),
+        }
 
         # Track this execution so debug tooling can report that
         # the agent is currently running a code cell (vs blocked on an LLM call).

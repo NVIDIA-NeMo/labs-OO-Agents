@@ -241,25 +241,6 @@ Examples:
     )
     parser.add_argument("-q", "--quiet", action="store_true", help="Quiet mode")
     parser.add_argument("--debug", action="store_true", help="Debug logging")
-    parser.add_argument(
-        "--http-logging",
-        type=str,
-        nargs="?",
-        const="tmp/debug_logs",
-        metavar="DIR",
-        help="Enable HTTP request logging to DIR (default: debug_logs)",
-    )
-    parser.add_argument(
-        "--http-logging-url-filter",
-        type=str,
-        default="nvidia.com",
-        help="URL filter for HTTP logging (default: nvidia.com)",
-    )
-    parser.add_argument(
-        "--http-logging-responses",
-        action="store_true",
-        help="Also save HTTP responses (larger files)",
-    )
     return parser.parse_args()
 
 
@@ -551,18 +532,6 @@ async def main_async():
 
     from .config import StrategyConfig, evaluator_from_config, load_config
 
-    # Enable HTTP logging BEFORE any LLM imports (must patch httpx first)
-    disable_http_logging = None
-    if args.http_logging:
-        from nooa.unifiedllm.http_logging import enable_http_request_logging
-
-        disable_http_logging = enable_http_request_logging(
-            output_dir=args.http_logging,
-            url_filter=args.http_logging_url_filter,
-            save_responses=args.http_logging_responses,
-            verbose=not args.quiet,
-        )
-
     # Configure logging
     if args.debug:
         logging.basicConfig(level=logging.DEBUG, format="%(name)s: %(message)s")
@@ -752,10 +721,6 @@ async def main_async():
     finally:
         if watchdog:
             watchdog.stop()
-
-    # Cleanup HTTP logging
-    if disable_http_logging:
-        disable_http_logging()
 
 
 def main():

@@ -31,6 +31,7 @@ from nooa_atom.agent import (
     TerminalCommandOutput,
     TerminalCommandStarted,
 )
+from nooa_atom.limits import AtomLimits
 from nooa_atom.session.items import (
     AgentEventUpdate,
     CancelledUpdate,
@@ -43,14 +44,16 @@ from nooa_atom.session.items import (
     TitleChangedUpdate,
     TurnEndedUpdate,
     TurnStartedUpdate,
+    Usage,
 )
 from nooa_atom.session.session import Session
 
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent
 from nooa.events import LLMResponse, PythonOutput, Summary
 from nooa.interactive import AgentMessage, Done, NeedInput, Waiting
-from nooa.llm_types import AssistantReasoning, LLMUsage
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm import Reasoning
+from nooa.llm.testing import FAKE_CAPABILITIES, fake_llm
+from nooa.llm_types import LLMUsage
 
 
 class _FakeSession:
@@ -65,10 +68,12 @@ class _FakeSession:
         self.id = session_id
         self._agent = agent
         self.info = SessionInfo(id=session_id)
+        self._turn_usage = Usage.zero()
         self.listeners: list[Any] = []
         self.handle = SimpleNamespace(update_usage=lambda usage: None)
         self._emit = self.emit
         self._pending_model = None
+        self._llm_factory = None
         agent.event_manager.on("*", self._on_agent_event)
 
     def _on_agent_event(self, event: Any) -> None:
@@ -91,6 +96,12 @@ class _FakeSession:
 
     def model_info(self) -> Any:
         return Session.model_info(self)  # type: ignore[arg-type]
+
+    def _can_reload(self) -> bool:
+        return Session._can_reload(self)  # type: ignore[arg-type]
+
+    def limits(self) -> Any:
+        return Session.limits(self)  # type: ignore[arg-type]
 
     def _next_llm(self) -> Any:
         return Session._next_llm(self)  # type: ignore[arg-type]
@@ -132,7 +143,7 @@ def _ack_meta(update: object) -> dict[str, Any]:
 
 @pytest.mark.parametrize("tool_name", ["execute_python", "python_cell"])
 async def test_bridge_preserves_message_tool_and_usage_order(tmp_path, tool_name):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -217,7 +228,7 @@ async def test_bridge_preserves_message_tool_and_usage_order(tmp_path, tool_name
 async def test_the_usage_update_carries_the_token_totals(tmp_path):
     from nooa_atom.session.items import Usage
 
-    llm = FakeLLMClient()
+    llm = fake_llm()
     agent = AtomAgent(llm=llm, cwd=tmp_path)
     client = _RecordingClient()
     session = _FakeSession(agent, "session-1")
@@ -235,7 +246,7 @@ async def test_the_usage_update_carries_the_token_totals(tmp_path):
 
 
 async def test_the_python_card_names_its_code_like_the_shell_card(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
     long_line = "total = " + " + ".join(str(n) for n in range(40))
@@ -269,7 +280,7 @@ async def test_the_python_card_names_its_code_like_the_shell_card(tmp_path):
 
 
 async def test_bridge_marks_failed_python_output(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -308,7 +319,7 @@ async def test_bridge_marks_failed_python_output(tmp_path):
 
 
 async def test_bridge_retains_python_source_when_interrupted(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -340,8 +351,7 @@ async def test_bridge_retains_python_source_when_interrupted(tmp_path):
 
 
 async def test_bridge_omits_usage_when_context_window_is_unknown(tmp_path):
-    llm = FakeLLMClient()
-    cast(Any, llm)._context_window = None
+    llm = fake_llm(capabilities=FAKE_CAPABILITIES.model_copy(update={"context_window": None}))
     agent = AtomAgent(llm=llm, cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
@@ -366,7 +376,7 @@ async def test_bridge_omits_usage_when_context_window_is_unknown(tmp_path):
     # UsageUpdate. Without this, `return` at the top of _on_llm_response passes
     # both halves — an AgentMessageChunk control comes from a different handler
     # and cannot tell "the guard works" from "usage never fires".
-    sized = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    sized = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     sized_client = _RecordingClient()
     sized_bridge = ACPEventBridge(_FakeSession(sized, "session-2"), sized_client)  # type: ignore[arg-type]
     sized.event_manager.add(
@@ -379,7 +389,7 @@ async def test_bridge_omits_usage_when_context_window_is_unknown(tmp_path):
 
 
 async def test_bridge_emits_structured_file_edit(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
     path = str(tmp_path / "example.py")
@@ -417,7 +427,7 @@ async def test_bridge_emits_structured_file_edit(tmp_path):
 
 
 async def test_bridge_emits_terminal_lifecycle(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -527,7 +537,7 @@ class _BlockingClient(_RecordingClient):
 
 
 async def test_cancelled_flush_does_not_stop_update_pump(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _BlockingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
     agent.event_manager.add(AgentMessage(content="First"))
@@ -557,7 +567,7 @@ async def test_a_failed_update_does_not_silence_the_session_for_good(tmp_path):
     on every future flush — the agent kept running turns, at full cost, that
     the client never saw.
     """
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
 
     class _FlakyClient:
         def __init__(self) -> None:
@@ -591,7 +601,7 @@ async def test_a_failed_update_does_not_silence_the_session_for_good(tmp_path):
 
 async def test_a_cancelled_command_reads_as_cancellation_not_a_crash(tmp_path):
     """The client must see the user's action, not a Python exception name."""
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -623,7 +633,7 @@ async def test_bare_expression_result_is_shown_not_reported_as_no_output(tmp_pat
     means the client is told there was no output while the agent reasons from
     one.
     """
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -646,6 +656,161 @@ async def test_bare_expression_result_is_shown_not_reported_as_no_output(tmp_pat
     await bridge.close()
 
 
+# A client's WebSocket default (1 MiB) closed the session on multi-megabyte
+# Out[n] cards (#685); one value card stays far below it.
+_VALUE_CARD_BUDGET = 64 * 1024
+
+
+def _wrapped(value: Any, depth: int) -> Any:
+    """``value`` inside ``depth`` one-item lists: small as data, wide once indented."""
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        list(range(1_000_000)),
+        {f"k{i}": i for i in range(200_000)},
+        [[i] for i in range(100_000)],
+        dict.fromkeys(range(500), "y" * 9_000),
+        ["\u20ac\U0001f600" * 5_000] * 200,
+        _wrapped(list(range(950)), 15),
+    ],
+    ids=[
+        "long_list",
+        "wide_dict",
+        "nested_lists",
+        "medium_strings",
+        "multibyte_strings",
+        "deep_layout",
+    ],
+)
+async def test_a_large_value_card_is_bounded_as_a_whole(tmp_path, value):
+    """Every string being capped is not enough: a container is bounded in total."""
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
+    client = _RecordingClient()
+    bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
+
+    agent.event_manager.add(
+        ToolCallEvent(tool_call_id="t1", name="execute_python", arguments={"code": "x"})
+    )
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="t1",
+            execution_status=ResultStatus.COMPLETE,
+            execution_count=1,
+            value=value,
+        )
+    )
+    await bridge.flush()
+
+    card = next(u for _, u in client.updates if isinstance(u, ToolCallProgress))
+    wire = card.model_dump_json(by_alias=True, exclude_none=True).encode()
+    assert len(wire) <= _VALUE_CARD_BUDGET, len(wire)
+    text = "".join(str(update) for _, update in client.updates)
+    assert "Out[1]: " in text and ("len=" in text or "omitted" in text), text[-500:]
+    await bridge.close()
+
+
+async def test_the_value_card_bound_is_the_agents_atom_limits(tmp_path):
+    """``AtomLimits.acp_value_chars`` set on the agent is the bound in force."""
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path, configs=[AtomLimits(acp_value_chars=100)])
+    client = _RecordingClient()
+    bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
+    agent.event_manager.add(
+        ToolCallEvent(tool_call_id="t1", name="execute_python", arguments={"code": "x"})
+    )
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="t1",
+            execution_status=ResultStatus.COMPLETE,
+            execution_count=1,
+            value=list(range(1_000)),
+        )
+    )
+    await bridge.flush()
+
+    card = next(u for _, u in client.updates if isinstance(u, ToolCallProgress))
+    value = card.content[-1].content.text.split("Out[1]: ", 1)[1]
+    assert "len=1000" in value and len(value) < 1_000, value  # the default shows all 1,000
+    await bridge.close()
+
+
+async def test_a_mirrored_value_card_uses_the_childs_atom_limits(tmp_path):
+    """A child's card is bounded by the child's limits, not the parent's."""
+    parent_agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
+    child_agent = AtomAgent(llm=fake_llm(), cwd=tmp_path, configs=[AtomLimits(acp_value_chars=100)])
+    parent = _FakeSession(parent_agent, "parent")
+    child = _FakeSession(child_agent, "child-1")
+    client = _RecordingClient()
+    bridge = ACPEventBridge(
+        parent,  # type: ignore[arg-type]
+        client,  # type: ignore[arg-type]
+        resolve_child=lambda child_id: child if child_id == "child-1" else None,
+    )
+    parent.emit(
+        ChildCreatedUpdate(
+            session_id="parent", child_id="child-1", name="helper", depth=1, retained=False
+        )
+    )
+    for agent in (parent_agent, child_agent):
+        agent.event_manager.add(
+            ToolCallEvent(tool_call_id="c1", name="execute_python", arguments={"code": "x"})
+        )
+        agent.event_manager.add(
+            PythonOutput(
+                tool_call_id="c1",
+                execution_status=ResultStatus.COMPLETE,
+                execution_count=1,
+                value=list(range(1_000)),
+            )
+        )
+    await bridge.flush()
+
+    values = {
+        u.tool_call_id: u.content[-1].content.text.split("Out[1]: ", 1)[1]
+        for _, u in client.updates
+        if isinstance(u, ToolCallProgress)
+    }
+    assert "len=" not in values["c1"], values["c1"][-200:]  # the parent's 10,000: whole
+    assert "len=1000" in values["child-1:c1"] and len(values["child-1:c1"]) < 1_000
+    await bridge.close()
+    await parent_agent.aclose()
+    await child_agent.aclose()
+
+
+def test_an_acp_value_bound_below_the_snapshot_minimum_is_rejected():
+    """Below 4 a non-string value cannot be captured, so the card would never finish."""
+    with pytest.raises(ValueError, match="acp_value_chars must be >= 4"):
+        AtomLimits(acp_value_chars=3)
+    assert AtomLimits(acp_value_chars=4).acp_value_chars == 4
+
+
+async def test_a_small_value_card_shows_the_whole_value(tmp_path):
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
+    client = _RecordingClient()
+    bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
+
+    agent.event_manager.add(
+        ToolCallEvent(tool_call_id="t1", name="execute_python", arguments={"code": "x"})
+    )
+    agent.event_manager.add(
+        PythonOutput(
+            tool_call_id="t1",
+            execution_status=ResultStatus.COMPLETE,
+            execution_count=1,
+            value={"a": 1, "b": [1, 2, 3], "c": "text"},
+        )
+    )
+    await bridge.flush()
+
+    text = "".join(str(update) for _, update in client.updates)
+    assert "Out[1]: {'a': 1, 'b': [1, 2, 3], 'c': 'text'}" in text, text
+    await bridge.close()
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -658,7 +823,7 @@ async def test_bare_expression_result_is_shown_not_reported_as_no_output(tmp_pat
 )
 async def test_a_turn_result_is_not_shown_as_out(tmp_path, value):
     """``return_result(...)`` ends the turn; its value is not output for the card."""
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -688,7 +853,7 @@ async def test_synthetic_text_replies_are_not_rendered_as_python_runs(tmp_path):
     Nothing was executed, so surfacing it as a Python tool call shows the user
     a run that never happened, with their model's prose commented out inside.
     """
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -708,7 +873,7 @@ async def test_synthetic_text_replies_are_not_rendered_as_python_runs(tmp_path):
 
 async def test_an_unfinished_tool_call_does_not_leak_for_the_session(tmp_path):
     """Closing the bridge must not leave a card spinning or state retained."""
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -739,7 +904,7 @@ async def test_a_cancelled_tool_card_is_titled_cancelled(tmp_path):
     a technical-sounding failure and had to expand the card to learn it was
     their own action.
     """
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -757,7 +922,7 @@ async def test_a_cancelled_tool_card_is_titled_cancelled(tmp_path):
 
 async def test_a_force_closed_terminal_card_keeps_what_it_streamed(tmp_path):
     """Cancelling a running command closes its card with its output so far, then the reason."""
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
 
@@ -784,7 +949,7 @@ async def test_a_dead_pump_fails_flush_instead_of_hanging(tmp_path):
     marker and never observed the task, so it blocked forever, and close()
     flushes before awaiting the pump, hanging session teardown too.
     """
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
 
     class _DyingClient:
         async def session_update(self, session_id: str, update: object, **kwargs) -> None:
@@ -857,7 +1022,7 @@ async def test_a_root_turn_always_ends_with_reply_text(make_session, code, expec
 @pytest.fixture
 async def bridged(tmp_path):
     """An Atom agent behind a fake session, bridged to a recording client."""
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     session = _FakeSession(agent)
     client = _RecordingClient()
     bridge = ACPEventBridge(session, client)  # type: ignore[arg-type]
@@ -1081,7 +1246,7 @@ async def test_reasoning_becomes_thought_chunks(bridged):
     agent, _session, client, bridge = bridged
     agent.event_manager.add(
         LLMResponse(
-            parts=(AssistantReasoning(text="Check the tests first."),),
+            parts=(Reasoning(text="Check the tests first."),),
             usage=LLMUsage(input_tokens=5, output_tokens=5),
         )
     )
@@ -1150,8 +1315,8 @@ async def test_messages_from_other_senders_are_echoed_as_user_chunks(bridged):
 
 
 async def test_tool_cards_of_a_child_are_mirrored_under_the_childs_id(tmp_path):
-    parent_agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
-    child_agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    parent_agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
+    child_agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     parent = _FakeSession(parent_agent, "parent")
     child = _FakeSession(child_agent, "child-1")
     client = _RecordingClient()
@@ -1207,8 +1372,8 @@ async def test_tool_cards_of_a_child_are_mirrored_under_the_childs_id(tmp_path):
     ids=["cancelled", "failed-turn"],
 )
 async def test_ending_the_parents_turn_leaves_a_mirrored_childs_cards_open(tmp_path, update):
-    parent_agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
-    child_agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    parent_agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
+    child_agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     parent = _FakeSession(parent_agent, "parent")
     child = _FakeSession(child_agent, "child-1")
     client = _RecordingClient()
@@ -1276,7 +1441,7 @@ async def test_usage_includes_cost_attributed_from_children(bridged):
 
 
 async def test_a_resumed_sessions_cost_continues_from_what_it_already_spent(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     session = _FakeSession(agent)
     session.info.usage.cost_usd = 2.0  # spent before this bridge was attached
     client = _RecordingClient()
@@ -1292,7 +1457,7 @@ async def test_a_resumed_sessions_cost_continues_from_what_it_already_spent(tmp_
 
 
 async def test_a_grandchild_is_announced_before_its_mirrored_cards(tmp_path):
-    agents = {name: AtomAgent(llm=FakeLLMClient(), cwd=tmp_path) for name in ("p", "c", "g")}
+    agents = {name: AtomAgent(llm=fake_llm(), cwd=tmp_path) for name in ("p", "c", "g")}
     parent = _FakeSession(agents["p"], "parent")
     sessions = {
         "child-1": _FakeSession(agents["c"], "child-1"),
@@ -1353,7 +1518,7 @@ async def test_a_long_message_goes_out_as_chunks_under_the_websocket_limit(tmp_p
     from acp import text_block, update_user_message
     from nooa_atom.acp.event_bridge import MAX_CHUNK_CHARS
 
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent, "session-1"), client)  # type: ignore[arg-type]
     # Worst case for the wire size: every character needs a six-byte escape.
@@ -1403,7 +1568,7 @@ async def test_input_ack_failure_is_not_shown_and_explicit_retry_preserves_ids(
     from acp import text_block, update_agent_message
     from nooa_atom.acp.event_bridge import pool_input_event
 
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
 
     class FlakyClient(_RecordingClient):
         fail = True
@@ -1462,7 +1627,7 @@ async def test_input_ack_failure_is_not_shown_and_explicit_retry_preserves_ids(
 async def test_pump_death_fails_input_ack_and_late_registration(tmp_path, ack_in_flight):
     from acp import text_block, update_agent_message
 
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
 
     class DyingClient:
         async def session_update(self, session_id, update, **kwargs):
@@ -1492,7 +1657,7 @@ async def test_pump_death_fails_input_ack_and_late_registration(tmp_path, ack_in
 
 
 async def test_abandoned_input_and_flush_failures_do_not_leak_future_exceptions(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
 
     class FailingClient(_BlockingClient):
         async def session_update(self, session_id, update, **kwargs):
@@ -1625,7 +1790,7 @@ async def test_cancelled_pool_request_does_not_retract_consumed_ack(tmp_path, ph
     from nooa_atom.acp.server import AtomACPAgent
     from nooa_atom.session.items import Receipt
 
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     submitted = asyncio.Event()
     outcome = asyncio.get_running_loop().create_future()
 
@@ -1741,7 +1906,7 @@ async def test_evicted_unregistered_input_is_not_claimed_shown(bridged):
 @pytest.mark.parametrize("level", ["silent", "concise", "verbose"])
 @pytest.mark.parametrize("tool_name", ["execute_python", "python_cell"])
 async def test_activity_verbosity(tmp_path, level, tool_name):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     session = _FakeSession(agent)
     bridge = ACPEventBridge(session, cast(Client, client))
@@ -1768,7 +1933,7 @@ async def test_activity_verbosity(tmp_path, level, tool_name):
             value={"detail": "hidden"},
         )
     )
-    agent.event_manager.add(LLMResponse(parts=(AssistantReasoning(text="Long reasoning"),)))
+    agent.event_manager.add(LLMResponse(parts=(Reasoning(text="Long reasoning"),)))
     # Real collapse emission, not merely a manually added Summary event.
     agent.event_manager.collapse("1", "2", summary_text="Full recap\nMore recap")
     agent.event_manager.add(AgentMessage(content="User-facing answer\nStill visible"))
@@ -1827,7 +1992,7 @@ async def test_activity_verbosity(tmp_path, level, tool_name):
 
 @pytest.mark.parametrize("level", ["silent", "concise"])
 async def test_reduced_detail_ignores_setup_synthetic_and_truncation(tmp_path, level):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent), cast(Client, client))
     bridge.set_verbosity(level)
@@ -1848,7 +2013,7 @@ async def test_reduced_detail_ignores_setup_synthetic_and_truncation(tmp_path, l
 
 
 async def test_changing_detail_closes_open_cards_and_suppresses_late_output(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent), cast(Client, client))
     agent.event_manager.add(
@@ -1886,7 +2051,7 @@ async def test_changing_detail_closes_open_cards_and_suppresses_late_output(tmp_
 @pytest.mark.parametrize("level", ["silent", "concise", "verbose"])
 @pytest.mark.parametrize("kind", ["waiting", "need_input"])
 async def test_return_activity_does_not_hide_questions(tmp_path, level, kind):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     session = _FakeSession(agent)
     bridge = ACPEventBridge(session, cast(Client, client))
@@ -1922,7 +2087,7 @@ async def test_return_activity_does_not_hide_questions(tmp_path, level, kind):
 
 @pytest.mark.parametrize("level", ["silent", "concise"])
 async def test_reduced_child_activity_preserves_attribution(tmp_path, level):
-    agents = {name: AtomAgent(llm=FakeLLMClient(), cwd=tmp_path) for name in ("p", "c", "g")}
+    agents = {name: AtomAgent(llm=fake_llm(), cwd=tmp_path) for name in ("p", "c", "g")}
     parent = _FakeSession(agents["p"], "parent")
     sessions = {
         "child": _FakeSession(agents["c"], "child"),
@@ -1996,7 +2161,7 @@ async def test_reduced_child_activity_preserves_attribution(tmp_path, level):
     "status", [ResultStatus.COMPLETE, ResultStatus.ERROR, ResultStatus.CANCELLED]
 )
 async def test_rolling_python_output_keeps_full_detail_and_status(tmp_path, status):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent), cast(Client, client))
     bridge.set_verbosity("concise")
@@ -2048,7 +2213,7 @@ async def test_rolling_python_output_keeps_full_detail_and_status(tmp_path, stat
 
 @pytest.mark.parametrize("finish", ["cancel", "close", "silent", "verbose"])
 async def test_rolling_python_cleanup_finishes_display_and_ignores_late_output(tmp_path, finish):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent), cast(Client, client))
     bridge.set_verbosity("concise")
@@ -2086,7 +2251,7 @@ async def test_rolling_python_cleanup_finishes_display_and_ignores_late_output(t
 
 
 async def test_rolling_full_card_keeps_bounded_title_and_full_body(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent), cast(Client, client))
     bridge.set_verbosity("concise")
@@ -2118,7 +2283,7 @@ async def test_rolling_full_card_keeps_bounded_title_and_full_body(tmp_path):
 
 
 async def test_concise_replaces_one_full_card_and_clears_previous_output(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     session = _FakeSession(agent)
     bridge = ACPEventBridge(session, cast(Client, client))
@@ -2160,7 +2325,7 @@ async def test_concise_replaces_one_full_card_and_clears_previous_output(tmp_pat
 
 
 async def test_independent_child_results_do_not_replace_parent_card(tmp_path):
-    agents = {name: AtomAgent(llm=FakeLLMClient(), cwd=tmp_path) for name in ("p", "c")}
+    agents = {name: AtomAgent(llm=fake_llm(), cwd=tmp_path) for name in ("p", "c")}
     parent = _FakeSession(agents["p"], "parent")
     child = _FakeSession(agents["c"], "child")
     client = _RecordingClient()
@@ -2221,7 +2386,7 @@ async def test_independent_child_results_do_not_replace_parent_card(tmp_path):
     "boundary", ["done", "waiting", "need_input", "error", "cancelled", "turn_started", "verbosity"]
 )
 async def test_rolling_slot_resets_with_fresh_ids_and_ignores_late_results(tmp_path, boundary):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     session = _FakeSession(agent)
     bridge = ACPEventBridge(session, cast(Client, client))
@@ -2272,7 +2437,7 @@ async def test_rolling_slot_resets_with_fresh_ids_and_ignores_late_results(tmp_p
 
 
 async def test_child_turn_end_closes_only_its_rolling_card(tmp_path):
-    agents = {name: AtomAgent(llm=FakeLLMClient(), cwd=tmp_path) for name in ("p", "c")}
+    agents = {name: AtomAgent(llm=fake_llm(), cwd=tmp_path) for name in ("p", "c")}
     parent = _FakeSession(agents["p"], "parent")
     child = _FakeSession(agents["c"], "child")
     client = _RecordingClient()
@@ -2326,7 +2491,7 @@ async def test_child_turn_end_closes_only_its_rolling_card(tmp_path):
 
 
 async def test_reused_execution_id_cannot_pair_old_output_with_new_source(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     session = _FakeSession(agent)
     bridge = ACPEventBridge(session, cast(Client, client))
@@ -2370,7 +2535,7 @@ async def test_failed_rolling_start_recovery_opens_fresh_card(tmp_path):
                 raise ConnectionResetError("test send failure")
             await super().session_update(session_id, update, **kwargs)
 
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = FailOnceClient()
     bridge = ACPEventBridge(_FakeSession(agent), cast(Client, client))
     bridge.set_verbosity("concise")
@@ -2428,7 +2593,7 @@ async def test_failed_epoch_updates_queued_after_flush_are_not_delivered(tmp_pat
                 raise ConnectionResetError("failed initial start")
             await super().session_update(session_id, update, **kwargs)
 
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = GatedFailureClient()
     bridge = ACPEventBridge(_FakeSession(agent), cast(Client, client))
     bridge.set_verbosity("concise")
@@ -2468,7 +2633,7 @@ async def test_failed_epoch_updates_queued_after_flush_are_not_delivered(tmp_pat
 
 
 async def test_verbose_execution_id_is_not_readmitted_as_rolling_cell(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent), cast(Client, client))
     agent.event_manager.add(
@@ -2509,7 +2674,7 @@ async def test_verbose_execution_id_is_not_readmitted_as_rolling_cell(tmp_path):
     ],
 )
 async def test_helper_card_titles_use_name_and_short_id(tmp_path, name, label):
-    agents = [AtomAgent(llm=FakeLLMClient(), cwd=tmp_path) for _ in range(2)]
+    agents = [AtomAgent(llm=fake_llm(), cwd=tmp_path) for _ in range(2)]
     parent = _FakeSession(agents[0], "parent")
     child = _FakeSession(agents[1], "abcdef12-long-child-session-id")
     client = _RecordingClient()
@@ -2542,7 +2707,7 @@ async def test_helper_card_titles_use_name_and_short_id(tmp_path, name, label):
 
 async def test_multiple_helpers_replace_only_their_own_full_card(tmp_path):
     ids = ("parent", "abcdef12-child-one", "fedcba98-child-two", "12345678-grandchild")
-    agents = {sid: AtomAgent(llm=FakeLLMClient(), cwd=tmp_path) for sid in ids}
+    agents = {sid: AtomAgent(llm=fake_llm(), cwd=tmp_path) for sid in ids}
     sessions = {sid: _FakeSession(agent, sid) for sid, agent in agents.items()}
     client = _RecordingClient()
     bridge = ACPEventBridge(sessions["parent"], cast(Client, client), resolve_child=sessions.get)
@@ -2611,7 +2776,7 @@ async def test_multiple_helpers_replace_only_their_own_full_card(tmp_path):
     "boundary", ["parent_end", "parent_cancel", "child_end", "child_cancel", "child_close"]
 )
 async def test_helper_boundaries_leave_unrelated_progress_running(tmp_path, boundary):
-    agents = {sid: AtomAgent(llm=FakeLLMClient(), cwd=tmp_path) for sid in ("parent", "child")}
+    agents = {sid: AtomAgent(llm=fake_llm(), cwd=tmp_path) for sid in ("parent", "child")}
     sessions = {sid: _FakeSession(agent, sid) for sid, agent in agents.items()}
     client = _RecordingClient()
     bridge = ACPEventBridge(sessions["parent"], cast(Client, client), resolve_child=sessions.get)
@@ -2681,7 +2846,7 @@ async def test_failed_transport_invalidates_queued_ended_helper_epoch(tmp_path):
                 raise ConnectionResetError("failed parent card send")
             await super().session_update(session_id, update, **kwargs)
 
-    agents = {sid: AtomAgent(llm=FakeLLMClient(), cwd=tmp_path) for sid in ("parent", "child")}
+    agents = {sid: AtomAgent(llm=fake_llm(), cwd=tmp_path) for sid in ("parent", "child")}
     sessions = {sid: _FakeSession(agent, sid) for sid, agent in agents.items()}
     client = GatedFailureClient()
     bridge = ACPEventBridge(sessions["parent"], cast(Client, client), resolve_child=sessions.get)
@@ -2751,7 +2916,7 @@ def _cards_and_messages(client):
 
 
 async def test_concise_message_then_a_new_cell_starts_a_new_card_below_it(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent), cast(Client, client))
     bridge.set_verbosity("concise")
@@ -2792,7 +2957,7 @@ async def test_concise_message_then_a_new_cell_starts_a_new_card_below_it(tmp_pa
 
 
 async def test_concise_message_during_a_running_cell_moves_its_card_below(tmp_path):
-    agent = AtomAgent(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgent(llm=fake_llm(), cwd=tmp_path)
     client = _RecordingClient()
     bridge = ACPEventBridge(_FakeSession(agent), cast(Client, client))
     bridge.set_verbosity("concise")

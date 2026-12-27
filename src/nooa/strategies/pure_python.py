@@ -43,7 +43,7 @@ from nooa.runtime.execution_namespace import (
     write_back_session_locals,
 )
 from nooa.runtime.harness_metrics import get_harness_metrics
-from nooa.runtime.sandbox.errors import SandboxExecutionError
+from nooa.strategies._llm_errors import TERMINAL_LLM_ERRORS
 from nooa.strategies.base import RuntimeServices
 from nooa.strategies.codeact_errors import format_validation_error
 from nooa.strategies.composite import CompositeStrategy
@@ -52,22 +52,6 @@ from nooa.strategies.generated_code import (
     ReturnValueValidator,
 )
 from nooa.strategies.template import TemplateStrategy
-from nooa.unifiedllm import TERMINAL_LLM_ERRORS
-
-# Import httpx timeout exceptions if available (used by litellm)
-try:
-    import httpx
-
-    _HTTPX_TIMEOUT_EXCEPTIONS = (
-        httpx.TimeoutException,
-        httpx.ReadTimeout,
-        httpx.WriteTimeout,
-        httpx.ConnectTimeout,
-        httpx.PoolTimeout,
-    )
-except ImportError:
-    # httpx not available - define a base exception class for timeout detection
-    _HTTPX_TIMEOUT_EXCEPTIONS = (TimeoutError,)  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from nooa.runtime.event_manager import EventManager
@@ -88,7 +72,6 @@ class GenerationSession:
     iteration: int = 0
     execution_count: int = 0
     error_count: int = 0
-    consecutive_api_errors: int = 0
     session_locals: dict[str, Any] = field(default_factory=dict)
     # The namespace the cells run in (CurrentCall.execution_namespace).
     execution_namespace: ExecutionNamespace | None = None
@@ -116,18 +99,6 @@ class GenerationSession:
 
     def record_error(self) -> None:
         self.error_count += 1
-
-    def record_api_error(self) -> None:
-        """Count an LLM API error toward the consecutive-failure budget."""
-        self.consecutive_api_errors += 1
-
-    def reset_api_errors(self) -> None:
-        """Clear the API-error count after the model responds."""
-        self.consecutive_api_errors = 0
-
-    def api_errors_exhausted(self) -> bool:
-        """Whether consecutive LLM API errors have used up ``max_retries``."""
-        return self.consecutive_api_errors >= self.max_retries
 
     def record_output(self, execution_count: int, value: Any) -> None:
         """Record an execution output for Out[n] access."""
@@ -332,33 +303,8 @@ class PurePythonStrategy(CompositeStrategy):
                     # The call ends here, so keep what its cells changed.
                     write_back_session_locals(call)
                     raise
-                except _HTTPX_TIMEOUT_EXCEPTIONS as e:
-                    # Catch httpx timeout exceptions and preserve them. Like other
-                    # LLM API errors, timeouts count only while consecutive.
-                    session.record_api_error()
-                    error_msg = (
-                        f"LLM request timed out (attempt {session.consecutive_api_errors}/"
-                        f"{session.max_retries}): {type(e).__name__}: {e}"
-                    )
-                    runtime.event_manager.add(Error(content=error_msg))
-                    logger.warning(
-                        f"[PURE_PYTHON] LLM timeout (iter={session.iteration}, "
-                        f"api_err={session.consecutive_api_errors}): {e}"
-                    )
-                    turn_exception = type(e).__name__
-
-                    if session.api_errors_exhausted():
-                        turn_final = True
-                        turn_exception = "GenerationError"
-                        write_back_session_locals(call)
-                        raise GenerationError(
-                            f"LLM request timed out after {session.max_retries} retries. "
-                            f"Original error: {type(e).__name__}: {e}"
-                        ) from e
                 except XMLFormatError as e:
                     # XML format error - already logged in _generate_code, just count as error.
-                    # The model responded, so the endpoint is healthy.
-                    session.reset_api_errors()
                     session.record_error()
                     logger.warning(
                         f"[PURE_PYTHON] XML format error (iter={session.iteration}, err={session.error_count})"
@@ -371,45 +317,16 @@ class PurePythonStrategy(CompositeStrategy):
                         write_back_session_locals(call)
                         raise session.build_failure_error() from None
                 except Exception as e:
-                    # Catch other LLM API errors (rate limits, connection errors, etc.).
-                    # Only consecutive failures count: a transient endpoint error
-                    # followed by a successful call must not eat into the budget
-                    # for the rest of a long run.
-                    session.record_api_error()
-                    error_name = type(e).__name__
-                    cause_parts = []
-                    exc: BaseException | None = e
-                    seen_ids: set[int] = set()
-                    while exc is not None and id(exc) not in seen_ids:
-                        seen_ids.add(id(exc))
-                        cause_parts.append(f"{type(exc).__name__}: {exc}")
-                        exc = exc.__cause__ or exc.__context__
-                    cause_chain = " <- ".join(cause_parts)
-                    error_msg = (
-                        f"LLM API error (attempt {session.consecutive_api_errors}/"
-                        f"{session.max_retries}): {cause_chain}"
-                    )
-                    runtime.event_manager.add(Error(content=error_msg))
-                    logger.warning(
-                        f"[PURE_PYTHON] LLM API error (iter={session.iteration}, "
-                        f"api_err={session.consecutive_api_errors}): {cause_chain}",
-                        exc_info=True,
-                    )
-                    turn_exception = error_name
-
-                    if session.api_errors_exhausted():
-                        turn_final = True
-                        turn_exception = "GenerationError"
-                        write_back_session_locals(call)
-                        raise GenerationError(
-                            f"LLM API error after {session.max_retries} retries. "
-                            f"Original error: {error_name}: {e}"
-                        ) from e
+                    # Not the model's reply (model failures are terminal above)
+                    # but local code, such as middleware: another turn repeats it.
+                    turn_final = True
+                    turn_exception = type(e).__name__
+                    write_back_session_locals(call)
+                    raise
 
                 # Skip rest of turn if code generation failed (caught exception above)
                 if code is None:
                     continue
-                session.reset_api_errors()
 
                 if not code:
                     session.record_error()
@@ -443,11 +360,7 @@ class PurePythonStrategy(CompositeStrategy):
                         execution_count=session.execution_count,
                         line_offset=getattr(result, "wrapper_line_offset", 0),
                     )
-                    turn_exception = (
-                        result.error.original_type
-                        if isinstance(result.error, SandboxExecutionError)
-                        else type(result.error).__name__
-                    )
+                    turn_exception = type(result.error).__name__
                     continue
 
                 session.record_iteration()
@@ -549,7 +462,9 @@ class PurePythonStrategy(CompositeStrategy):
             return
 
         truncation_config = self._get_truncation_config(runtime)
-        code = self.prefill.get_code(call, config=truncation_config)
+        from nooa.strategies.prefill import with_agent
+
+        code = self.prefill.get_code(with_agent(call, runtime.agent), config=truncation_config)
         if not code:
             logger.debug("[PURE_PYTHON] Prefill returned no code, skipping")
             return
@@ -616,8 +531,7 @@ class PurePythonStrategy(CompositeStrategy):
         """
         logger.debug(
             f"[PURE_PYTHON] Loop iteration: iter={session.iteration}/{session.max_iterations}, "
-            f"err={session.error_count}/{session.max_retries}, "
-            f"api_err={session.consecutive_api_errors}/{session.max_retries}"
+            f"err={session.error_count}/{session.max_retries}"
         )
 
         response, event_id = await runtime.generate(tools=None)

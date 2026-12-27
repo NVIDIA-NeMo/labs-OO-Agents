@@ -5,7 +5,8 @@
 Runs the real server (``nooa_atom.acp.cli.run``) and the real Atom
 agent with a fake model. Flags pick the model's script: ``--blocking``
 (a cell that never ends), ``--shell`` (a cell blocked in a shell command),
-``--question`` (asks which branch, then finishes), ``--noisy`` (prints to
+``--question`` (asks which branch, then finishes), ``--sees-picture`` (says what
+the turn's message holds), ``--noisy`` (prints to
 stdout while building each session's model, as tracing does), ``--relay-probe``
 (says whether the server has imported ``nooa_atom.session.relay``); default: one
 message and ``Done``. ``--tee PATH`` turns on the in-process tee.
@@ -23,7 +24,9 @@ sys.path[:0] = [str(_ROOT / "src"), str(_ROOT / "packages" / "nooa-atom" / "src"
 
 from nooa_atom.acp.cli import run  # noqa: E402
 
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall  # noqa: E402
+from nooa.llm import ToolCall  # noqa: E402
+from nooa.llm.testing import FakeLLM, fake_llm  # noqa: E402
+from nooa.llm_types import LLMResponse  # noqa: E402
 
 
 def _cell(code: str) -> LLMResponse:
@@ -41,7 +44,7 @@ def _cell(code: str) -> LLMResponse:
     )
 
 
-def llm_factory(alias, workspace) -> FakeLLMClient:
+def llm_factory(alias, workspace) -> FakeLLM:
     if "--noisy" in sys.argv:
         # What nooa.tracing does when it finds an endpoint: print to stdout.
         print("OTel tracing enabled: noise on stdout", flush=True)
@@ -65,6 +68,17 @@ def llm_factory(alias, workspace) -> FakeLLMClient:
                 "return_result(Done(explanation='probed'))"
             )
         ]
+    elif "--sees-picture" in sys.argv:
+        # Says what the turn was given, read from the cell's own ``notification``.
+        script = [
+            _cell(
+                "item = notification['user_messages'][0]\n"
+                "kinds = [type(part).__name__ for part in item]\n"
+                "self.message(f'got {type(item).__name__} {kinds} {item[0]!r} '\n"
+                "             f'{item[1].media_type} {item[1].size_bytes} bytes')\n"
+                "return_result(Done(explanation='looked'))"
+            )
+        ]
     elif "--question" in sys.argv:
         script = [
             _cell("return_result(NeedInput(question='Which branch?'))"),
@@ -79,7 +93,7 @@ def llm_factory(alias, workspace) -> FakeLLMClient:
         ]
     # A few spare turns, so tests that prompt again (or a re-queued item) finish.
     script += [_cell("return_result(Done(explanation='again'))") for _ in range(5)]
-    return FakeLLMClient(script)
+    return fake_llm(*script)
 
 
 tee = sys.argv[sys.argv.index("--tee") + 1] if "--tee" in sys.argv else None

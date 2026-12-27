@@ -4,6 +4,7 @@
 
 import pytest
 
+from nooa.llm import Input, Instructions, LLMRequest
 from nooa.runtime.event_manager import EventManager, _make_next
 from nooa.runtime.middleware import (
     ExecutePythonContext,
@@ -13,6 +14,11 @@ from nooa.runtime.middleware import (
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _req(*texts):
+    """A request with one input turn per text."""
+    return LLMRequest(turns=tuple(Input(parts=(text,)) for text in texts))
 
 
 async def _passthrough(ctx, nxt):
@@ -27,25 +33,27 @@ async def _passthrough(ctx, nxt):
 
 class TestLLMCallContext:
     def test_defaults(self):
-        ctx = LLMCallContext(messages=[{"role": "user", "content": "hi"}])
-        assert ctx.messages == [{"role": "user", "content": "hi"}]
-        assert ctx.params == {}
+        ctx = LLMCallContext(request=_req("hi"))
+        assert ctx.request == _req("hi")
+        assert ctx.client is None
         assert ctx.agent is None
         assert ctx.runtime is None
         assert ctx.response is None
 
-    def test_mutate_messages(self):
-        ctx = LLMCallContext(messages=[])
-        ctx.messages.append({"role": "system", "content": "injected"})
-        assert len(ctx.messages) == 1
+    def test_replace_request(self):
+        ctx = LLMCallContext(request=_req())
+        ctx.request = ctx.request.model_copy(
+            update={"turns": (Instructions(text="injected"), *ctx.request.turns)}
+        )
+        assert len(ctx.request.turns) == 1
 
-    def test_params_round_trip(self):
-        ctx = LLMCallContext(messages=[], params={"tools": [], "temperature": 0.5})
-        assert ctx.params["temperature"] == 0.5
+    def test_messages_and_params_are_gone(self):
+        with pytest.raises(AttributeError):
+            LLMCallContext(request=_req()).messages  # noqa: B018
 
     def test_typed_agent_and_runtime(self):
         """agent and runtime accept their typed values or None."""
-        ctx = LLMCallContext(messages=[])
+        ctx = LLMCallContext(request=_req())
         assert ctx.agent is None
         assert ctx.runtime is None
 
@@ -81,7 +89,7 @@ class TestMakeNext:
             return ctx
 
         nxt = _make_next(mw, core)
-        ctx = LLMCallContext(messages=[])
+        ctx = LLMCallContext(request=_req())
         await nxt(ctx)
         assert called == ["mw", "core"]
 
@@ -108,7 +116,7 @@ class TestMakeNext:
         # Build chain: a wraps b wraps core (a is outermost)
         chain_b = _make_next(mw_b, core)
         chain_a = _make_next(mw_a, chain_b)
-        await chain_a(LLMCallContext(messages=[]))
+        await chain_a(LLMCallContext(request=_req()))
         assert order == ["a-before", "b-before", "core", "b-after", "a-after"]
 
 
@@ -166,7 +174,7 @@ class TestEventManagerRun:
             called.append(True)
             return ctx
 
-        ctx = LLMCallContext(messages=[])
+        ctx = LLMCallContext(request=_req())
         result = await host.run_middleware("llm_call", ctx, core)
         assert called == [True]
         assert result is ctx
@@ -186,7 +194,7 @@ class TestEventManagerRun:
             trail.append("core")
             return ctx
 
-        await host.run_middleware("llm_call", LLMCallContext(messages=[]), core)
+        await host.run_middleware("llm_call", LLMCallContext(request=_req()), core)
         assert trail == ["mw", "core"]
 
     @pytest.mark.asyncio
@@ -194,7 +202,9 @@ class TestEventManagerRun:
         host = EventManager()
 
         async def inject(ctx, nxt):
-            ctx.messages.insert(0, {"role": "system", "content": "injected"})
+            ctx.request = ctx.request.model_copy(
+                update={"turns": (Instructions(text="injected"), *ctx.request.turns)}
+            )
             return await nxt(ctx)
 
         host.intercept("llm_call", inject)
@@ -202,9 +212,9 @@ class TestEventManagerRun:
         async def core(ctx):
             return ctx
 
-        ctx = LLMCallContext(messages=[{"role": "user", "content": "hi"}])
+        ctx = LLMCallContext(request=_req("hi"))
         result = await host.run_middleware("llm_call", ctx, core)
-        assert result.messages[0]["content"] == "injected"
+        assert result.request.turns[0] == Instructions(text="injected")
 
     @pytest.mark.asyncio
     async def test_middleware_can_short_circuit(self):
@@ -221,7 +231,7 @@ class TestEventManagerRun:
             core_called.append(True)
             return ctx
 
-        ctx = LLMCallContext(messages=[])
+        ctx = LLMCallContext(request=_req())
         result = await host.run_middleware("llm_call", ctx, core)
         assert result.response == "blocked"
         assert core_called == []
@@ -263,7 +273,7 @@ class TestEventManagerRun:
             return ctx
 
         # Should not raise even though middleware removed itself
-        await host.run_middleware("llm_call", LLMCallContext(messages=[]), core)
+        await host.run_middleware("llm_call", LLMCallContext(request=_req()), core)
         assert len(host._middleware["llm_call"]) == 0
 
 
@@ -326,7 +336,7 @@ class TestEventManagerMiddleware:
             trail.append("core")
             return ctx
 
-        await em.run_middleware("llm_call", LLMCallContext(messages=[]), core)
+        await em.run_middleware("llm_call", LLMCallContext(request=_req()), core)
         assert trail == ["mw", "core"]
 
     @pytest.mark.asyncio
@@ -345,7 +355,7 @@ class TestEventManagerMiddleware:
             return ctx
 
         with pytest.raises(RuntimeError, match="middleware exploded"):
-            await em.run_middleware("llm_call", LLMCallContext(messages=[]), core)
+            await em.run_middleware("llm_call", LLMCallContext(request=_req()), core)
 
     @pytest.mark.asyncio
     async def test_nxt_called_twice_runs_core_twice(self):
@@ -367,7 +377,7 @@ class TestEventManagerMiddleware:
             core_count += 1
             return f"call-{core_count}"
 
-        result = await em.run_middleware("llm_call", LLMCallContext(messages=[]), core)
+        result = await em.run_middleware("llm_call", LLMCallContext(request=_req()), core)
         assert core_count == 2
         assert result == ("call-1", "call-2")
 
@@ -397,7 +407,7 @@ class TestEventManagerMiddleware:
             order.append("core")
             return ctx
 
-        await em.run_middleware("llm_call", LLMCallContext(messages=[]), core)
+        await em.run_middleware("llm_call", LLMCallContext(request=_req()), core)
         assert order == [
             "a-pre",
             "b-pre",

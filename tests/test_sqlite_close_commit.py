@@ -9,12 +9,12 @@ from pathlib import Path
 
 from nooa import Agent
 from nooa.context_blocks import Metadata
+from nooa.llm.testing import fake_llm
 from nooa.runtime.event_manager import EventManager
 from nooa.storage import SQLiteStorageManager
-from nooa.unifiedllm import CompletionClient
 
 
-class _TestAgent(Agent, llm=CompletionClient(model="openai/gpt-4o-mini", api_key="test")):
+class _TestAgent(Agent, llm=fake_llm()):
     """Simple agent for testing."""
 
     counter: int = 0

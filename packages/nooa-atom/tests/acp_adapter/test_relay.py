@@ -17,7 +17,7 @@ from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 from nooa_atom.session.tracing import relay_activated
 
-from nooa.unifiedllm import LLMResponse
+from nooa.llm_types import LLMResponse
 
 nemo_relay = pytest.importorskip("nemo_relay")
 
