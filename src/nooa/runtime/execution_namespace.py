@@ -305,7 +305,7 @@ def _check_reserved(
         ):
             if name in parameter_names:
                 raise SyntaxError(
-                    f"{name!r} is a task parameter and cannot be reassigned. "
+                    f"{name!r} is a task parameter and cannot be reassigned or deleted. "
                     "It already holds its value: use it directly, or store the result under a new name."
                 )
             raise SyntaxError(f"Cannot write or delete reserved runtime global {name!r}")
@@ -491,8 +491,9 @@ def enter_call_namespace(
         )
     # Entering first: a namespace another call occupies raises before it changes.
     with namespace.enter({}) as binding:
-        # Keep the entry contract compatible with custom namespace overrides.
-        binding.parameter_names = frozenset(call.kwargs) if arguments is None else frozenset()
+        # Diagnostic only: an override that yields no binding keeps the generic error.
+        if binding is not None:
+            binding.parameter_names = frozenset(call.kwargs) if arguments is None else frozenset()
         allowed = namespace.reserved
         seeds = {
             name: value

@@ -207,8 +207,8 @@ class CodeActV2(CodeActStrategy):
         tool = super()._build_execute_python_tool()
         description = f"""Execute one cell in the current method call's Python session.
 
-Parameters are pre-loaded. In-process cells reject reassignment of parameter names;
-sandbox cells do not enforce this restriction. Store results under new names.
+Parameters are pre-loaded; their names cannot be reassigned, so store results
+under new names.
 Names defined in one cell remain available in later cells of this call; reuse them
 instead of recreating unchanged values. The caller controls whether locals survive
 after the method returns, so follow the agent's application-specific state guidance.

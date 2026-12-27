@@ -34,7 +34,7 @@ async def test_parameter_rebinding_is_rejected_before_execution(source, name):
         with pytest.raises(SyntaxError) as error:
             await ns.cell("seen.append('ran')\n" + source)
         assert str(error.value) == (
-            f"{name!r} is a task parameter and cannot be reassigned. "
+            f"{name!r} is a task parameter and cannot be reassigned or deleted. "
             "It already holds its value: use it directly, or store the result under a new name."
         )
         assert await ns.cell("return a, text, data") == (34, " text ", [])
