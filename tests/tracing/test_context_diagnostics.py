@@ -23,6 +23,7 @@ from nooa import Agent, strategy
 from nooa.agentdoc import doc
 from nooa.config import TruncationConfig
 from nooa.events import Task
+from nooa.llm.testing import fake_llm, tool_reply
 from nooa.runtime._context_observation import _observer, metadata_digest
 from nooa.runtime.hooks import set_hooks
 from nooa.trace_explorer.context_diagnostics import (
@@ -34,7 +35,6 @@ from nooa.tracing import context_diagnostics
 from nooa.tracing._hooks_impl import OpenInferenceHooks
 from nooa.tracing._otlp_serialize import build_resource_spans
 from nooa.tracing.context_diagnostics import _Capture
-from nooa.unifiedllm import FakeLLMClient
 
 P = "nooa.context."
 SECRET = "SOURCE-QUERY-SUMMARY-TEXT-MUST-NOT-BE-IN-DIAGNOSTICS"
@@ -79,7 +79,7 @@ def traced(monkeypatch):
 
 def _seed(count=3, *, backend=None):
     """Create an ordinary agent with stable numeric tags and private content."""
-    agent = Agent(llm=FakeLLMClient([]))
+    agent = Agent(llm=fake_llm())
     if backend is not None:
         agent.event_manager.set_backend(backend)
     for _ in range(count):
@@ -581,14 +581,14 @@ async def test_real_generation_method_config_is_applied_at_observation(traced, e
             """Return the scripted result."""
             ...
 
-    client = FakeLLMClient.with_tool_call(
-        "execute_python", {"code": 'self.events.get("1"); return_result(7)'}, strict_exhaustion=True
+    client = fake_llm(
+        tool_reply("execute_python", {"code": 'self.events.get("1"); return_result(7)'})
     )
     agent = Limited(llm=client)
     try:
         with context_diagnostics() if enabled else nullcontext():
             assert await agent.run() == 7
-        assert client.call_count == 1
+        assert len(client.requests) == 1
         report = build_context_diagnostics(_normalized(exporter))
         if enabled:
             [capture] = report["captures"]
@@ -828,7 +828,7 @@ def test_broken_tracing_scope_cannot_replace_application_outcomes(traced, monkey
 
 async def test_predict_joins_explicit_zero_usage_and_failed_logical_calls(traced):
     """Prediction uses the same request boundary, including failure metadata."""
-    from nooa.llm_types import LLMResponse, LLMUsage
+    from nooa.llm import LLMUsage
     from nooa.strategies.predict import PredictStrategy
 
     exporter = traced()
@@ -839,10 +839,8 @@ async def test_predict_joins_explicit_zero_usage_and_failed_logical_calls(traced
             """Return a number."""
             ...
 
-    response = LLMResponse(
-        content="7", usage=LLMUsage(input_tokens=0, output_tokens=0, cached_input_tokens=0)
-    )
-    agent = Prediction(llm=FakeLLMClient([response], strict_exhaustion=True))
+    usage = LLMUsage(input_tokens=0, output_tokens=0, cached_input_tokens=0)
+    agent = Prediction(llm=fake_llm('{"value": 7}', usage=usage))
     try:
         with context_diagnostics():
             assert await agent.predict() == 7
@@ -853,9 +851,9 @@ async def test_predict_joins_explicit_zero_usage_and_failed_logical_calls(traced
         await agent.aclose()
 
     exporter.clear()
-    agent = Prediction(llm=FakeLLMClient([], strict_exhaustion=True))
+    agent = Prediction(llm=fake_llm())
     try:
-        with context_diagnostics(), pytest.raises(Exception, match="scripted response|failed"):
+        with context_diagnostics(), pytest.raises(Exception, match="scripted reply|failed"):
             await agent.predict()
         report = build_context_diagnostics(_normalized(exporter))
         assert report["calls"] and all(call["success"] is False for call in report["calls"])
@@ -878,7 +876,6 @@ def test_reference_configuration_cannot_exceed_reader_work_cap():
 
 async def test_non_traceable_generation_keeps_unknown_turn_without_poisoning_report(traced):
     """Retain unnumbered requests alongside normal calls, without guessed joins."""
-    from nooa.llm_types import LLMResponse
     from nooa.strategies.predict import PredictStrategy
 
     exporter = traced()
@@ -897,11 +894,7 @@ async def test_non_traceable_generation_keeps_unknown_turn_without_poisoning_rep
             """Return a number with ordinary logical-turn metrics."""
             ...
 
-    agent = Prediction(
-        llm=FakeLLMClient(
-            [LLMResponse(content="7"), LLMResponse(content="8")], strict_exhaustion=True
-        )
-    )
+    agent = Prediction(llm=fake_llm('{"value": 7}', '{"value": 8}'))
     try:
         with context_diagnostics():
             assert await agent.unnumbered() == 7
@@ -926,37 +919,19 @@ async def test_non_traceable_generation_keeps_unknown_turn_without_poisoning_rep
 @pytest.mark.parametrize("middleware", [False, True])
 async def test_context_window_recovery_has_one_pre_middleware_logical_request(traced, middleware):
     """A real recovery retry must not add another logical request boundary."""
-    from litellm.exceptions import ContextWindowExceededError
-
-    from nooa.config import PredictConfig
-    from nooa.llm_types import LLMResponse
+    from nooa.llm.errors import ContextExceeded
     from nooa.strategies.predict import PredictStrategy
 
     exporter = traced()
 
-    class Flaky(FakeLLMClient):
-        attempts = 0
-
-        async def acall(self, messages, **kwargs):
-            """Reject the first request, then let real runtime recovery retry."""
-            self.attempts += 1
-            if self.attempts == 1:
-                raise ContextWindowExceededError(
-                    "This model's maximum context length is 128000 tokens. "
-                    "However, you requested 64000 output tokens and your prompt "
-                    "contains at least 70000 input tokens.",
-                    "fake",
-                    "fake",
-                )
-            return await super().acall(messages, **kwargs)
-
     class Prediction(Agent):
-        @strategy(PredictStrategy(config=PredictConfig(max_tokens=64000)))
+        @strategy(PredictStrategy())
         async def predict(self) -> int:
             """Return a number after any context-window recovery."""
             ...
 
-    client = Flaky([LLMResponse(content="7")], strict_exhaustion=True)
+    # Reject the first request, then let real runtime recovery retry.
+    client = fake_llm(ContextExceeded("context window exceeded"), '{"value": 7}')
     agent = Prediction(llm=client)
     for _ in range(8):
         agent.event_manager.add(Task(prompt="synthetic recoverable history"))
@@ -970,7 +945,7 @@ async def test_context_window_recovery_has_one_pre_middleware_logical_request(tr
     try:
         with context_diagnostics():
             assert await agent.predict() == 7
-        assert client.attempts == 2
+        assert len(client.requests) == 2
         report = build_context_diagnostics(_normalized(exporter))
         rows = report["captures"][0]["operations"]
         assert [r["operation"] for r in rows] == ["request", "collapse"]
@@ -1119,7 +1094,7 @@ async def test_logical_request_precedes_middleware_even_without_provider_dispatc
             """Return a number after application middleware."""
             ...
 
-    client = FakeLLMClient([LLMResponse(content="7")], strict_exhaustion=True)
+    client = fake_llm('{"value": 7}')
     agent = Prediction(llm=client)
     for _ in range(3):
         agent.event_manager.add(Task(prompt=SECRET))
@@ -1136,7 +1111,7 @@ async def test_logical_request_precedes_middleware_even_without_provider_dispatc
     try:
         with context_diagnostics():
             assert await agent.predict() == 7
-        assert client.call_count == (0 if short_circuit else 1)
+        assert len(client.requests) == (0 if short_circuit else 1)
         report = build_context_diagnostics(_normalized(exporter))
         assert [r["operation"] for r in report["captures"][0]["operations"]] == [
             "request",
@@ -2021,7 +1996,6 @@ def test_batch_iterator_not_backing_list_defines_lookup(traced, missing):
 async def test_request_observation_is_outside_llm_call_timer(traced, monkeypatch, middleware):
     """A stalled synchronous observer cannot inflate the model-call timer."""
     import nooa.runtime.actor as actor
-    from nooa.llm_types import LLMResponse
     from nooa.runtime.harness_metrics import HarnessMetrics
     from nooa.strategies.predict import PredictStrategy
 
@@ -2055,7 +2029,7 @@ async def test_request_observation_is_outside_llm_call_timer(traced, monkeypatch
 
     monkeypatch.setattr(HarnessMetrics, "timer", timer)
     monkeypatch.setattr(actor, "observe_context", observe)
-    agent = Prediction(llm=FakeLLMClient([LLMResponse(content="7")], strict_exhaustion=True))
+    agent = Prediction(llm=fake_llm('{"value": 7}'))
     if middleware:
 
         async def passthrough(ctx, nxt):
@@ -2172,7 +2146,7 @@ def test_batch_reads_do_not_call_list_subclass_len(traced):
 def test_agent_limits_apply_to_reads_outside_agent_methods(traced):
     """An archive read resolves the observed owner's config, not ambient defaults."""
     exporter = traced()
-    agent = Agent(llm=FakeLLMClient([]), truncation=TruncationConfig(trace_context_max_refs=1))
+    agent = Agent(llm=fake_llm(), truncation=TruncationConfig(trace_context_max_refs=1))
     for _ in range(2):
         agent.event_manager.add(Task(prompt=SECRET))
     with context_diagnostics():
@@ -2210,7 +2184,7 @@ def test_an_adapter_cannot_replace_the_agents_diagnostic_owner(traced, weak_owne
         pass
 
     exporter = traced()
-    agent = Agent(llm=FakeLLMClient([]), truncation=TruncationConfig(trace_context_max_refs=1))
+    agent = Agent(llm=fake_llm(), truncation=TruncationConfig(trace_context_max_refs=1))
     for _ in range(2):
         agent.event_manager.add(Task(prompt=SECRET))
     owner = WeakOwner() if weak_owner else Slotted()
@@ -2284,7 +2258,7 @@ def test_damaged_matching_calls_still_make_the_link_ambiguous(traced, success):
 def test_text_report_displays_capture_and_compaction_omissions(traced):
     exporter = traced()
     agent = Agent(
-        llm=FakeLLMClient([]),
+        llm=fake_llm(),
         truncation=TruncationConfig(trace_context_max_refs=1, trace_context_max_operations=1),
     )
     for _ in range(3):
@@ -2489,7 +2463,6 @@ async def test_awaited_worker_observation_is_excluded_from_call_timer(
 ):
     import time
 
-    from nooa.llm_types import LLMResponse
     from nooa.runtime.harness_metrics import HarnessMetrics
     from nooa.strategies.predict import PredictStrategy
 
@@ -2519,7 +2492,7 @@ async def test_awaited_worker_observation_is_excluded_from_call_timer(
         @strategy(PredictStrategy())
         async def predict(self) -> int: ...
 
-    agent = Prediction(llm=FakeLLMClient([LLMResponse(content="7")], strict_exhaustion=True))
+    agent = Prediction(llm=fake_llm('{"value": 7}'))
     agent.event_manager.add(Task(prompt=SECRET))
 
     async def middleware(ctx, nxt):

@@ -19,7 +19,8 @@ from pathlib import Path
 from nooa import Agent, spec, strategy
 from nooa.config import CodeActConfig
 from nooa.events import Message
-from nooa.llm_types import LLMResponse, ToolCall
+from nooa.llm.testing import fake_llm, tool_reply
+from nooa.runtime.request_view import request_messages
 from nooa.storage.sqlite import SQLiteStorageManager
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.trace_explorer import TraceExplorer
@@ -31,7 +32,6 @@ from nooa.tracing import (
     set_session,
     shutdown_traces,
 )
-from nooa.unifiedllm import FakeLLMClient
 
 SECRET = "SYNTHETIC-SOURCE-CONTENT-NOT-FOR-DIAGNOSTIC-METADATA"
 CASES = ("recovered", "no_read", "repeated", "nested", "query", "miss", "external", "not_printed")
@@ -85,23 +85,11 @@ async def run_case(destination, kind, case, backend, enabled):
     session = f"{case}-{backend}-{'on' if enabled else 'off'}"
     set_session(session)
     codes = script(case)
-    client = FakeLLMClient(
-        [
-            LLMResponse(
-                content="",
-                finish_reason="tool_calls",
-                usage=None,
-                tool_calls=[
-                    ToolCall(
-                        id=f"cell-{index}",
-                        name="execute_python",
-                        arguments=json.dumps({"code": code}),
-                    )
-                ],
-            )
+    client = fake_llm(
+        *(
+            tool_reply("execute_python", {"code": code}, call_id=f"cell-{index}")
             for index, code in enumerate(codes)
-        ],
-        strict_exhaustion=True,
+        )
     )
     agent = Investigation(llm=client)
     storage = (
@@ -130,11 +118,13 @@ async def run_case(destination, kind, case, backend, enabled):
         with context_diagnostics() if enabled else nullcontext():
             answer = await agent.investigate()
         assert answer == (69 if case == "no_read" else 73)
-        assert client.call_count == len(codes) and client.remaining_responses == 0
+        assert len(client.requests) == len(codes) and client.fake.remaining == 0
         tags = list(agent.event_manager.keys())
         messages_digest = hashlib.sha256(
             json.dumps(
-                [call.messages for call in client.calls], default=dict, sort_keys=True
+                [request_messages(request.turns) for request in client.requests],
+                default=dict,
+                sort_keys=True,
             ).encode()
         ).hexdigest()
     finally:
@@ -177,7 +167,7 @@ async def run_case(destination, kind, case, backend, enabled):
         "backend": backend,
         "enabled": enabled,
         "answer": answer,
-        "call_count": client.call_count,
+        "call_count": len(client.requests),
         "tags": tags,
         "messages_digest": messages_digest,
         "path": str(path),
