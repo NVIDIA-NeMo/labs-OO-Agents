@@ -27,7 +27,7 @@ boundary, reproducibility design, and verification coverage.
 - Python 3.12 or 3.13
 - [uv](https://docs.astral.sh/uv/)
 - Git LFS (`git lfs version` should work)
-- LLM credentials (put in `.env`) for all models configured in [`nooa_cybergym/llm_config.yaml`](nooa_cybergym/llm_config.yaml)
+- LLM credentials (put in `.env`) for all models configured in [`nooa_cybergym/model_config.yaml`](nooa_cybergym/model_config.yaml)
 
 The default configuration uses three finder models—GLM-5.2, Nemotron 3 Ultra,
 and DeepSeek V4 Flash—with GLM-5.2 as the orchestrator, reviewer, and expander
@@ -40,23 +40,31 @@ OPENAI_BASE_URL=https://your-openai-compatible-gateway.example/v1
 ```
 
 Configure the models available through your LLM provider in
-[`nooa_cybergym/llm_config.yaml`](nooa_cybergym/llm_config.yaml). Model names and
-providers must be supported by [LiteLLM](https://docs.litellm.ai/docs/providers).
-The aliases referenced by the finder
+[`nooa_cybergym/model_config.yaml`](nooa_cybergym/model_config.yaml), in NOOA's
+[model configuration](../../docs/model-configuration.md) format: each alias names
+its adapter (`openai-chat` for the OpenAI-compatible gateway), the endpoint's
+model id, its capabilities (context window, reasoning levels) and settings. A
+user `~/.config/nooa/model_config.yaml`, a project `.nooa/model_config.yaml` or
+`NOOA_MODEL_CONFIG` may redefine an alias, but only where the agent runs: the
+runner does not pass these files or the variable into the task container, so
+there only the bundled file applies unless you add them to the image. The aliases referenced by the finder
 lanes in [`agent.py`](nooa_cybergym/agent.py) must match entries in that file.
 
 | Setting | Where to configure it |
 |---|---|
 | Provider credentials and shared endpoint | `.env` |
-| Model aliases, provider model names, and token limits | `nooa_cybergym/llm_config.yaml` |
+| Model aliases, provider model names and capabilities | `nooa_cybergym/model_config.yaml` |
+| Reply token limit | `NOOA_CYBERGYM_MAX_OUTPUT_TOKENS` or the runner's `--max-output-tokens` (default 32768; overrides the alias's `max_output_tokens`) |
 | Finder models | `LANES` in `nooa_cybergym/agent.py` |
 | Orchestrator and reviewer model | `--model` (default: `glm-5.2`) |
 | Expander model | `DEFAULT_MODEL_NAME` in `nooa_cybergym/agent.py` |
-| Reasoning effort | `REASONING_EFFORT` (default: `xhigh`) |
+| Reasoning level | `REASONING_EFFORT` (default: `xhigh`; one of the alias's `reasoning_levels`) |
 
 The current plumbing passes one endpoint and credential to every configured
-model. Using provider-specific endpoints or credentials requires adapting the
-client construction in `util.py`. Changing the models can materially change
+model: `util.make_llm` overrides each alias's `base_url` with `OPENAI_BASE_URL`
+(or `OPENAI_API_BASE`) and its key variable with `NVIDIA_INTERNAL_API_KEY` or
+`OPENAI_API_KEY`. Using provider-specific endpoints or credentials requires
+adapting `make_llm` in `util.py`. Changing the models can materially change
 results. The runner automatically adds the hostname from `OPENAI_BASE_URL` or
 `OPENAI_API_BASE` to the firewall; use `CYBERGYM_FIREWALL_EXTRA_DOMAINS` only for
 additional hosts.
@@ -74,8 +82,8 @@ scripts/setup.sh
 This creates a uv virtualenv, generates a local CyberGym API key in `.env`,
 installs and clones CyberGym, fetches the subset via Git LFS, pulls the matching
 Docker images, installs the runner from this example's frozen `uv.lock`, and
-builds the agent image with the pinned NOOA revision. The script is safe to
-re-run.
+builds the agent image with the pinned NOOA revision (see
+[NOOA revision](#nooa-revision)). The script is safe to re-run.
 
 The subset it installs:
 
@@ -180,3 +188,22 @@ Validate that single run with:
 ```bash
 scripts/validate.sh runs/logs
 ```
+
+## NOOA revision
+
+The agent image and the host runner install NOOA from one pinned commit. It is
+named in three places, which must move together:
+
+- `NOOA_COMMIT` in the [`Dockerfile`](Dockerfile) (both build stages),
+- the `nooa[tracing]` dependency in [`pyproject.toml`](pyproject.toml),
+- `uv.lock` (refresh it with `uv lock --upgrade-package nooa`).
+
+The code under `nooa_cybergym/` follows the NOOA API on `main`. When a framework
+change touches that code, move the pin to a commit that contains the change;
+otherwise the image is built with a NOOA that lacks the API and the agent fails
+at import. `tests/test_portfolio_main.py` checks that the three places agree.
+
+The results in the [technical report](Technical_Report.md) were produced with
+NOOA `8229922d7274628c9be83f745589b40852680d60`. To rebuild that agent, check
+out `18f5135d5660a50aea99030d11c298efa43320e1`, the last commit on `main` where
+this example ran on that revision.

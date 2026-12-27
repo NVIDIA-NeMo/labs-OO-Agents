@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for SkillRegistry — entry-point discovery, load, activate lifecycle."""
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from nooa.context_blocks import Context
+from nooa.setup_log import SETUP_LOGGER_NAME, collect_setup
 from nooa.skill import Skill
 from nooa.skill_registry import SkillRegistry
 
@@ -83,6 +85,92 @@ class TestDiscovery:
 
 
 class TestRegistration:
+    @pytest.mark.parametrize("owner", ["inactive", "direct"])
+    @pytest.mark.parametrize("attach_ok", [True, False])
+    def test_replacement_report_requires_successful_attach(self, registry, agent, owner, attach_ok):
+        if owner == "inactive":
+            registry.register("first.search", FakeSkill())
+            detail = "takes self.search from the inactive skill first.search"
+        else:
+            agent.search = object()
+            detail = "overwrites the agent's existing attribute search"
+
+        class Incoming(FakeSkill):
+            def attach(self, agent):
+                if not attach_ok:
+                    raise ValueError("attach failed")
+                super().attach(agent)
+
+        with collect_setup() as events:
+            if attach_ok:
+                registry.register("second.search", Incoming())
+            else:
+                with pytest.raises(ValueError, match="attach failed"):
+                    registry.register("second.search", Incoming())
+        assert [(e["outcome"], e["detail"]) for e in events] == (
+            [("replaced", detail), ("loaded", "self.search")] if attach_ok else []
+        )
+
+    @pytest.mark.parametrize("owner", ["inactive", "direct"])
+    def test_replacement_warning_failure_does_not_interrupt_activation(
+        self, registry, agent, owner
+    ):
+        if owner == "inactive":
+            registry.register("first.search", FakeSkill())
+        else:
+            agent.search = object()
+
+        logger = logging.getLogger("nooa.skill_registry")
+        handler = logging.Handler(logging.WARNING)
+        handler.emit = MagicMock(side_effect=ValueError("logging failed"))
+        logger.addHandler(handler)
+        replacement = FakeSkill()
+        try:
+            with collect_setup() as events:
+                registry.activate({"second.search": replacement})
+        finally:
+            logger.removeHandler(handler)
+
+        handler.emit.assert_called_once()
+        assert agent.search is replacement
+        assert registry.loaded() == registry.activated() == ["second.search"]
+        assert registry.active_skills() == (replacement,)
+        assert [(e["item"], e["outcome"]) for e in events] == [
+            ("second.search", "replaced"),
+            ("second.search", "loaded"),
+        ]
+
+    def test_registering_an_already_assigned_skill_does_not_report_replacement(
+        self, registry, agent
+    ):
+        agent.search = FakeSkill()
+        with collect_setup() as events:
+            registry.register("first.search", agent.search)
+        assert [e["outcome"] for e in events] == ["loaded"]
+
+    @pytest.mark.parametrize("failure", ["filter", "handler"])
+    def test_setup_logger_failure_does_not_change_binding(self, registry, agent, failure, caplog):
+        def fail(record):
+            record.setup_event["outcome"] = "changed by logger"
+            raise ValueError("logging failed")
+
+        logger = logging.getLogger(SETUP_LOGGER_NAME)
+        handler = logging.Handler()
+        handler.emit = fail
+        if failure == "filter":
+            logger.addFilter(fail)
+        else:
+            logger.addHandler(handler)
+        try:
+            with caplog.at_level(logging.INFO, logger=SETUP_LOGGER_NAME), collect_setup() as events:
+                skill = FakeSkill()
+                registry.register("notes", skill)
+        finally:
+            logger.removeFilter(fail)
+            logger.removeHandler(handler)
+        assert agent.notes is skill and registry.loaded() == ["notes"]
+        assert [(e["item"], e["outcome"]) for e in events] == [("notes", "loaded")]
+
     @pytest.mark.parametrize("second", ["support.search", "research.search-tool"])
     def test_distinct_names_cannot_replace_active_skill(self, registry, agent, second):
         first_name = "research.search" if second == "support.search" else "research.search_tool"
@@ -584,3 +672,92 @@ async def test_reloading_a_skill_is_not_a_name_conflict(tmp_path, registry, agen
     registry.discover_libs(tmp_path)  # rediscovering its own directory is no conflict either
     assert "local.notes" in registry.loaded()
     assert registry.name_conflicts() == []
+
+
+def test_a_skipped_and_a_loaded_skill_are_in_the_setup_report():
+    """A skill that is skipped because its name is taken leaves the agent without it. The
+    set-up report names it with the reason, so a run can be checked against what it loaded."""
+    from nooa.setup_log import collect_setup
+
+    class _Agent:
+        def __init__(self):
+            self.fake = "mine"
+
+    taken, free = MagicMock(), MagicMock()
+    taken.name, free.name = "nemo.fake", "nemo.other"
+    taken.load.return_value = free.load.return_value = FakeSkill
+    with collect_setup() as events:
+        with patch("nooa.skill_registry.entry_points", return_value=[taken, free]):
+            reg = SkillRegistry(_Agent())
+        reg.load(["nemo.fake", "nemo.other"])
+    by_item = {event["item"]: event for event in events if event["step"] == "skill"}
+    assert (
+        by_item["nemo.fake"]["outcome"] == "skipped" and by_item["nemo.fake"]["level"] == "warning"
+    )
+    assert "already has an attribute named fake" in by_item["nemo.fake"]["detail"]
+    assert by_item["nemo.other"] == {
+        "step": "skill",
+        "item": "nemo.other",
+        "outcome": "loaded",
+        "level": "info",
+        "detail": "self.other",
+    }
+
+
+def test_discovery_artifact_has_one_safe_outcome_per_candidate(tmp_path, registry, caplog):
+    from nooa.setup_log import collect_setup
+
+    (tmp_path / "a.py").write_text("def broken(:")
+    (tmp_path / "b.py").write_text("value = 1")
+    (tmp_path / "c.py").write_text(
+        "from nooa.skill import Skill\nclass C(Skill):\n def __init__(self): raise ValueError('synthetic-private-value')"
+    )
+    (tmp_path / "d.py").write_text("from nooa.skill import Skill\nclass D(Skill): pass")
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes" / "SKILL.md").write_text(
+        "---\nname: notes\ndescription: sample\n---\nSynthetic instructions"
+    )
+    (tmp_path / "missing_package").mkdir()
+    (tmp_path / "missing_package" / "pyproject.toml").write_text("")
+    with collect_setup() as events:
+        registry.discover_skills_dirs([tmp_path])
+        registry.register("explicit", FakeSkill())
+        with patch("importlib.util.spec_from_file_location", return_value=None):
+            registry._register_python_skill(tmp_path / "nospec.py")
+    assert [(e["item"], e["outcome"]) for e in events] == [
+        ("missing_package", "skipped"),
+        ("a.py", "skipped"),
+        ("b.py", "skipped"),
+        ("c.py", "skipped"),
+        ("ext.d", "loaded"),
+        ("cmd.notes", "loaded"),
+        ("explicit", "loaded"),
+        ("nospec.py", "skipped"),
+    ]
+    assert "synthetic-private-value" in caplog.text
+    assert "synthetic-private-value" not in str(events) and str(tmp_path) not in str(events)
+    registry.close()
+
+
+def test_entry_point_failure_does_not_format_extension_exception(agent):
+    from nooa.setup_log import collect_setup
+
+    class BadError(Exception):
+        def __str__(self):
+            raise ValueError("cannot format")
+
+    bad, wrong, good = MagicMock(), MagicMock(), MagicMock()
+    bad.name, wrong.name, good.name = "a", "b", "c"
+    bad.load.side_effect = BadError()
+    wrong.load.return_value = object()
+    good.load.return_value = FakeSkill
+    with (
+        collect_setup() as events,
+        patch("nooa.skill_registry.entry_points", return_value=[bad, wrong, good]),
+    ):
+        SkillRegistry(agent).load(["*"])
+    assert [(e["item"], e["outcome"]) for e in events] == [
+        ("a", "skipped"),
+        ("b", "skipped"),
+        ("c", "loaded"),
+    ]

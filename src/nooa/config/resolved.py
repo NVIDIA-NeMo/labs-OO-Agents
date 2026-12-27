@@ -4,28 +4,30 @@
 
 ``resolved_config()`` is the programmatic equivalent of ``nooa config
 show``: it reads the three layered config files (``settings.yaml``,
-``secrets.yaml``, ``llm_config.yaml``) through the shared loader and returns
-a typed :class:`ResolvedConfig` rather than raw dicts.
+``secrets.yaml``, ``model_config.yaml``) through the shared loaders and
+returns a :class:`ResolvedConfig` rather than loose dicts.
 
     from nooa.config import resolved_config
     print(resolved_config())
 
-Registry / loader imports are kept lazy (inside the functions) to avoid an
+Loader imports are kept lazy (inside the functions) to avoid an
 import cycle and to keep this module's load cheap.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
-from nooa.config.model_config import ModelConfig
+from nooa.llm.capabilities import Capabilities
 
 # (filename, env-var) for each layered config file.
 _SETTINGS = ("settings.yaml", "NEMO_OO_SETTINGS")
 _SECRETS = ("secrets.yaml", "NEMO_OO_SECRETS")
-_LLM = ("llm_config.yaml", "NEMO_OO_LLM_CONFIG")
+
+log = logging.getLogger(__name__)
 
 
 class Secrets(BaseModel):
@@ -47,10 +49,45 @@ class Secrets(BaseModel):
     env: dict[str, SecretStr] = Field(default_factory=dict)
 
 
+class ModelEntry(BaseModel):
+    """One ``model_config.yaml`` entry, split into its three parts.
+
+    - ``adapter`` — the adapter name (``adapter:``);
+    - ``capabilities`` — the ``capabilities:`` block as
+      :class:`nooa.llm.Capabilities` (an entry without one supports nothing);
+    - ``settings`` — every other key, the adapter's settings, kept as written.
+
+    Only the parts every entry shares are checked here; the adapter's
+    settings are validated by ``nooa.llm.load_llm`` when it loads the entry.
+    """
+
+    model_config = ConfigDict(frozen=True)
+    adapter: str
+    capabilities: Capabilities = Field(default_factory=Capabilities)
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+    @classmethod
+    def from_entry(cls, alias: str, entry: dict[str, Any]) -> ModelEntry:
+        """Split an entry as written into a ``ModelEntry``; a bad entry is a ``ValueError`` naming ``alias``."""
+        block = entry.get("capabilities")
+        try:
+            return cls(
+                adapter=entry.get("adapter"),
+                capabilities=Capabilities() if block is None else block,
+                settings={k: v for k, v in entry.items() if k not in ("adapter", "capabilities")},
+            )
+        except ValidationError as exc:
+            raise ValueError(f"model config entry {alias!r} is invalid: {exc}") from exc
+
+
 class ResolvedConfig(BaseModel):
     """Everything the three config files resolve to, as typed objects.
 
-    - ``models`` — alias → :class:`ModelConfig` (from the ``llm_config.yaml`` layers).
+    - ``models`` — alias → :class:`ModelEntry`, from the ``model_config.yaml``
+      layers (merged, a later file replacing whole entries). An entry without
+      an adapter or with invalid capabilities is left out with a logged
+      warning. The adapter's settings are not validated: ``nooa.llm.load_llm``
+      checks them when it loads the entry.
     - ``secrets`` — :class:`Secrets`; values are ``SecretStr`` (masked on
       print/dump; ``.get_secret_value()`` for plaintext).
     - ``settings`` — merged ``settings.yaml`` mapping. Left as a dict because
@@ -61,28 +98,10 @@ class ResolvedConfig(BaseModel):
     """
 
     model_config = ConfigDict(frozen=True)
-    models: dict[str, ModelConfig] = Field(default_factory=dict)
+    models: dict[str, ModelEntry] = Field(default_factory=dict)
     secrets: Secrets = Field(default_factory=Secrets)
     settings: dict[str, Any] = Field(default_factory=dict)
     sources: dict[str, list[str]] = Field(default_factory=dict)
-
-
-def get_model_config(name: str) -> ModelConfig | None:
-    """Return the typed :class:`ModelConfig` for alias *name*, or ``None``.
-
-    Reads the unifiedllm registry (auto-loading it if needed). This is the
-    typed accessor over the raw ``MODELS`` dict.
-    """
-    from nooa.unifiedllm import MODELS
-    from nooa.unifiedllm.registry import _registry_lock, ensure_loaded
-
-    ensure_loaded()
-    with _registry_lock:
-        raw = MODELS.get(name)
-        raw = dict(raw) if raw is not None else None
-    if raw is None:
-        return None
-    return ModelConfig.from_registry(name, raw)
 
 
 def resolved_config() -> ResolvedConfig:
@@ -94,8 +113,7 @@ def resolved_config() -> ResolvedConfig:
     ``resolved_config().secrets.env["KEY"].get_secret_value()``.
     """
     from nooa.layered_config import layered_paths, load_layered_yaml
-    from nooa.llm_config import llm_config_chain
-    from nooa.unifiedllm.registry import load_model_entries
+    from nooa.llm.loader import model_config_files, read_llm_config
 
     settings = load_layered_yaml(*_SETTINGS)
 
@@ -105,12 +123,16 @@ def resolved_config() -> ResolvedConfig:
         {str(k): SecretStr(str(v)) for k, v in env_raw.items()} if isinstance(env_raw, dict) else {}
     )
 
-    models_raw = load_model_entries(*llm_config_chain())
-    models: dict[str, ModelConfig] = {}
-    if isinstance(models_raw, dict):
-        for name, cfg in models_raw.items():
-            if isinstance(cfg, dict):
-                models[name] = ModelConfig.from_registry(name, cfg)
+    models: dict[str, ModelEntry] = {}
+    for alias, entry in read_llm_config().items():
+        if not isinstance(entry, dict):
+            log.warning("Leaving out model %r: its entry is not a mapping", str(alias))
+            continue
+        try:
+            models[str(alias)] = ModelEntry.from_entry(str(alias), dict(entry))
+        except ValueError as exc:
+            # A view of the config: one bad entry must not hide the others.
+            log.warning("Leaving out %s", exc)
 
     return ResolvedConfig(
         models=models,
@@ -119,9 +141,9 @@ def resolved_config() -> ResolvedConfig:
         sources={
             "settings": [str(p) for p in layered_paths(*_SETTINGS)],
             "secrets": [str(p) for p in layered_paths(*_SECRETS)],
-            "llm_config": [str(p) for p in llm_config_chain()],
+            "model_config": [str(p) for p in model_config_files()],
         },
     )
 
 
-__all__ = ["Secrets", "ResolvedConfig", "resolved_config", "get_model_config"]
+__all__ = ["ModelEntry", "Secrets", "ResolvedConfig", "resolved_config"]

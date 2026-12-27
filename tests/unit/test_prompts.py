@@ -9,6 +9,7 @@ import pytest
 import nooa
 from nooa import Agent, CodeActStrategy, PromptData, spec, strategy
 from nooa.config.truncation_config import FormatConfig, TruncationConfig
+from nooa.llm.testing import fake_llm
 from nooa.prompts import (
     _get_prefill,
     _get_task_prompt,
@@ -18,9 +19,8 @@ from nooa.prompts import (
 )
 from nooa.strategies.current_call import CurrentCall
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
-_LLM = FakeLLMClient()
+_LLM = fake_llm()
 
 
 # ---------------------------------------------------------------------------

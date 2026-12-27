@@ -8,7 +8,6 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
-import httpx
 import pytest
 
 pytest.importorskip("mcp")
@@ -27,20 +26,14 @@ def _remote_tool(name: str) -> SimpleNamespace:
     return SimpleNamespace(
         name=name,
         description=f"Tool {name}",
-        inputSchema={"type": "object", "properties": {}},
+        input_schema={"type": "object", "properties": {}},
     )
 
 
-def _page(
-    *tool_names: str,
-    next_cursor: str | None = None,
-    snake_case: bool = False,
-) -> SimpleNamespace:
-    """Build an MCP list-tools page using either supported cursor field name."""
-    cursor_field = "next_cursor" if snake_case else "nextCursor"
+def _page(*tool_names: str, next_cursor: str | None = None) -> SimpleNamespace:
+    """Build an MCP list-tools page."""
     return SimpleNamespace(
-        tools=[_remote_tool(name) for name in tool_names],
-        **{cursor_field: next_cursor},
+        tools=[_remote_tool(name) for name in tool_names], next_cursor=next_cursor
     )
 
 
@@ -60,7 +53,7 @@ async def test_list_all_tools_follows_cursors_and_keeps_empty_pages():
     """Discovery must continue when an intermediate page contains no tools."""
     session = AsyncMock()
     session.list_tools.side_effect = [
-        _page("page_one", next_cursor="cursor-2", snake_case=True),
+        _page("page_one", next_cursor="cursor-2"),
         _page(next_cursor="cursor-3"),
         _page("page_three"),
     ]
@@ -114,23 +107,13 @@ async def test_list_all_tools_with_real_sdk_session_and_paginated_server():
             tools=[types.Tool(name="last_page", inputSchema={"type": "object"})]
         )
 
-    if hasattr(Server, "list_tools"):
-        server = Server("paginated-tools-test")
+    async def list_tools(
+        _context: object, params: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
+        """The SDK server's list_tools callback."""
+        return await list_page(params)
 
-        @server.list_tools()
-        async def list_tools(request: types.ListToolsRequest) -> types.ListToolsResult:
-            """Adapt the SDK 1 server request object to the shared paginated fixture."""
-            return await list_page(request.params)
-
-    else:
-
-        async def list_tools_v2(
-            _context: object, params: types.PaginatedRequestParams | None
-        ) -> types.ListToolsResult:
-            """Use the SDK 2 server callback registration without changing the wire test."""
-            return await list_page(params)
-
-        server = Server("paginated-tools-test", on_list_tools=list_tools_v2)
+    server = Server("paginated-tools-test", on_list_tools=list_tools)
 
     client_write, server_read = anyio.create_memory_object_stream(10)
     server_write, client_read = anyio.create_memory_object_stream(10)
@@ -311,35 +294,16 @@ async def test_sync_factory_preserves_timeout_inside_running_loop():
         )
 
 
-def test_oauth_retry_generates_methods_from_every_page():
-    """A successful OAuth retry must use the same complete discovery path."""
-    request = httpx.Request("POST", "https://mcp.example.test/mcp")
-    response = httpx.Response(401, request=request)
-    unauthorized = httpx.HTTPStatusError("unauthorized", request=request, response=response)
-
-    @asynccontextmanager
-    async def fail_to_connect():
-        """Simulate a server that requires OAuth authentication."""
-        raise unauthorized
-        yield  # pragma: no cover
-
-    first_client = SimpleNamespace(connect_to_server=fail_to_connect)
-
+def test_an_oauth_server_lists_every_page_through_its_one_provider_client(tmp_path, monkeypatch):
+    """The provider signs in within the requests: one client lists every page."""
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path))
     session = AsyncMock()
     session.list_tools.side_effect = [
         _page("page_one", next_cursor="cursor-2"),
         _page("page_two"),
     ]
-    refreshed_client = _client_for(session)
-    token = SimpleNamespace(token_type="Bearer", access_token="refreshed")
 
-    with (
-        patch(
-            "nooa.mcp.tool.create_mcp_client",
-            side_effect=[first_client, refreshed_client],
-        ),
-        patch("nooa.mcp.tool.handle_mcp_oauth", new=AsyncMock(return_value=token)),
-    ):
+    with patch("nooa.mcp.tool.create_mcp_client", return_value=_client_for(session)) as create:
         tool = MCPManager.create_from_server(
             "paged",
             url="https://mcp.example.test/mcp",
@@ -347,43 +311,68 @@ def test_oauth_retry_generates_methods_from_every_page():
             oauth_open_browser=False,
         )
 
+    assert create.call_count == 1
+    assert create.call_args.kwargs["auth"] is not None
+    assert create.call_args.kwargs["signin"] is not None
     assert tool._tool_method_names == frozenset(  # type: ignore[attr-defined]
         {"page_one", "page_two"}
     )
 
 
-def test_oauth_flow_uses_the_shared_discovery_deadline():
-    """OAuth must not reset or escape the overall discovery timeout."""
-    request = httpx.Request("POST", "https://mcp.example.test/mcp")
-    response = httpx.Response(401, request=request)
-    unauthorized = httpx.HTTPStatusError("unauthorized", request=request, response=response)
+def test_oauth_flow_uses_the_shared_discovery_deadline(tmp_path, monkeypatch):
+    """A sign-in waiting for the person must not reset or escape the discovery timeout."""
+    import asyncio as real_asyncio
 
-    @asynccontextmanager
-    async def fail_to_connect():
-        """Simulate a server that requires OAuth authentication."""
-        raise unauthorized
-        yield  # pragma: no cover
+    from nooa.mcp import tool as tool_module
 
-    async def wait_for_user(*args, **kwargs):
-        """Simulate an OAuth flow waiting indefinitely for user input."""
-        await asyncio.Event().wait()
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path))
+    waited = []
+    deadlines: list[real_asyncio.Timeout] = []
 
-    first_client = SimpleNamespace(connect_to_server=fail_to_connect)
+    class _Asyncio:
+        """``asyncio`` for ``nooa.mcp.tool`` that hands the test the discovery deadline."""
+
+        def __getattr__(self, name):
+            return getattr(real_asyncio, name)
+
+        @staticmethod
+        def timeout(delay):
+            scope = real_asyncio.timeout(delay)
+            deadlines.append(scope)
+            return scope
+
+    monkeypatch.setattr(tool_module, "asyncio", _Asyncio())
+
+    def signing_in_client(**kwargs):
+        signin = kwargs["signin"]
+
+        @asynccontextmanager
+        async def connect():
+            """The provider's sign-in waits for the browser inside the opening."""
+            await signin.redirect("https://as.example.test/authorize?state=s")
+            waited.append(signin)
+            # The deadline expires only now, while the sign-in waits: setup time never counts.
+            [deadline] = deadlines
+            deadline.reschedule(real_asyncio.get_running_loop().time())
+            await signin.callback()
+            yield  # pragma: no cover
+
+        return SimpleNamespace(connect_to_server=connect)
 
     with (
-        patch("nooa.mcp.tool.create_mcp_client", return_value=first_client),
-        patch("nooa.mcp.tool.handle_mcp_oauth", new=AsyncMock(side_effect=wait_for_user)) as oauth,
-        pytest.raises(RuntimeError, match="overall 0.02-second timeout"),
+        patch("nooa.mcp.tool.create_mcp_client", side_effect=signing_in_client),
+        pytest.raises(RuntimeError, match="overall 60-second timeout"),
     ):
         MCPManager.create_from_server(
             "slow-oauth",
             url="https://mcp.example.test/mcp",
             transport="streamable-http",
             oauth_open_browser=False,
-            discovery_timeout=timedelta(milliseconds=20),
+            discovery_timeout=timedelta(seconds=60),
         )
 
-    oauth.assert_awaited_once()
+    assert len(waited) == 1
+    assert waited[0].url is None  # the deadline cancelled the waiting sign-in
 
 
 def test_oauth_timeout_cannot_exceed_discovery_timeout():

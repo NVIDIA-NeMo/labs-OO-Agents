@@ -205,7 +205,7 @@ class CodeActV2(CodeActStrategy):
     def _build_execute_python_tool(self) -> Any:
         """Build the sole provider tool, including its complete operating contract."""
         tool = super()._build_execute_python_tool()
-        tool.description = f"""Execute one cell in the current method call's Python session.
+        description = f"""Execute one cell in the current method call's Python session.
 
 Parameters are pre-loaded. In-process cells reject reassignment of parameter names;
 sandbox cells do not enforce this restriction. Store results under new names.
@@ -234,7 +234,7 @@ classification, use a documented `@strategy(PredictStrategy())` helper.
 Restrictions (will throw):
 {self._restrictions_text()}
 """
-        return tool
+        return tool.model_copy(update={"description": description})
 
     def _build_tools(self, return_type: Any, method_name: str) -> list[Any]:
         del return_type, method_name

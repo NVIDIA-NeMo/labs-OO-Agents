@@ -21,9 +21,9 @@ from pydantic import BaseModel
 
 from nooa import Agent, CodeActStrategy, strategy
 from nooa.config import CaptureConfig, TruncationConfig
+from nooa.llm.testing import fake_llm, tool_reply
 from nooa.runtime.event_manager import EventManager
 from nooa.tools import ShellTools
-from nooa.unifiedllm import FakeLLMClient
 
 CARD = TruncationConfig(capture=CaptureConfig(max_shell_output=200))
 INSTRUCTIONS = CodingLimits(instructions_file_chars=60, instructions_total_chars=500)
@@ -36,8 +36,8 @@ def _override(config: BaseModel) -> dict[str, Any]:
 
 def _probe_agent(method_config: BaseModel | None, **agent_kwargs: Any) -> Any:
     """``implemented(probe)`` and a generated ``generated(probe)`` that await ``probe()``."""
-    llm = FakeLLMClient.with_tool_call(
-        "execute_python", {"code": "return_result(await probe())"}, strict_exhaustion=False
+    llm = fake_llm(
+        tool_reply("execute_python", {"code": "return_result(await probe())"}), strict=False
     )
     kwargs: dict[str, Any] = {} if method_config is None else _override(method_config)
 
@@ -139,7 +139,7 @@ async def test_the_coding_agent_builds_its_block_under_its_own_config(tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / "AGENTS.md").write_text("r" * 5_000)
     for configs, whole in ((None, True), ([INSTRUCTIONS], False)):
-        agent = CodingAgent(llm=FakeLLMClient(), cwd=tmp_path, configs=configs)
+        agent = CodingAgent(llm=fake_llm(), cwd=tmp_path, configs=configs)
         try:
             block = agent.context_manager._blocks["repository_instructions"]
             text = block.value if hasattr(block, "value") else str(block)

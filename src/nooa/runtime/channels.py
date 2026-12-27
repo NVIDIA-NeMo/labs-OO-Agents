@@ -21,7 +21,7 @@ import inspect
 import logging
 import threading
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping, Sequence
 from functools import wraps
 from typing import Annotated, Any, ClassVar, Literal
 
@@ -107,11 +107,21 @@ JobState = Literal["running", "done", "cancelled", "failed"]
 
 
 class JobHandle:
-    """Handle returned by ``QueueManager.spawn()``.
+    """Handle for one producer feeding a channel.
 
-    Tracks the lifecycle of one spawned coroutine or async generator.
-    ``cancel()`` requests cancellation and awaits cleanup so generator
-    ``finally`` blocks run before the call returns.
+    ``QueueManager.spawn()`` returns one for a coroutine or async generator
+    that the runtime runs in a background task. ``cancel()`` requests
+    cancellation and awaits cleanup so generator ``finally`` blocks run
+    before the call returns.
+
+    ``QueueManager.add_source()`` returns one with no task, for a named
+    outside source (a callback, a webhook, another thread) that calls
+    ``channel.put()`` itself. It stays ``"running"`` until ``close()``
+    (``"done"``) or ``cancel()`` (``"cancelled"``), which only mark it.
+
+    A job spawned before an event loop runs has no task yet either: it is
+    ``"running"`` and its task starts when the manager next waits on its
+    channels (``wait_ready()`` or ``race()``).
 
     If ``buffer`` was passed to ``spawn()``, yielded values accumulate
     in ``self.values``:
@@ -121,7 +131,11 @@ class JobHandle:
     """
 
     def __init__(
-        self, name: str, task: asyncio.Task[Any], buffer: bool | int = False, label: str = ""
+        self,
+        name: str,
+        task: asyncio.Task[Any] | None = None,
+        buffer: bool | int = False,
+        label: str = "",
     ) -> None:
         self.name = name
         self.label = label or name
@@ -130,6 +144,10 @@ class JobHandle:
         # model-facing API that owns the job; called at render time.
         self.describe: Callable[[], str] | None = None
         self._task = task
+        # A spawned job waiting for an event loop: started by ``_start()``.
+        self._pending: Callable[[], asyncio.Task[Any]] | None = None
+        self._pending_job: Any = None
+        self._done_callbacks: list[Callable[[JobHandle], object]] = []
         if buffer is True:
             self._values: list[Any] | deque[Any] = []
         elif isinstance(buffer, int) and buffer > 0:
@@ -145,17 +163,26 @@ class JobHandle:
         return list(self._values)
 
     def done(self) -> bool:
-        """True once the job's task has finished (done, failed or cancelled)."""
+        """True once the producer has ended (done, failed or cancelled)."""
+        if self._task is None:
+            return self.state != "running"
         return self._task.done()
 
     def add_done_callback(self, fn: Callable[["JobHandle"], object]) -> None:
-        """Call ``fn(handle)`` once the job's task has finished, however it ended.
+        """Call ``fn(handle)`` once the producer has ended, however it ended.
 
-        Runs from the event loop like ``asyncio.Task.add_done_callback``
-        (right away, soon, if the task has already finished). ``state`` is
-        final by then: a task cancelled before it started reads
-        ``"cancelled"`` too.
+        For a task, runs from the event loop like
+        ``asyncio.Task.add_done_callback`` (right away, soon, if the task has
+        already finished). ``state`` is final by then: a task cancelled before
+        it started reads ``"cancelled"`` too. For a handle with no task, runs
+        from ``close()`` or ``cancel()``, or at once if it already ended.
         """
+        if self._task is None:
+            if self.done():
+                fn(self)
+            else:
+                self._done_callbacks.append(fn)
+            return
 
         def _call(task: asyncio.Task[Any]) -> None:
             if task.cancelled() and self.state == "running":
@@ -164,6 +191,45 @@ class JobHandle:
 
         self._task.add_done_callback(_call)
 
+    def _start(self) -> None:
+        """Start a job spawned before an event loop ran (needs a running loop)."""
+        start, self._pending = self._pending, None
+        self._pending_job = None
+        if start is None or self.state != "running":
+            return
+        self._task = start()
+        for fn in self._done_callbacks:
+            self.add_done_callback(fn)
+        self._done_callbacks.clear()
+
+    def _end(self, state: JobState) -> bool:
+        """End a handle that has no task; True if it was still running."""
+        if self.state != "running":
+            return False
+        self.state = state
+        self._pending = None
+        job, self._pending_job = self._pending_job, None
+        if inspect.iscoroutine(job):
+            job.close()  # never started: no "never awaited" warning
+        callbacks, self._done_callbacks = self._done_callbacks, []
+        for fn in callbacks:
+            try:
+                fn(self)
+            except Exception:
+                logger.exception("JobHandle %r: done callback failed", self.label)
+        return True
+
+    def close(self) -> None:
+        """End a named outside source normally (``state`` becomes ``"done"``).
+
+        For a source with no task. A spawned job ends on its own, or with
+        ``cancel()``; ``close()`` on it cancels it without waiting.
+        """
+        if self._task is None:
+            self._end("done")
+        else:
+            self.cancel_nowait()
+
     def cancel_nowait(self) -> bool:
         """Request cancellation without waiting; True if the job was still running.
 
@@ -171,6 +237,8 @@ class JobHandle:
         ``finally`` blocks run) on a later loop iteration; ``await cancel()``
         waits for that instead.
         """
+        if self._task is None:
+            return self._end("cancelled")
         if self._task.done():
             return False
         self._task.cancel()
@@ -180,6 +248,9 @@ class JobHandle:
 
     async def cancel(self) -> None:
         """Cancel the underlying task and await its unwinding."""
+        if self._task is None:
+            self._end("cancelled")
+            return
         if self._task.done():
             return
         self._task.cancel()
@@ -249,6 +320,76 @@ def _default_event_preview(value: Any) -> str:
 
         return render_python(cut(value, head=200, tail=0))
     return pformat(value, max_length=10, max_string=200, max_depth=3)
+
+
+def _set_metadata(
+    channel: "Channel[Any]",
+    *,
+    description: str | None,
+    owner: Any,
+) -> None:
+    """Set a channel's owner metadata (see ``QueueManager.queue``)."""
+    channel.description = (" ".join(description.split()) or None) if description else None
+    channel.owner = owner
+
+
+def _owner_path(owner: Any) -> str | None:
+    """How the model reaches ``owner`` (``self.<attr>``), or None if it cannot.
+
+    Asks the owner (``Skill._agent_path()``) at render time, so the path
+    follows the attribute the owner is attached under.
+    """
+    path = getattr(owner, "_agent_path", None)
+    if not callable(path):
+        return None
+    try:
+        found = path()
+    except Exception:
+        logger.debug("could not resolve the path of %r", owner, exc_info=True)
+        return None
+    return found if isinstance(found, str) and found else None
+
+
+def _reader_attr(channel: "Channel[Any]") -> str | None:
+    """The owner's attribute holding ``channel.reader``, if the owner exposes one."""
+    reader = getattr(channel, "_reader_cache", None)
+    if reader is None:
+        return None
+    try:
+        attrs = vars(channel.owner)
+    except TypeError:
+        return None
+    return next(
+        (k for k, v in attrs.items() if v is reader and not k.startswith("_")),
+        None,
+    )
+
+
+def _guide_lines(channel: "Channel[Any]", *, fetch: bool) -> list[str]:
+    """The fixed guide lines for a skill-owned ``channel``, or ``[]`` for any other channel.
+
+    A first, deliberately fixed version of channel hints (#664): the
+    description, how to fetch the items (only when ``fetch``), and where the
+    owning skill documents how to handle them. A generic hints mechanism is
+    meant to replace this function's body without changing its callers.
+    """
+    if channel.owner is None:
+        return []
+    prefix = _owner_path(channel.owner)
+    if prefix is None:
+        return []
+    lines: list[str] = []
+    if channel.description:
+        lines.append(f"description: {channel.description}")
+    if fetch:
+        attr = _reader_attr(channel)
+        lines.append(
+            f"to fetch: await {prefix}.{attr}.get()"
+            if attr is not None
+            else f'to fetch: arrives in the next turn\'s notification["{channel.name}"]'
+        )
+    lines.append(f"to handle: see print(doc({prefix}))")
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +463,11 @@ class Channel[T]:
         # _notify event so race() can wake on event-mode puts.
         self._on_put: Callable[[], None] | None = on_put
         self._preview: Callable[[T], str] = preview or _default_event_preview
+        # Optional metadata set by the channel's owner (see
+        # ``QueueManager.queue``): one line saying what arrives here, and the
+        # object (a skill) that registered the channel and removes it.
+        self.description: str | None = None
+        self.owner: Any = None
 
     # ---- producer side ---------------------------------------------------
 
@@ -829,6 +975,8 @@ class QueueManager:
         *,
         on_get: Callable[[T], None] | None = None,
         replace: bool = False,
+        description: str | None = None,
+        owner: Any = None,
     ) -> Channel[T]:
         """Register a queue-mode channel.
 
@@ -839,6 +987,11 @@ class QueueManager:
         exists, it is removed (via ``remove_channel``) before the new
         one is created. Otherwise a duplicate name raises
         ``ValueError``.
+
+        ``description`` and ``owner`` are optional metadata (see
+        ``Channel``): ``status()`` and ``guide()`` show the description of a
+        channel with an owner, and ``remove_owned(owner)`` removes the
+        channel. Skills set them through ``Skill.register_channel``.
         """
         if any(ch._claiming for ch in self._channels.values()):
             raise RuntimeError("registry mutation during batch recording")
@@ -853,6 +1006,7 @@ class QueueManager:
             on_get=on_get,
             on_put=self._set_notify,
         )
+        _set_metadata(ch, description=description, owner=owner)
         ch._lock = self._batch_lock
         self._channels[name] = ch
         self._signal_notify()
@@ -864,6 +1018,8 @@ class QueueManager:
         *,
         preview: Callable[[T], str] | None = None,
         replace: bool = False,
+        description: str | None = None,
+        owner: Any = None,
     ) -> Channel[T]:
         """Register an event-mode channel.
 
@@ -873,7 +1029,8 @@ class QueueManager:
         If *replace* is ``True`` and a channel with *name* already
         exists, it is removed (via ``remove_channel``) before the new
         one is created. Otherwise a duplicate name raises
-        ``ValueError``.
+        ``ValueError``. ``description`` and ``owner`` are as for
+        ``queue()``.
         """
         if self._event_manager is None:
             raise RuntimeError("QueueManager has no event_manager; event-mode channels require one")
@@ -890,6 +1047,7 @@ class QueueManager:
             on_put=self._event_notify,
             preview=preview,
         )
+        _set_metadata(ch, description=description, owner=owner)
         ch._lock = self._batch_lock
         self._channels[name] = ch
         self._signal_notify()
@@ -933,21 +1091,65 @@ class QueueManager:
         if any(ch._claiming for ch in self._channels.values()):
             raise RuntimeError("registry mutation during batch recording")
         ch = self._channels.pop(name)  # KeyError if not found
+        # Detach this channel's handles before any outside code runs: flush()
+        # publishes ChannelItemsDiscarded inline, and a taskless handle runs
+        # its done callbacks inline; either may register a replacement under
+        # the same name, which must keep its producers.
+        cancelled = [h for h in self._handles if h.name == name]
+        self._handles = [h for h in self._handles if h.name != name]
         ch.flush()
         self._signal_notify()
-        # Cancel handles targeting this channel. task.cancel() is sync
-        # (it requests cancellation); the task will finish on its own.
-        remaining: list[JobHandle] = []
-        for h in self._handles:
-            if h.name == name:
-                h._task.cancel()
-                if h.state == "running":
-                    h.state = "cancelled"
-            else:
-                remaining.append(h)
-        self._handles = remaining
+        # task.cancel() is sync (it requests cancellation); the task will
+        # finish on its own.
+        for h in cancelled:
+            h.cancel_nowait()
+
+    def owned(self, owner: Any) -> list[Channel[Any]]:
+        """The channels registered with ``owner`` (see ``queue(owner=...)``), in order."""
+        return [ch for ch in self._channels.values() if ch.owner is owner]
+
+    def remove_owned(self, owner: Any) -> list[str]:
+        """Remove every channel ``owner`` registered, as ``remove_channel`` does.
+
+        Returns the removed names. ``SkillRegistry`` calls this after it
+        detaches a skill, so a skill's channels and producers go with it.
+        """
+        removed: list[str] = []
+        for ch in self.owned(owner):
+            # Cancelling a producer runs its callbacks, which may have replaced
+            # a later channel on this list; remove only the channel listed here.
+            if self._channels.get(ch.name) is ch:
+                self.remove_channel(ch.name)
+                removed.append(ch.name)
+        return removed
 
     # ---- composite status block -----------------------------------------
+
+    def guide(self, names: Iterable[str]) -> str | None:
+        """Guide lines for the skill-owned channels among ``names``, or None if there are none.
+
+        For each such channel, in the order given: its name and owning skill,
+        then its description and where the skill documents how to handle the
+        items. A turn's first cell prints this after the ``notification``
+        whose keys are ``names``, because at that moment the items have
+        already left the channels and ``status()`` no longer lists them.
+        Channels without an owner, and unknown names, are skipped.
+        """
+        blocks: list[str] = []
+        for name in dict.fromkeys(names):
+            ch = self._channels.get(name)
+            if ch is None:
+                continue
+            lines = _guide_lines(ch, fetch=False)
+            if not lines:
+                continue
+            owner = _owner_path(ch.owner)
+            blocks.append(
+                "\n".join([f"  • {name} (from skill {owner})", *(f"    - {x}" for x in lines)])
+            )
+        if not blocks:
+            return None
+        return "\n".join(["Skill channels in this notification:", *blocks])
 
     def status(
         self,
@@ -972,13 +1174,18 @@ class QueueManager:
           ``max_items``, each cut at ``max_chars``). Never any item content:
           a preview reads as if the item had been read. The host's own
           ``more_unread`` lines follow.
+          A channel with an ``owner`` (a skill) gets indented guide lines
+          under its entry: its description, how to fetch the items, and
+          where the skill documents how to handle them (see ``guide()``).
         - ``Read now:`` the ``read_hints`` entries (channel name -> how to
-          read it) of the channels listed under "Unread:", joined by `` · ``.
+          read it) of the other channels listed under "Unread:", joined by
+          `` · ``.
         - ``Running:`` running spawned jobs (their ``describe()``, else
           ``<label> → <channel>``), then the host's ``more_work`` lines.
         - ``Idle:`` the host's ``idle`` lines (work with nothing to do).
         - Then one line per channel with running jobs: its ``set_cancel_hint``,
-          else (if no job there is described) the default hint
+          else (if no job there is described and the channel has no
+          ``owner``, which says how to stop its work) the default hint
           (``set_default_cancel_hint``).
 
         Returns ``"(nothing queued)"`` when there is nothing to show.
@@ -992,13 +1199,18 @@ class QueueManager:
                 for ch in list(self._channels.values())
                 if ch.mode == "queue" and ch._items
             ]
-        waiting = [ch for ch, _ in pending]
-        unread = [
-            _count_line(ch.name, items, max_items=max_items, max_chars=max_chars)
-            for ch, items in pending
-        ]
+        # Each "Unread:" entry is its count line plus, for a skill-owned
+        # channel, the guide lines indented under it.
+        unread: list[str] = []
+        hints: list[str] = []
+        for ch, items in pending:
+            entry = _count_line(ch.name, items, max_items=max_items, max_chars=max_chars)
+            guide = _guide_lines(ch, fetch=True)
+            unread.append("\n".join([entry, *(f"    - {line}" for line in guide)]))
+            hint = read_hints.get(ch.name) if read_hints else None
+            if hint is not None and not guide:
+                hints.append(hint)
         unread += [line for line in more_unread if line]
-        hints = [read_hints[ch.name] for ch in waiting if read_hints and ch.name in read_hints]
 
         # Active spawns tell the LLM monitors are running even when no
         # items are pending (items were already delivered).
@@ -1025,10 +1237,12 @@ class QueueManager:
         # the default line naming its channel. Each line shows once.
         owned = self._cancel_hints
         default = self._default_cancel_hint
+        skill_owned = {ch.name for ch in self._channels.values() if ch.owner is not None}
         lines += dict.fromkeys(
             owned[h.name] if h.name in owned else default.format(channel=h.name)
             for h in active_spawns
-            if h.name in owned or (default is not None and h.describe is None)
+            if h.name in owned
+            or (default is not None and h.describe is None and h.name not in skill_owned)
         )
 
         return "\n".join(lines) or "(nothing queued)"
@@ -1057,6 +1271,7 @@ class QueueManager:
         if self._notify_pair is None or self._notify_pair[1] is not loop:
             self._notify_pair = (asyncio.Event(), loop)
         event = self._notify_pair[0]
+        self._start_pending()
         if changed:
             event.clear()
             await event.wait()
@@ -1159,6 +1374,7 @@ class QueueManager:
         current_loop = asyncio.get_running_loop()
         if self._notify_pair is None or self._notify_pair[1] is not current_loop:
             self._notify_pair = (asyncio.Event(), current_loop)
+        self._start_pending()
 
         notify_event = self._notify_pair[0]
 
@@ -1284,8 +1500,15 @@ class QueueManager:
         - ``False`` (default): no buffering.
         - ``True``: unbounded list of all yielded values.
         - ``int > 0``: ring buffer keeping the last N values.
+
+        Called with no running event loop (for example from a skill's
+        ``attach()`` while the agent is built), the job is recorded as
+        ``"running"`` and its task starts on the next ``wait_ready()`` or
+        ``race()``, which a host's turn loop calls once it runs.
         """
         if channel not in self._channels:
+            if inspect.iscoroutine(job):
+                job.close()
             raise ValueError(
                 f"channel {channel!r} not registered; known channels: {list(self._channels)}"
             )
@@ -1293,8 +1516,7 @@ class QueueManager:
 
         is_agen = inspect.isasyncgen(job)
 
-        async def _run() -> None:
-            handle = _handles_by_task[asyncio.current_task()]  # type: ignore[arg-type]
+        async def _run(handle: JobHandle) -> None:
             try:
                 if is_agen:
                     async for value in job:  # type: ignore[union-attr]
@@ -1326,15 +1548,49 @@ class QueueManager:
                 if is_agen:
                     await job.aclose()  # type: ignore[union-attr]
 
-        # Dict created before create_task so the closure can find the
-        # handle even if the task runs immediately (single-threaded
-        # guarantee, but clearer ordering).
-        _handles_by_task: dict[asyncio.Task[Any], JobHandle] = {}
-        task = asyncio.create_task(_run(), name=f"spawn[{channel}]")
-        handle = JobHandle(name=channel, task=task, buffer=buffer, label=label)
-        _handles_by_task[task] = handle
+        handle = JobHandle(name=channel, buffer=buffer, label=label)
+
+        def start() -> asyncio.Task[Any]:
+            return asyncio.create_task(_run(handle), name=f"spawn[{channel}]")
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # No loop yet (a skill's attach() during agent construction):
+            # start on the first wait_ready() / race(), which run in the loop.
+            handle._pending = start
+            handle._pending_job = job
+        else:
+            handle._task = start()
         self._handles.append(handle)
         return handle
+
+    def add_source(self, channel: str, *, label: str) -> JobHandle:
+        """Record a named outside source that feeds *channel* with ``put()``.
+
+        For producers that run outside the agent's loop: a callback, a
+        webhook, another thread. Nothing is started; the returned handle
+        has no task and stays ``"running"`` until ``close()`` or
+        ``cancel()``. While it runs, the source is listed under
+        "Running:" in ``status()`` and returned by ``running_handles()``,
+        so a host's ``Waiting`` checks accept its channel and label.
+        """
+        if channel not in self._channels:
+            raise ValueError(
+                f"channel {channel!r} not registered; known channels: {list(self._channels)}"
+            )
+        if not label or not label.strip():
+            raise ValueError("a source needs a label (the name of what feeds the channel)")
+        handle = JobHandle(name=channel, label=label)
+        self._handles.append(handle)
+        self._signal_notify()
+        return handle
+
+    def _start_pending(self) -> None:
+        """Start jobs spawned before the event loop ran (called from the loop)."""
+        for handle in list(self._handles):
+            if handle._pending is not None:
+                handle._start()
 
     # ---- shutdown --------------------------------------------------------
 
@@ -1349,7 +1605,7 @@ class QueueManager:
         try:
             await asyncio.gather(*(h.cancel() for h in handles), return_exceptions=True)
         finally:
-            self._handles[:] = [h for h in self._handles if h not in handles or not h._task.done()]
+            self._handles[:] = [h for h in self._handles if h not in handles or not h.done()]
 
     # ---- job registry ----------------------------------------------------
 

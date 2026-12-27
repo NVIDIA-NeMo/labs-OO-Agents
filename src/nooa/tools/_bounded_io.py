@@ -72,6 +72,7 @@ def iter_lines_keepends(
     *,
     max_line_chars: int,
     chunk_chars: int = CHUNK_CHARS,
+    opener=None,
 ) -> Iterator[str]:
     """Yield lines exactly as ``read_text().splitlines(keepends=True)`` would.
 
@@ -89,7 +90,7 @@ def iter_lines_keepends(
         OSError: The file could not be opened or read.
     """
     carry = ""
-    with open(path, encoding="utf-8") as handle:
+    with open(path, encoding="utf-8", opener=opener) as handle:
         while True:
             chunk = handle.read(chunk_chars)
             if not chunk:
@@ -119,6 +120,7 @@ def read_line_range(
     end: int,
     *,
     max_line_chars: int,
+    opener=None,
 ) -> tuple[str, int]:
     """Read lines ``[start, end]`` (1-indexed, inclusive) without reading past ``end``.
 
@@ -143,7 +145,7 @@ def read_line_range(
     pieces: list[str] = []
     seen = 0
     for seen, line in enumerate(  # noqa: B007 - final value is the line count
-        iter_lines_keepends(path, max_line_chars=max_line_chars), 1
+        iter_lines_keepends(path, max_line_chars=max_line_chars, opener=opener), 1
     ):
         if seen >= start:
             pieces.append(line)
@@ -157,6 +159,7 @@ def read_specific_lines(
     wanted: set[int],
     *,
     max_line_chars: int,
+    opener=None,
 ) -> dict[int, str]:
     """Return ``{line_number: text}`` for ``wanted``, reading no further than needed.
 
@@ -175,7 +178,9 @@ def read_specific_lines(
         return {}
 
     found: dict[int, str] = {}
-    for seen, line in enumerate(iter_lines_keepends(path, max_line_chars=max_line_chars), 1):
+    for seen, line in enumerate(
+        iter_lines_keepends(path, max_line_chars=max_line_chars, opener=opener), 1
+    ):
         if seen in wanted:
             found[seen] = line
         if seen >= highest:
@@ -183,7 +188,7 @@ def read_specific_lines(
     return found
 
 
-def read_whole_file_checked(path: Path, max_bytes: int, *, hint: str) -> str:
+def read_whole_file_checked(path: Path, max_bytes: int, *, hint: str, opener=None) -> str:
     """Read an entire file, refusing above ``max_bytes``.
 
     The file is opened once and read through that descriptor, at most
@@ -199,7 +204,7 @@ def read_whole_file_checked(path: Path, max_bytes: int, *, hint: str) -> str:
         FileTooLargeError: The file is larger than ``max_bytes``.
         OSError: The file could not be opened or read.
     """
-    with open(path, "rb") as handle:
+    with open(path, "rb", opener=opener) as handle:
         size = os.fstat(handle.fileno()).st_size
         if size > max_bytes:
             raise FileTooLargeError(

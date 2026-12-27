@@ -8,8 +8,11 @@ provider families through the NVIDIA inference gateway:
 - ``gpt-5-mini``          — OpenAI / Azure (chat-completions, strict json_schema)
 - ``claude-haiku``        — Anthropic (Bedrock)
 - ``nemotron-super-49b``  — NVIDIA Nemotron
-- ``gpt-5.5-responses``   — OpenAI / Azure via the **Responses API** (``client_type: responses``)
-- ``gpt-5.5-direct``      — OpenAI-direct via the **Responses API** (``client_type: responses``)
+- ``gpt-5.5-responses``   — OpenAI / Azure via the **Responses API** (``adapter: openai-responses``)
+- ``gpt-5.5-direct``      — OpenAI-direct via the **Responses API** (``adapter: openai-responses``)
+
+The aliases come from the user's model config (``model_config.yaml``); a case
+whose alias is not configured (or whose key is missing) is skipped.
 
 These tests make **real API calls** and are marked ``integration`` so the default
 CI run (``-m 'not integration and not stress'``) skips them. Run locally with:
@@ -38,8 +41,8 @@ from pydantic import BaseModel
 
 from nooa import Agent
 from nooa.decorators import strategy
+from nooa.llm import ConfigError, RetrySettings, load_llm
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import get_llm_client
 
 load_dotenv(find_dotenv(usecwd=True), override=True)
 
@@ -58,6 +61,27 @@ MODELS = [
     "gpt-5.5-responses",
     "gpt-5.5-direct",
 ]
+
+
+def _agent_factory(agent_class):
+    """A ``get(alias)`` that builds one ``agent_class`` per alias, once.
+
+    An alias missing from the model config (or without its key) skips the case.
+    """
+    built = {}
+
+    def get(alias):
+        if alias not in built:
+            try:
+                llm = load_llm(
+                    alias, retry=RetrySettings(max_retries=0, rate_limit_extra_retries=0)
+                )
+            except ConfigError as exc:
+                pytest.skip(f"model {alias!r} is not usable: {exc}")
+            built[alias] = agent_class(llm=llm)
+        return built[alias]
+
+    return get
 
 
 # ── Return-type fixtures ────────────────────────────────────────────────────
@@ -244,10 +268,7 @@ SCHEMA_STRESS_CASES = [
 @pytest.fixture(scope="module")
 def agents():
     """One AllTypesAgent per model, built once for the module."""
-    built = {}
-    for alias in MODELS:
-        built[alias] = AllTypesAgent(llm=get_llm_client(alias))
-    return built
+    return _agent_factory(AllTypesAgent)
 
 
 @pytest.mark.asyncio
@@ -255,7 +276,7 @@ def agents():
 @pytest.mark.parametrize("method_name,validator", CASES, ids=[c[0] for c in CASES])
 async def test_return_type(agents, model, method_name, validator):
     """Each supported return type must produce a valid request and validating result."""
-    agent = agents[model]
+    agent = agents(model)
     result = await getattr(agent, method_name)()
     assert validator(result), f"{model}.{method_name} returned {type(result).__name__}: {result!r}"
 
@@ -321,7 +342,7 @@ class SchemaStressCodeActAgent(Agent):
 @pytest.fixture(scope="module")
 def codeact_agents():
     """One CodeAct agent per model, built once for the module."""
-    return {alias: SchemaStressCodeActAgent(llm=get_llm_client(alias)) for alias in MODELS}
+    return _agent_factory(SchemaStressCodeActAgent)
 
 
 @pytest.mark.asyncio
@@ -331,7 +352,7 @@ def codeact_agents():
 )
 async def test_return_type_codeact(codeact_agents, model, method_name, validator):
     """Schema-stressing return types must work via CodeAct's return_result tool (issue 148)."""
-    agent = codeact_agents[model]
+    agent = codeact_agents(model)
     result = await getattr(agent, method_name)()
     assert validator(result), f"{model}.{method_name} returned {type(result).__name__}: {result!r}"
 
@@ -468,12 +489,12 @@ COMPLEX_CODEACT_CASES = COMPLEX_PREDICT_CASES + [
 
 @pytest.fixture(scope="module")
 def complex_predict_agents():
-    return {alias: ComplexPredictAgent(llm=get_llm_client(alias)) for alias in MODELS}
+    return _agent_factory(ComplexPredictAgent)
 
 
 @pytest.fixture(scope="module")
 def complex_codeact_agents():
-    return {alias: ComplexCodeActAgent(llm=get_llm_client(alias)) for alias in MODELS}
+    return _agent_factory(ComplexCodeActAgent)
 
 
 @pytest.mark.asyncio
@@ -483,7 +504,7 @@ def complex_codeact_agents():
 )
 async def test_complex_predict(complex_predict_agents, model, method_name, validator):
     """Nested / reused / dict-of-models return types via PredictStrategy."""
-    result = await getattr(complex_predict_agents[model], method_name)()
+    result = await getattr(complex_predict_agents(model), method_name)()
     assert validator(result), f"{model}.{method_name} returned {type(result).__name__}: {result!r}"
 
 
@@ -494,5 +515,5 @@ async def test_complex_predict(complex_predict_agents, model, method_name, valid
 )
 async def test_complex_codeact(complex_codeact_agents, model, method_name, validator):
     """Nested / reused / dict-of-models + numpy / pandas / nested-DataFrame via CodeAct."""
-    result = await getattr(complex_codeact_agents[model], method_name)()
+    result = await getattr(complex_codeact_agents(model), method_name)()
     assert validator(result), f"{model}.{method_name} returned {type(result).__name__}: {result!r}"

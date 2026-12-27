@@ -97,7 +97,7 @@ class Sample:
     agent_label: str | None = None  # Per-sample agent label for --agents bundled runs
     # Subprocess config data (serializable, for JSON-based subprocess execution)
     agent_module: str | None = None  # e.g. "tests.capability.agents.sentiment"
-    client_config: dict[str, Any] | None = None  # CompletionClient kwargs
+    client_config: dict[str, Any] | None = None  # ModelSpec fields of the agent's model
     scorer_specs: list[dict[str, Any]] | None = None  # [{class, weight, kwargs}]
     agent_file: str | None = None  # File path for --agent loaded agents
     # Merged eval metadata from config + test + task levels (task overrides test overrides config)

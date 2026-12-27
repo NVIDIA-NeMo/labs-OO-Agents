@@ -57,6 +57,31 @@ def test_model_completion_matches_inside_long_ids(monkeypatch):
     )
 
 
+def test_model_completion_matches_fragments_in_any_order(monkeypatch):
+    assert (
+        answer(
+            monkeypatch,
+            "nemo sup 3.5\t\r",
+            choices=["nvidia/nemotron-3.5-nano", "nvidia/nemotron-3.5-super", "other/super-3"],
+            searchable=True,
+        )
+        == "nvidia/nemotron-3.5-super"
+    )
+
+
+@pytest.mark.parametrize(
+    "text,value,expected",
+    [
+        ("nemo sup 3.5", "nemotron-3.5-super", True),
+        ("SUPER nemo", "nemotron-3.5-super", True),
+        ("nemo nano", "nemotron-3.5-super", False),
+        ("", "anything", True),
+    ],
+)
+def test_fragment_match(text, value, expected):
+    assert prompts.fragment_match(text, value) is expected
+
+
 def test_environment_completion_only_uses_names(monkeypatch):
     monkeypatch.setenv("CONNECT_COMPLETION_KEY", "secret-never-completed")
     names = prompts.environment_names(["ANOTHER_KEY"])

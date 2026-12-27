@@ -1,7 +1,8 @@
 name: WSL
 
-# WSL 2 is the supported way to run nooa on Windows: a quick check on every PR,
-# the full suite nightly, on manual runs, and on PRs labelled `wsl-full`.
+# WSL 2 is the supported way to run nooa on Windows: a quick check on every PR
+# and merge group, the full suite nightly, on manual runs, and on PRs labelled
+# `wsl-full`.
 # No third-party actions (the org's action allow-list blocks setup-wsl): import
 # a pinned Ubuntu WSL rootfs with `wsl --import` and run scripts/wsl_ci.sh in it.
 
@@ -9,6 +10,8 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled]
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -32,7 +35,7 @@ jobs:
       run:
         shell: pwsh
     env:
-      MODE: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'wsl-full')) && 'full' || 'quick' }}
+      MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'wsl-full')) && 'full' || 'quick' }}
       WSL_UTF8: "1"  # wsl.exe prints UTF-16 otherwise
       # Pinned Ubuntu 24.04 WSL image. Its hash comes from that release's
       # SHA256SUMS, verified on 2026-10-29 with gpg against the "UEC Image

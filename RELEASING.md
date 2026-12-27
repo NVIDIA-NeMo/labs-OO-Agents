@@ -4,6 +4,21 @@
 commit. The version comes from the Git tag: on `v0.0.10` the distributions are
 `0.0.10`; between tags they are development versions.
 
+## Changelog before a release
+
+Pull requests do not edit `CHANGELOG.md`; each one's Conventional Commits title
+is its entry. Before a release, write the new section from the titles merged
+since the last tag, on a `release/vX.Y.Z` branch (the only kind of branch
+allowed to edit `CHANGELOG.md`):
+
+```bash
+git switch -c release/v0.0.14 origin/main
+uv run python scripts/conventional_changelog.py notes --since v0.0.13
+# paste the output under a new "## [0.0.14]" heading in CHANGELOG.md, edit as needed, commit
+```
+
+Open that as a pull request and merge it; release the resulting `main` commit.
+
 ## Normal release path
 
 Releases are gated by a manually started pipeline on protected `main` in the
@@ -14,15 +29,14 @@ private `interactive-agents/nooa-dev` GitLab project. Supply both:
   from public GitHub `main`.
 
 The controller freezes that SHA. A later push to `main` does not change the
-candidate under test. The job builds the internal NVIDIA model-alias wheel from
-the controller commit, clones this repository at the candidate, and calls
-`scripts/make_release.py --ci`. The public runner remains the implementation of
+candidate under test. The job provides a `model_config.yaml` with an entry for
+every gate model alias, clones this repository at the candidate, and calls
+`scripts/make_release.py --ci --model-config <file>`. The public runner remains the implementation of
 the gate; GitLab YAML only provisions and invokes it.
 
 The strict gate performs:
 
-1. Ruff lint and formatting, SPDX checks, unit tests, and explicit OS sandbox
-   containment tests.
+1. Ruff lint and formatting, SPDX checks, unit tests.
 2. Builds all six wheels and source distributions under a temporary local tag,
    verifies their versions, and smoke-tests imports and `nooa --version` in a
    clean environment. In a separate core-only environment, installs the built
@@ -33,8 +47,9 @@ The strict gate performs:
    nonempty feedback text, a populated typed analysis, and the expected inventory
    outcome with a finite cost. The quickstart files run unchanged. A failed
    result check, example, dependency install, or timeout blocks the
-   release. The examples use the quickstart helper's NVIDIA inference route and
-   the protected inference key; no internal model adapter is installed.
+   release. The examples load their model from the shipped
+   `examples/quickstart/model_config.yaml` (the NVIDIA inference route) with the
+   protected inference key; no internal model adapter is installed.
 3. Runs the full capability suite for the candidate and previous release, fresh
    and back-to-back: four gate models, three runs, full data, no response cache.
 4. Writes private results, traces, distributions, checksums, a JSON manifest,
@@ -42,8 +57,20 @@ The strict gate performs:
 5. After every hard gate passes, creates or safely updates one GitHub **draft**
    targeting the exact tested SHA.
 
-The candidate and baseline environments receive the same explicit
-`nemo-oo-agents-nvidia` wheel. Strict CI never copies `.env`, discovers ambient
+Before any other step, the gate checks that every gate alias has an entry in
+that file, so a missing alias fails before any paid call; each arm checks it
+again with its own `nooa`. The candidate and baseline environments both run with
+`NOOA_MODEL_CONFIG` set to the file, the last and highest-priority model config
+file, so the gate's aliases come from it.
+
+A previous release from before `nooa.llm` (it has `nooa.unifiedllm` and reads
+`llm_config.yaml`) cannot read that file. For such a baseline the job also
+passes `--baseline-model-config <file>`: the same gate aliases in the old
+`llm_config.yaml` format (`model_name:`, `api_base:`, `api_key_env:`). The
+baseline arm checks it with its own old registry before any paid run and runs
+with `NEMO_OO_LLM_CONFIG` set to it instead of `NOOA_MODEL_CONFIG`; without it,
+the gate stops before the first paid run. For a newer baseline the option is
+not needed and not used. Strict CI never copies `.env`, discovers ambient
 packages, or reuses capability results from another candidate. Each sample,
 stalled run, and complete arm has a timeout; completed JSONL evidence remains
 available when a later sample fails.

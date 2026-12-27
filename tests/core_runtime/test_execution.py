@@ -13,8 +13,9 @@ import pytest
 
 from nooa import strategy
 from nooa.agent import Agent
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -28,7 +29,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 @pytest.mark.asyncio
@@ -75,9 +76,9 @@ async def test_generated_code_execution():
             """Increment counter by amount."""
             ...
 
-    fake_llm = FakeLLMClient(scripted_responses=[_resp("self.count += amount\nreturn self.count")])
+    scripted_llm = fake_llm(_resp("self.count += amount\nreturn self.count"))
 
-    agent_instance = TestAgent(llm=fake_llm)
+    agent_instance = TestAgent(llm=scripted_llm)
 
     # Call method - should generate and execute
     result = await agent_instance.increment(10)
@@ -103,23 +104,21 @@ async def test_ephemeral_code_execution():
             ...
 
     # Provide multiple responses since each call regenerates - REPL-style
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp("self.count += amount\nreturn self.count"),
-            _resp("self.count += amount\nreturn self.count"),
-        ]
+    scripted_llm = fake_llm(
+        _resp("self.count += amount\nreturn self.count"),
+        _resp("self.count += amount\nreturn self.count"),
     )
 
-    agent_instance = TestAgent(llm=fake_llm)
+    agent_instance = TestAgent(llm=scripted_llm)
 
     # First call - generates code
     result1 = await agent_instance.increment(5)
     assert result1 == 5
     assert agent_instance.count == 5
-    assert fake_llm.call_count == 1
+    assert len(scripted_llm.requests) == 1
 
     # Second call - regenerates code (ephemeral behavior)
     result2 = await agent_instance.increment(10)
     assert result2 == 15
     assert agent_instance.count == 15
-    assert fake_llm.call_count == 2  # Regenerated on each call
+    assert len(scripted_llm.requests) == 2  # Regenerated on each call

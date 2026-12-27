@@ -175,7 +175,11 @@ async def _build_prompt_data_from_agent(
         _current_config_owner_var.reset(owner_token)
         _current_configs_var.reset(configs_token)
         _current_truncation_config_var.reset(truncation_token)
-    inspect_code, pre_ellipsis = _get_prefill(strategy, call, resolved_truncation)
+    from nooa.strategies.prefill import with_agent
+
+    inspect_code, pre_ellipsis = _get_prefill(
+        strategy, with_agent(call, agent), resolved_truncation
+    )
 
     return PromptData(
         system_prompt=system_prompt,

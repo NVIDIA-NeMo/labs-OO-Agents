@@ -4,10 +4,10 @@
 
 from nooa import Agent
 from nooa.context_blocks import ResultStatus
+from nooa.llm.testing import fake_llm
 from nooa.runtime.events import EventsApi
-from nooa.unifiedllm import FakeLLMClient
 
-_LLM = FakeLLMClient()
+_LLM = fake_llm()
 
 
 class _TestAgent(Agent, llm=_LLM):

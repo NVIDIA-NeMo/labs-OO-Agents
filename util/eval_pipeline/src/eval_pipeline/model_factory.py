@@ -5,8 +5,8 @@
 Usage:
     from eval_pipeline.model_factory import client
 
-    # Get a configured client by model ID
-    llm = client("azure/anthropic/claude-haiku-4-5")
+    # Load an LLM by model ID (an alias of the nooa model config, or a key of models.yaml)
+    llm = client("nvidia/nemotron3-nano-30b")
 """
 
 from __future__ import annotations
@@ -21,16 +21,13 @@ import yaml
 from dotenv import find_dotenv, load_dotenv
 
 if TYPE_CHECKING:
-    from nooa.unifiedllm import UnifiedLLM
+    from nooa.llm import LLM
 
 # Load .env with override=True to ensure .env values take precedence
 # over any pre-existing shell environment variables
 _env_file = find_dotenv(usecwd=True)
 if _env_file:
     load_dotenv(_env_file, override=True)
-
-# Track if error capture has been enabled (only enable once globally)
-_error_capture_enabled = False
 
 
 @lru_cache(maxsize=1)
@@ -58,9 +55,8 @@ class ModelConfig:
     temperature: float | None = None
     top_p: float | None = None
     max_tokens: int | None = None
-    # Retry configuration
-    max_retries: int | None = None  # Max retry attempts (default: 3 if retry enabled)
-    retry_on_empty_content: bool = False  # Retry when reasoning models return empty content
+    # Retries of rate limits and transient failures (default: the LLM's, 3)
+    max_retries: int | None = None
 
     def get_api_key(self) -> str | None:
         """Get API key from environment."""
@@ -103,7 +99,6 @@ def get(model_id: str) -> ModelConfig:
         max_tokens=cfg.get("max_tokens"),
         top_p=cfg.get("top_p"),
         max_retries=cfg.get("max_retries"),
-        retry_on_empty_content=cfg.get("retry_on_empty_content", False),
     )
 
 
@@ -113,98 +108,44 @@ def list_models() -> list[str]:
     return list(data.get("models", {}).keys())
 
 
-def client(model_id: str, **kwargs) -> UnifiedLLM:
-    """Create a configured LLM client for a model ID.
+def client(model_id: str, **kwargs: Any) -> LLM:
+    """Load the LLM for a model ID.
 
-    Tries the unifiedllm registry first (which supports client_type dispatch
-    for Responses API models), then falls back to models.yaml.
+    An alias of the nooa model config (model_config.yaml) comes first; else
+    the model is read from models.yaml.
 
     Args:
-        model_id: Full model ID from models.yaml or unifiedllm registry key
-        **kwargs: Override config values (e.g., temperature, max_retries, retry_on_empty_content)
+        model_id: Alias of the model config or key of models.yaml
+        **kwargs: Overrides (temperature, top_p, max_tokens, max_retries)
 
     Returns:
-        Configured UnifiedLLM client
+        The loaded ``nooa.llm.LLM``
     """
-    # Try unifiedllm registry first — it handles client_type dispatch.
-    # The registry lazily auto-loads on first use, so trigger ensure_loaded()
-    # before the membership check (MODELS is empty until then).
-    try:
-        from nooa.unifiedllm.registry import MODELS as _REGISTRY
-        from nooa.unifiedllm.registry import ensure_loaded, get_llm_client
+    from .eval_types import ModelSpec
+    from .llm import configured_entries, llm_from_spec
 
-        ensure_loaded()
-        if model_id in _REGISTRY:
-            return get_llm_client(model_id, **kwargs)
-    except ImportError:
-        pass
-    import litellm
-
-    from nooa.unifiedllm import CompletionClient, RetryConfig
-
-    # Drop unsupported params (e.g., tool_choice for some Azure models via NVIDIA)
-    litellm.drop_params = True
-
-    # Enable error capture if CAPTURE_LLM_ERRORS is set (only once globally)
-    global _error_capture_enabled
-    if not _error_capture_enabled and os.getenv("CAPTURE_LLM_ERRORS"):
-        from nooa.unifiedllm.http_logging import enable_http_request_logging
-
-        # Determine output directory - use CAPTURE_LLM_ERRORS value if it's a path
-        capture_setting = os.getenv("CAPTURE_LLM_ERRORS")
-        if capture_setting and capture_setting.lower() not in ["1", "true", "yes"]:
-            output_dir = Path(capture_setting)
-        else:
-            output_dir = Path("eval_errors")
-
-        enable_http_request_logging(
-            output_dir=output_dir,
-            errors_only=True,
-            save_responses=True,
-            verbose=os.getenv("CAPTURE_LLM_ERRORS_VERBOSE", "false").lower()
-            in ["1", "true", "yes"],
+    overrides = {
+        key: kwargs[key]
+        for key in ("temperature", "top_p", "max_tokens", "max_retries")
+        if key in kwargs
+    }
+    if model_id in configured_entries():
+        return llm_from_spec(
+            ModelSpec(id=model_id, model_name=model_id, config_alias=model_id, **overrides)
         )
-        _error_capture_enabled = True
-        print(f"✓ LLM error capture enabled - writing to: {output_dir / 'llm_errors.jsonl'}")
 
     cfg = get(model_id)
-
-    # Use model_name if specified, otherwise fall back to model_id
-    # The model_name should include the litellm routing prefix (e.g., openai/)
-    litellm_model = cfg.model_name or cfg.model_id
-
-    # Build config dict for CompletionClient
-    # Use model's max_tokens if specified, otherwise default
-    default_max_tokens = cfg.max_tokens or 4096
-    config: dict[str, Any] = {
-        "api_key": cfg.get_api_key() or "",
-        "temperature": kwargs.get("temperature", cfg.temperature or 0.0),
-        "max_tokens": kwargs.get("max_tokens", default_max_tokens),
-    }
-
-    if cfg.endpoint:
-        config["api_base"] = cfg.endpoint
-
-    if cfg.top_p is not None:
-        config["top_p"] = kwargs.get("top_p", cfg.top_p)
-
-    # Add reasoning_effort and max_thinking_tokens for reasoning models
-    if cfg.reasoning_effort or cfg.max_thinking_tokens:
-        extra_body: dict[str, Any] = {}
-        if cfg.reasoning_effort:
-            extra_body["reasoning_effort"] = cfg.reasoning_effort
-        if cfg.max_thinking_tokens:
-            extra_body["nvext"] = {"max_thinking_tokens": cfg.max_thinking_tokens}
-        config["extra_body"] = extra_body
-
-    # Build retry config if any retry options specified
-    max_retries = kwargs.get("max_retries", cfg.max_retries)
-    retry_on_empty_content = kwargs.get("retry_on_empty_content", cfg.retry_on_empty_content)
-
-    if max_retries is not None or retry_on_empty_content:
-        config["retry_config"] = RetryConfig(
-            max_retries=max_retries if max_retries is not None else 3,
-            retry_on_empty_content=retry_on_empty_content,
-        )
-
-    return CompletionClient(model=litellm_model, **config)
+    spec = ModelSpec(
+        id=model_id,
+        # model_name is the LiteLLM model string, with its routing prefix (e.g. openai/)
+        model_name=cfg.model_name or cfg.model_id,
+        endpoint=cfg.endpoint,
+        api_key_env=cfg.api_key_env,
+        max_tokens=cfg.max_tokens or 4096,
+        temperature=cfg.temperature if cfg.temperature is not None else 0.0,
+        top_p=cfg.top_p,
+        reasoning_effort=cfg.reasoning_effort,
+        max_thinking_tokens=cfg.max_thinking_tokens,
+        max_retries=cfg.max_retries,
+    )
+    return llm_from_spec(spec.model_copy(update=overrides))

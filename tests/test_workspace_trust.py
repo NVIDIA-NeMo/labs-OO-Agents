@@ -10,7 +10,7 @@ import yaml
 
 from nooa import workspace_trust
 from nooa.layered_config import layered_paths
-from nooa.llm_config import llm_config_chain
+from nooa.llm.loader import model_config_files
 from nooa.skill_registry import SkillRegistry
 from nooa.tools import SkillWriting
 from nooa.workspace_trust import (
@@ -156,10 +156,11 @@ def test_discover_libs_names_loads_only_those(tmp_path):
 def test_project_layer_can_be_left_out_of_layered_config(user_dir, tmp_path, monkeypatch):
     project = tmp_path / "work" / ".nooa"
     project.mkdir(parents=True)
-    (project / "llm_config.yaml").write_text("models: {}\n")
+    (project / "model_config.yaml").write_text("models: {}\n")
     monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(project))
-    assert layered_paths("llm_config.yaml") == [(project / "llm_config.yaml").resolve()]
-    assert llm_config_chain(include_project=False) == []
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
+    assert layered_paths("model_config.yaml") == [(project / "model_config.yaml").resolve()]
+    assert model_config_files(trust_project_config=False) == []
 
 
 def test_launch_project_trust_follows_the_cwd(user_dir, tmp_path, monkeypatch):

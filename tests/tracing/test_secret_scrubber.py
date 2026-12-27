@@ -396,3 +396,98 @@ class TestScrubStats:
         before = stats.total_scrubbed
         scrub_string("just normal text nothing secret here")
         assert stats.total_scrubbed == before
+
+
+class TestSecretScrubSpanProcessor:
+    """Secrets in exception messages must not reach exporters by any span field."""
+
+    SECRET = "AKIAIOSFODNN7EXAMPLE"
+
+    @pytest.fixture
+    def tracer_and_exporter(self):
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+        from nooa.tracing._secret_scrubber import SecretScrubSpanProcessor
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SecretScrubSpanProcessor(SimpleSpanProcessor(exporter)))
+        yield provider.get_tracer("test"), exporter
+        provider.shutdown()
+
+    def test_recorded_error_is_scrubbed_from_attributes_and_status(self, tracer_and_exporter):
+        from opentelemetry.trace import StatusCode
+
+        from nooa.tracing._hooks_impl import _record_error
+
+        tracer, exporter = tracer_and_exporter
+        with tracer.start_as_current_span("call", record_exception=False) as span:
+            _record_error(span, RuntimeError(f"provider rejected key {self.SECRET}"))
+
+        (exported,) = exporter.get_finished_spans()
+        assert self.SECRET not in str(dict(exported.attributes))
+        assert exported.status.status_code is StatusCode.ERROR
+        assert self.SECRET not in exported.status.description
+        assert REDACTED in exported.status.description
+        # error.message, exception.message, exception.stacktrace and the status.
+        assert exported.attributes["secrets.redacted_count"] >= 2
+
+    def test_exception_event_is_scrubbed(self, tracer_and_exporter):
+        tracer, exporter = tracer_and_exporter
+        with pytest.raises(RuntimeError):
+            with tracer.start_as_current_span("call"):
+                raise RuntimeError(f"provider rejected key {self.SECRET}")
+
+        (exported,) = exporter.get_finished_spans()
+        (event,) = exported.events
+        assert event.name == "exception"
+        assert self.SECRET not in str(dict(event.attributes))
+        assert REDACTED in event.attributes["exception.message"]
+        assert self.SECRET not in (exported.status.description or "")
+        assert exported.attributes["secrets.redacted_count"] >= 1
+
+    def test_clean_span_is_unchanged(self, tracer_and_exporter):
+        tracer, exporter = tracer_and_exporter
+        with pytest.raises(RuntimeError):
+            with tracer.start_as_current_span("call", attributes={"note": "hello"}):
+                raise RuntimeError("plain failure")
+
+        (exported,) = exporter.get_finished_spans()
+        assert dict(exported.attributes) == {"note": "hello"}
+        assert "plain failure" in exported.status.description
+        assert exported.events[0].attributes["exception.message"] == "plain failure"
+
+    def test_scrubbed_span_still_encodes_for_otlp_and_keeps_dropped_counts(self):
+        from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+        from opentelemetry.sdk.trace import SpanLimits, TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+        from nooa.tracing._secret_scrubber import SecretScrubSpanProcessor
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider(span_limits=SpanLimits(max_attributes=2))
+        provider.add_span_processor(SecretScrubSpanProcessor(SimpleSpanProcessor(exporter)))
+        tracer = provider.get_tracer("test")
+        with pytest.raises(RuntimeError):
+            with tracer.start_as_current_span("call") as span:
+                span.set_attribute("a", 1)
+                span.set_attribute("b", 2)
+                span.set_attribute("c", f"key {self.SECRET}")  # pushes out "a"
+                raise RuntimeError(f"provider rejected key {self.SECRET}")
+        provider.shutdown()
+
+        (exported,) = exporter.get_finished_spans()
+        assert exported.dropped_attributes == 1
+        assert dict(exported.attributes) == {
+            "b": 2,
+            "c": f"key {REDACTED}",
+            "secrets.redacted_count": 3,
+        }
+        # The limit applies to events too: the exception event has 4 attributes.
+        assert exported.events[0].dropped_attributes == 2
+        encoded = encode_spans([exported]).SerializeToString()
+        assert self.SECRET.encode() not in encoded
+        assert REDACTED.encode() in encoded

@@ -15,7 +15,8 @@ from nooa.metaclass import AgentMeta
 if TYPE_CHECKING:
     from nooa.config.truncation_config import TruncationConfig
     from nooa.context_view import ContextView
-    from nooa.decisions import DecisionRequest, DecisionResponse, UnifiedDecisionModel
+    from nooa.decisions import DecisionModel, DecisionRequest, DecisionResponse
+    from nooa.llm.requirements import Need, Requirements
     from nooa.runtime.execution_namespace import ExecutionNamespace
     from nooa.runtime.restrictions import RestrictionsConfig
     from nooa.strategies.current_call import CurrentCall
@@ -34,7 +35,7 @@ class RuntimeServices(Protocol):
 
     Methods:
         generate(): Build messages from context + events, call LLM.
-        execute_code(): Execute validated Python code in sandbox.
+        execute_code(): Execute validated Python code in process.
 
     Note:
         Nested ellipsis method calls work implicitly - generated code can call
@@ -61,20 +62,20 @@ class RuntimeServices(Protocol):
         *,
         tools: list[Any] | None = None,
         output_model: type | None = None,
-        **kwargs: Any,
     ) -> tuple[Any, str]:
-        """Build messages from context + events, call LLM.
+        """Build the request from context + events, call the LLM.
 
-        Runtime builds messages automatically from:
-        - System message: context blocks + strategy.strategy_prompt
-        - Events: conversation events
+        Runtime builds the ``nooa.llm`` request automatically from:
+        - Instructions: context blocks + strategy.strategy_prompt
+        - Turns: conversation events
 
-        Creates an LLMResponse event and adds it to event manager.
+        Model settings (reply ceiling, sampling, reasoning level) belong to
+        the loaded LLM, not to the call. Creates an LLMResponse event and adds
+        it to event manager.
 
         Args:
-            tools: Optional list of tool definitions.
+            tools: Optional list of ``nooa.llm.Tool``.
             output_model: Optional Pydantic model for structured output.
-            **kwargs: Additional LLM options (temperature, etc.).
 
         Returns:
             Tuple of (LLMResponse, event_id) where:
@@ -94,7 +95,6 @@ class RuntimeServices(Protocol):
         tool_call_id: str | None = None,
         execution_count: int = 1,
         restrictions: "RestrictionsConfig | None" = None,
-        sandbox_executor: Any = None,
         execution_namespace: "ExecutionNamespace | None" = None,
         framework_bindings: dict[str, Any] | None = None,
     ) -> Any:
@@ -108,12 +108,12 @@ class RuntimeServices(Protocol):
             wrap_in_function: Return the value of a final expression (REPL
                 style). A cell always runs as an async body (top-level
                 ``await`` and ``return`` work either way).
-            timeout: Max seconds before aborting execution (None = no limit).
+            timeout: Cooperative timeout in seconds (None = no limit).
+                Cannot terminate synchronous blocking code.
             tool_call_id: LLM's tool call ID for trace correlation (OpenAI format).
             execution_count: Execution number for Jupyter-style "Cell In[N]" filename.
             restrictions: Code execution restrictions (blocked modules/calls).
                 None uses defaults from RestrictionsConfig().
-            sandbox_executor: Optional guarded worker used instead of in-process execution.
             execution_namespace: The in-process namespace the cell runs in (its
                 globals persist across cells); None runs it in a fresh one.
             framework_bindings: Dynamic framework names (e.g. strategy classes)
@@ -205,7 +205,7 @@ class DecisionRuntimeServices(RuntimeServices, Protocol):
     """Additional runtime operation required only by decision strategies."""
 
     @property
-    def decision_model(self) -> "UnifiedDecisionModel":
+    def decision_model(self) -> "DecisionModel":
         """Return the decision model resolved for the current call."""
         ...
 
@@ -256,6 +256,16 @@ class GenerationStrategy(ABC, metaclass=AgentMeta):
     def uses_decision_model(self) -> bool:
         """Return whether this strategy prefers the agent's decision model."""
         return False
+
+    @property
+    def llm_requirements(self) -> "Requirements | Need | None":
+        """What this strategy needs from the model it calls, or None.
+
+        Combined with the agent's and the method's ``require=``, so loading
+        or setting a model that lacks it fails before the first call. A
+        strategy that always passes tools returns ``Need.TOOLS``.
+        """
+        return None
 
     @property
     def name(self) -> str:
@@ -378,19 +388,3 @@ class GenerationStrategy(ABC, metaclass=AgentMeta):
                 exception=exception,
                 invocation_id=invocation_id,
             )
-
-
-def build_sampling_kwargs(config: "Any") -> dict[str, "Any"]:
-    """Build sampling kwargs for LLM calls, excluding None values.
-
-    Shared by PredictStrategy, CodeActStrategy, and ReflexionStrategy.
-    """
-    return {
-        k: v
-        for k, v in {
-            "max_tokens": config.max_tokens,
-            "temperature": config.temperature,
-            "top_p": config.top_p,
-        }.items()
-        if v is not None
-    }

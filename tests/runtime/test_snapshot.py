@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from nooa import Agent
 from nooa.errors.storage import SerializationError
+from nooa.llm.testing import fake_llm
 from nooa.storage.json_snapshot import (
     snapshot_from_dict,
     snapshot_from_json,
@@ -18,12 +19,11 @@ from nooa.storage.json_snapshot import (
 )
 from nooa.storage.markers import nosnapshot
 from nooa.storage.snapshot import SNAPSHOT_VERSION, AgentSnapshot, StaticContextBlock
-from nooa.unifiedllm import FakeLLMClient
 
-fake_llm = FakeLLMClient()
+scripted_llm = fake_llm()
 
 
-class SimpleAgent(Agent, llm=fake_llm):
+class SimpleAgent(Agent, llm=scripted_llm):
     pass
 
 
@@ -91,7 +91,7 @@ class TestSnapshotRoundtrip:
     def test_nosnapshot_attrs_skipped(self):
         """Fields annotated with nosnapshot are excluded from the snapshot."""
 
-        class AgentWithTransient(Agent, llm=fake_llm):
+        class AgentWithTransient(Agent, llm=scripted_llm):
             cache: Annotated[dict, nosnapshot]
 
         agent = AgentWithTransient()
@@ -140,7 +140,8 @@ class TestSnapshotRoundtrip:
         snapshot_from_json(snap, agent2)
 
         assert snap["version"] == SNAPSHOT_VERSION
-        assert snap["attributes"] == {}
+        # only the conversation key, which the agent keeps across a resume
+        assert set(snap["attributes"]) == {"_conversation_key"}
 
 
 class TestAgentSnapshot:
@@ -170,7 +171,7 @@ class TestAgentSnapshot:
 
         assert restored.version == original.version
         assert len(restored.context) == len(original.context)
-        assert restored.attributes == {"score": 42}
+        assert restored.attributes == {"score": 42, "_conversation_key": agent._conversation_key}
 
     def test_restore_via_model(self, agent):
         """AgentSnapshot.restore mutates agent correctly."""
@@ -219,11 +220,11 @@ class TestAgentSnapshot:
         snap2 = snapshot_to_json(agent)
 
         # snap1 should reflect original state
-        assert snap1["attributes"] == {"score": 1}
+        assert snap1["attributes"]["score"] == 1
         assert len(snap1["context"]) == 0
 
         # snap2 should reflect modified state
-        assert snap2["attributes"] == {"score": 2}
+        assert snap2["attributes"]["score"] == 2
         assert len(snap2["context"]) == 1
 
         # Restoring snap1 gives original state

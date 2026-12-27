@@ -5,7 +5,7 @@
 The journal sinks (:class:`~nooa.tracing._litellm_journal.MessageJournalCallback`
 for the live viewer, :class:`~nooa.tracing._litellm_journal.FileMessageJournalCallback`
 for ``exporters.journal_file``) are LiteLLM callbacks, so a client that talks
-to its model server directly (for example a ``UnifiedLLM`` subclass that posts
+to its model server directly (for example a custom adapter that posts
 over aiohttp) never produces a journal record.  :func:`journal_llm_call` lets
 such a client hand over one finished call; it is normalized exactly like the
 LiteLLM path and written to every installed sink.
@@ -102,18 +102,15 @@ def journal_llm_call(
 
 def _installed_sinks() -> list[Any]:
     """The journal callbacks the exporters registered, each with a live sink."""
-    try:
-        import litellm
-    except ImportError:
-        return []
     from nooa.tracing._litellm_journal import (
         _INSTALL_LOCK,
         FileMessageJournalCallback,
         MessageJournalCallback,
+        _journal_callbacks,
     )
 
     with _INSTALL_LOCK:
-        callbacks = list(litellm.callbacks)
+        callbacks = list(_journal_callbacks())
     sinks = []
     for cb in callbacks:
         if isinstance(cb, FileMessageJournalCallback):
@@ -328,7 +325,9 @@ def _tokens(response: Any) -> dict[str, int] | None:
     usage = LLMUsage.from_provider(getattr(response, "usage", None))
     if usage is None:
         return None
-    tokens = {"prompt": usage.input_tokens, "completion": usage.output_tokens}
+    # A count the provider did not report is left out, not stored as 0.
+    counts = {"prompt": usage.input_tokens, "completion": usage.output_tokens}
+    tokens = {key: value for key, value in counts.items() if value is not None}
     if usage.cached_input_tokens:
         tokens["cached"] = usage.cached_input_tokens
     return tokens

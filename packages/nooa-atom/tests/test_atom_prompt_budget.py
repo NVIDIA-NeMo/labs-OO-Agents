@@ -24,13 +24,12 @@ from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.adapters._shared import tool_schema
+from nooa.llm.testing import fake_llm
+from nooa.runtime.request_view import request_messages
 
 ATOM = "nooa_atom.agent:AtomAgent"
-RESULT = (
-    "return_result(Done(explanation='x', result=TaskResult("
-    "solution_description='a', evidence='b', how_to_verify='c')))"
-)
+RESULT = "return_result(TaskResult(solution_description='a', evidence='b', how_to_verify='c'))"
 
 # (spec, turn method): (system prompt chars, all message chars)
 # Measured after PR 0, then raised on tree/4-router: the state block names the
@@ -210,11 +209,15 @@ RESULT = (
 # The handle limits raised for the interactive role's "A running cell holds back
 # new messages until it ends." bullet (2026-11-10, Shell deadline handover):
 # handle system / total 22,541 / 23,874 -> 22,597 / 23,930 (only handle's role).
+# handle_batch and handle_orchestrate system limits (and the bench ceiling) raised by
+# 100 for the turn contract (#793, 2026-12-16): delegated turns return TaskResult and
+# the role texts and end-of-turn hints come from one TurnContract. Measured system:
+# handle_batch 22,513, handle_orchestrate 22,816.
 LIMITS = {
     (ATOM, "handle"): (22_700, 24_200),
-    (ATOM, "handle_batch"): (22_500, 24_100),
+    (ATOM, "handle_batch"): (22_600, 24_100),
     (ATOM, "handle_work"): (22_700, 24_300),
-    (ATOM, "handle_orchestrate"): (22_800, 24_400),
+    (ATOM, "handle_orchestrate"): (22_900, 24_400),
 }
 # Total limits raised by 200 on 2026-11-26 for the live-context snapshot note that
 # opens the trailing <context> message under the default ``append`` policy.
@@ -224,8 +227,9 @@ LIMITS = {
 # lowered to 22,300 when self.jobs.tail was dropped (2026-10-30), then raised to
 # 22,600 for the PR512 small fixes (2026-10-30, see above; handle_orchestrate 22,098),
 # then to 22,700 for the self.skill_writing rename (2026-11-04, see above),
-# then to 22,800 for the visible rename_session (2026-11-05, see above).
-BENCH_SYSTEM_LIMIT = 22_800
+# then to 22,800 for the visible rename_session (2026-11-05, see above),
+# then to 22,900 for the turn contract (#793, 2026-12-16, see above).
+BENCH_SYSTEM_LIMIT = 22_900
 # The one line every agent (root and child) gets in python_cell_lifetime.
 LIVE_NAMES_LINE = (
     "The python_cell_state block lists up to 20 of your live Python names and "
@@ -265,7 +269,7 @@ async def _first_call(spec, method, tmp_path, sessions_dir):
     """Run one turn and return the first call's messages, workspace, and provider tools."""
     code = RESULT if method != "handle" else "return_result(Done(explanation='x'))"
     response = python_cell(code, "call_1")
-    llm = FakeLLMClient([response], strict_exhaustion=True)
+    llm = fake_llm(response)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
@@ -282,7 +286,7 @@ async def _first_call(spec, method, tmp_path, sessions_dir):
         await asyncio.wait_for(root.prompt("hello"), 30)
     finally:
         await registry.close_all()
-    return llm.calls[0].messages, workspace, llm.last_tools
+    return request_messages(llm.requests[0].turns), workspace, llm.requests[-1].tools
 
 
 def _message_sizes(messages, workspace):
@@ -333,7 +337,8 @@ async def test_first_call_prompt_stays_within_budget(spec, method, tmp_path, ses
     assert "source_dir" not in manager_doc
     sizes = _message_sizes(messages, workspace)
     descriptions = sum(len(tool.description) for tool in tools)
-    schemas = [tool.get_parameter_schema() for tool in tools]
+    # What every adapter sends as the parameters.
+    schemas = [tool_schema(tool) for tool in tools]
     schema_chars = len(json.dumps(schemas, sort_keys=True, separators=(",", ":")))
     payload = [
         {
@@ -467,9 +472,7 @@ async def test_installed_skills_are_counted_not_listed(monkeypatch, tmp_path, se
         "nooa.skill_registry.entry_points",
         lambda *, group: [*importlib.metadata.entry_points(group=group), *extra],
     )
-    llm = FakeLLMClient(
-        [python_cell("return_result(Done(explanation='x'))", "call_1")], strict_exhaustion=True
-    )
+    llm = fake_llm(python_cell("return_result(Done(explanation='x'))", "call_1"))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
@@ -480,7 +483,7 @@ async def test_installed_skills_are_counted_not_listed(monkeypatch, tmp_path, se
         await asyncio.wait_for(root.prompt("hello"), 30)
     finally:
         await registry.close_all()
-    rendered = "\n".join(str(m.get("content", "")) for m in llm.calls[0].messages)
+    rendered = "\n".join(str(m.get("content", "")) for m in request_messages(llm.requests[0].turns))
     # The skills block (#517 P04) is the manager's state, not the inventory:
     # installed skills are a count with the search call, never named.
     block = rendered.split('<skills expr="self.skills.status()">\n', 1)[1].split("</skills>")[0]

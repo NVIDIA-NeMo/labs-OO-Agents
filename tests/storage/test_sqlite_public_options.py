@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SQLiteStorageManager public options: save_snapshot_json, must_exist, journal_mode."""
 
+import errno
 import fcntl
 import json
 import os
@@ -74,9 +75,9 @@ def test_save_snapshot_json_rejects_a_non_json_blob(tmp_path):
 def test_save_snapshot_does_not_reparse_its_own_json(tmp_path):
     """``save_snapshot`` serializes the snapshot itself, so it skips the JSON check."""
     from nooa import Agent
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    class Snap(Agent, llm=FakeLLMClient()):
+    class Snap(Agent, llm=fake_llm()):
         pass
 
     agent = Snap()
@@ -171,6 +172,81 @@ def test_read_lock_owner_is_public_and_reads_the_owner_record(tmp_path):
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+@pytest.mark.parametrize("operation", ["lseek", "ftruncate", "write"])
+def test_lock_record_failure_closes_fd_and_allows_immediate_reopen(tmp_path, operation):
+    path = tmp_path / "s.db"
+    lock_path = path.with_suffix(".lock")
+    lock_path.touch()
+    inode = lock_path.stat().st_ino
+    error = OSError(errno.ENOSPC, "injected lock-record failure")
+    with mock.patch.object(sqlite_module.os, operation, side_effect=error) as failed:
+        with pytest.raises(OSError) as raised:
+            SQLiteStorageManager(path)
+    assert raised.value is error
+    assert lock_path.stat().st_ino == inode
+    with pytest.raises(OSError) as closed:
+        os.fstat(failed.call_args.args[0])
+    assert closed.value.errno == errno.EBADF
+    with SQLiteStorageManager(path) as storage:
+        storage.save_snapshot_json("{}")
+
+
+def test_interrupted_flock_closes_unclaimed_descriptor(tmp_path):
+    path = tmp_path / "s.db"
+    interrupt = KeyboardInterrupt()
+    with mock.patch.object(fcntl, "flock", side_effect=interrupt) as interrupted:
+        with pytest.raises(KeyboardInterrupt) as raised:
+            SQLiteStorageManager(path)
+    assert raised.value is interrupt
+    with pytest.raises(OSError) as closed:
+        os.fstat(interrupted.call_args.args[0])
+    assert closed.value.errno == errno.EBADF
+    with SQLiteStorageManager(path) as storage:
+        storage.save_snapshot_json("{}")
+
+
+@pytest.mark.parametrize("stage", ["pragma", "schema", "backend"])
+def test_interrupted_initial_open_closes_connection_and_releases_lock(tmp_path, monkeypatch, stage):
+    path = tmp_path / "s.db"
+    interrupt = KeyboardInterrupt()
+    connections = []
+    connect = sqlite3.connect
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if stage == "pragma" and sql.startswith("PRAGMA"):
+                raise interrupt
+            return super().execute(sql, *args)
+
+        def close(self):
+            super().close()
+            raise sqlite3.OperationalError("secondary cleanup failure")
+
+    def track_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs, factory=Connection)
+        connections.append(conn)
+        return conn
+
+    def fail(*args, **kwargs):
+        raise interrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", track_connect)
+        if stage != "pragma":
+            patch.setattr(
+                sqlite_module, "_ensure_schema" if stage == "schema" else "SQLiteEventBackend", fail
+            )
+        with pytest.raises(KeyboardInterrupt) as raised:
+            SQLiteStorageManager(path)
+    assert raised.value is interrupt
+    (conn,) = connections
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1")
+    assert path.with_suffix(".lock").read_bytes() == b""
+    with SQLiteStorageManager(path, must_exist=True) as storage:
+        storage.save_snapshot_json("{}")
 
 
 def test_delete_leaves_a_blank_lock_record(tmp_path):

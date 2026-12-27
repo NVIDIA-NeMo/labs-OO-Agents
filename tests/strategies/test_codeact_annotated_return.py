@@ -7,22 +7,8 @@ from typing import Annotated
 from pydantic import Field
 
 from nooa.config import CodeActConfig
+from nooa.llm import Tool
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import CompletionClient, Tool
-
-
-class FakeLLM(CompletionClient):
-    """Fake LLM that returns canned responses."""
-
-    def __init__(self):
-        super().__init__(model="fake")
-        self.responses = []
-        self.call_count = 0
-
-    async def acall(self, messages, tools=None, output_model=None, **kwargs):
-        response = self.responses[self.call_count]
-        self.call_count += 1
-        return response
 
 
 class TestAnnotatedReturnTypeDescriptions:
@@ -80,7 +66,7 @@ class TestAnnotatedReturnTypeDescriptions:
         assert tool.name == "return_result"
 
         # Check the parameter schema has the description
-        schema = tool.get_parameter_schema()
+        schema = tool.parameters_model.model_json_schema()
         result_field = schema.get("properties", {}).get("result", {})
 
         assert "description" in result_field
@@ -94,7 +80,7 @@ class TestAnnotatedReturnTypeDescriptions:
         return_type = str
         tool = strategy._build_return_result_tool(return_type, "my_method")
 
-        schema = tool.get_parameter_schema()
+        schema = tool.parameters_model.model_json_schema()
         result_field = schema.get("properties", {}).get("result", {})
 
         # Should not have description
@@ -108,7 +94,7 @@ class TestAnnotatedReturnTypeDescriptions:
         return_type = Annotated[str, Field(description="Field description")]
         tool = strategy._build_return_result_tool(return_type, "my_method")
 
-        schema = tool.get_parameter_schema()
+        schema = tool.parameters_model.model_json_schema()
         result_field = schema.get("properties", {}).get("result", {})
 
         # Field description should be preserved
@@ -122,7 +108,7 @@ class TestAnnotatedReturnTypeDescriptions:
         return_type = Annotated[list[str], "List of generated names"]
         tool = strategy._build_return_result_tool(return_type, "generate_names")
 
-        schema = tool.get_parameter_schema()
+        schema = tool.parameters_model.model_json_schema()
         result_field = schema.get("properties", {}).get("result", {})
 
         assert "description" in result_field

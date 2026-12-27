@@ -14,9 +14,6 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Drop unsupported params
-litellm.drop_params = True
-
 
 # Model configs to test
 MODELS = {
@@ -193,6 +190,7 @@ async def _check_stream(model_name: str, stream_name: str, messages: list):
             tools=TOOLS,
             max_tokens=100,
             temperature=1.0,
+            drop_params=True,  # per call: litellm.drop_params is global
         )
         content = response.choices[0].message.content or "(no content)"
         return f"✓ PASS - {content[:50]}..."

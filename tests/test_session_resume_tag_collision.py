@@ -19,11 +19,11 @@ import sqlite3
 
 from nooa import Agent
 from nooa.events import EventBase
+from nooa.llm.testing import fake_llm
 from nooa.storage import SQLiteStorageManager
 from nooa.storage.sqlite import SQLiteEventBackend
-from nooa.unifiedllm import CompletionClient
 
-_LLM = CompletionClient(model="openai/gpt-4o-mini", api_key="test")
+_LLM = fake_llm()
 
 
 class _SimpleAgent(Agent, llm=_LLM):

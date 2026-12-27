@@ -91,7 +91,8 @@ except ImportError:
     pass
 
 with hidden:
-    from nooa.unifiedllm import UnifiedLLM
+    from nooa.agent import INHERIT
+    from nooa.llm import LLM
 
 
 def _non_blank(value: str) -> str:
@@ -240,6 +241,15 @@ class TaskResult(BaseModel):
             "Leave empty when the task only asks for actions."
         ),
     )
+    leave_running: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda names: not names,
+        description=(
+            "Names of your running jobs (self.jobs.launch) that must keep running after you "
+            "finish, such as a server the task asks you to leave up. Every other job must have "
+            "ended. Leave empty when nothing has to keep running."
+        ),
+    )
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -326,6 +336,9 @@ class SummarizationConfig(BaseModel):
     ``max_tokens=None`` uses ``threshold_fraction`` of the usable input window
     (model window minus the effective reply reserve), resolved for each completed
     request. Set an explicit integer to pin a threshold across model switches.
+
+    ``summary_instructions`` passes through to ``TokenBudgetConfig``: text added
+    after the built-in summary instruction. It is unset by default.
     """
 
     policy: Literal["token_budget", "none"] = "token_budget"
@@ -333,21 +346,9 @@ class SummarizationConfig(BaseModel):
     threshold_fraction: float = Field(default=0.75, gt=0, lt=1)
     preserve_recent: int = 10
     target_chars: int = 4000
-
-
-# Default model used when an agent class is defined without an explicit LLM
-# (overridden at instantiation).
-DEFAULT_MODEL = "claude-opus-4-8"
-
-with hidden:
-    try:
-        from nooa.unifiedllm import get_llm_client
-
-        _DEFAULT_LLM = get_llm_client(DEFAULT_MODEL)
-    except Exception:
-        from nooa.unifiedllm import FakeLLMClient
-
-        _DEFAULT_LLM = FakeLLMClient()
+    on_failure: Literal["warn", "raise"] = "warn"
+    """See ``TokenBudgetConfig.on_failure``."""
+    summary_instructions: str | None = None
 
 
 # Summarizer trigger as a fraction of the LLM's context window. This is the
@@ -358,7 +359,7 @@ _SUMMARIZER_BUDGET_PCT = 0.75
 
 
 def _summarizer_budget(
-    llm: "UnifiedLLM",
+    llm: "LLM",
     fallback_reserve: int = 0,
     *,
     threshold_fraction: float = _SUMMARIZER_BUDGET_PCT,
@@ -409,7 +410,9 @@ def install_summarizer(config: SummarizationConfig, agent: Agent) -> None:
         config.max_tokens
         if config.max_tokens is not None
         else _summarizer_budget(
-            agent.llm,
+            # An interactive agent may get its LLM later (set_llm, then
+            # apply_model_limits); until then the budget uses the fallback.
+            agent._llm,
             agent._truncation.response_reserve_tokens,
             threshold_fraction=config.threshold_fraction,
         )
@@ -421,6 +424,8 @@ def install_summarizer(config: SummarizationConfig, agent: Agent) -> None:
             max_tokens=summarizer_max,
             preserve_recent=config.preserve_recent,
             target_chars=config.target_chars,
+            on_failure=config.on_failure,
+            summary_instructions=config.summary_instructions,
         ),
     )
     summarizer._automatic_context_budget = config.max_tokens is None
@@ -433,7 +438,7 @@ _QUEUES_EXPR: Annotated[str, hidden] = "self._queue_status()"
 
 
 @hidden
-class InteractiveAgent(Agent, llm=_DEFAULT_LLM):
+class InteractiveAgent(Agent):
     """Base class for agents driven by an outer dispatcher (an interactive host, a harness...).
 
     Subclass this and implement ``handle()`` to build a custom interactive
@@ -452,7 +457,18 @@ class InteractiveAgent(Agent, llm=_DEFAULT_LLM):
     ``handle()`` runs *per turn* — the outer dispatcher calls it with
     the next notification (a ``dict[str, list]``). Use ``self.v`` for
     state that should survive across turns.
+
+    **Model.** There is no default model: pass ``llm=`` (an ``LLM`` from
+    ``nooa.llm.load_llm``, or a model alias), set one on the class, or let
+    the host call ``set_llm()``. Unlike a plain ``Agent``, an
+    ``InteractiveAgent`` may be built without one (a host restoring a
+    session whose saved model no longer loads asks for another first);
+    reading ``self.llm`` or running a generated method then raises an
+    error saying no LLM is set. A model set on the class that does not
+    load is still a ``ConfigError``, as for any agent.
     """
+
+    _llm_optional = True
 
     # QueueManager owns the channel registry. Hidden from the LLM by
     # default — the LLM should access individual channels (e.g.
@@ -478,7 +494,7 @@ class InteractiveAgent(Agent, llm=_DEFAULT_LLM):
 
     def __init__(self, llm=None, *, producers: bool = True, **kwargs):  # noqa: F811 (not the module)
         """``producers=False``: no ``self.producers`` (a subclass with its own timers)."""
-        super().__init__(llm=llm or _DEFAULT_LLM, **kwargs)
+        super().__init__(llm=llm if llm is not None else INHERIT, **kwargs)
         self.ask_policy = None
         self.vars = SnapshotVars()
         self.queue_manager = QueueManager(event_manager=self.event_manager)
@@ -539,6 +555,20 @@ class InteractiveAgent(Agent, llm=_DEFAULT_LLM):
         return self.queue_manager.status(
             read_hints={"user_messages": "await self.user_messages.get()"}
         )
+
+    @hidden
+    @no_trace
+    def _channel_guide(self, notification: Any) -> str | None:
+        """Guide lines for the skill-owned channels in ``notification``, or None.
+
+        A turn's first cell can print this after the notification: by then the
+        items have left their channels, so the ``queues`` block no longer
+        describes them. Atom's ``NotificationPrefill`` does; see
+        ``QueueManager.guide``.
+        """
+        if not isinstance(notification, dict):
+            return None
+        return self.queue_manager.guide(k for k in notification if isinstance(k, str))
 
     @property
     def v(self) -> SnapshotVars:

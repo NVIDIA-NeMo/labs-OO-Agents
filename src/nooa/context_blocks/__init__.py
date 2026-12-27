@@ -35,6 +35,7 @@ from nooa.context_blocks.formatter import (
     MarkdownBlockFormatter,
     OpenAIProviderFormatter,
     ProviderFormatter,
+    TurnsProviderFormatter,
     XMLBlockFormatter,
 )
 from nooa.context_blocks.live_context import (
@@ -88,6 +89,7 @@ __all__ = [
     # ProviderFormatter (system prompt + messages -> provider output)
     "ProviderFormatter",
     "OpenAIProviderFormatter",
+    "TurnsProviderFormatter",
     # Event base, metadata extension point, and union
     "EventBase",
     "Metadata",

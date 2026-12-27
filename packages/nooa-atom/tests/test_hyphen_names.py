@@ -118,8 +118,8 @@ def options(tmp_path, sessions_dir):
 
 
 WORK_RESULT = (
-    "return_result(Done(explanation='reviewed', result=TaskResult(solution_description='s', "
-    "evidence='e', how_to_verify='v', report='R1')))"
+    "return_result(TaskResult(solution_description='s', "
+    "evidence='e', how_to_verify='v', report='R1'))"
 )
 
 

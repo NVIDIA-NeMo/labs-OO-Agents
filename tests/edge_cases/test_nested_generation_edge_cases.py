@@ -13,8 +13,9 @@ import asyncio  # noqa: F401 - Required by generated exploration code
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -28,7 +29,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class NestedTestAgent(Agent, llm=_TEST_LLM):
@@ -61,19 +62,17 @@ async def test_repl_command_awaits_method_needing_generation():
         "result = await self.helper_task()\nself.results.append('main')\nreturn result"
     )
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # Main task generation (provides final implementation that calls helper)
-            main_response,
-            # Helper task generation when called from main
-            helper_response,
-            # Extra responses in case of retries
-            main_response,
-            helper_response,
-        ]
+    scripted_llm = fake_llm(
+        # Main task generation (provides final implementation that calls helper)
+        main_response,
+        # Helper task generation when called from main
+        helper_response,
+        # Extra responses in case of retries
+        main_response,
+        helper_response,
     )
 
-    agent_instance = NestedTestAgent(llm=fake_llm)
+    agent_instance = NestedTestAgent(llm=scripted_llm)
 
     # Call main task - should generate main, then trigger helper generation
     result = await agent_instance.main_task()
@@ -90,26 +89,24 @@ async def test_repl_command_parallel_nested_calls():
     # Helper response for both calls (EPHEMERAL, so it gets regenerated) - REPL-style
     helper_response = _resp("return 'helper_result'")
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # Main task - directly return parallel results (REPL-style)
-            _resp(
-                "results_list = await asyncio.gather(self.helper_task(), self.helper_task())\n"
-                "return list(results_list)"
-            ),
-            # First helper generation
-            helper_response,
-            # Second helper generation (EPHEMERAL so regenerates)
-            helper_response,
-        ]
+    scripted_llm = fake_llm(
+        # Main task - directly return parallel results (REPL-style)
+        _resp(
+            "results_list = await asyncio.gather(self.helper_task(), self.helper_task())\n"
+            "return list(results_list)"
+        ),
+        # First helper generation
+        helper_response,
+        # Second helper generation (EPHEMERAL so regenerates)
+        helper_response,
     )
 
-    agent_instance = NestedTestAgent(llm=fake_llm)
+    agent_instance = NestedTestAgent(llm=scripted_llm)
 
     result = await agent_instance.main_task()
 
     # Verify all generations happened (1 main + 2 helpers)
-    assert fake_llm.call_count == 3
+    assert len(scripted_llm.requests) == 3
     assert result == ["helper_result", "helper_result"]
 
 
@@ -144,16 +141,14 @@ async def test_repl_command_iterative_calls_iterative():
     # 2. Inner directly returns result
     # Total: 2 LLM calls
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # Call 1: Outer directly calls inner - REPL-style
-            _resp("inner_result = await self.inner_iterative()\nreturn 'outer-' + inner_result"),
-            # Call 2: Inner returns directly - REPL-style
-            _resp("return 'inner-done'"),
-        ]
+    scripted_llm = fake_llm(
+        # Call 1: Outer directly calls inner - REPL-style
+        _resp("inner_result = await self.inner_iterative()\nreturn 'outer-' + inner_result"),
+        # Call 2: Inner returns directly - REPL-style
+        _resp("return 'inner-done'"),
     )
 
-    agent_instance = IterativeIterativeAgent(llm=fake_llm)
+    agent_instance = IterativeIterativeAgent(llm=scripted_llm)
 
     result = await agent_instance.outer_iterative()
 
@@ -161,7 +156,9 @@ async def test_repl_command_iterative_calls_iterative():
     assert result == "outer-inner-done"
 
     # Verify LLM calls (1 outer + 1 inner)
-    assert fake_llm.call_count == 2, f"Expected 2 LLM calls, got {fake_llm.call_count}"
+    assert len(scripted_llm.requests) == 2, (
+        f"Expected 2 LLM calls, got {len(scripted_llm.requests)}"
+    )
 
 
 @pytest.mark.asyncio
@@ -188,23 +185,23 @@ async def test_repl_locals_not_shared_between_nested_sessions():
             """Check for outer's exploration variable."""
             ...
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # Call 1: Outer directly calls inner - REPL-style
-            _resp("inner_result = await self.inner_method()\nreturn inner_result"),
-            # Call 2: Inner checks isolation - REPL-style
-            _resp("return 'outer_var' not in dir()"),
-        ]
+    scripted_llm = fake_llm(
+        # Call 1: Outer directly calls inner - REPL-style
+        _resp("inner_result = await self.inner_method()\nreturn inner_result"),
+        # Call 2: Inner checks isolation - REPL-style
+        _resp("return 'outer_var' not in dir()"),
     )
 
-    agent_instance = REPLIsolationAgent(llm=fake_llm)
+    agent_instance = REPLIsolationAgent(llm=scripted_llm)
 
     result = await agent_instance.outer_method()
 
     # Inner method should not see outer's variables (always isolated)
     assert result is True, "Inner method should not see outer's variables"
     # Total: 2 calls (1 outer + 1 inner)
-    assert fake_llm.call_count == 2, f"Expected 2 LLM calls, got {fake_llm.call_count}"
+    assert len(scripted_llm.requests) == 2, (
+        f"Expected 2 LLM calls, got {len(scripted_llm.requests)}"
+    )
 
 
 @pytest.mark.asyncio
@@ -224,17 +221,15 @@ async def test_repl_locals_persist_within_same_session():
             """Use exploration variables across multiple turns."""
             ...
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # With new REPL-style, directly return the result
-            _resp("return 10 + 20"),
-        ]
+    scripted_llm = fake_llm(
+        # With new REPL-style, directly return the result
+        _resp("return 10 + 20"),
     )
 
-    agent_instance = REPLPersistenceAgent(llm=fake_llm)
+    agent_instance = REPLPersistenceAgent(llm=scripted_llm)
 
     result = await agent_instance.method_with_repl()
 
     # Verify result
     assert result == 30, f"Expected 30, got {result}"
-    assert fake_llm.call_count == 1, f"Expected 1 LLM call, got {fake_llm.call_count}"
+    assert len(scripted_llm.requests) == 1, f"Expected 1 LLM call, got {len(scripted_llm.requests)}"

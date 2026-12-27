@@ -4,14 +4,12 @@
 
 gl-89 history: an earlier revision raised a RuntimeError when token limits were
 set but the LLM had no count_tokens. That requirement has since been removed:
-the runtime now sizes eviction with a provider-calibrated chars→tokens ratio
-(prompt_tokens / total_chars from the last response, defaulting to ~4 chars per
-token). No LLM token counter is required, and there is no RuntimeError.
+the runtime now sizes eviction with the LLM's ``estimate_tokens`` (by default a
+chars→tokens ratio the adapter calibrates from reported usage, starting at ~4
+chars per token). No LLM token counter is required, and there is no RuntimeError.
 ``char_approximate_token_counter`` remains a public utility (the same 4-chars
-heuristic) that users may still attach to an LLM as ``count_tokens``.
+heuristic).
 """
-
-from unittest.mock import Mock
 
 import pytest
 
@@ -45,18 +43,10 @@ class TestCharApproximateTokenCounter:
             assert isinstance(result, int)
             assert result >= 0
 
-    def test_can_be_attached_as_count_tokens(self):
-        """Users can attach it to their LLM as count_tokens."""
-        from nooa import char_approximate_token_counter
-
-        llm = Mock()
-        llm.count_tokens = char_approximate_token_counter
-        assert llm.count_tokens("x" * 40) == 10
-
 
 class TestCalibratedFallback:
-    """Runtime needs no LLM count_tokens: eviction is sized with a
-    provider-calibrated chars→tokens ratio, not the LLM tokenizer."""
+    """Runtime needs no LLM count_tokens: eviction is sized with the LLM's
+    estimate_tokens (a calibrated chars→tokens ratio by default)."""
 
     def test_actor_has_no_get_token_counter(self):
         """_get_token_counter was removed long ago — no per-call counter lookup."""
@@ -64,34 +54,18 @@ class TestCalibratedFallback:
 
         assert not hasattr(actor_mod, "_get_token_counter")
 
-    def test_actor_does_not_require_an_llm_token_counter(self):
-        """The old RuntimeError demanding an LLM count_tokens is gone; the
-        runtime defines a cold-start chars→tokens ratio instead."""
-        import inspect
-
-        import nooa.runtime.actor as actor_mod
-
-        source = inspect.getsource(actor_mod)
-        assert "has no count_tokens method" not in source
-        assert "_DEFAULT_TOKENS_PER_CHAR" in source
-
     @pytest.mark.asyncio
     async def test_build_messages_without_llm_counter_does_not_raise(self):
         """An LLM that exposes a context_window but no usable token counter
         still builds messages — eviction uses the calibrated ratio."""
         from nooa import Agent
         from nooa.events import Message
+        from nooa.llm import Capabilities
+        from nooa.llm.testing import fake_llm
         from nooa.runtime.actor import _current_llm_var
-        from nooa.unifiedllm import FakeLLMClient
 
-        class _NoCounterLLM(FakeLLMClient):
-            @property
-            def context_window(self):  # type: ignore[override]
-                return 200_000
-
-            # No count_tokens override — the runtime must not need one.
-
-        llm = _NoCounterLLM()
+        # An LLM has no token counter; the runtime must not need one.
+        llm = fake_llm(capabilities=Capabilities(tools=True, context_window=200_000))
 
         class A(Agent, llm=llm):
             async def respond(self, prompt: str) -> str:

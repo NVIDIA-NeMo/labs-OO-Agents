@@ -710,6 +710,9 @@ async def test_a_load_sent_while_close_is_answered_keeps_the_session(harness):
 
 
 async def test_worker_sockets_are_closed_when_workers_end(harness):
+    # Collect earlier tests' unreachable transports before measuring this
+    # router's cleanup. Their warnings still reach pytest's warning collector.
+    gc.collect()
     await harness.initialize()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ResourceWarning)
