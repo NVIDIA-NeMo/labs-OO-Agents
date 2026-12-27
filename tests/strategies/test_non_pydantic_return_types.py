@@ -25,8 +25,10 @@ from pydantic import BaseModel
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # --- Non-Pydantic types for testing ---
 
@@ -55,7 +57,7 @@ class DataContainer:
 
 # --- Test helpers ---
 
-_TEST_LLM = FakeLLMClient(scripted_responses=[])
+_TEST_LLM = fake_llm()
 
 
 def _resp(content: str, tool_calls: list | None = None) -> LLMResponse:
@@ -289,17 +291,13 @@ class TestCodeActNonPydanticReturnType:
         The LLM constructs the object in code, then returns it via return_result().
         This is the expected workflow for non-Pydantic types.
         """
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        _tool_call(
-                            "obj = CustomResult(value=42, label='answer')\nreturn_result(obj)"
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    _tool_call("obj = CustomResult(value=42, label='answer')\nreturn_result(obj)")
+                ],
+            ),
         )
 
         class TestAgent(Agent, llm=_TEST_LLM):
@@ -308,7 +306,7 @@ class TestCodeActNonPydanticReturnType:
                 """Compute and return a CustomResult."""
                 ...
 
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert isinstance(result, CustomResult)
         assert result.value == 42
@@ -367,17 +365,13 @@ class TestAnnotatedNonPydanticReturnType:
     @pytest.mark.asyncio
     async def test_annotated_non_pydantic_integration(self):
         """Full agent run: Annotated[CustomResult, desc] return type should work end-to-end."""
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                _resp(
-                    "",
-                    tool_calls=[
-                        _tool_call(
-                            "obj = CustomResult(value=7, label='annotated')\nreturn_result(obj)"
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            _resp(
+                "",
+                tool_calls=[
+                    _tool_call("obj = CustomResult(value=7, label='annotated')\nreturn_result(obj)")
+                ],
+            ),
         )
 
         class TestAgent(Agent, llm=_TEST_LLM):
@@ -386,7 +380,7 @@ class TestAnnotatedNonPydanticReturnType:
                 """Compute and return an annotated CustomResult."""
                 ...
 
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert isinstance(result, CustomResult)
         assert result.value == 7
@@ -402,23 +396,19 @@ class TestAnnotatedNonPydanticReturnType:
         # LLM tries to call return_result as a tool with a dict
         # This can't work because we can't construct a CustomResult from a dict
         # The LLM should get an error and then use execute_python instead
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # First attempt: LLM tries return_result as tool (will fail gracefully)
-                _resp(
-                    "",
-                    tool_calls=[_return_result(result={"value": 42, "label": "answer"})],
-                ),
-                # Second attempt: LLM uses execute_python (will succeed)
-                _resp(
-                    "",
-                    tool_calls=[
-                        _tool_call(
-                            "obj = CustomResult(value=42, label='answer')\nreturn_result(obj)"
-                        )
-                    ],
-                ),
-            ]
+        scripted_llm = fake_llm(
+            # First attempt: LLM tries return_result as tool (will fail gracefully)
+            _resp(
+                "",
+                tool_calls=[_return_result(result={"value": 42, "label": "answer"})],
+            ),
+            # Second attempt: LLM uses execute_python (will succeed)
+            _resp(
+                "",
+                tool_calls=[
+                    _tool_call("obj = CustomResult(value=42, label='answer')\nreturn_result(obj)")
+                ],
+            ),
         )
 
         class TestAgent(Agent, llm=_TEST_LLM):
@@ -427,7 +417,7 @@ class TestAnnotatedNonPydanticReturnType:
                 """Compute and return a CustomResult."""
                 ...
 
-        agent = TestAgent(llm=fake_llm)
+        agent = TestAgent(llm=scripted_llm)
         result = await agent.compute()
         assert isinstance(result, CustomResult)
         assert result.value == 42

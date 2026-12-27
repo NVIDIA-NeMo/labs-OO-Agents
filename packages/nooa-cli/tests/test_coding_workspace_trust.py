@@ -10,7 +10,7 @@ from nooa_cli.coding import CodingAgent
 from nooa_cli.coding.settings import load_coding_skills_dirs, untrusted_workspace_notice
 from nooa_cli.coding.slash_commands import CodingSlashCommandRegistry
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 from nooa.workspace_trust import HOME_REFUSAL, is_trusted
 
 _SKILL_CLASS = 'from nooa.skill import Skill\n\n\nclass {name}(Skill):\n    """Probe."""\n'
@@ -61,7 +61,7 @@ def workspace(tmp_path):
 def _agent(root: Path) -> CodingAgent:
     # Built as nooa-acp's _build_agent builds it.
     return CodingAgent(
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         cwd=root,
         libs_dir=root / ".nooa" / "skills",
         skills_dirs=load_coding_skills_dirs(root),

@@ -175,16 +175,22 @@ def _utc_offset(start: dict[str, object]) -> float | None:
     return float(value)
 
 
-_USAGE_SUMS = ", ".join(
-    f"COALESCE(SUM(json_extract(data, '$.usage.{name}')), 0)" for name in USAGE_FIELDS
-)
+def _usage_sum(name: str) -> str:
+    total = f"COALESCE(SUM(json_extract(data, '$.usage.{name}')), 0)"
+    # A value recorded as unknown (JSON null) makes the total unknown (NULL).
+    unknown = f"SUM(json_type(data, '$.usage.{name}') = 'null') > 0"
+    return f"CASE WHEN {unknown} THEN NULL ELSE {total} END"
+
+
+_USAGE_SUMS = ", ".join(_usage_sum(name) for name in USAGE_FIELDS)
 
 
 def _stored_usage(connection: sqlite3.Connection) -> Usage:
     """Usage over the whole session, from its records.
 
     Own totals are the sum of each ``TurnEnded``'s usage; attributed totals
-    the sum of the ``UsageAttributed`` records its children's turns left.
+    the sum of the ``UsageAttributed`` records its children's turns left. A
+    total is ``None`` (unknown) if any record's value is unknown.
     """
     own = connection.execute(
         f"SELECT {_USAGE_SUMS} FROM events WHERE event_type = 'TurnEnded'"
@@ -192,11 +198,13 @@ def _stored_usage(connection: sqlite3.Connection) -> Usage:
     attributed = connection.execute(
         f"SELECT {_USAGE_SUMS} FROM events WHERE event_type = 'UsageAttributed'"
     ).fetchone()
-    values: dict[str, float] = {}
+    values: dict[str, float | None] = {}
     for index, name in enumerate(USAGE_FIELDS):
-        cast = float if name == "cost_usd" else int
-        values[name] = cast(own[index] or 0)
-        values[f"attributed_{name}"] = cast(attributed[index] or 0)
+        kind = float if name == "cost_usd" else int
+        values[name] = None if own[index] is None else kind(own[index])  # None: unknown
+        values[f"attributed_{name}"] = (
+            None if attributed[index] is None else kind(attributed[index])
+        )
     return Usage.model_validate(values)
 
 
@@ -514,13 +522,17 @@ class SessionHandle:
         with self._metadata_lock:
             self._info = self._info.model_copy(update={"mode": mode})
 
-    def set_model(self, model: str) -> None:
-        """Persist a model alias and update this handle's current metadata."""
+    def set_model(self, model: str, *, reasoning: str | None = None) -> None:
+        """Persist a model alias and update this handle's current metadata.
+
+        ``reasoning`` is saved in the same record: the alias and its level are
+        saved together or not at all. Without it the model starts from its own
+        default level.
+        """
         self._ensure_open()
-        self._events.add(SessionModelChanged(model=model))
+        self._events.add(SessionModelChanged(model=model, reasoning=reasoning))
         with self._metadata_lock:
-            # A new model starts from its own reasoning default.
-            self._info = self._info.model_copy(update={"model": model, "reasoning": None})
+            self._info = self._info.model_copy(update={"model": model, "reasoning": reasoning})
 
     def set_reasoning(self, level: str | None) -> None:
         """Persist a reasoning level (``None`` clears it) and update this handle's metadata."""
@@ -1082,9 +1094,10 @@ class SessionStore:
                 mode = str(raw["mode"])
             elif event_type == "SessionModelChanged" and raw.get("model"):
                 model = str(raw["model"])
-                reasoning = None
-            elif event_type == "SessionReasoningChanged" and raw.get("level"):
-                reasoning = str(raw["level"])
+                reasoning = _optional_str(raw.get("reasoning") or None)
+            elif event_type == "SessionReasoningChanged":
+                # ``None`` is a record too: the level was cleared.
+                reasoning = _optional_str(raw.get("level") or None)
 
         forked_from: str | None = None
         if recovered_row is not None:

@@ -1,0 +1,30 @@
+# Models for the quickstart examples in this folder.
+#
+# The examples load the alias `quickstart` from this file. Everyone has access
+# to different models: edit the entry (or copy it into your own
+# model_config.yaml) so it names a model and endpoint you can use. The entry
+# below uses the NVIDIA inference gateway and needs NVIDIA_INFERENCE_API_KEY.
+#
+# Point NOOA at this file before running an example:
+#   export NOOA_MODEL_CONFIG=examples/quickstart/model_config.yaml
+#
+# The entry format is described in the nooa.llm.loader module docs.
+models:
+  quickstart:
+    adapter: openai-chat
+    model: azure/openai/gpt-5-mini
+    base_url: https://inference-api.nvidia.com/v1
+    api_key_env: NVIDIA_INFERENCE_API_KEY
+    # GPT-5 mini answers in a JSON schema when asked.
+    response_format: json_schema
+    # What the model can take; a missing fact means "not supported". The
+    # CodeAct examples need tools.
+    capabilities:
+      tools: true
+      media_input:
+        image/png: {inline: true, url: true}
+        image/jpeg: {inline: true, url: true}
+        image/gif: {inline: true, url: true}
+        image/webp: {inline: true, url: true}
+      context_window: 400000
+      max_output_tokens: 128000

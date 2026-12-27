@@ -6,8 +6,8 @@ Usage in notebook:
     from presentation_utils import setup, trace, agent_pprint, list_traces
     setup()
 
-    from nooa.unifiedllm import get_llm_client
-    llm = get_llm_client("claude-sonnet-4-5-20250514")
+    from nooa.llm import load_llm
+    llm = load_llm("claude-sonnet")  # an alias from your model_config.yaml
 """
 
 from pathlib import Path

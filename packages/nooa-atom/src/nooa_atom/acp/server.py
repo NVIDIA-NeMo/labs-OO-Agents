@@ -17,8 +17,9 @@ import logging
 import re
 import signal
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, nullcontext, suppress
+from functools import wraps
 from pathlib import Path
 from string import Formatter
 from types import SimpleNamespace
@@ -64,6 +65,7 @@ from acp.schema import (
 )
 
 from nooa.errors import GenerationError
+from nooa.llm import ModelError
 from nooa.mcp import MCPManager, MCPTool
 from nooa.media import Image
 from nooa.slash_dispatch import CoercionError
@@ -101,6 +103,7 @@ from nooa_atom.session.registry import ChildActiveElsewhereError, SessionRegistr
 from nooa_atom.session.session import (
     PASTED_SIGN_IN_MEDIA_NOTE,
     ItemWithdrawnError,
+    ModelSelectionRequiredError,
     Session,
     SessionClosedError,
     TurnFailedError,
@@ -113,6 +116,7 @@ from nooa_atom.session.store import (
     sessions_root,
 )
 from nooa_atom.session.tracing import trace_in_relay
+from nooa_atom.workspace.models import ModelConfigurationError
 from nooa_atom.workspace.settings import load_acp_verbosity, write_settings_updates
 
 _VERBOSITY_HELP = (
@@ -326,7 +330,8 @@ async def _close_in_order(*closers: Callable[[], Any] | None) -> None:
 
 
 def _default_model(workspace: Path) -> str | None:
-    """The first configured alias; the client can change it with ``session/set_config_option``."""
+    """The workspace's default alias (``atom.default_model``); the client can
+    change it with ``session/set_config_option``."""
     from nooa_atom.workspace.models import default_model
 
     try:
@@ -339,18 +344,49 @@ def _default_model(workspace: Path) -> str | None:
 def model_aliases(workspace: Path) -> list[str]:
     """The model aliases configured for ``workspace``, sorted.
 
-    Its own ``.nooa/llm_config.yaml`` included (``workspace_models``). The
+    Its own ``.nooa/model_config.yaml`` included (``workspace_models``). The
     files are read again whenever one was added, removed or changed, so a
     model connected with ``nooa connect`` in a terminal shows up in the
-    picker without restarting the server.
+    picker without restarting the server. Only entries an agent can run
+    on are listed: a decision-model entry is left out.
     """
-    from nooa_atom.workspace.models import workspace_models
+    from nooa_atom.workspace.models import _is_llm_entry, workspace_models
 
     try:
-        return sorted(workspace_models(workspace))
+        return sorted(
+            alias for alias, entry in workspace_models(workspace).items() if _is_llm_entry(entry)
+        )
     except Exception:
         logger.warning("Could not load the model configuration of %s", workspace, exc_info=True)
         return []
+
+
+_MODEL_ERRORS = (ModelSelectionRequiredError, ModelConfigurationError)
+"""Model state errors every ACP request answers the same way (``_model_errors``)."""
+
+
+def _model_errors[**P, T](method: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
+    """Answer a model state error as application error ``-32000`` with a ``reason``.
+
+    ``model_selection_required``: the session's saved model did not load and
+    the user has not chosen another; ``model_configuration_error``: a model
+    configuration file can't be read and must be repaired. The message is
+    the error's, for clients that show only ``error.message``.
+    """
+
+    @wraps(method)
+    async def call(*args: P.args, **kwargs: P.kwargs) -> T:
+        try:
+            return await method(*args, **kwargs)
+        except _MODEL_ERRORS as exc:
+            reason = (
+                "model_selection_required"
+                if isinstance(exc, ModelSelectionRequiredError)
+                else "model_configuration_error"
+            )
+            raise RequestError(-32000, str(exc), {"reason": reason}) from None
+
+    return call
 
 
 class AtomACPAgent:
@@ -436,13 +472,13 @@ class AtomACPAgent:
     def on_connect(self, conn: Client) -> None:
         self._conn = conn
 
-    def _log_llm_config(self, workspace: Path) -> None:
+    def _log_model_config(self, workspace: Path) -> None:
         """Log the model configuration files of a workspace, the first time it is used."""
         if workspace not in self._logged_config:
-            from nooa_atom.acp.cli import llm_config_summary
+            from nooa_atom.acp.cli import model_config_summary
 
             self._logged_config.add(workspace)
-            logger.info(llm_config_summary(workspace))
+            logger.info(model_config_summary(workspace))
 
     # ---- registries ----------------------------------------------------
 
@@ -505,6 +541,7 @@ class AtomACPAgent:
 
     # ---- new -----------------------------------------------------------
 
+    @_model_errors
     async def new_session(
         self,
         cwd: str,
@@ -514,7 +551,7 @@ class AtomACPAgent:
     ) -> NewSessionResponse:
         del kwargs
         root = validate_workspace(cwd, additional_directories)
-        self._log_llm_config(root)
+        self._log_model_config(root)
         options = SessionOptions(
             workspace=root,
             agent_spec=self._agent_spec_for(root),
@@ -532,10 +569,16 @@ class AtomACPAgent:
 
         try:
             session = await self.registry_for(root).create(options, prepare=prepare)
-        except BaseException:
+        except BaseException as exc:
             for bridge in attached:
                 self._bridges.pop(bridge.session_id, None)
                 await bridge.close(finish_open=False)
+            from nooa.llm import ConfigError
+
+            if isinstance(exc, ConfigError) and not isinstance(exc, ModelConfigurationError):
+                # The model the session would use is not configured (as for
+                # set_model): a request error the client can show, not a crash.
+                raise RequestError.invalid_params({"reason": str(exc)}) from exc
             raise
         self._defer_bootstrap_updates(session, warnings)
         return NewSessionResponse(
@@ -546,6 +589,7 @@ class AtomACPAgent:
 
     # ---- load ----------------------------------------------------------
 
+    @_model_errors
     async def load_session(
         self,
         cwd: str,
@@ -556,7 +600,7 @@ class AtomACPAgent:
     ) -> LoadSessionResponse:
         del kwargs
         root = validate_workspace(cwd, additional_directories)
-        self._log_llm_config(root)
+        self._log_model_config(root)
         registry = self.registry_for(root)
         live = self.session(session_id)
         if live is not None:
@@ -691,6 +735,7 @@ class AtomACPAgent:
             await bridge.close()
         return {}
 
+    @_model_errors
     async def _inject(self, params: dict[str, Any]) -> dict[str, Any]:
         """``_nooa/session/inject``: ``{sessionId, mode: "queue"|"steer", prompt|text}``.
 
@@ -729,6 +774,7 @@ class AtomACPAgent:
         self._injects.setdefault(session_id, {})[receipt.item_id] = receipt
         return {"messageId": receipt.item_id, "delivered": receipt.delivered}
 
+    @_model_errors
     async def _pool_steer(
         self, params: dict[str, Any], dialect: PoolDialect | None = None
     ) -> dict[str, Any]:
@@ -844,6 +890,7 @@ class AtomACPAgent:
 
     # ---- prompt and cancel ---------------------------------------------
 
+    @_model_errors
     async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
         """Run a prompt; it stays open while a sign-in dialog it started is open.
 
@@ -892,6 +939,8 @@ class AtomACPAgent:
                 handled = await self._run_command(session, bridge, *slash)
                 if handled is not None:
                     return handled
+            # Before the trust question: without a model nothing would run.
+            session.check_model_selection()
             if not await self._ask_trust(session, bridge):
                 await bridge.flush()
                 return PromptResponse(stop_reason="cancelled")
@@ -1509,7 +1558,7 @@ class AtomACPAgent:
             if exc.hint:
                 message += f"\n\nUsage: `/{name} {exc.hint}`"
             return await self._say(bridge, message)
-        except (GenerationError, SessionClosedError, TurnFailedError):
+        except (GenerationError, SessionClosedError, TurnFailedError, *_MODEL_ERRORS):
             raise
         except Exception as exc:
             # Command bodies are third-party code from workspace and installed
@@ -1582,6 +1631,11 @@ class AtomACPAgent:
         )
         try:
             answered = await session.answer_command(confirm.id, yes)
+        except _MODEL_ERRORS:
+            # The card does not stay pending while the prompt answers with the error.
+            bridge.publish(update_tool_call(tool_call_id, status="failed"))
+            await bridge.flush()
+            raise
         except Exception as exc:
             logger.warning(
                 "A command's confirmation failed in session %s", session.id, exc_info=True
@@ -1722,6 +1776,7 @@ class AtomACPAgent:
         await session.set_mode(mode_id)
         return SetSessionModeResponse()
 
+    @_model_errors
     async def set_config_option(
         self, config_id: str, session_id: str, value: str | bool, **kwargs: Any
     ) -> SetSessionConfigOptionResponse:
@@ -1754,6 +1809,8 @@ class AtomACPAgent:
             await session.set_model(value)
         except SessionClosedError:
             raise RequestError.resource_not_found(session_id) from None
+        except _MODEL_ERRORS:
+            raise
         except Exception as exc:
             raise RequestError.invalid_params(
                 {"configId": config_id, "value": value, "reason": str(exc)}
@@ -1790,7 +1847,11 @@ class AtomACPAgent:
             await session.set_reasoning(None if level == DEFAULT_REASONING else level)
         except SessionClosedError:
             raise RequestError.resource_not_found(session.id) from None
-        except ValueError as exc:
+        except _MODEL_ERRORS:
+            raise
+        except (ValueError, RuntimeError, ModelError) as exc:
+            # An unknown level, no model to reload, or the model did not load
+            # with it (or lacks what the agent requires).
             raise RequestError.invalid_params(
                 {"configId": "reasoning", "value": level, "reason": str(exc)}
             ) from exc
@@ -1813,7 +1874,14 @@ class AtomACPAgent:
                     type="select",
                     current_value=current,
                     options=[
-                        SessionConfigSelectOption(value=alias, name=alias) for alias in aliases
+                        SessionConfigSelectOption(
+                            value=alias,
+                            # The saved model that did not load: the user must choose.
+                            name=f"{alias} (not available)"
+                            if alias == current and session.model_selection_required
+                            else alias,
+                        )
+                        for alias in aliases
                     ],
                 )
             )
@@ -1840,19 +1908,13 @@ class AtomACPAgent:
     def _reasoning_option(session: Session) -> Any | None:
         """The reasoning select option: the client's declared levels, or nothing.
 
-        Offered only when the client declares levels and either a level was
-        chosen or the route has a default; otherwise there is no honest
-        current value to show.
+        Offered only when the model declares levels; "Model default" stands
+        for no chosen level.
         """
         model = session.model_info()
         levels = model.reasoning_levels
         if not levels:
             return None
-        default_name = (
-            f"Model default ({model.reasoning_default})"
-            if model.reasoning_default
-            else "Model default"
-        )
         return SessionConfigOptionSelect(
             id="reasoning",
             name="Reasoning",
@@ -1861,7 +1923,7 @@ class AtomACPAgent:
             type="select",
             current_value=model.reasoning_level or DEFAULT_REASONING,
             options=[
-                SessionConfigSelectOption(value=DEFAULT_REASONING, name=default_name),
+                SessionConfigSelectOption(value=DEFAULT_REASONING, name="Model default"),
                 *(SessionConfigSelectOption(value=level, name=level) for level in levels),
             ],
         )
@@ -2003,6 +2065,9 @@ class AtomACPAgent:
             notice = session.workspace_untrusted_notice()
             if notice:
                 bridge.publish_best_effort(update_agent_message(text_block(notice)))
+            model_notice = session.model_notice()
+            if model_notice:
+                bridge.publish_best_effort(update_agent_message(text_block(model_notice)))
             if warnings:
                 details = "\n".join(f"- {warning}" for warning in warnings)
                 bridge.publish_best_effort(
@@ -2173,6 +2238,13 @@ def _load_error(session_id: str, exc: BaseException) -> BaseException:
             "Close it in the other client or tab, then try resuming again.",
             {"sessionId": session_id, "ownerPid": exc.owner_pid, "reason": str(exc)},
         )
+    from nooa.llm import ConfigError
+
+    if isinstance(exc, ConfigError) and not isinstance(exc, ModelConfigurationError):
+        # A model the session needs is not configured (its agent class's own
+        # model, say): invalid params, as for session/new and set_model.
+        # Clients may display only error.message.
+        return RequestError(-32602, str(exc), {"sessionId": session_id, "reason": str(exc)})
     return exc
 
 

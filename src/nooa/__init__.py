@@ -66,7 +66,6 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
         ChoiceDecision,
         Criteria,
         Decision,
-        DecisionClient,
         DecisionModel,
         DecisionModelRequiredError,
         DecisionRequest,
@@ -74,7 +73,7 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
         Instructions,
         ScoreDecision,
         Threshold,
-        UnifiedDecisionModel,
+        decisions_from_llm,
     )
     from nooa.decisions.context_view import DecisionContextView
     from nooa.decorators import strategy
@@ -92,7 +91,6 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
         ValidationError,
     )
     from nooa.library_manager import LibraryManager
-    from nooa.llm_config import llm_config_chain
     from nooa.llm_types import LLMResponse
     from nooa.media import Audio, File, Image, Media, Video
     from nooa.metaclass import AgentMeta, no_trace
@@ -150,7 +148,6 @@ _LAZY = {
     "ChoiceDecision": "nooa.decisions",
     "Criteria": "nooa.decisions",
     "Decision": "nooa.decisions",
-    "DecisionClient": "nooa.decisions",
     "DecisionModel": "nooa.decisions",
     "DecisionModelRequiredError": "nooa.decisions",
     "DecisionRequest": "nooa.decisions",
@@ -158,7 +155,7 @@ _LAZY = {
     "Instructions": "nooa.decisions",
     "ScoreDecision": "nooa.decisions",
     "Threshold": "nooa.decisions",
-    "UnifiedDecisionModel": "nooa.decisions",
+    "decisions_from_llm": "nooa.decisions",
     "DecisionContextView": "nooa.decisions.context_view",
     "strategy": "nooa.decorators",
     "CodeActView": "nooa.default_context_view",
@@ -174,8 +171,7 @@ _LAZY = {
     "StorageNotConfiguredError": "nooa.errors",
     "ValidationError": "nooa.errors",
     "LibraryManager": "nooa.library_manager",
-    "llm_config_chain": "nooa.llm_config",
-    "LLMResponse": "nooa.llm_types",  # the class nooa.unifiedllm re-exports
+    "LLMResponse": "nooa.llm_types",
     "Audio": "nooa.media",
     "File": "nooa.media",
     "Image": "nooa.media",
@@ -251,7 +247,6 @@ def __dir__():
 
 __all__ = [
     "__version__",
-    "llm_config_chain",  # Lazy (see _LAZY)
     # Types
     "ContextWindowStats",  # Re-exported from context_blocks
     "Context",  # Re-exported from context_blocks
@@ -276,7 +271,7 @@ __all__ = [
     "Channel",  # Named queue/event channel for agent input
     "QueueManager",  # Channel registry + race + status
     "QueueOutput",  # Event emitted by event-mode channels
-    "LLMResponse",  # Re-exported from unifiedllm
+    "LLMResponse",  # Lazy (see _LAZY): the stored assistant turn
     # Strategies
     "GenerationStrategy",
     "CodeActStrategy",
@@ -324,7 +319,6 @@ __all__ = [
     "ChoiceDecision",
     "Criteria",
     "Decision",
-    "DecisionClient",
     "DecisionModel",
     "DecisionModelRequiredError",
     "DecisionRequest",
@@ -332,7 +326,7 @@ __all__ = [
     "Instructions",
     "ScoreDecision",
     "Threshold",
-    "UnifiedDecisionModel",
+    "decisions_from_llm",
     # Logging
     "enable_logging",
     # Visibility

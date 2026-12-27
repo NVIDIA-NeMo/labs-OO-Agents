@@ -3,10 +3,10 @@
 """Test agent without any asyncio imports."""
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class AgentNoAsyncioImport(Agent, llm=FakeLLMClient()):
+class AgentNoAsyncioImport(Agent, llm=fake_llm()):
     """Agent without any asyncio imports."""
 
     def run(self):

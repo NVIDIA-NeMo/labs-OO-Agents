@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Token-counting utilities for context/event token limits.
+"""A fixed character-based token estimate, a public utility.
 
-When an LLM client does not provide a ``count_tokens`` method, users can
-opt in to a simple character-based approximation rather than relying on
-the LLM's built-in counter.
+The framework itself does not use it: it estimates with ``LLM.estimate_tokens``
+(the adapter's ratio, calibrated from reported usage, rounded up per part),
+or ``nooa.llm.estimate.default_text_estimate`` where there is no model. This
+utility keeps its own fixed rule, ``len(text) // 4``, so its results differ
+slightly from those (they round up, it rounds down, and they calibrate).
 """
 
 
@@ -19,9 +21,7 @@ def char_approximate_token_counter(text: str) -> int:
 
         from nooa import char_approximate_token_counter
 
-        class MyLLM:
-            count_tokens = staticmethod(char_approximate_token_counter)
-            ...
+        char_approximate_token_counter("hello world")  # 2
 
     Args:
         text: The text whose token count is approximated.

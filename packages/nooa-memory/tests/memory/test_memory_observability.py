@@ -20,10 +20,10 @@ from nooa_memory.schema import _now
 
 from nooa import Agent
 from nooa.events import Task
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class MemAgent(MemoryToolsMixin, Agent, llm=FakeLLMClient()):
+class MemAgent(MemoryToolsMixin, Agent, llm=fake_llm()):
     pass
 
 

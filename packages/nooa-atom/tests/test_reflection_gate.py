@@ -15,7 +15,7 @@ from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 
 from nooa.interactive import Done, NeedInput
-from nooa.unifiedllm import LLMResponse
+from nooa.llm_types import LLMResponse
 
 
 class Clock:
@@ -231,7 +231,7 @@ async def test_actual_default_model_count_requires_fifty_turns_and_one_hour(tmp_
             result = await root.prompt("rapid request")
             await idle(root)
             assert result is settled[-1].result
-        assert prediction_count(llm) == 0 and len(llm.calls) == 50
+        assert prediction_count(llm) == 0 and len(llm.requests) == 50
         assert gate.turns == 50 and gate.anchor == 0
         clock.now = math.nextafter(3600.0, 0.0)
         await root.prompt("just before the time boundary")
@@ -240,11 +240,11 @@ async def test_actual_default_model_count_requires_fifty_turns_and_one_hour(tmp_
         clock.now = 3600.0
         for _ in range(10):
             await asyncio.sleep(0)
-        assert len(llm.calls) == 51  # time alone never starts maintenance
+        assert len(llm.requests) == 51  # time alone never starts maintenance
         result = await root.prompt("at the boundary")
         await idle(root)
         assert result is settled[-1].result
-        assert prediction_count(llm) == 1 and len(llm.calls) == 53
+        assert prediction_count(llm) == 1 and len(llm.requests) == 53
         assert gate.turns == 0 and gate.anchor == 3600
         assert root.info.reply_count == 104  # maintenance did not count itself
         await root._after_turn_settled(settled[-1])  # duplicate delivery cannot re-admit
@@ -273,8 +273,8 @@ class AttemptLLM(CellLLM):
         self.attempts = []
         self.entered, self.cancelled = asyncio.Event(), asyncio.Event()
 
-    async def acall(self, *args, **kwargs):
-        if kwargs.get("output_model") is not None:
+    async def acall(self, request):
+        if request.output_type is not None:
             self.attempts.append(self.clock.now)
             self.entered.set()
             if self.mode == "exception":
@@ -284,10 +284,10 @@ class AttemptLLM(CellLLM):
                     await asyncio.Event().wait()
                 finally:
                     self.cancelled.set()
-            result = await super().acall(*args, **kwargs)
+            result = await super().acall(request)
             self.clock.now += self.finish_advance
             return result
-        return await super().acall(*args, **kwargs)
+        return await super().acall(request)
 
 
 @pytest.mark.parametrize("mode", ["noop", "invalid", "exception", "timeout"])
@@ -445,7 +445,7 @@ async def test_cells_rejected_returns_errors_and_cancellation_are_not_turn_credi
             await root.prompt("error")
         llm.fail = False
         await idle(root)
-        assert llm.api_failures == 3
+        assert llm.api_failures == 1  # a failed model call ends the turn
         assert gate.turns == 1 and gate.anchor == 0
         root._agent.started, root._agent.block = asyncio.Event(), asyncio.Event()
         pending = asyncio.create_task(root.prompt("cancel me"))
@@ -596,7 +596,7 @@ async def test_standalone_enabled_positive_control_proves_runtime_canary_livenes
         await registry.close_all()
 
 
-_WORK_DONE = "return_result(Done(explanation='child', result=TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='child')))"
+_WORK_DONE = "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', report='child'))"
 
 
 async def test_benchmark_policy_explicit_off_root_child_has_zero_live_reflection_attempts(tmp_path):

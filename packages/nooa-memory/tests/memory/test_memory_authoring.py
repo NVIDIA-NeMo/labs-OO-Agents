@@ -6,12 +6,12 @@ import pytest
 from nooa_memory import MemoryConfig, MemoryManager, MemoryToolsMixin, MemoryType
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
 @pytest.fixture
 def agent():
-    class MemAgent(MemoryToolsMixin, Agent, llm=FakeLLMClient()):
+    class MemAgent(MemoryToolsMixin, Agent, llm=fake_llm()):
         pass
 
     return MemAgent()

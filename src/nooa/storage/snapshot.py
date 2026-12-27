@@ -42,8 +42,8 @@ class DynamicContextBlock(BaseModel):
 # module (a snapshot must not choose what runs). Their classes (PromptData,
 # Threshold, Instructions, Decision, Media, ...) were always restorable, so
 # restore loads this fixed, code-owned list first. Snapshot data never adds to
-# it. ``nooa.strategies`` and ``nooa.llm_config`` were lazy before and stay so.
-_NOT_PRELOADED = frozenset({"nooa.strategies", "nooa.llm_config"})
+# it. ``nooa.strategies`` was lazy before and stays so.
+_NOT_PRELOADED = frozenset({"nooa.strategies"})
 
 
 def _load_core_value_types() -> None:

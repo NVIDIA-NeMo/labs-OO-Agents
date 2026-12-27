@@ -12,8 +12,9 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.errors import GenerationError
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -40,9 +41,7 @@ return sentiments
 """
 
     # Create test LLM with scripted responses
-    test_llm = FakeLLMClient(
-        scripted_responses=[_resp(buggy_code)] * 4  # Queue enough to exceed max_retries
-    )
+    test_llm = fake_llm(*[_resp(buggy_code)] * 4)
 
     class SentimentAgent(Agent, llm=test_llm):
         """Agent for sentiment classification tasks."""
@@ -94,7 +93,7 @@ for key in keys:
 return results
 """
 
-    test_llm = FakeLLMClient(scripted_responses=[_resp(buggy_code)] * 4)
+    test_llm = fake_llm(*[_resp(buggy_code)] * 4)
 
     class DataProcessor(Agent, llm=test_llm):
         """Agent that processes data through multiple async steps."""
@@ -129,7 +128,7 @@ for num in numbers:
 return results
 """
 
-    test_llm = FakeLLMClient(scripted_responses=[_resp(correct_code)])
+    test_llm = fake_llm(_resp(correct_code))
 
     class CorrectAgent(Agent, llm=test_llm):
         """Agent with correct async/await usage."""
@@ -168,7 +167,7 @@ for task in tasks:
 return results
 """
 
-    test_llm = FakeLLMClient(scripted_responses=[_resp(gather_code)])
+    test_llm = fake_llm(_resp(gather_code))
 
     class ParallelAgent(Agent, llm=test_llm):
         """Agent that processes items in parallel."""
@@ -197,7 +196,7 @@ async def test_validation_unit():
     validator = GeneratedCodeValidator()
 
     # Create a mock agent with async methods
-    test_llm = FakeLLMClient()
+    test_llm = fake_llm()
 
     class TestAgent(Agent, llm=test_llm):
         async def async_method(self, x: int) -> int:

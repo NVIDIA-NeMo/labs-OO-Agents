@@ -178,6 +178,13 @@ def _iso8601_utc(dt: datetime | None = None) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
 
 
+def _known_sum(values: list[Any]) -> Any:
+    """The sum of ``values``; None (unknown) if there are none or any is unknown."""
+    if not values or any(value is None for value in values):
+        return None
+    return sum(values)
+
+
 def _parse_arguments(args: Any) -> dict[str, Any]:
     """Coerce a tool_call's arguments field to a dict (it may arrive as JSON string)."""
     if isinstance(args, dict):
@@ -634,10 +641,11 @@ class AtifExporter:
             ps.model_name = event.model_name or ps.model_name
             usage = event.usage
             ps.metrics = MetricsSchema(
-                prompt_tokens=usage.input_tokens if usage else 0,
-                completion_tokens=usage.output_tokens if usage else 0,
-                cached_tokens=usage.cached_input_tokens if usage else 0,
-                cost_usd=usage.cost_usd if usage else 0.0,
+                # A count the provider did not report stays None (unknown), never 0.
+                prompt_tokens=usage.input_tokens if usage else None,
+                completion_tokens=usage.output_tokens if usage else None,
+                cached_tokens=usage.cached_input_tokens if usage else None,
+                cost_usd=usage.cost_usd if usage else None,  # None: unknown
                 extra={"reasoning_tokens": usage.reasoning_tokens}
                 if usage and usage.reasoning_tokens
                 else None,
@@ -1266,17 +1274,20 @@ class AtifExporter:
             for s in self._trajectory.steps
             if s.source == "agent" and s.metrics is not None
         ]
-        total_prompt = sum(m.prompt_tokens or 0 for m in agent_metrics)
-        total_completion = sum(m.completion_tokens or 0 for m in agent_metrics)
-        total_cached = sum(m.cached_tokens or 0 for m in agent_metrics)
-        total_cost = sum(m.cost_usd or 0.0 for m in agent_metrics)
+        # A total is unknown (None) if any step's value is unknown.
+        total_prompt = _known_sum([m.prompt_tokens for m in agent_metrics])
+        total_completion = _known_sum([m.completion_tokens for m in agent_metrics])
+        total_cached = _known_sum([m.cached_tokens for m in agent_metrics])
+        total_cost = _known_sum([m.cost_usd for m in agent_metrics])
         total_reasoning = sum((m.extra or {}).get("reasoning_tokens", 0) for m in agent_metrics)
 
         fm = FinalMetricsSchema(
-            total_prompt_tokens=total_prompt if agent_metrics else None,
-            total_completion_tokens=total_completion if agent_metrics else None,
-            total_cached_tokens=total_cached if agent_metrics else None,
-            total_cost_usd=round(total_cost, 6) if agent_metrics else None,
+            total_prompt_tokens=total_prompt,
+            total_completion_tokens=total_completion,
+            total_cached_tokens=total_cached,
+            total_cost_usd=round(total_cost, 6)
+            if agent_metrics and total_cost is not None
+            else None,
             total_steps=len(self._trajectory.steps),
             extra=({"reasoning_output_tokens": total_reasoning} if total_reasoning else None),
         )

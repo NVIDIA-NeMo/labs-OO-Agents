@@ -34,6 +34,52 @@ _logger = logging.getLogger(__name__)
 # Trace-only marker: no provider-issued tool call exists to replay.
 CODEACT_INLINE_RETURN = "codeact_inline_return"
 
+
+def stored_call_id(event_id: str, index: int | None = None) -> str:
+    """The id a tool call stored without one gets when its session is loaded.
+
+    ``call_<first 16 hex digits of event_id>``, with ``_<index>`` for the
+    ``index``-th call without an id in an ``LLMResponse`` (counted from 0).
+    Only old stored sessions hold such calls (live calls always have ids);
+    ``nooa.storage.sqlite.assign_stored_call_ids`` fills them in. The same
+    stored event always gets the same id, so a session loaded again pairs its
+    calls and results as before.
+    """
+    base = f"call_{event_id.replace('-', '')[:16]}"
+    return base if index is None else f"{base}_{index}"
+
+
+def reply_tool_calls(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """The stored tool calls of a raw reply row, in order: its parts, or a flat row's ``tool_calls``."""
+    if "parts" in row:
+        items, flat = row["parts"], False
+    else:
+        items, flat = row.get("tool_calls"), True
+    if not isinstance(items, (list, tuple)):
+        return []
+    return [
+        item
+        for item in items
+        if isinstance(item, dict) and (flat or item.get("kind") == "tool_call")
+    ]
+
+
+def fill_reply_call_ids(row: dict[str, Any], event_id: str) -> int:
+    """Give the ``k``-th tool call of a raw reply row, if it has no id, ``stored_call_id(event_id, k)``.
+
+    Changes ``row`` in place and returns how many calls got an id. Only data
+    stored by older releases has calls without an id; storage and snapshot
+    restore both repair it with this before validating.
+    """
+    filled = 0
+    for index, call in enumerate(reply_tool_calls(row)):
+        if not call.get("id"):
+            # Numbered by place among all the reply's calls, as executions are.
+            call["id"] = stored_call_id(event_id, index)
+            filled += 1
+    return filled
+
+
 # === Global Event Registry ===
 
 # Mapping of event_type string -> EventBase subclass.
@@ -303,7 +349,9 @@ class ToolCallEvent(EventBase):
 
     _role: ClassVar[Role] = Role.ASSISTANT
 
-    tool_call_id: Annotated[str, Field(description="Unique identifier for this tool call")]
+    tool_call_id: Annotated[
+        str, Field(min_length=1, description="Unique identifier for this tool call")
+    ]
     name: Annotated[str, Field(description="Name of the tool being called")]
     arguments: Annotated[dict[str, Any], Field(description="Arguments passed to the tool")]
     llm_response_id: str | None = Field(

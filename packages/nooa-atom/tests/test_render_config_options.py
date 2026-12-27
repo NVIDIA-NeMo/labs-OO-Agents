@@ -3,16 +3,15 @@
 """An Atom agent's RenderConfig comes from the workspace settings, the session or the Gym harness."""
 
 import pytest
-from atom_test_agents import ATOM_SPEC
+from atom_test_agents import ATOM_SPEC, atom_harness
 from nooa_atom.agent.factory import create_session_agent
-from nooa_atom.gym import AtomHarness
 from nooa_atom.session.options import SessionOptions
 from nooa_atom.workspace.options import AtomOptions
 from nooa_atom.workspace.settings import resolve_behavior_settings
 
 from nooa.context_blocks import AppendedLiveContext, DynamicLiveContext, NoLiveContext, RenderConfig
+from nooa.llm.testing import fake_llm
 from nooa.storage import InMemoryStorageManager
-from nooa.unifiedllm import FakeLLMClient
 
 OFF_SETTINGS = "atom:\n  render_config:\n    live_context:\n      kind: off\n"
 
@@ -74,7 +73,7 @@ async def test_the_session_render_config_wins_over_the_workspace(workspace):
     options = SessionOptions(
         workspace=workspace,
         agent_spec=ATOM_SPEC,
-        llm=FakeLLMClient(),
+        llm=fake_llm(),
         render_config=RenderConfig(live_context=DynamicLiveContext()),
     )
     agent = create_session_agent(options, InMemoryStorageManager())
@@ -88,7 +87,7 @@ async def test_the_workspace_render_config_applies_without_a_session_override(wo
     config_dir = workspace / ".nooa"
     config_dir.mkdir()
     (config_dir / "settings.yaml").write_text(OFF_SETTINGS)
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         assert _policy_of(agent) == NoLiveContext()
@@ -97,7 +96,7 @@ async def test_the_workspace_render_config_applies_without_a_session_override(wo
 
 
 async def test_without_either_the_agent_keeps_its_default(workspace):
-    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=FakeLLMClient())
+    options = SessionOptions(workspace=workspace, agent_spec=ATOM_SPEC, llm=fake_llm())
     agent = create_session_agent(options, InMemoryStorageManager())
     try:
         assert _policy_of(agent) == AppendedLiveContext()
@@ -106,18 +105,18 @@ async def test_without_either_the_agent_keeps_its_default(workspace):
 
 
 def test_the_gym_harness_forwards_the_render_config_into_the_session_options(tmp_path):
-    harness = AtomHarness(
-        FakeLLMClient(), workdir=tmp_path, render_config={"live_context": {"kind": "off"}}
+    harness = atom_harness(
+        fake_llm(), workdir=tmp_path, render_config={"live_context": {"kind": "off"}}
     )
     assert harness.options.render_config.live_context == NoLiveContext()
     config = RenderConfig(live_context=DynamicLiveContext())
     assert (
-        AtomHarness(FakeLLMClient(), workdir=tmp_path, render_config=config).options.render_config
+        atom_harness(fake_llm(), workdir=tmp_path, render_config=config).options.render_config
         is config
     )
-    assert AtomHarness(FakeLLMClient(), workdir=tmp_path).options.render_config is None
+    assert atom_harness(fake_llm(), workdir=tmp_path).options.render_config is None
     with pytest.raises(ValueError):
-        AtomHarness(FakeLLMClient(), workdir=tmp_path, render_config={"live_context": "sometimes"})
+        atom_harness(fake_llm(), workdir=tmp_path, render_config={"live_context": "sometimes"})
 
 
 def test_a_non_mapping_render_config_is_an_invalid_setting_that_falls_back(workspace, caplog):

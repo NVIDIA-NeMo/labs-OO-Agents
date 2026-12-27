@@ -33,10 +33,8 @@ def test_gpt5_family_routes_through_responses_api(monkeypatch, model):
 
     import arc_llm
 
-    from nooa.unifiedllm.unifiedllm import ResponsesClient
-
-    client = arc_llm.build_llm()  # constructs the client; does NOT call the gateway
-    assert isinstance(client, ResponsesClient), (
+    arc_llm.build_llm()  # loads the entry; does NOT call the gateway
+    assert arc_llm.llm_entry()["adapter"] == "openai-responses", (
         f"{model} must use the Responses API (chat-completions 403s on this gateway)"
     )
 
@@ -49,9 +47,7 @@ def test_non_gpt5_model_uses_completions(monkeypatch):
 
     import arc_llm
 
-    from nooa.unifiedllm import CompletionClient
-
-    assert type(arc_llm.build_llm()) is CompletionClient
+    assert arc_llm.llm_entry()["adapter"] == "openai-chat"
 
 
 def test_use_responses_env_override(monkeypatch):
@@ -62,9 +58,7 @@ def test_use_responses_env_override(monkeypatch):
 
     import arc_llm
 
-    from nooa.unifiedllm.unifiedllm import ResponsesClient
-
-    assert isinstance(arc_llm.build_llm(), ResponsesClient)
+    assert arc_llm.llm_entry()["adapter"] == "openai-responses"
 
 
 def test_gpt56_is_priced_in_the_viewer():

@@ -11,9 +11,9 @@ from nooa_bench.cli import main
 
 RESULT = (
     "print('cell output')\n"
-    "return_result(Done(explanation='solved', result=TaskResult("
+    "return_result(TaskResult("
     "solution_description='wrote hello.py', evidence='it printed hello', "
-    "how_to_verify='python hello.py', report='hello.py prints hello')))"
+    "how_to_verify='python hello.py', report='hello.py prints hello'))"
 )
 
 WAIT_FOREVER = """\
@@ -40,11 +40,11 @@ def _model(monkeypatch, *responses):
     """Make every model alias resolve to one scripted fake model; return the aliases asked for."""
     asked = []
 
-    def workspace_llm_client(alias, workspace, **kwargs):
+    def load_workspace_llm(alias, workspace, **settings):
         asked.append(alias)
         return CellLLM(list(responses))
 
-    monkeypatch.setattr("nooa_atom.agent.factory.workspace_llm_client", workspace_llm_client)
+    monkeypatch.setattr("nooa_atom.agent.factory.load_workspace_llm", load_workspace_llm)
     return asked
 
 
@@ -63,7 +63,8 @@ def test_a_solved_task_exits_0_and_prints_only_the_result(monkeypatch, workspace
     assert asked == ["fake-model"]
     printed = json.loads(outcome.stdout)
     assert printed["status"] == "done"
-    assert printed["explanation"] == "solved"
+    # The status line of a delegated turn is the first line of its TaskResult's report.
+    assert printed["explanation"] == "hello.py prints hello"
     assert printed["result"]["report"] == "hello.py prints hello"
     assert printed["turns"] == 1
     assert (workspace / ".nooa" / "sessions").is_dir()

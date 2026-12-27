@@ -11,7 +11,8 @@ readme = "README.md"
 # "requires a different Python".
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "nooa",
+    # The gym-responses adapter calls the OpenAI SDK directly.
+    "nooa[openai]",
     "nooa-cli",
     # No nooa-atom dependency: nooa-atom registers the `atom` agent in the
     # `nooa_bench.agents` entry-point group (see nooa_bench.agents).

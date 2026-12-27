@@ -22,10 +22,10 @@ from pydantic import BaseModel
 
 from nooa import Agent, CodeActStrategy, strategy
 from nooa.config import CaptureConfig, TruncationConfig
+from nooa.llm.testing import fake_llm, tool_reply
 from nooa.runtime.channels import QueueManager
 from nooa.runtime.event_manager import EventManager
 from nooa.tools import ShellTools
-from nooa.unifiedllm import FakeLLMClient
 
 CARD = TruncationConfig(capture=CaptureConfig(max_shell_output=100))
 JOB = AtomLimits(max_job_tail=50)
@@ -39,8 +39,8 @@ def _override(config: BaseModel) -> dict[str, Any]:
 
 def _probe_agent(method_config: BaseModel | None, **agent_kwargs: Any) -> Any:
     """``implemented(probe)`` and a generated ``generated(probe)`` that await ``probe()``."""
-    llm = FakeLLMClient.with_tool_call(
-        "execute_python", {"code": "return_result(await probe())"}, strict_exhaustion=False
+    llm = fake_llm(
+        tool_reply("execute_python", {"code": "return_result(await probe())"}), strict=False
     )
     kwargs: dict[str, Any] = {} if method_config is None else _override(method_config)
 
@@ -182,7 +182,13 @@ def test_atom_limits_defaults_and_validation():
     assert effective(AtomLimits) == AtomLimits(
         max_job_tail=20_000, instructions_file_chars=100_000, instructions_total_chars=200_000
     )
-    for name in ("max_job_tail", "instructions_file_chars", "instructions_total_chars"):
+    assert effective(AtomLimits).status_line_chars == 200
+    for name in (
+        "max_job_tail",
+        "instructions_file_chars",
+        "instructions_total_chars",
+        "status_line_chars",
+    ):
         with pytest.raises(ValueError, match=name):
             AtomLimits(**{name: 0})
 

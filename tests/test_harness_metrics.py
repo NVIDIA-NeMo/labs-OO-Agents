@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import sys
-from typing import Any, ClassVar
+from typing import ClassVar
 from unittest.mock import MagicMock
 
 import pytest
@@ -169,45 +169,11 @@ class TestRecording:
         m.block_syntax_error("block 'plan': SyntaxError")
         assert m.block_syntax_errors == ["block 'plan': SyntaxError"]
 
-    def test_llm_api_error(self):
-        m = HarnessMetrics()
-        m.llm_api_error("RateLimitError: 429")
-        assert m.llm_api_errors == ["RateLimitError: 429"]
-
     # Content/Reasoning
-    def test_think_tag_extracted(self):
-        m = HarnessMetrics()
-        m.record_think_tag_extracted()
-        assert m.think_tags_extracted == 1
-
-    def test_malformed_think_tag_fixed(self):
-        m = HarnessMetrics()
-        m.record_malformed_think_tag()
-        assert m.malformed_think_tag_fixed == 1
-
     def test_content_to_reasoning_fallback(self):
         m = HarnessMetrics()
         m.record_content_to_reasoning_fallback()
         assert m.content_to_reasoning_fallback == 1
-
-    def test_reasoning_as_structured_output(self):
-        m = HarnessMetrics()
-        m.record_reasoning_as_structured_output()
-        assert m.reasoning_as_structured_output == 1
-
-    # JSON Cleanup
-    def test_json_counters(self):
-        m = HarnessMetrics()
-        m.record_json_fence_removed()
-        m.record_json_control_chars_removed()
-        m.record_json_escape_fixed()
-        m.record_json_nested_extraction()
-        m.record_json_double_decoded()
-        assert m.json_fence_removed == 1
-        assert m.json_control_chars_removed == 1
-        assert m.json_escape_fixed == 1
-        assert m.json_nested_extraction == 1
-        assert m.json_double_decoded == 1
 
     # Code Execution
     def test_exec_python(self):
@@ -251,15 +217,6 @@ class TestRecording:
             assert NeedInput(question="which?", explanation="  ").explanation is None
             assert NeedInput(question="which?", explanation="asking").explanation == "asking"
             assert not any("need_input" in key for key in m.to_span_attributes())
-
-    def test_media_rejected_retry(self):
-        from nooa.runtime.media_recovery import MediaHarnessMetrics
-
-        m = HarnessMetrics()
-        m.extension(MediaHarnessMetrics).rejected_retry("image")
-        attrs = m.to_span_attributes()
-        assert attrs["harness.media.rejected_retry.count"] == 1
-        assert attrs["harness.media.rejected_retry.kinds"] == ["image"]
 
     def test_missing_await(self):
         m = HarnessMetrics()
@@ -452,16 +409,7 @@ def _populate_all_fields(m: HarnessMetrics) -> None:
     m.validation_error("E", "m")
     m.predict_retry("err")
     m.block_syntax_error("detail")
-    m.llm_api_error("err")
-    m.record_think_tag_extracted()
-    m.record_malformed_think_tag()
     m.record_content_to_reasoning_fallback()
-    m.record_reasoning_as_structured_output()
-    m.record_json_fence_removed()
-    m.record_json_control_chars_removed()
-    m.record_json_escape_fixed()
-    m.record_json_nested_extraction()
-    m.record_json_double_decoded()
     m.exec_python(success=True)
     m.exec_error("E", "m", 1, "c")
     m.missing_await("method")
@@ -736,7 +684,7 @@ class TestPydanticSerialization:
         d = m.model_dump()
         m2 = HarnessMetrics.model_validate(d)
         assert m2.fence_removals == m.fence_removals
-        assert m2.think_tags_extracted == m.think_tags_extracted
+        assert m2.content_to_reasoning_fallback == m.content_to_reasoning_fallback
         assert len(m2.validation_errors) == len(m.validation_errors)
         assert m2.validation_errors[0].error_type == m.validation_errors[0].error_type
         assert m2.prefill_type == "inspect_inputs"
@@ -758,95 +706,6 @@ class TestPydanticSerialization:
         m2 = HarnessMetrics.model_validate_json(json_str)
         assert m2.turn_count == 0
         assert m2.time_llm_call.count == 0
-
-
-# ── UnifiedLLM callback protocol tests ─────────────────────────────
-
-
-class TestLLMMetricsCallback:
-    """Test the ContextVar callback protocol used by unifiedllm."""
-
-    def test_record_llm_metric_noop_when_no_callback(self):
-        from nooa.unifiedllm.unifiedllm import _record_llm_metric
-
-        _record_llm_metric("think_tag_extracted")
-
-    def test_record_llm_metric_dispatches_to_callback(self):
-        from nooa.unifiedllm.unifiedllm import _llm_metrics_callback, _record_llm_metric
-
-        events: list[tuple[str, Any]] = []
-
-        def capture(event: str, detail: Any = None) -> None:
-            events.append((event, detail))
-
-        token = _llm_metrics_callback.set(capture)
-        try:
-            _record_llm_metric("think_tag_extracted")
-            _record_llm_metric("json_fence_removed")
-            assert len(events) == 2
-            assert events[0][0] == "think_tag_extracted"
-            assert events[1][0] == "json_fence_removed"
-        finally:
-            _llm_metrics_callback.reset(token)
-
-
-# ── Bridge tests ───────────────────────────────────────────────────
-
-
-class TestLLMMetricsBridge:
-    """Test the _make_llm_metrics_bridge function in actor.py."""
-
-    def test_bridge_dispatches_all_events(self):
-        from nooa.runtime.actor import _make_llm_metrics_bridge
-
-        hm = HarnessMetrics()
-        bridge = _make_llm_metrics_bridge(hm)
-
-        events_to_test = [
-            ("think_tag_extracted", "think_tags_extracted"),
-            ("malformed_think_tag_fixed", "malformed_think_tag_fixed"),
-            ("json_fence_removed", "json_fence_removed"),
-            ("json_control_chars_removed", "json_control_chars_removed"),
-            ("json_escape_fixed", "json_escape_fixed"),
-            ("json_nested_extraction", "json_nested_extraction"),
-            ("json_double_decoded", "json_double_decoded"),
-            ("reasoning_as_structured_output", "reasoning_as_structured_output"),
-        ]
-        for event_name, _ in events_to_test:
-            bridge(event_name)
-
-        data = hm.model_dump()
-        for event_name, field_name in events_to_test:
-            assert data[field_name] == 1, (
-                f"Field {field_name} not incremented by event {event_name}"
-            )
-
-    def test_bridge_ignores_unknown_events(self):
-        from nooa.runtime.actor import _make_llm_metrics_bridge
-
-        hm = HarnessMetrics()
-        bridge = _make_llm_metrics_bridge(hm)
-        bridge("totally_unknown_event")
-        bridge("another_unknown", detail="some_detail")
-
-    def test_end_to_end_callback_to_harness_metrics(self):
-        """Full path: set callback via ContextVar, record metric, verify HarnessMetrics."""
-        from nooa.runtime.actor import _make_llm_metrics_bridge
-        from nooa.unifiedllm.unifiedllm import _llm_metrics_callback, _record_llm_metric
-
-        hm = HarnessMetrics()
-        bridge = _make_llm_metrics_bridge(hm)
-        token = _llm_metrics_callback.set(bridge)
-        try:
-            _record_llm_metric("think_tag_extracted")
-            _record_llm_metric("json_fence_removed")
-            _record_llm_metric("json_double_decoded")
-            data = hm.model_dump()
-            assert data["think_tags_extracted"] == 1
-            assert data["json_fence_removed"] == 1
-            assert data["json_double_decoded"] == 1
-        finally:
-            _llm_metrics_callback.reset(token)
 
 
 # ── Timing tests ───────────────────────────────────────────────────

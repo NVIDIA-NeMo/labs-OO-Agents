@@ -1,0 +1,13 @@
+{
+  "index_repository": "databricks/officeqa-pro-v2",
+  "index_revision": "ad9b1999699779469ab6a9db39fcf52263c52db5",
+  "index_path": "indexes/nemotron-3.5-embed-1b",
+  "index_manifest_sha256": "b1361d2d2dc343eac8e9bec636a9f67b74e9fded0bcb8f52d24bb4e8be3cad42",
+  "corpus_revision": "65a2b315780417bc50d7bfe6e5bdb904e63fda65",
+  "corpus_format": "databricks-element-content-html-v1",
+  "index_backend": "lancedb-ivf-hnsw-sq",
+  "cuvs_enabled": false,
+  "embedding_model": "nvidia/nemotron-3.5-embed-1b",
+  "lancedb_version": "0.41.0",
+  "retriever_version": "26.12.1"
+}

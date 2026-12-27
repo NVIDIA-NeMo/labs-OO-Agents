@@ -1,7 +1,7 @@
 # Assistant turns, persistence, and reasoning replay
 
 NOOA stores each model response as one `LLMResponse` event containing ordered
-text, tool-call, and reasoning parts. UnifiedLLM interprets provider extensions;
+text, tool-call, and reasoning parts. `nooa.llm` interprets provider extensions;
 the renderer and middleware pass the response object alongside ordinary message
 dictionaries. Public read-only mapping access keeps consumers independent of
 provider formats. JSON-only integrations project explicitly at their boundary.
@@ -30,7 +30,7 @@ its JSON round trip; that cost is local to the integration, not every dispatch.
 ## Caller-facing contract
 
 - `LLMResponse.parts` is an immutable tuple. Each part is text, a tool call, or
-  reasoning; each may have an opaque `native` extension read only by UnifiedLLM.
+  reasoning; each may have an opaque `native` extension read only by the `nooa.llm` adapters.
 - `.content`, `.tool_calls`, and `.reasoning` are derived public views. They are
   not a second stored copy of the response. `.usage` stores normalized input,
   output, cache-read, cache-write, reasoning-token, and estimated-cost fields.
@@ -57,7 +57,7 @@ its JSON round trip; that cost is local to the integration, not every dispatch.
   Copies with changed parts start with an empty cache.
 - The standalone Anthropic formatter exports portable Anthropic-shaped JSON
   (`tool_use`/`tool_result`), without framework cache markers or native state.
-  UnifiedLLM clients handle native replay using the standard message history.
+  `nooa.llm` models handle native replay using the standard message history.
 
 For direct callers:
 
@@ -172,19 +172,21 @@ absence of reasoning, and a zero cost estimate does not prove free inference.
 
 1. `llm_types.py`: defines ordered immutable parts and public views so a response
    is stored once, with its original relationships intact.
-2. `unifiedllm/response_parts.py` and `chat_parts.py`: capture native extensions
-   and project them at the provider boundary. Provider-specific fields stay here
-   rather than spreading into strategy and UI code.
-3. `unifiedllm/replay_state.py`: resolves scope and validates provider variations.
-   It rejects opaque fields supplied in ordinary wire dictionaries.
-4. `unifiedllm/unifiedllm.py`: projects response objects for the effective model.
-   All clients, including the reasoning wrapper and fake, accept the same history
-   shape. Runtime lookup building and per-dispatch public equality are deleted.
+2. `nooa/llm/adapters/`: each adapter captures provider-native extensions in
+   the parts' `native` field and projects them back at the provider boundary.
+   Provider-specific fields stay here rather than spreading into strategy and
+   UI code.
+3. `nooa/llm/_history.py`: the history rule. The `LLM` tags each output with a
+   `replay_scope`; provider data in an earlier output is replayed only when
+   that scope is the current model's, and dropped otherwise.
+4. `nooa/llm/llm.py`: every model, including the test fake, takes the same
+   history shape (`LLMRequest` turns). Runtime lookup building and
+   per-dispatch public equality are deleted.
 5. Renderer/formatter/runtime: the formatter recognizes the public LLMResponse
    event type and preserves its response object, with existing public text/tool
    views for display and budgeting. EventBase owns generic event identity and
    search/emptiness behavior, not assistant-specific replay hooks. Only the
-   UnifiedLLM adapters interpret native provider state.
+   `nooa.llm` adapters interpret native provider state.
    Responses lifts only leading system messages into `instructions`: moving a
    later system message there would reorder the conversation. This needs no
    cache marker. Cache-boundary metadata and policy belong to the follow-up PR.

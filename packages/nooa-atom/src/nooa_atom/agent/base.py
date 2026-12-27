@@ -36,6 +36,7 @@ from nooa_atom.agent.instructions import RepositoryInstructions
 from nooa_atom.agent.jobs import JobInfo, JobsApi, JobUpdate  # noqa: F401  (visible to cells)
 from nooa_atom.agent.prefill import NotificationPrefill as _NotificationPrefill
 from nooa_atom.agent.slash_commands import SlashCommandRegistry
+from nooa_atom.agent.task_message import once_per_prompt as _once_per_prompt
 
 # Visible to generated cells (cells see this module's globals): the model
 # builds TaskResult for unattended turns, matches what arrives on the
@@ -87,6 +88,10 @@ with hidden:
                 for block in await super().view_blocks(owner, call)
             )
 
+        def history(self, owner: Any, call: Any) -> tuple[Any, ...]:
+            # handle() records the same Task every turn; show its text once.
+            return _once_per_prompt(super().history(owner, call))
+
     def _concise_interface(owner: Any) -> Block:
         return Block(
             key="self",
@@ -98,7 +103,7 @@ with hidden:
     _ATOM_VIEW = _AtomView()
 
 if TYPE_CHECKING:
-    from nooa.unifiedllm import UnifiedLLM
+    from nooa.llm import LLM
 
 __all__ = [
     "ChildFailed",
@@ -226,7 +231,7 @@ class AtomAgentBase(InteractiveAgent):
 
     def __init__(
         self,
-        llm: UnifiedLLM | None = None,
+        llm: LLM | str | None = None,
         *,
         cwd: str | Path = ".",
         summarization: SummarizationConfig | None = None,
@@ -353,7 +358,7 @@ class AtomAgentBase(InteractiveAgent):
         self._workspace_trusted = True
         return (
             f"Trusted {self.cwd}. Its skills are loaded (skills in .nooa/skills are active; "
-            "others: /skills activate). Its model settings (.nooa/llm_config.yaml) apply "
+            "others: /skills activate). Its model settings (.nooa/model_config.yaml) apply "
             "from the next session."
         )
 

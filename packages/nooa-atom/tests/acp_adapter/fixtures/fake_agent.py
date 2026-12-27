@@ -24,7 +24,9 @@ sys.path[:0] = [str(_ROOT / "src"), str(_ROOT / "packages" / "nooa-atom" / "src"
 
 from nooa_atom.acp.cli import run  # noqa: E402
 
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall  # noqa: E402
+from nooa.llm import ToolCall  # noqa: E402
+from nooa.llm.testing import FakeLLM, fake_llm  # noqa: E402
+from nooa.llm_types import LLMResponse  # noqa: E402
 
 
 def _cell(code: str) -> LLMResponse:
@@ -42,7 +44,7 @@ def _cell(code: str) -> LLMResponse:
     )
 
 
-def llm_factory(alias, workspace) -> FakeLLMClient:
+def llm_factory(alias, workspace) -> FakeLLM:
     if "--noisy" in sys.argv:
         # What nooa.tracing does when it finds an endpoint: print to stdout.
         print("OTel tracing enabled: noise on stdout", flush=True)
@@ -91,7 +93,7 @@ def llm_factory(alias, workspace) -> FakeLLMClient:
         ]
     # A few spare turns, so tests that prompt again (or a re-queued item) finish.
     script += [_cell("return_result(Done(explanation='again'))") for _ in range(5)]
-    return FakeLLMClient(script)
+    return fake_llm(*script)
 
 
 tee = sys.argv[sys.argv.index("--tee") + 1] if "--tee" in sys.argv else None
