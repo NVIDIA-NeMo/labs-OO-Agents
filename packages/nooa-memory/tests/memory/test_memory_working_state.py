@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Working-state recall uses execution text through the real event/store/context path."""
 
-import json
-
 import pytest
 from nooa_memory.config import (
     MemoryConfig,
@@ -18,8 +16,10 @@ from nooa_memory.retrieval import derive_queries
 
 from nooa import Agent, strategy
 from nooa.events import BeforeTurn, PythonOutput, ResultStatus, Task
+from nooa.llm.testing import fake_llm, tool_reply
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 CUE = "Parquet timestamp schema requires UTC conversion"
 LESSON = "Parquet timestamp schema: convert timestamps to UTC before the join."
@@ -55,7 +55,7 @@ def _install(agent, **config):
 
 @pytest.fixture
 async def memory_agent():
-    llm = FakeLLMClient(strict_exhaustion=True)
+    llm = fake_llm()
     agent = Agent(llm=llm)
     manager = _install(agent)
     try:
@@ -63,7 +63,6 @@ async def memory_agent():
     finally:
         manager.uninstall()
         await agent.aclose()
-        await llm.aclose()
 
 
 def _before_turn(agent):
@@ -171,7 +170,7 @@ async def test_large_fields_share_space_and_retain_head_and_tail(memory_agent):
 
 @pytest.mark.parametrize("case", ["assistant_events", "python_fields"])
 async def test_fitting_text_retains_cue_and_injects_matching_lesson(case):
-    llm = FakeLLMClient(strict_exhaustion=True)
+    llm = fake_llm()
     agent = Agent(llm=llm)
     # Sparse-only recall makes losing the sole matching cue observable.
     manager = _install(agent, retrieval=RetrievalConfig(n_dense=0, n_sparse=50, hops=0))
@@ -196,7 +195,6 @@ async def test_fitting_text_retains_cue_and_injects_matching_lesson(case):
     finally:
         manager.uninstall()
         await agent.aclose()
-        await llm.aclose()
 
 
 async def test_tiny_budget_keeps_newer_events_before_older_ones(memory_agent):
@@ -252,15 +250,6 @@ async def test_event_window_and_strategy_composition(memory_agent):
     assert derive_queries(agent, composed) == [CUE + "\nolder", "task cue"]
 
 
-def _response(name, **arguments):
-    return LLMResponse(
-        raw_response=None,
-        content="",
-        finish_reason="tool_calls",
-        tool_calls=[ToolCall(id=name, name=name, arguments=json.dumps(arguments))],
-    )
-
-
 class ExecutionRecallAgent(Agent):
     @strategy(CodeActStrategy())
     async def work(self) -> str:
@@ -278,9 +267,9 @@ class ExecutionRecallAgent(Agent):
 )
 @pytest.mark.parametrize("policy", ["dynamic", "default"])
 async def test_codeact_execution_recall_and_model_visibility(code, policy):
-    llm = FakeLLMClient(
-        [_response("execute_python", code=code), _response("return_result", result="done")],
-        strict_exhaustion=True,
+    llm = fake_llm(
+        tool_reply("execute_python", {"code": code}, call_id="execute_python"),
+        tool_reply("return_result", {"result": "done"}, call_id="return_result"),
     )
     render_config = {"live_context": "dynamic"} if policy == "dynamic" else None
     agent = ExecutionRecallAgent(llm=llm, render_config=render_config)
@@ -294,12 +283,12 @@ async def test_codeact_execution_recall_and_model_visibility(code, policy):
         assert LESSON in agent.context_manager[manager.config.spontaneous.context_block_key]
         # Injection updates live context. Its delivery to the model follows the
         # configured rendering policy; the default snapshots refresh periodically.
-        assert len(llm.calls) == 2
+        assert len(llm.requests) == 2
         visible = any(
-            LESSON in str(message.get("content", "")) for message in llm.calls[1].messages
+            LESSON in str(message.get("content", ""))
+            for message in request_messages(llm.requests[1].turns)
         )
         assert visible == (policy == "dynamic")
     finally:
         manager.uninstall()
         await agent.aclose()
-        await llm.aclose()
