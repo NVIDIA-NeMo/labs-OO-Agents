@@ -26,16 +26,11 @@ _CLOSE_GRACE = 3.0  # Seconds close() waits for bash to exit before SIGKILL
 # Reads the inherited pipe fds (argv) until every writer has exited, so
 # background jobs never write into a pipe without a reader after close().
 # Register every fd before acknowledging adoption; stdout is only the startup receipt.
-# macOS: kqueue and poll report neither a write of more than 8,192 bytes to a FIFO nor its
-# end, which would block the job and keep this reader alive for good. select reports both,
-# but takes only low descriptors, so each one is first moved to the lowest free number.
 _DRAIN_SCRIPT = """\
 import os, selectors, sys
-darwin = sys.platform == 'darwin'
-with (selectors.SelectSelector if darwin else selectors.DefaultSelector)() as selector:
+with selectors.DefaultSelector() as selector:
     for arg in sys.argv[1:]:
-        selector.register(os.dup(int(arg)), selectors.EVENT_READ)
-        os.close(int(arg))
+        selector.register(int(arg), selectors.EVENT_READ)
     os.write(1, b'R')
     os.close(1)
     while selector.get_map():
@@ -46,6 +41,32 @@ with (selectors.SelectSelector if darwin else selectors.DefaultSelector)() as se
                     os.close(key.fd)
             except BlockingIOError:
                 pass
+"""
+if sys.platform == "darwin":
+    # kqueue and poll report neither a write of more than 8,192 bytes to a FIFO nor its end, which
+    # would block the job and keep this reader alive for good. select reports both, with two gaps:
+    # an end that the session has read already, and descriptors above 1023. So select only cuts
+    # the wait short, and each pass tries to read every pipe.
+    _DRAIN_SCRIPT = """\
+import os, select, sys
+fds = []
+for arg in sys.argv[1:]:
+    fds.append(os.dup(int(arg)))  # the lowest free number
+    os.close(int(arg))
+    os.set_blocking(fds[-1], False)
+os.write(1, b'R')
+os.close(1)
+wait = 0
+while fds:
+    select.select([fd for fd in fds if fd < 1024], [], [], wait)
+    for fd in fds[:]:
+        try:
+            if not os.read(fd, 65536):
+                fds.remove(fd)
+                os.close(fd)
+        except BlockingIOError:
+            pass
+    wait = 0.05 if any(fd >= 1024 for fd in fds) else 1
 """
 
 
