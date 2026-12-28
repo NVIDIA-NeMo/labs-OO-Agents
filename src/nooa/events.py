@@ -776,11 +776,15 @@ class SummaryFailed(EventBase):  # type: ignore[misc]
         ),
     ] = None
 
-    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
-        prefix = "nooa.compaction."
-        fields = self.model_dump(
+    def record_fields(self) -> dict[str, Any]:
+        """Return JSON-ready failure details without the generic event envelope."""
+        return self.model_dump(
             mode="json", exclude={"id", "tag", "timestamp", "status", "metadata", "event_type"}
         )
+
+    def _trace_event(self) -> tuple[str, dict[str, Any]] | None:
+        prefix = "nooa.compaction."
+        fields = self.record_fields()
         calls = fields.pop("tool_calls", None) or []
         attrs = {prefix + key: value for key, value in fields.items() if value is not None}
         attrs[prefix + "tool_calls.names"] = [str(call.get("name", "")) for call in calls]

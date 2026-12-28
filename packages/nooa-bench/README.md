@@ -67,6 +67,12 @@ followed by the turn the job's delivery starts; `--max-turns` (default 10)
 stops a run whose last allowed turn is still waiting, and `--timeout`
 (seconds, no default) stops it after that time.
 
+Even on a successful run, `compaction_failures` can contain sensitive task
+or provider details: `tool_calls` can include model-generated code or arguments,
+and `message` and `exception_message` can include error details. Length limits
+are not redaction. Restrict access to captured JSON or remove
+`compaction_failures` before sharing it.
+
 To run a Harbor benchmark with the same agent, set `agent_type: atom` (and a
 `git_ref` that has it) in the agent's `kwargs` in
 `examples/benchmarks/harbor_minimal.yaml`, then run from the repository root:

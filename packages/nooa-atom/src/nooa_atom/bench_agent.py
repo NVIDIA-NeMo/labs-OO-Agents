@@ -112,10 +112,7 @@ class AtomBenchAgent:
             "turns": outcome.turns,
             "usage": outcome.usage.with_attributed().model_dump(),
             "compaction_failures": [
-                event.model_dump(
-                    mode="json",
-                    exclude={"id", "tag", "timestamp", "status", "metadata", "event_type"},
-                )
+                event.record_fields()
                 for event in outcome.events
                 if isinstance(event, SummaryFailed)
             ],
