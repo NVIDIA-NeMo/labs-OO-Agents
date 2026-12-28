@@ -26,11 +26,16 @@ _CLOSE_GRACE = 3.0  # Seconds close() waits for bash to exit before SIGKILL
 # Reads the inherited pipe fds (argv) until every writer has exited, so
 # background jobs never write into a pipe without a reader after close().
 # Register every fd before acknowledging adoption; stdout is only the startup receipt.
+# macOS: kqueue and poll report neither a write of more than 8,192 bytes to a FIFO nor its
+# end, which would block the job and keep this reader alive for good. select reports both,
+# but takes only low descriptors, so each one is first moved to the lowest free number.
 _DRAIN_SCRIPT = """\
 import os, selectors, sys
-with selectors.DefaultSelector() as selector:
+darwin = sys.platform == 'darwin'
+with (selectors.SelectSelector if darwin else selectors.DefaultSelector)() as selector:
     for arg in sys.argv[1:]:
-        selector.register(int(arg), selectors.EVENT_READ)
+        selector.register(os.dup(int(arg)), selectors.EVENT_READ)
+        os.close(int(arg))
     os.write(1, b'R')
     os.close(1)
     while selector.get_map():
