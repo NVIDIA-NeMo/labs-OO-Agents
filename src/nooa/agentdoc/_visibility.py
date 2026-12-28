@@ -175,7 +175,10 @@ def is_hidden_field(cls: Any, name: str) -> bool:
 
         if hint is None:
             return False
-        origin = typing.get_origin(hint)
+        try:
+            origin = typing.get_origin(hint)
+        except Exception:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
+            return False
         if origin is Annotated:
             args = typing.get_args(hint)
             from nooa.agentdoc._docs import SpecAnnotation

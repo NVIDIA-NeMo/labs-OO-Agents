@@ -6,8 +6,8 @@ import inspect
 from typing import Annotated, Any, Literal
 
 from nooa.agentdoc._pformat import _pformat_to_str as _pformat
+from nooa.agentdoc._structured import _unavailable, _UnavailableRef, is_compiled_callable
 from nooa.agentdoc._structured import format_type as _format_type_impl
-from nooa.agentdoc._structured import is_compiled_callable
 from nooa.agentdoc.doc_config import DocConfig
 from nooa.agentdoc.format import (
     format_value_summary,
@@ -45,6 +45,26 @@ def _is_documentable_collection(obj: list | tuple) -> bool:
     return True
 
 
+def _documentable_members(items: list[Any] | tuple[Any, ...]) -> list[Any] | None:
+    """Check a collection member by member when checking it whole raised.
+
+    Members that raise (missing-dependency placeholders) become unavailable
+    markers; the others are kept. Returns None when a member is plain data, so
+    the caller keeps treating the collection as one value.
+    """
+    members: list[Any] = []
+    for item in items:
+        try:
+            documentable = _is_documentable_collection([item])
+        except Exception as exc:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
+            members.append(_UnavailableRef(_unavailable(exc)))
+            continue
+        if not documentable:
+            return None
+        members.append(item)
+    return members
+
+
 def doc(
     *objs: Any,
     concise: Annotated[bool, "Show first-line docstrings only"] = False,
@@ -77,7 +97,21 @@ def doc(
     # Only flatten if the list/tuple contains documentable objects (types, callables, modules)
     flat_objs: list[Any] = []
     for obj in objs:
-        if isinstance(obj, (list, tuple)) and _is_documentable_collection(obj):
+        try:
+            is_collection = isinstance(obj, (list, tuple)) and _is_documentable_collection(obj)
+        except Exception as exc:  # noqa: BLE001 - a missing-dependency placeholder raises on any access
+            try:
+                members = (
+                    _documentable_members(obj) if issubclass(type(obj), (list, tuple)) else None
+                )
+            except Exception:  # noqa: BLE001 - the collection itself fails to iterate
+                members = None
+            if members is None:
+                flat_objs.append(_UnavailableRef(_unavailable(exc)))
+            else:
+                flat_objs.extend(members)
+            continue
+        if is_collection:
             flat_objs.extend(obj)
         else:
             flat_objs.append(obj)
