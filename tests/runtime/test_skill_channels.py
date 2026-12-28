@@ -456,6 +456,7 @@ async def test_a_failed_first_registration_removes_its_channels():
         agent.skills.register("tools.robot", _BrokenRobot())
     assert "monitors" not in agent.queue_manager.channels()
     assert agent.queue_manager.running_handles() == []
+    assert not hasattr(agent, "robot")  # the half-attached skill is not left behind
     await agent.aclose()
 
 
@@ -472,6 +473,41 @@ async def test_a_discovered_skill_that_fails_to_attach_leaves_no_channel():
     agent.skills.load(["tools.robot"])  # logs the failure and goes on
     assert "monitors" not in agent.queue_manager.channels()
     assert agent.queue_manager.running_handles() == []
+    assert not hasattr(agent, "robot")
+    await agent.aclose()
+
+
+def test_a_skill_needing_channels_on_a_plain_agent_leaves_no_attribute():
+    from types import SimpleNamespace
+
+    from nooa import Agent
+    from nooa.skill_registry import _SkillEntry
+
+    class Plain(Agent, llm=fake_llm()):
+        pass
+
+    agent = Plain()
+    registry = SkillRegistry(agent)
+    with pytest.raises(RuntimeError, match="no queue_manager"):
+        registry.register("tools.robot", RobotSkill())
+    assert not hasattr(agent, "robot")
+    registry._discovered["tools.robot"] = _SkillEntry(
+        name="tools.robot", entry_point=SimpleNamespace(load=lambda: RobotSkill), category="tools"
+    )
+    registry.load(["tools.robot"])  # logs the failure and goes on
+    assert not hasattr(agent, "robot")
+    assert registry.loaded() == []
+
+
+async def test_a_failed_replacement_keeps_the_skill_it_would_replace():
+    old = RobotSkill()
+    agent = Host(("tools.robot", old))
+    with pytest.raises(RuntimeError, match="boom"):
+        agent.skills.register("tools.robot", _BrokenRobot())
+    assert agent.robot is old
+    # The new skill had taken over "monitors" before failing; that channel goes
+    # with it and is not handed back (see #770).
+    assert "monitors" not in agent.queue_manager.channels()
     await agent.aclose()
 
 
