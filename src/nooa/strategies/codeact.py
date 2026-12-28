@@ -2344,7 +2344,11 @@ Standard Python builtins and agent instance (`self`) are available."""
                             result_status=ResultStatus.ERROR,
                         ),
                     )
-                    rejection = self._reject_result(e, validated, return_type, runtime, session)
+                    exhausted: GenerationError | None = None
+                    try:
+                        rejection = self._reject_result(e, validated, return_type, runtime, session)
+                    except GenerationError as error:  # record the cell's output, then raise
+                        rejection, exhausted = str(error), error
                     note = f"return validation error: {rejection}"
                     runtime.event_manager.add(
                         PythonOutput(
@@ -2357,6 +2361,8 @@ Standard Python builtins and agent instance (`self`) are available."""
                             images=result.images,
                         )
                     )
+                    if exhausted is not None:
+                        raise exhausted from e
                     return None
                 # Add execution output event
                 runtime.event_manager.add(

@@ -61,17 +61,22 @@ async def test_rejected_value_goes_back_to_the_model(strategy_type, form):
 
 @pytest.mark.parametrize("strategy_type", STRATEGIES)
 @pytest.mark.parametrize("retries", [0, 1])
-async def test_rejection_keeps_the_receipt_nested_calls_saw(strategy_type, retries):
-    replies = [_cell("return 3"), _cell("return 4", 1)]
+async def test_rejected_cell_keeps_its_receipt_and_output(strategy_type, retries):
+    replies = [_cell("print('work')\nreturn 3"), _cell("return 4", 1)]
     agent, _ = _agent(strategy_type, _even([]), replies, max_result_retries=retries)
-    try:
-        await agent.pick()
-    except GenerationError:
-        assert retries == 0
+    if retries:
+        assert await agent.pick() == 4
+    else:
+        with pytest.raises(GenerationError, match="after 1 attempts"):
+            await agent.pick()
 
+    # Nested agent calls may have seen the receipt: only its status may change.
     cell = next(e for e in agent.event_manager.values() if isinstance(e, ToolCallEvent))
     assert cell.result.content == codeact._EXECUTE_PYTHON_RECEIPT
     assert cell.result.result_status == ResultStatus.ERROR
+    output = next(e for e in agent.event_manager.values() if isinstance(e, PythonOutput))
+    assert output.stdout == "work\n"
+    assert "the number must be even" in output.stderr
 
 
 @pytest.mark.parametrize("strategy_type", STRATEGIES)
