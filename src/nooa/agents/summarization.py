@@ -1406,7 +1406,8 @@ class TokenBudgetSummarizer(SummarizationAgent):
             self._failed_summaries = 0
         except Exception as exc:
             logger.warning("Summary failed; history is unchanged", exc_info=True)
-            reason = self._record_summary_failure("state", exc)
+            # A completed reply the parse then rejected keeps its details in the record.
+            reason = self._record_summary_failure("state", exc, response=self._last_state_response)
             if self.config.on_failure == "raise":
                 raise self._summarization_error(reason) from exc
         finally:
@@ -1451,8 +1452,12 @@ class TokenBudgetSummarizer(SummarizationAgent):
         path: str,
         exc: BaseException,
         retry: dict[str, Any] | None = None,
+        response: Any = None,
     ) -> str:
-        """Count the failure (metrics, SummaryFailed event), pause after two in a row; return its reason."""
+        """Count the failure (metrics, SummaryFailed event), pause after two in a row; return its reason.
+
+        ``response`` is the attempt's completed reply, recorded when ``exc`` carries none.
+        """
         from nooa.runtime.harness_metrics import get_harness_metrics
 
         self._pending_summary = None
@@ -1474,7 +1479,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 self._failed_summaries,
                 reason,
             )
-        self._add_failure_event(path, exc, retry)
+        self._add_failure_event(path, exc, retry, response=response)
         return reason
 
     @hidden
