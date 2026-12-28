@@ -328,6 +328,8 @@ class _PolledFifo(asyncio.BaseTransport):
         self._pipe = pipe
         self._reader = reader
         self._task = asyncio.create_task(self._read())
+        # Not a `finally` in `_read`: a task cancelled before its first step never enters it.
+        self._task.add_done_callback(self._finish)
 
     async def _read(self) -> None:
         first, longest = _POLL_SECONDS
@@ -347,9 +349,10 @@ class _PolledFifo(asyncio.BaseTransport):
                 await asyncio.sleep(0)  # let the reader take it: bounds what is held here
         except OSError:
             pass
-        finally:
-            self._reader.feed_eof()
-            self._pipe.close()
+
+    def _finish(self, _task: asyncio.Task[None]) -> None:
+        self._reader.feed_eof()
+        self._pipe.close()
 
     def is_closing(self) -> bool:
         return self._pipe.closed or self._task.done()

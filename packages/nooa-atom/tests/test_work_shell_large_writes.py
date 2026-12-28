@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """One large ``write`` reaches the result: macOS reports no event for it on a FIFO."""
 
+import asyncio
 import os
 
 import pytest
@@ -40,3 +41,12 @@ async def test_commands_leave_no_descriptors_open(tmp_path, fifo_reader):
         for _ in range(10):
             await sh.run("echo hi", timeout=10)
         assert len(os.listdir(fds)) <= before + 2
+
+
+async def test_a_fifo_closed_at_once_is_released(tmp_path, fifo_reader):
+    reader, transport, write_fd = await work_shell._open_fifo(tmp_path / "fifo")
+    pipe = transport.get_extra_info("pipe")
+    transport.close()  # before its reader has run
+    os.close(write_fd)
+    assert await asyncio.wait_for(reader.read(), timeout=5) == b""
+    assert pipe.closed
