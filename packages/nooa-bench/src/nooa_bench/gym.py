@@ -1197,12 +1197,31 @@ class _ToolHooks:
         # per invocation, so unlinked calls from an earlier attempt (e.g. a refused first try
         # before a retry) never attach to a later attempt that failed before receiving a reply.
         self._compaction_floor: dict[str, int] = {}
+        # The calling invocation of every nested agent call: a summary's model call runs under
+        # the summarizer's own call (e.g. ``summarize``), while the Summary / SummaryFailed event
+        # is recorded under the caller's invocation.
+        self._parent_of: dict[str, str] = {}
 
-    def before_agent_call(self, *, call_id: str, agent: Any = None, **_: Any) -> Any:
+    def before_agent_call(
+        self, *, call_id: str, agent: Any = None, parent_call_id: str | None = None, **_: Any
+    ) -> Any:
         self._watch(agent)
         if agent is not None:
             self._agent_of[call_id] = agent
+        if parent_call_id:
+            self._parent_of[call_id] = parent_call_id
         return _current_invocation.set(call_id)
+
+    def _runs_under(self, invocation_id: str, ancestor: str) -> bool:
+        """Whether ``invocation_id`` is ``ancestor`` or one of its nested agent calls."""
+        seen: set[str] = set()
+        current: str | None = invocation_id
+        while current is not None and current not in seen:
+            if current == ancestor:
+                return True
+            seen.add(current)
+            current = self._parent_of.get(current)
+        return False
 
     def root_invocations(self) -> frozenset[str]:
         """The invocation ids of the root agent: the agent that made the first model call.
@@ -1282,7 +1301,7 @@ class _ToolHooks:
             response_id = _response_id(call)
             if (
                 call.purpose == "compaction"
-                and call.invocation_id == invocation_id
+                and self._runs_under(call.invocation_id, invocation_id)
                 and response_id
                 and response_id not in linked
                 and matches(call)
@@ -1308,6 +1327,10 @@ class _ToolHooks:
             self._compaction_floor[invocation_id] = max(
                 self._compaction_floor.get(invocation_id, 0), matched[0] + 1
             )
+        else:
+            # No call matched (e.g. the reply that served it had no id): retire every call so
+            # far, so an earlier refused try cannot attach to a later attempt that sends none.
+            self._compaction_floor[invocation_id] = len(self._model_calls)
         helper = _response_id(call)
         self.compactions.append(
             CompactionRecord(

@@ -2578,6 +2578,49 @@ def test_a_failed_attempt_after_an_applied_retry_does_not_link_the_refused_first
     hooks.close()
 
 
+def test_a_summary_served_by_a_reply_without_an_id_retires_the_earlier_calls():
+    from nooa.events import SummaryFailed
+
+    refused = _summary_reply("refused first try", response_id="old_refused")
+    refused.response["usage"] = {"input_tokens": 300, "output_tokens": 20}
+    agent, hooks = _watched_agent([refused])
+    tags = agent.event_manager.keys()
+    # The retry that served this summary had no response id, so no call matches it.
+    agent.event_manager.collapse(tags[0], tags[0], "summary from a reply without an id")
+    # A later attempt fails before sending a call: it must not inherit the refused try.
+    agent.event_manager.add(SummaryFailed(reason="exception"))
+    ok, failed = hooks.compactions
+    assert ok.helper_response_id is None
+    assert (failed.helper_response_id, failed.helper_usage) == (None, None)
+    hooks.close()
+
+
+def test_a_failed_state_summary_links_the_call_made_under_the_summarizers_own_call():
+    """A state summary's model call runs under the nested ``summarize`` call, while the
+    SummaryFailed event is recorded under the caller's invocation."""
+    from nooa_bench.gym import _current_invocation
+
+    from nooa.events import SummaryFailed
+
+    reply = _summary_reply("", response_id="resp_state")
+    reply.invocation_id = "summarize-call"
+    reply.response["usage"] = {"input_tokens": 700, "output_tokens": 0}
+    agent, hooks = _watched_agent([reply])
+    caller = hooks.before_agent_call(call_id="caller")
+    nested = hooks.before_agent_call(call_id="summarize-call", parent_call_id="caller")
+    _current_invocation.reset(nested)  # summarize() returned; the caller records the failure
+    try:
+        agent.event_manager.add(SummaryFailed(reason="empty"))
+    finally:
+        _current_invocation.reset(caller)
+    [failed] = hooks.compactions
+    assert (failed.helper_response_id, failed.helper_usage) == (
+        "resp_state",
+        {"input_tokens": 700, "output_tokens": 0},
+    )
+    hooks.close()
+
+
 def test_an_agent_is_watched_once_and_released_on_close():
     agent, hooks = _watched_agent()
     hooks._watch(agent)  # a second call from before_agent_call must not double-subscribe

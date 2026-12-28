@@ -1128,6 +1128,12 @@ class OpenInferenceHooks:
         spans = _get_active_spans()
         span = next(reversed(spans.values()), None) if spans else None
         if span is None:
+            # A resumed generator method can run in a task whose registry is empty while
+            # its span is the current OpenTelemetry span (as in capture_trace_context).
+            current = trace.get_current_span()
+            if current.get_span_context().is_valid:
+                span = current
+        if span is None:
             return
         clean: dict[str, Any] = {}
         for key, value in (attributes or {}).items():
