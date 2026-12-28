@@ -40,6 +40,7 @@ from nooa.events import (
     SessionCleared,
     SessionResumed,
     Summary,
+    SummaryFailed,
     Task,
 )
 from nooa.llm_types import LLMResponse
@@ -88,6 +89,7 @@ for _cls in (
     LLMResponse,
     PythonOutput,
     Summary,
+    SummaryFailed,
     BeforeTurn,
     AfterTurn,
     DecisionRecord,

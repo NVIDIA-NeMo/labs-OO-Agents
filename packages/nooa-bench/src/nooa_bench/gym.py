@@ -165,8 +165,16 @@ class CompactionRecord:
     summary: str | None  # None when the range was dropped without a summary text
     collapsed_tags: list[str]
     at: float
-    # The served response id of the summarizer's helper call, when one produced the summary.
+    # The served response id of the summarizer's helper call: the one that produced the summary,
+    # or, for a failed attempt, the last one that answered.
     helper_response_id: str | None = None
+    # That helper call's served ``usage`` object, when it reported one.
+    helper_usage: dict[str, Any] | None = None
+    # "applied" for a collapse; "failed" for a summary attempt that left history unchanged.
+    outcome: str = "applied"
+    # For a failed attempt: the SummaryFailed event's fields (reason, finish_reason, usage,
+    # tool calls, retry, failure count, exception). None for an applied compaction.
+    failure: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -1154,6 +1162,18 @@ class ToolLoopStrategy(GenerationStrategy):
         raise IterationLimitExceeded(f"tool loop exceeded {self.max_iterations} iterations")
 
 
+def _response_id(call: ModelCallRecord | None) -> str | None:
+    """Return a model call's served response id, if it has one."""
+    response_id = (call.response or {}).get("id") if call is not None else None
+    return str(response_id) if response_id else None
+
+
+def _response_usage(call: ModelCallRecord | None) -> dict[str, Any] | None:
+    """Return a model call's served ``usage`` object, if it reported one."""
+    usage = (call.response or {}).get("usage") if call is not None else None
+    return dict(usage) if isinstance(usage, dict) else None
+
+
 class _ToolHooks:
     """Record tool executions, including delegated children, through NOOA's hooks."""
 
@@ -1173,12 +1193,35 @@ class _ToolHooks:
         self._agent_of: dict[str, Any] = {}
         self._watched: dict[int, Callable[[], None]] = {}
         self._execution_tokens: dict[int, Any] = {}
+        # Index in self._model_calls past which the next compaction attempt's calls begin,
+        # per invocation, so unlinked calls from an earlier attempt (e.g. a refused first try
+        # before a retry) never attach to a later attempt that failed before receiving a reply.
+        self._compaction_floor: dict[str, int] = {}
+        # The calling invocation of every nested agent call: a summary's model call runs under
+        # the summarizer's own call (e.g. ``summarize``), while the Summary / SummaryFailed event
+        # is recorded under the caller's invocation.
+        self._parent_of: dict[str, str] = {}
 
-    def before_agent_call(self, *, call_id: str, agent: Any = None, **_: Any) -> Any:
+    def before_agent_call(
+        self, *, call_id: str, agent: Any = None, parent_call_id: str | None = None, **_: Any
+    ) -> Any:
         self._watch(agent)
         if agent is not None:
             self._agent_of[call_id] = agent
+        if parent_call_id:
+            self._parent_of[call_id] = parent_call_id
         return _current_invocation.set(call_id)
+
+    def _runs_under(self, invocation_id: str, ancestor: str) -> bool:
+        """Whether ``invocation_id`` is ``ancestor`` or one of its nested agent calls."""
+        seen: set[str] = set()
+        current: str | None = invocation_id
+        while current is not None and current not in seen:
+            if current == ancestor:
+                return True
+            seen.add(current)
+            current = self._parent_of.get(current)
+        return False
 
     def root_invocations(self) -> frozenset[str]:
         """The invocation ids of the root agent: the agent that made the first model call.
@@ -1200,27 +1243,95 @@ class _ToolHooks:
         subscribe = getattr(manager, "on", None)
         if not callable(subscribe) or id(manager) in self._watched:
             return
-        self._watched[id(manager)] = subscribe("Summary", self._on_summary)
+        unsubscribe_summary = subscribe("Summary", self._on_summary)
+        unsubscribe_failure = subscribe("SummaryFailed", self._on_summary_failed)
+
+        def unsubscribe() -> None:
+            unsubscribe_summary()
+            unsubscribe_failure()
+
+        self._watched[id(manager)] = unsubscribe
+
+    def _on_summary_failed(self, failure: Any) -> None:
+        """Record a failed summary attempt: history stayed as it was."""
+        fields = failure.model_dump(
+            mode="json",
+            exclude={
+                "id",
+                "tag",
+                "timestamp",
+                "status",
+                "metadata",
+                "call_id",
+                "event_type",
+                "start_tag",
+                "end_tag",
+            },
+        )
+        start, end = getattr(failure, "start_tag", ""), getattr(failure, "end_tag", "")
+        invocation_id = _current_invocation.get()
+        # The attempt's last answered helper call (a "stale" failure follows an applied-ready one).
+        matched = self._helper_call(invocation_id, lambda _call: True)
+        helper = matched[1] if matched is not None else None
+        # Retire every compaction call recorded so far for this invocation (including an earlier
+        # first try before a retry, or an unanswered call) so it cannot leak to a later attempt.
+        self._compaction_floor[invocation_id] = len(self._model_calls)
+        self.compactions.append(
+            CompactionRecord(
+                invocation_id=invocation_id,
+                trigger="automatic",
+                summary=None,
+                collapsed_tags=[],
+                at=time.time(),
+                helper_response_id=_response_id(helper),
+                helper_usage=_response_usage(helper),
+                outcome="failed",
+                failure={"range": [start, end], **fields},
+            )
+        )
+
+    def _helper_call(
+        self, invocation_id: str, matches: Callable[[ModelCallRecord], bool]
+    ) -> tuple[int, ModelCallRecord] | None:
+        """Return ``(index, call)`` for this invocation's newest unconsumed answered compaction call."""
+        floor = self._compaction_floor.get(invocation_id, 0)
+        linked = {c.helper_response_id for c in self.compactions}
+        for index in range(len(self._model_calls) - 1, floor - 1, -1):
+            call = self._model_calls[index]
+            response_id = _response_id(call)
+            if (
+                call.purpose == "compaction"
+                and self._runs_under(call.invocation_id, invocation_id)
+                and response_id
+                and response_id not in linked
+                and matches(call)
+            ):
+                return index, call
+        return None
 
     def _on_summary(self, summary: Any) -> None:
         # Runs synchronously inside collapse(), so the context is the collapsing caller's.
         invocation_id = _current_invocation.get()
         text = getattr(summary, "summary_text", None)
-        helper = None
+        matched = None
         if text:
-            linked = {c.helper_response_id for c in self.compactions}
-            for call in reversed(self._model_calls):
-                response_id = (call.response or {}).get("id")
-                if (
-                    call.purpose == "compaction"
-                    and call.invocation_id == invocation_id
-                    and response_id
-                    and str(response_id) not in linked
-                    # In its message text, or in a tool call the summarizer read the text from.
-                    and any(text in answer for answer in _answer_strings(call.response))
-                ):
-                    helper = str(response_id)
-                    break
+            # In its message text, or in a tool call the summarizer read the text from.
+            matched = self._helper_call(
+                invocation_id,
+                lambda c: any(text in answer for answer in _answer_strings(c.response)),
+            )
+        call = matched[1] if matched is not None else None
+        if matched is not None:
+            # Retire the matched call and any earlier refused first-try call of this attempt,
+            # while leaving calls recorded after it available to later compactions.
+            self._compaction_floor[invocation_id] = max(
+                self._compaction_floor.get(invocation_id, 0), matched[0] + 1
+            )
+        else:
+            # No call matched (e.g. the reply that served it had no id): retire every call so
+            # far, so an earlier refused try cannot attach to a later attempt that sends none.
+            self._compaction_floor[invocation_id] = len(self._model_calls)
+        helper = _response_id(call)
         self.compactions.append(
             CompactionRecord(
                 invocation_id=invocation_id,
@@ -1230,6 +1341,7 @@ class _ToolHooks:
                 collapsed_tags=[str(tag) for tag in getattr(summary, "children_tags", None) or ()],
                 at=time.time(),
                 helper_response_id=helper,
+                helper_usage=_response_usage(call),
             )
         )
 

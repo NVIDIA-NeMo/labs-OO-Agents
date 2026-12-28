@@ -335,8 +335,9 @@ def call_on_llm_call(**kwargs: Any) -> None:
     like ``on_messages_built``, called with ``agent``, ``method_name``,
     ``generation_id``, ``start_time_ns``/``end_time_ns`` (``time.time_ns()``),
     ``response`` (the ``LLMResponse``, or ``None`` on failure),
-    ``exception_type`` (class name on failure), ``turn_number``, ``strategy``
-    and ``llm_client``.
+    ``exception_type`` (class name on failure), ``turn_number``, ``strategy``,
+    ``llm_client`` and ``purpose`` (``""`` for an agent turn, ``"compaction"``
+    for a summary call). Callers use :class:`LLMCallObservation`.
     """
     hooks = get_hooks()
     callback = getattr(hooks, "on_llm_call", None) if hooks else None
@@ -347,6 +348,91 @@ def call_on_llm_call(**kwargs: Any) -> None:
         callback(**kwargs)
     except (Exception, asyncio.CancelledError):
         logger.warning("Hook on_llm_call failed", exc_info=True)
+    finally:
+        _record_tracing_overhead(time.perf_counter() - t0)
+
+
+# Why an LLM call is made, for observers: "" for an agent's own turn,
+# "compaction" for a summarizer's call that compacts the agent's history.
+_llm_call_purpose_var: ContextVar[str] = ContextVar("llm_call_purpose", default="")
+
+
+@contextmanager
+def llm_call_purpose(purpose: str) -> Iterator[None]:
+    """Mark the LLM calls made in this context (``on_llm_call``'s ``purpose``)."""
+    token = _llm_call_purpose_var.set(purpose)
+    try:
+        yield
+    finally:
+        _llm_call_purpose_var.reset(token)
+
+
+class LLMCallObservation:
+    """One logical LLM call reported to ``on_llm_call``: ``start()``, then ``finish()`` once.
+
+    Shared by every caller that sends a model request on an agent's behalf so
+    their observations carry the same fields: ``agent``, ``method_name``,
+    ``generation_id``, timing, ``response`` or ``exception_type``, ``llm_client``,
+    and ``purpose`` (default: the one set by :func:`llm_call_purpose`).
+    Additional keyword arguments are passed through to the hook.
+    """
+
+    def __init__(
+        self,
+        *,
+        agent: Any,
+        method_name: str,
+        generation_id: str = "",
+        llm_client: Any = None,
+        purpose: str | None = None,
+        **extra: Any,
+    ) -> None:
+        self.meta: dict[str, Any] = {
+            "agent": agent,
+            "method_name": method_name,
+            "generation_id": generation_id,
+            "llm_client": llm_client,
+            "purpose": _llm_call_purpose_var.get() if purpose is None else purpose,
+            **extra,
+        }
+        self.start_time_ns = time.time_ns()
+        self.finished = False
+
+    def start(self) -> None:
+        """Start (or restart) the call's clock."""
+        self.start_time_ns = time.time_ns()
+
+    def finish(self, response: Any = None, exception_type: str | None = None) -> None:
+        """Report the call once, with its response or the failure's exception type."""
+        if self.finished:
+            return
+        self.finished = True
+        call_on_llm_call(
+            **self.meta,
+            start_time_ns=self.start_time_ns,
+            end_time_ns=time.time_ns(),
+            response=response,
+            exception_type=exception_type,
+        )
+
+
+def call_on_trace_event(**kwargs: Any) -> None:
+    """Notify the installed hooks of a recorded event worth showing in a trace.
+
+    ``on_trace_event`` is optional, like ``on_llm_call``: hooks without it are
+    skipped. Called with ``event`` (the ``EventBase``), ``name`` (the trace
+    event name) and ``attributes`` (flat str/bool/int/float values or lists
+    of them). A point-in-time observation; it never affects execution.
+    """
+    hooks = get_hooks()
+    callback = getattr(hooks, "on_trace_event", None) if hooks else None
+    if callback is None:
+        return
+    t0 = time.perf_counter()
+    try:
+        callback(**kwargs)
+    except (Exception, asyncio.CancelledError):
+        logger.warning("Hook on_trace_event failed", exc_info=True)
     finally:
         _record_tracing_overhead(time.perf_counter() - t0)
 
@@ -703,6 +789,16 @@ class CompositeInstrumentationHooks:
             except (Exception, asyncio.CancelledError):
                 logger.warning("Hook on_llm_call failed", exc_info=True)
 
+    def on_trace_event(self, **kwargs: Any) -> None:
+        for hook in self.hooks:
+            callback = getattr(hook, "on_trace_event", None)
+            if callback is None:
+                continue
+            try:
+                callback(**kwargs)
+            except (Exception, asyncio.CancelledError):
+                logger.warning("Hook on_trace_event failed", exc_info=True)
+
 
 def compose_hooks(*hooks: InstrumentationHooks | None) -> InstrumentationHooks | None:
     """Combine hooks without changing callback order or replacing observers."""
@@ -866,6 +962,10 @@ __all__ = [
     "AgentCallContextActivator",
     "InstrumentationHooks",
     "CompositeInstrumentationHooks",
+    "LLMCallObservation",
+    "call_on_llm_call",
+    "call_on_trace_event",
+    "llm_call_purpose",
     "compose_hooks",
     "hooks_scope",
     "set_hooks",

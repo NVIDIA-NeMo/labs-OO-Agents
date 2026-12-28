@@ -28,6 +28,7 @@ from nooa.events import (
 )
 from nooa.runtime.context_vars import _current_event_format_var, _generation_call_var
 from nooa.runtime.event_backend import EventBackend, InMemoryBackend
+from nooa.runtime.hooks import call_on_trace_event, get_hooks
 
 if TYPE_CHECKING:
     from nooa.runtime.middleware import (
@@ -175,6 +176,8 @@ class EventManager:
 
         # Emit to handlers
         self._emit(event)
+        if get_hooks() is not None:
+            self._notify_trace(event)
 
         # Runtime events are never recorded, regardless of record parameter
         if event._role == Role.RUNTIME_EVENT:
@@ -199,6 +202,20 @@ class EventManager:
             return tag
 
         return str(event.id)
+
+    @staticmethod
+    def _notify_trace(event: EventBase) -> None:
+        """Pass an event's trace record, if it has one, to the ``on_trace_event`` hook."""
+        try:
+            traced = event._trace_event()
+        except Exception:
+            logger.debug(
+                "Could not build the trace record of %s", type(event).__name__, exc_info=True
+            )
+            return
+        if traced is not None:
+            name, attributes = traced
+            call_on_trace_event(event=event, name=name, attributes=attributes)
 
     def record_batch(self, events: list[EventBase]) -> list[str]:
         """Atomically append fresh durable events, without observer delivery.
@@ -775,6 +792,8 @@ class EventManager:
         # Emit symmetrically with add() so "Summary" subscribers actually
         # see collapses. Historically collapse() was silent.
         self._emit(summary)
+        if get_hooks() is not None:
+            self._notify_trace(summary)
 
         return summary_tag
 
