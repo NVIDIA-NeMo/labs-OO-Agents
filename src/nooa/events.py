@@ -703,8 +703,9 @@ class SummaryFailed(EventBase):  # type: ignore[misc]
     survives in snapshots, session storage and traces. ``Role.METADATA``: it
     is stored but never rendered into a model prompt.
 
-    ``reason`` is one of ``length`` (the reply hit its token limit), ``error``
-    (the provider reported ``finish_reason="error"``), ``exception`` (the
+    ``reason`` is one of ``length`` (the reply hit its token limit:
+    ``nooa.llm.OutputLimit``), ``refused`` (the provider declined:
+    ``nooa.llm.Refused``), ``exception`` (the
     request or its processing raised), ``tool_call`` (the reply only called
     tools), ``empty`` (no usable text), ``stale`` (the source events changed
     before the summary could be applied) or ``other``.
@@ -720,11 +721,17 @@ class SummaryFailed(EventBase):  # type: ignore[misc]
     ] = ""
     reason: Annotated[
         str,
-        Field(description="length | error | exception | tool_call | empty | stale | other"),
+        Field(description="length | refused | exception | tool_call | empty | stale | other"),
     ] = "other"
     message: Annotated[str, Field(description="Human-readable failure message")] = ""
     finish_reason: Annotated[
-        str | None, Field(description="finish_reason of the last summary response, if any")
+        str | None,
+        Field(
+            description=(
+                "Why the reply stopped early, if it did: 'length' (OutputLimit) or "
+                "'refused' (Refused)"
+            )
+        ),
     ] = None
     input_tokens: Annotated[
         int | None, Field(description="Input tokens of the last summary response, if known")
@@ -738,11 +745,12 @@ class SummaryFailed(EventBase):  # type: ignore[misc]
     tool_calls: list[dict[str, str]] = Field(
         default_factory=list,
         description=(
-            "Tool calls of the last response: name and code/arguments bounded by "
+            "Tool calls of the last response (of the first answer when the tools-off "
+            "retry made none): name and code/arguments bounded by "
             "TruncationConfig.summary_failure_argument_chars"
         ),
     )
-    retried: Annotated[bool, Field(description="Whether the tool_choice='none' retry ran")] = False
+    retried: Annotated[bool, Field(description="Whether the tool_use='must_not' retry ran")] = False
     first_reason: Annotated[
         str | None, Field(description="Why the first answer was unusable, when the retry ran")
     ] = None

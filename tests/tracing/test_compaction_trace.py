@@ -18,10 +18,12 @@ from nooa.config import CodeActConfig
 from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.errors import GenerationError
 from nooa.events import DebugTrace, Feedback, SummaryFailed
+from nooa.llm import BadRequest, ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.hooks import LLMCallObservation, llm_call_purpose, set_hooks
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.tracing._hooks_impl import OpenInferenceHooks
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
 
 SUMMARY = "**Summary:** a = 1 and b = 2 were set. " + "Details. " * 40
 
@@ -41,14 +43,14 @@ def traced(monkeypatch):
         exporter.clear()
 
 
-class Worker(Agent, llm=FakeLLMClient()):
+class Worker(Agent, llm=fake_llm()):
     @strategy(CodeActStrategy(config=CodeActConfig(max_retries=1, max_iterations=6)))
     async def task(self) -> str:
         """Do the task."""
         ...
 
 
-class PatientWorker(Agent, llm=FakeLLMClient()):
+class PatientWorker(Agent, llm=fake_llm()):
     @strategy(CodeActStrategy(config=CodeActConfig(max_retries=5, max_iterations=8)))
     async def task(self) -> str:
         """Do the task."""
@@ -78,7 +80,7 @@ async def run_worker(summary_reply):
         response(calls=[ToolCall(id="r", name="return_result", arguments='{"result": "ok"}')]),
         response("ok"),
     ]
-    agent = Worker(llm=FakeLLMClient(scripted_responses=script))
+    agent = Worker(llm=fake_llm(*script))
     TokenBudgetSummarizer.install(
         agent, config=TokenBudgetConfig(max_tokens=1000, preserve_recent=2)
     )
@@ -113,9 +115,9 @@ async def test_failed_compaction_is_an_llm_call_span_and_a_failure_event(traced)
         [call] = compaction_calls(traced)
         attrs = dict(call.attributes)
         assert attrs["agent.method"] == "summarize"
-        assert attrs["nooa.llm.finish_reason"] == "length"
-        assert attrs["gen_ai.usage.input_tokens"] == 5100
-        assert attrs["gen_ai.usage.output_tokens"] == 4096
+        # nooa.llm raises OutputLimit for a cut-off reply: the call is an error span.
+        assert attrs["error.type"] == "OutputLimit"
+        assert attrs["nooa.llm.success"] is False
         assert attrs["nooa.llm.retry"] is False
         # Nested under the parent's generation, like the agent's own calls.
         generations = {
@@ -142,7 +144,7 @@ async def test_failed_compaction_is_an_llm_call_span_and_a_failure_event(traced)
         )
         assert e["nooa.compaction.consecutive_failures"] == 1
         assert e["nooa.compaction.retried"] is False
-        assert e["nooa.compaction.exception_type"].endswith("SummaryAttemptError")
+        assert e["nooa.compaction.exception_type"] == "nooa.llm.errors.OutputLimit"
         assert not span_events(traced, "nooa.compaction.applied")
     finally:
         await agent.aclose()
@@ -154,7 +156,6 @@ async def test_applied_compaction_is_an_llm_call_span_and_an_applied_event(trace
         [call] = compaction_calls(traced)
         attrs = dict(call.attributes)
         assert attrs["nooa.llm.success"] is True
-        assert attrs["nooa.llm.finish_reason"] == "stop"
         assert attrs["gen_ai.usage.output_tokens"] == 300
         [(_, event)] = span_events(traced, "nooa.compaction.applied")
         e = dict(event.attributes)
@@ -173,18 +174,14 @@ async def test_cell_answer_and_retry_are_two_compaction_calls(traced):
     code = "return_result('Checkpoint complete.')"
     script_reply = response(calls=[cell(code, "s1")], tokens=5100)
     agent = Worker(
-        llm=FakeLLMClient(
-            scripted_responses=[
-                response(calls=[cell("a = 1", "c1")]),
-                response(calls=[cell("b = 2", "c2")]),
-                response(calls=[cell("c = 3", "c3")], tokens=5000),
-                script_reply,
-                response(SUMMARY, tokens=5100, output=200),
-                response(
-                    calls=[ToolCall(id="r", name="return_result", arguments='{"result": "ok"}')]
-                ),
-                response("ok"),
-            ]
+        llm=fake_llm(
+            response(calls=[cell("a = 1", "c1")]),
+            response(calls=[cell("b = 2", "c2")]),
+            response(calls=[cell("c = 3", "c3")], tokens=5000),
+            script_reply,
+            response(SUMMARY, tokens=5100, output=200),
+            response(calls=[ToolCall(id="r", name="return_result", arguments='{"result": "ok"}')]),
+            response("ok"),
         )
     )
     TokenBudgetSummarizer.install(
@@ -199,31 +196,21 @@ async def test_cell_answer_and_retry_are_two_compaction_calls(traced):
         assert first.attributes["nooa.llm.retry"] is False
         assert first.attributes["nooa.llm.tool_calls.count"] == 1
         assert retry.attributes["nooa.llm.retry"] is True
-        assert retry.attributes["nooa.llm.tool_choice"] == "none"
+        assert retry.attributes["nooa.llm.tool_use"] == "must_not"
         assert span_events(traced, "nooa.compaction.applied")
     finally:
         await agent.aclose()
 
 
 async def test_errored_compaction_call_is_an_error_span_and_a_failure_event(traced):
-    script = [
+    llm = fake_llm(
         response(calls=[cell("a = 1", "c1")]),
         response(calls=[cell("b = 2", "c2")]),
         response(calls=[cell("c = 3", "c3")], tokens=5000),
+        BadRequest("upstream 502"),  # the summary request
         response(calls=[ToolCall(id="r", name="return_result", arguments='{"result": "ok"}')]),
         response("ok"),
-    ]
-    llm = FakeLLMClient(scripted_responses=script)
-    original = llm.acall
-    calls = []
-
-    async def fourth_call_fails(*args, **kwargs):
-        calls.append(1)
-        if len(calls) == 4:  # the summary request
-            raise ConnectionError("upstream 502")
-        return await original(*args, **kwargs)
-
-    llm.acall = fourth_call_fails
+    )
     agent = Worker(llm=llm)
     TokenBudgetSummarizer.install(
         agent, config=TokenBudgetConfig(max_tokens=1000, preserve_recent=2)
@@ -234,37 +221,33 @@ async def test_errored_compaction_call_is_an_error_span_and_a_failure_event(trac
         except GenerationError:
             pass
         [call] = compaction_calls(traced)
-        assert call.attributes["error.type"] == "ConnectionError"
+        assert call.attributes["error.type"] == "BadRequest"
         assert call.attributes["nooa.llm.success"] is False
         assert call.status.status_code.name == "ERROR"
         [(_, event)] = span_events(traced, "nooa.compaction.failed")
         assert event.attributes["nooa.compaction.reason"] == "exception"
-        assert event.attributes["nooa.compaction.exception_type"] == "builtins.ConnectionError"
+        assert event.attributes["nooa.compaction.exception_type"] == "nooa.llm.errors.BadRequest"
         assert event.attributes["nooa.compaction.exception_message"] == "upstream 502"
     finally:
         await agent.aclose()
 
 
 def test_an_observation_reports_once_with_the_purpose_in_force(traced):
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     with llm_call_purpose("compaction"):
         observation = LLMCallObservation(agent=agent, method_name="summarize")
-    observation.finish(exception_type="ConnectionError")
+    observation.finish(exception_type="BadRequest")
     observation.finish(exception_type="ignored")
     [span] = compaction_calls(traced)
-    assert span.attributes["error.type"] == "ConnectionError"
+    assert span.attributes["error.type"] == "BadRequest"
 
 
 async def test_output_limit_feedback_and_debug_trace_reach_the_trace(traced):
     agent = PatientWorker(
-        llm=FakeLLMClient(
-            scripted_responses=[
-                response(calls=[cell("x = 1" * 10, "c1")], finish="length"),
-                response(
-                    calls=[ToolCall(id="r", name="return_result", arguments='{"result": "ok"}')]
-                ),
-                response("ok"),
-            ]
+        llm=fake_llm(
+            response(calls=[cell("x = 1" * 10, "c1")], finish="length"),
+            response(calls=[ToolCall(id="r", name="return_result", arguments='{"result": "ok"}')]),
+            response("ok"),
         )
     )
     try:
@@ -280,11 +263,7 @@ async def test_output_limit_feedback_and_debug_trace_reach_the_trace(traced):
 
 async def test_generation_error_is_recorded_on_the_generation_span(traced):
     agent = PatientWorker(
-        llm=FakeLLMClient(
-            scripted_responses=[
-                response(calls=[cell("x", f"c{i}")], finish="length") for i in range(8)
-            ]
-        )
+        llm=fake_llm(*[response(calls=[cell("x", f"c{i}")], finish="length") for i in range(8)])
     )
     try:
         with pytest.raises(GenerationError):
