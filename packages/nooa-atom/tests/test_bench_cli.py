@@ -67,8 +67,36 @@ def test_a_solved_task_exits_0_and_prints_only_the_result(monkeypatch, workspace
     assert printed["explanation"] == "hello.py prints hello"
     assert printed["result"]["report"] == "hello.py prints hello"
     assert printed["turns"] == 1
+    assert printed["compaction_failures"] == []
     assert (workspace / ".nooa" / "sessions").is_dir()
     assert printed["session_id"]
+
+
+def test_summary_failures_are_reported_in_order_without_failing_the_task(monkeypatch, workspace):
+    _model(
+        monkeypatch,
+        cell(
+            "from nooa.events import SummaryFailed\n"
+            "self.event_manager.add(SummaryFailed(start_tag='2', end_tag='5', path='cached', "
+            "reason='length', finish_reason='length', output_tokens=4096, retried=True))\n"
+            "self.event_manager.add(SummaryFailed(reason='empty', consecutive_failures=2))\n"
+            + RESULT
+        ),
+    )
+
+    outcome = _run(workspace, "Create hello.py")
+
+    assert outcome.exit_code == 0, outcome.output
+    printed = json.loads(outcome.stdout)
+    assert printed["status"] == "done"
+    first, second = printed["compaction_failures"]
+    assert [first["reason"], second["reason"]] == ["length", "empty"]
+    assert (first["start_tag"], first["end_tag"], first["path"]) == ("2", "5", "cached")
+    assert first["finish_reason"] == "length"
+    assert first["output_tokens"] == 4096
+    assert first["retried"] is True
+    assert "metadata" not in first
+    assert second["consecutive_failures"] == 2
 
 
 def test_the_turn_method_defaults_to_handle_batch_and_can_be_handle_orchestrate(

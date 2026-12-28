@@ -58,8 +58,11 @@ NOOA_MODEL_CONFIG=model_config.yaml nooa-bench run --workspace /tmp/task --model
 Standard output carries only the result, one JSON object with `status`
 (`done` or `stopped`), `stopped` (why the run stopped without finishing),
 `message`, `explanation`, `result` (the `TaskResult`), `session_id`,
-`turns` and `usage`. Logs go to standard error. The exit code is 0 when the
-agent finished and 1 otherwise. A turn that ends waiting on a job is
+`turns`, `usage`, and `compaction_failures`. The last field lists the root
+agent's failed summary attempts in order (empty if none), with details such
+as the reason, affected tag range, and retry outcome. These failures do not
+change the task status or exit code. Logs go to standard error. The exit code
+is 0 when the agent finished and 1 otherwise. A turn that ends waiting on a job is
 followed by the turn the job's delivery starts; `--max-turns` (default 10)
 stops a run whose last allowed turn is still waiting, and `--timeout`
 (seconds, no default) stops it after that time.
