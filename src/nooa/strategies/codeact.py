@@ -2331,31 +2331,20 @@ Standard Python builtins and agent instance (`self`) are available."""
             if success:
                 # The value fits the type, so this ends the call exactly as
                 # return_result(value) would: its postconditions run too.
-                rejection = None
                 try:
                     run_postconditions(runtime.agent, validated, call, self.config.postconditions)
                 except InvariantError as e:
-                    try:
-                        rejection = self._reject_result(e, validated, return_type, runtime, session)
-                    except GenerationError:
-                        runtime.event_manager.update(
-                            tool_call_event_id,
-                            result=ToolResult(
-                                tool_call_id=tool_call.id,
-                                content="return validation failed (session exhausted).",
-                                result_status=ResultStatus.ERROR,
-                            ),
-                        )
-                        raise
-                if rejection is not None:
+                    # Nested agent calls may have seen the receipt: keep its text, change
+                    # only its status. The output below says why the value was rejected.
                     runtime.event_manager.update(
                         tool_call_event_id,
                         result=ToolResult(
                             tool_call_id=tool_call.id,
-                            content="status: error",
+                            content=_EXECUTE_PYTHON_RECEIPT,
                             result_status=ResultStatus.ERROR,
                         ),
                     )
+                    rejection = self._reject_result(e, validated, return_type, runtime, session)
                     note = f"return validation error: {rejection}"
                     runtime.event_manager.add(
                         PythonOutput(

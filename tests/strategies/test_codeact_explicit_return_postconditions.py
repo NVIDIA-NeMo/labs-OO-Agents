@@ -6,8 +6,9 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
+from nooa.context_blocks.events import ToolCallEvent
 from nooa.errors import GenerationError
-from nooa.events import PythonOutput
+from nooa.events import PythonOutput, ResultStatus
 from nooa.interactive import Done, InteractiveAgent
 from nooa.llm.testing import fake_llm, tool_reply
 from nooa.strategies import codeact, codeact_v2
@@ -56,6 +57,21 @@ async def test_rejected_value_goes_back_to_the_model(strategy_type, form):
     assert "the number must be even" in first.stderr
     assert "retry 1 of" in first.stderr
     assert first.value is None
+
+
+@pytest.mark.parametrize("strategy_type", STRATEGIES)
+@pytest.mark.parametrize("retries", [0, 1])
+async def test_rejection_keeps_the_receipt_nested_calls_saw(strategy_type, retries):
+    replies = [_cell("return 3"), _cell("return 4", 1)]
+    agent, _ = _agent(strategy_type, _even([]), replies, max_result_retries=retries)
+    try:
+        await agent.pick()
+    except GenerationError:
+        assert retries == 0
+
+    cell = next(e for e in agent.event_manager.values() if isinstance(e, ToolCallEvent))
+    assert cell.result.content == codeact._EXECUTE_PYTHON_RECEIPT
+    assert cell.result.result_status == ResultStatus.ERROR
 
 
 @pytest.mark.parametrize("strategy_type", STRATEGIES)
