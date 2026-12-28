@@ -179,7 +179,7 @@ async def test_staged_substring_edit_checks_selected_regular_file(
     try:
         result = await skill.shell.replace("link", "café", "tea")
         assert result.new_text == "tea"
-        assert path.read_bytes() == b"prefix tea suffix\n"
+        assert path.read_bytes() == b"prefix tea suffix\r\n"
         assert (skill_dir / "link").is_symlink()
         read, write = [call.args[1] for call in opener.call_args_list]
         assert read & os.O_NONBLOCK
