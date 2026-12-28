@@ -6,10 +6,6 @@ to follow semantic versioning.
 
 ## [Unreleased]
 
-- Skills: when a skill's `attach()` raises during `SkillRegistry.load()` or `register()`,
-  the agent attribute goes back to its previous value, or is removed if there was none.
-  Before, `agent.<attr>` kept the half-attached skill while the registry did not list it.
-
 - Gym episodes (`nooa_bench.gym`): an applied history summary names the model call it came
   from also when the summarizer read the text from a tool call (a `return_result` call or
   a code cell that returns a string literal). Before, such a summary was recorded with no

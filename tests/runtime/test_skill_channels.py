@@ -499,6 +499,20 @@ def test_a_skill_needing_channels_on_a_plain_agent_leaves_no_attribute():
     assert registry.loaded() == []
 
 
+def test_a_failed_registration_over_a_method_leaves_the_method():
+    from nooa import Agent
+
+    class Plain(Agent, llm=fake_llm()):
+        def robot(self) -> str:
+            return "beep"
+
+    agent = Plain()
+    with pytest.raises(RuntimeError, match="no queue_manager"):
+        SkillRegistry(agent).register("tools.robot", RobotSkill())
+    assert agent.robot() == "beep"
+    assert "robot" not in vars(agent)
+
+
 async def test_a_failed_replacement_keeps_the_skill_it_would_replace():
     old = RobotSkill()
     agent = Host(("tools.robot", old))
