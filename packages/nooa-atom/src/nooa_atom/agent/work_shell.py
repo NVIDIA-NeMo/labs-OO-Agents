@@ -320,13 +320,16 @@ _POLL_SECONDS = (0.001, 0.05)
 """``_PolledFifo``: how long to wait after an empty read, first and at most."""
 
 
-class _PolledFifo(asyncio.BaseTransport):
+class _PolledFifo(asyncio.ReadTransport):
     """Feeds a non-blocking FIFO to a ``StreamReader`` by trying to read it on a short timer."""
 
     def __init__(self, pipe: io.FileIO, reader: asyncio.StreamReader) -> None:
         super().__init__(extra={"pipe": pipe})
         self._pipe = pipe
         self._reader = reader
+        self._may_read = asyncio.Event()
+        self._may_read.set()
+        reader.set_transport(self)  # it pauses us while it holds more than twice its limit
         self._task = asyncio.create_task(self._read())
         # Not a `finally` in `_read`: a task cancelled before its first step never enters it.
         self._task.add_done_callback(self._finish)
@@ -336,6 +339,7 @@ class _PolledFifo(asyncio.BaseTransport):
         delay = first
         try:
             while True:
+                await self._may_read.wait()
                 try:
                     chunk = os.read(self._pipe.fileno(), _CHUNK_BYTES)
                 except BlockingIOError:
@@ -346,13 +350,19 @@ class _PolledFifo(asyncio.BaseTransport):
                     break
                 self._reader.feed_data(chunk)
                 delay = first
-                await asyncio.sleep(0)  # let the reader take it: bounds what is held here
+                await asyncio.sleep(0)  # let the reader take it
         except OSError:
             pass
 
     def _finish(self, _task: asyncio.Task[None]) -> None:
         self._reader.feed_eof()
         self._pipe.close()
+
+    def pause_reading(self) -> None:
+        self._may_read.clear()
+
+    def resume_reading(self) -> None:
+        self._may_read.set()
 
     def is_closing(self) -> bool:
         return self._pipe.closed or self._task.done()

@@ -4,6 +4,7 @@
 
 import asyncio
 import os
+import time
 
 import pytest
 from nooa_atom.agent import work_shell
@@ -50,3 +51,19 @@ async def test_a_fifo_closed_at_once_is_released(tmp_path, fifo_reader):
     os.close(write_fd)
     assert await asyncio.wait_for(reader.read(), timeout=5) == b""
     assert pipe.closed
+
+
+async def test_output_nobody_takes_stops_the_writer_and_is_kept(tmp_path, fifo_reader):
+    reader, transport, write_fd = await work_shell._open_fifo(tmp_path / "fifo")
+    sent, last = 0, time.monotonic()
+    while sent < 16 * 2**20 and time.monotonic() - last < 0.5:
+        try:
+            sent += os.write(write_fd, b"x" * 65_536)
+            last = time.monotonic()
+        except BlockingIOError:
+            pass
+        await asyncio.sleep(0)
+    os.close(write_fd)
+    assert sent < 4 * 2**20  # twice the StreamReader's limit of 1 MiB, and what the FIFO holds
+    assert len(await asyncio.wait_for(reader.read(), timeout=10)) == sent
+    transport.close()
