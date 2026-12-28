@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""One large ``write`` reaches the result: macOS reports no event for it on a FIFO."""
+
+import os
+
+import pytest
+from nooa_atom.agent import work_shell
+from nooa_atom.agent.work_shell import Shell
+
+
+@pytest.fixture(params=["events", "polled"])
+def fifo_reader(request, monkeypatch):
+    """Both ways to read a FIFO; events only where they work."""
+    if request.param == "events" and work_shell._FIFO_EVENTS_UNRELIABLE:
+        pytest.skip("the platform reports no events for large writes to a FIFO")
+    monkeypatch.setattr(work_shell, "_FIFO_EVENTS_UNRELIABLE", request.param == "polled")
+
+
+@pytest.mark.parametrize("size", [8_192, 8_193, 200_000])
+async def test_one_large_write_is_read_whole(tmp_path, fifo_reader, size):
+    (tmp_path / "data").write_text("x" * size)
+    async with Shell(cwd=tmp_path) as sh:
+        result = await sh.run("cat data; cat data >&2", timeout=10)
+    assert (result.returncode, result.timed_out) == (0, False)
+    assert (len(result.stdout), len(result.stderr)) == (size, size)
+
+
+async def test_background_writer_does_not_hold_the_command(tmp_path, fifo_reader):
+    async with Shell(cwd=tmp_path) as sh:
+        result = await sh.run("(sleep 30; echo late) & echo now", timeout=10)
+    assert (result.returncode, result.stdout) == (0, "now\n")
+
+
+async def test_commands_leave_no_descriptors_open(tmp_path, fifo_reader):
+    fds = "/dev/fd"
+    async with Shell(cwd=tmp_path) as sh:
+        await sh.run("true", timeout=10)
+        before = len(os.listdir(fds))
+        for _ in range(10):
+            await sh.run("echo hi", timeout=10)
+        assert len(os.listdir(fds)) <= before + 2
