@@ -193,6 +193,10 @@ def parse_args() -> argparse.Namespace:
         p.error(str(error))
     args = p.parse_args()
     # uid 0 is root and 2**32 - 1 means "no id" to setuid, so the range stays between.
+    # An explicit --agent-uid gets the same bounds: setpriv --reuid reads -1 and
+    # 4294967295 as "keep the current uid", so the agent would stay root.
+    if args.agent_uid != 0 and not 1 <= args.agent_uid <= 2**32 - 2:
+        p.error("--agent-uid must be 0 (derive a uid) or between 1 and 4294967294")
     if args.agent_uid_base < 1 or args.agent_uid_count < 1:
         p.error("--agent-uid-base and --agent-uid-count must be at least 1")
     if args.agent_uid_base + args.agent_uid_count - 1 > 2**32 - 2:

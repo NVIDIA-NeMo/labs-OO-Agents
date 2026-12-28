@@ -94,9 +94,13 @@ group already uses (local or from a directory service) are skipped: the next fre
 id in the range is taken, and the run stops with an error if none is free. Move
 the range with `--agent-uid-base` and `--agent-uid-count` (in `run_multi.py`
 configs: `agent_uid_base` and `agent_uid_count`), or set one id with
-`--agent-uid`; an explicit id that belongs to an account is used anyway, with a
-warning. Ids are not reserved between runs: two runs whose run names hash to the
-same id (or to neighbouring ids next to taken ones) can still get the same id.
+`--agent-uid` (1 to 4294967294); an explicit id that belongs to an account is used
+anyway, with a warning. Ids are not reserved between runs: two runs whose run names
+hash to the same id (or to neighbouring ids next to taken ones) can still get the
+same id. The lookup sees only the accounts visible to the name service of the
+process that runs `run_solver.py`: in a container, those are the container's
+accounts, not the host's, and when the directory service cannot be reached, an id
+reads as free.
 
 ### Offline — a single game
 

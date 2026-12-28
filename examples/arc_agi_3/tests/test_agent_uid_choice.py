@@ -180,6 +180,26 @@ def test_run_solver_rejects_a_bad_range(monkeypatch, capsys, flags, message):
     assert message in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("uid", ["-1", "-2", "4294967295", "4294967296"])
+def test_run_solver_rejects_an_explicit_uid_out_of_bounds(monkeypatch, capsys, uid):
+    argv = ["run_solver.py", "--game", "ls20", "--variant", "memory", "--agent-uid", uid]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as info:
+        run_solver.parse_args()
+    assert info.value.code == 2
+    assert (
+        "--agent-uid must be 0 (derive a uid) or between 1 and 4294967294"
+        in capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize("uid", [0, 1, 41234, 4294967294])
+def test_run_solver_accepts_an_explicit_uid_in_bounds(monkeypatch, uid):
+    argv = ["run_solver.py", "--game", "ls20", "--variant", "memory", "--agent-uid", str(uid)]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert run_solver.parse_args().agent_uid == uid
+
+
 def test_run_solver_range_defaults_match_the_old_range(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["run_solver.py", "--game", "ls20", "--variant", "memory"])
     args = run_solver.parse_args()
