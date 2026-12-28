@@ -43,10 +43,11 @@ async def list_sessions(
     live: Callable[[str], tuple[str, str | None] | None] = lambda _session_id: None,
     known: Iterable[SessionStore] = (),
 ) -> ListSessionsResponse:
-    """Root sessions with at least one message, most recent first.
+    """Root sessions that were used, most recent first.
 
-    Listed: root sessions with a message the agent answered, or a title a
-    person set. ``cwd`` lists that workspace's sessions from ``store_for(cwd)``.
+    Listed: root sessions the agent replied in, whichever queue its turns
+    came from, and those with a user message and a title a person set.
+    ``cwd`` lists that workspace's sessions from ``store_for(cwd)``.
     Without it, every session in the ``known`` stores is listed: sessions
     are stored per workspace and there is no index of every workspace, so
     the caller passes the stores of the workspaces it has seen. Before any

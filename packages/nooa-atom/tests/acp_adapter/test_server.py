@@ -393,6 +393,23 @@ async def test_list_pages_with_a_cursor(make_adapter, workspace, monkeypatch):
         await adapter.list_sessions(cursor="-1")
 
 
+async def test_list_shows_a_session_whose_turns_came_from_another_queue(
+    make_adapter, workspace, client
+):
+    """Listed live and from disk, though the client never wrote to it; an unused one is not."""
+    adapter = await make_adapter(ScriptedModels({None: [reply("Hi there.")]}))
+    woken = (await adapter.new_session(str(workspace))).session_id
+    await adapter.new_session(str(workspace))  # never used
+    session = adapter.session(woken)
+    inbox = session._agent.queue_manager.queue("inbox")
+    inbox.put("a chat message")
+    await client.wait_for(lambda: "Hi there.\n\n" in client.texts(AgentMessageChunk, woken))
+    assert session.info.turn_count == 0
+    assert [s.session_id for s in (await adapter.list_sessions(str(workspace))).sessions] == [woken]
+    await adapter.close_session(woken)
+    assert [s.session_id for s in (await adapter.list_sessions(str(workspace))).sessions] == [woken]
+
+
 # ---- close and delete --------------------------------------------------------
 
 
@@ -512,4 +529,27 @@ async def test_closing_the_adapter_keeps_a_session_whose_turns_came_from_another
     store = SessionStore(sessions_root(workspace))
     await adapter.close()
     assert store.path_for(woken).exists()
+    assert not store.path_for(empty).exists()
+
+
+async def test_closing_the_adapter_keeps_a_session_whose_first_turn_is_running(
+    make_adapter, workspace
+):
+    """Closing cancels the turn and records its end, so the session is not empty.
+
+    The turn came from a skill's channel, so there is no user message, and
+    there is no reply yet when the close begins.
+    """
+    started, _block = fresh_events()
+    adapter = await make_adapter(ScriptedModels({None: [cell(BLOCKING_CELL)]}))
+    woken = (await adapter.new_session(str(workspace))).session_id
+    empty = (await adapter.new_session(str(workspace))).session_id
+    session = adapter.session(woken)
+    session._agent.queue_manager.queue("inbox").put("a chat message")
+    await asyncio.wait_for(started.wait(), TIMEOUT)
+    assert (session.info.turn_count, session.info.reply_count) == (0, 0)
+    store = SessionStore(sessions_root(workspace))
+    await adapter.close()
+    assert store.path_for(woken).exists()
+    assert store.get(woken).reply_count == 1  # the cancelled turn's end
     assert not store.path_for(empty).exists()
