@@ -3,9 +3,9 @@
 """Every failed automatic summary leaves a durable SummaryFailed record of why."""
 
 import json
-from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import BaseModel
 
 from nooa import Agent, strategy
 from nooa.agents import TokenBudgetSummarizer
@@ -14,13 +14,23 @@ from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.context_view import is_model_visible
 from nooa.errors import GenerationError
 from nooa.events import Message, SummaryFailed
+from nooa.llm import BadRequest, Input, LLMRequest, Output, Text, Tool, ToolCall
+from nooa.llm import LLMResponse as CallResponse
+from nooa.llm import LLMUsage as CallUsage
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse, LLMUsage
 from nooa.runtime.event_backend import InMemoryBackend
 from nooa.runtime.middleware import LLMCallContext
+from nooa.runtime.request_view import request_messages
 from nooa.storage.sqlite import SQLiteEventBackend
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, LLMUsage, ToolCall
 
-TOOLS = [{"type": "function", "function": {"name": "python_cell", "parameters": {}}}]
+
+class _NoArgs(BaseModel):
+    pass
+
+
+TOOLS = (Tool(name="python_cell", description="Run code.", parameters_model=_NoArgs),)
 
 
 def cell(code, call_id="c", name="python_cell"):
@@ -32,7 +42,7 @@ def failures(agent):
 
 
 def install(agent_messages=4):
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     for index in range(agent_messages):
         agent.event_manager.add(Message(content=f"fact {index}"))
     summarizer = TokenBudgetSummarizer.install(
@@ -41,24 +51,36 @@ def install(agent_messages=4):
     return agent, summarizer
 
 
-async def run_cached(agent, summarizer, replies, *, tools=True):
-    """One over-budget parent call whose request carries the whole history (cached path)."""
-    agent.llm.acall = AsyncMock(side_effect=replies)
-    ctx = LLMCallContext(
+async def dispatch(request):
+    """The parent call: an over-budget reply."""
+    request.response = CallResponse(
+        output=Output(parts=(Text(text="parent"),)),
+        usage=CallUsage(input_tokens=1000),
+        model_name="fake",
+    )
+    return request
+
+
+def parent_ctx(agent, llm, *, tools=True, cached=True):
+    """A parent call context; ``cached``: its request carries the whole history."""
+    return LLMCallContext(
         agent=agent,
         runtime=agent.runtime,
-        client=agent.llm,
-        messages=[{"role": "user", "content": "parent"}],
-        params={"tools": TOOLS, "tool_choice": "auto"} if tools else {},
-        event_ids=frozenset(event.id for event in agent.event_manager.values()),
+        client=llm,
+        request=LLMRequest(turns=(Input(parts=("parent",)),), tools=TOOLS if tools else ()),
+        event_ids=(
+            frozenset(event.id for event in agent.event_manager.values()) if cached else frozenset()
+        ),
     )
 
-    async def dispatch(request):
-        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
-        return request
 
+async def run_cached(agent, summarizer, replies, *, tools=True):
+    """One over-budget parent call whose request carries the whole history (cached path)."""
+    llm = fake_llm(*replies)
+    ctx = parent_ctx(agent, llm, tools=tools)
     await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
     summarizer._apply_pending_summary()
+    return llm
 
 
 async def test_length_cut_reply_records_finish_reason_and_usage():
@@ -84,8 +106,8 @@ async def test_length_cut_reply_records_finish_reason_and_usage():
         assert failure.content_chars == len("partial")
         assert failure.retried is False and failure.retry_outcome is None
         assert (failure.consecutive_failures, failure.pause_calls) == (1, 0)
-        assert failure.exception_type == "nooa.agents.summarization.SummaryAttemptError"
-        assert failure.message == "SummaryAttemptError: Summary response did not complete"
+        assert failure.exception_type == "nooa.llm.errors.OutputLimit"
+        assert "OutputLimit" in failure.message
         assert not is_model_visible(failure)
     finally:
         await agent.aclose()
@@ -95,7 +117,7 @@ async def test_cell_reply_then_empty_retry_records_both_attempts():
     agent, summarizer = install()
     code = "print(states)\nreturn_result(Done(message='x'))  " + "#" * 400
     try:
-        await run_cached(
+        llm = await run_cached(
             agent,
             summarizer,
             [
@@ -103,7 +125,7 @@ async def test_cell_reply_then_empty_retry_records_both_attempts():
                 LLMResponse(content="  ", usage=LLMUsage(input_tokens=10, output_tokens=1)),
             ],
         )
-        assert agent.llm.acall.call_args_list[1].kwargs["tool_choice"] == "none"
+        assert [request.tool_use for request in llm.requests] == ["may", "must_not"]
         [failure] = failures(agent)
         assert failure.reason == "empty"
         assert failure.retried is True
@@ -114,7 +136,7 @@ async def test_cell_reply_then_empty_retry_records_both_attempts():
         await agent.aclose()
 
 
-async def test_cell_reply_twice_records_tool_call_names_and_code_preview():
+async def test_cell_reply_then_tools_off_retry_records_tool_call_names_and_code_preview():
     agent, summarizer = install()
     code = "x = compute()\n" + "y" * 500
     try:
@@ -127,17 +149,19 @@ async def test_cell_reply_twice_records_tool_call_names_and_code_preview():
             ],
         )
         [failure] = failures(agent)
-        assert failure.reason == "tool_call"
+        # The tools-off retry cannot call tools: its reply is empty, and the record
+        # keeps the first answer's cell.
+        assert failure.reason == "empty"
         assert (failure.retried, failure.first_reason, failure.retry_outcome) == (
             True,
             "tool_call",
-            "tool_call",
+            "empty",
         )
         from nooa._bounded_text import cut_text
 
         assert failure.tool_calls == [{"name": "python_cell", "arguments": cut_text(code, 200)}]
         assert "chars omitted; full output not kept" in failure.tool_calls[0]["arguments"]
-        assert failure.message == "SummaryAttemptError: Summary requested executable tools"
+        assert failure.message == "SummaryAttemptError: Summary must be nonempty text"
     finally:
         await agent.aclose()
 
@@ -155,12 +179,12 @@ async def test_empty_reply_without_tools_records_empty():
 async def test_client_exception_records_type_and_message_and_the_pause():
     agent, summarizer = install()
     try:
-        await run_cached(agent, summarizer, [ConnectionError("upstream 502 Bad Gateway")])
+        await run_cached(agent, summarizer, [BadRequest("upstream 502 Bad Gateway")])
         agent.event_manager.add(Message(content="more work"))
-        await run_cached(agent, summarizer, [ConnectionError("upstream 502 Bad Gateway")])
+        await run_cached(agent, summarizer, [BadRequest("upstream 502 Bad Gateway")])
         first, second = failures(agent)
         assert first.reason == second.reason == "exception"
-        assert first.exception_type == "builtins.ConnectionError"
+        assert first.exception_type == "nooa.llm.errors.BadRequest"
         assert first.exception_message == "upstream 502 Bad Gateway"
         assert first.finish_reason is None and first.tool_calls == []
         assert (first.consecutive_failures, first.pause_calls) == (1, 0)
@@ -172,28 +196,13 @@ async def test_client_exception_records_type_and_message_and_the_pause():
 
 async def test_state_path_exception_and_length_are_recorded():
     agent, summarizer = install()
-    ctx = LLMCallContext(
-        agent=agent,
-        runtime=agent.runtime,
-        client=agent.llm,
-        messages=[{"role": "user", "content": "parent"}],
-        params={},
-    )
-
-    async def dispatch(request):
-        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
-        return request
-
+    cut = LLMResponse(content="cut", finish_reason="length", usage=LLMUsage(output_tokens=77))
     try:
-        agent.llm.acall = AsyncMock(
-            return_value=LLMResponse(
-                content="cut", finish_reason="length", usage=LLMUsage(output_tokens=77)
-            )
-        )
+        ctx = parent_ctx(agent, fake_llm(cut), tools=False, cached=False)
         await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
         summarizer._apply_pending_summary()
         agent.event_manager.add(Message(content="more work"))
-        agent.llm.acall = AsyncMock(side_effect=TimeoutError("read timed out"))
+        ctx = parent_ctx(agent, fake_llm(BadRequest("read timed out")), tools=False, cached=False)
         await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
         summarizer._apply_pending_summary()
         length, error = failures(agent)
@@ -227,7 +236,7 @@ def test_summary_failed_round_trips_through_storage(backend, sqlite_conn):
     assert loaded.model_dump(exclude={"tag"}) == event.model_dump(exclude={"tag"})
 
 
-class Worker(Agent, llm=FakeLLMClient()):
+class Worker(Agent, llm=fake_llm()):
     @strategy(CodeActStrategy(config=CodeActConfig(max_retries=1, max_iterations=6)))
     async def task(self) -> str:
         """Do the task."""
@@ -253,15 +262,7 @@ async def run_worker(summary_reply):
         response(calls=[ToolCall(id="r", name="return_result", arguments='{"result": "ok"}')]),
         response("ok"),
     ]
-    llm = FakeLLMClient(scripted_responses=script)
-    sent = []
-    original = llm.acall
-
-    async def recording(*args, **kwargs):
-        sent.append(json.dumps([args, kwargs], default=str, sort_keys=True))
-        return await original(*args, **kwargs)
-
-    llm.acall = recording
+    llm = fake_llm(*script)
     agent = Worker(llm=llm)
     TokenBudgetSummarizer.install(
         agent, config=TokenBudgetConfig(max_tokens=1000, preserve_recent=2)
@@ -270,6 +271,7 @@ async def run_worker(summary_reply):
         await agent.task()
     except GenerationError:
         pass
+    sent = [str(request_messages(request.turns)) for request in llm.requests]
     return agent, sent
 
 
@@ -292,7 +294,7 @@ def test_gym_records_failed_attempts_with_their_reason():
     pytest.importorskip("nooa_bench")
     from nooa_bench.gym import CompactionRecord, GymEpisode, _ToolHooks
 
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     hooks = _ToolHooks([])
     hooks._watch(agent)
     agent.event_manager.add(
@@ -341,34 +343,18 @@ def test_gym_records_failed_attempts_with_their_reason():
     assert [c.outcome for c in old.compactions] == ["applied", "applied"]
 
 
-async def test_empty_state_summary_keeps_response_finish_reason_and_usage():
+async def test_empty_state_summary_keeps_response_usage():
     """A state summary that returns whitespace in structured output retains its response details."""
     agent, summarizer = install()
-    ctx = LLMCallContext(
-        agent=agent,
-        runtime=agent.runtime,
-        client=agent.llm,
-        messages=[{"role": "user", "content": "parent"}],
-        params={},
-    )
-
-    async def dispatch(request):
-        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
-        return request
-
     raw = json.dumps({"value": "   "})
+    reply = LLMResponse(content=raw, usage=LLMUsage(input_tokens=420, output_tokens=15))
     try:
-        agent.llm.acall = AsyncMock(
-            return_value=LLMResponse(
-                content=raw,
-                finish_reason="stop",
-                usage=LLMUsage(input_tokens=420, output_tokens=15),
-            )
-        )
+        ctx = parent_ctx(agent, fake_llm(reply), tools=False, cached=False)
         await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
         summarizer._apply_pending_summary()
         [failure] = failures(agent)
-        assert (failure.path, failure.reason, failure.finish_reason) == ("state", "empty", "stop")
+        # A completed nooa.llm reply has no finish reason: only a cut-off or refusal sets one.
+        assert (failure.path, failure.reason, failure.finish_reason) == ("state", "empty", None)
         assert (failure.input_tokens, failure.output_tokens) == (420, 15)
         assert failure.content_chars == len(raw)
     finally:
@@ -379,25 +365,11 @@ async def test_stale_summary_after_tools_off_retry_keeps_retry_metadata():
     """When a tools-off retry succeeds and is later discarded as stale, retry metadata survives."""
     agent, summarizer = install()
     good_summary = "Checkpoint: facts 0..2 recorded with enough length to apply cleanly."
-    agent.llm.acall = AsyncMock(
-        side_effect=[
-            LLMResponse(tool_calls=[cell("print(1)")], finish_reason="tool_calls"),
-            LLMResponse(content=good_summary, usage=LLMUsage(input_tokens=50, output_tokens=20)),
-        ]
+    llm = fake_llm(
+        LLMResponse(tool_calls=[cell("print(1)")], finish_reason="tool_calls"),
+        LLMResponse(content=good_summary, usage=LLMUsage(input_tokens=50, output_tokens=20)),
     )
-    ctx = LLMCallContext(
-        agent=agent,
-        runtime=agent.runtime,
-        client=agent.llm,
-        messages=[{"role": "user", "content": "parent"}],
-        params={"tools": TOOLS, "tool_choice": "auto"},
-        event_ids=frozenset(event.id for event in agent.event_manager.values()),
-    )
-
-    async def dispatch(request):
-        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
-        return request
-
+    ctx = parent_ctx(agent, llm)
     try:
         await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
         # Mutate the source range before BeforeTurn applies the pending summary.
@@ -409,9 +381,9 @@ async def test_stale_summary_after_tools_off_retry_keeps_retry_metadata():
         assert failure.first_reason == "tool_call"
         assert failure.retry_outcome == "ok"
         assert failure.tool_calls == []
-        # The discarded retry's finish reason and usage survive on the stale record.
+        # The discarded retry's usage survives on the stale record.
         assert (failure.finish_reason, failure.input_tokens, failure.output_tokens) == (
-            "stop",
+            None,
             50,
             20,
         )
@@ -420,30 +392,13 @@ async def test_stale_summary_after_tools_off_retry_keeps_retry_metadata():
         await agent.aclose()
 
 
-async def test_stale_state_summary_keeps_response_finish_reason_and_usage():
+async def test_stale_state_summary_keeps_response_usage():
     """A completed state summary discarded as stale keeps its response details."""
     agent, summarizer = install()
-    ctx = LLMCallContext(
-        agent=agent,
-        runtime=agent.runtime,
-        client=agent.llm,
-        messages=[{"role": "user", "content": "parent"}],
-        params={},
-    )
-
-    async def dispatch(request):
-        request.response = LLMResponse(content="parent", usage=LLMUsage(input_tokens=1000))
-        return request
-
     raw = json.dumps({"value": "Checkpoint: facts 0..2 recorded with enough length."})
+    reply = LLMResponse(content=raw, usage=LLMUsage(input_tokens=300, output_tokens=12))
     try:
-        agent.llm.acall = AsyncMock(
-            return_value=LLMResponse(
-                content=raw,
-                finish_reason="stop",
-                usage=LLMUsage(input_tokens=300, output_tokens=12),
-            )
-        )
+        ctx = parent_ctx(agent, fake_llm(reply), tools=False, cached=False)
         await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
         await summarizer._pending_task
         agent.event_manager.collapse("1", "2", "agent collapsed early")
@@ -451,7 +406,7 @@ async def test_stale_state_summary_keeps_response_finish_reason_and_usage():
         [failure] = failures(agent)
         assert (failure.path, failure.reason) == ("state", "stale")
         assert (failure.finish_reason, failure.input_tokens, failure.output_tokens) == (
-            "stop",
+            None,
             300,
             12,
         )
@@ -490,7 +445,7 @@ async def test_diagnostic_limits_follow_truncation_config_and_use_snapshot_marke
             ],
         )
         agent.event_manager.add(Message(content="another"))
-        await run_cached(agent, summarizer, [ConnectionError(err_text)])
+        await run_cached(agent, summarizer, [BadRequest(err_text)])
         arg_fail, err_fail = failures(agent)
         preview = arg_fail.tool_calls[0]["arguments"]
         assert preview.startswith("START_CODE_") and preview.endswith("_END_CODE")
@@ -533,7 +488,7 @@ async def test_deeply_nested_tool_arguments_never_block_tools_off_retry():
     ]
     agent, summarizer = install()
     try:
-        await run_cached(
+        llm = await run_cached(
             agent,
             summarizer,
             [
@@ -541,7 +496,7 @@ async def test_deeply_nested_tool_arguments_never_block_tools_off_retry():
                 LLMResponse(content="Checkpoint: recovered via tools-off retry."),
             ],
         )
-        assert agent.llm.acall.await_count == 2
+        assert len(llm.requests) == 2
         assert failures(agent) == []
     finally:
         await agent.aclose()

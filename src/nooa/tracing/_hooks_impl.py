@@ -1204,7 +1204,7 @@ def _llm_call_attributes(
     llm_client: Any = None,
     purpose: str | None = None,
     retry: bool | None = None,
-    tool_choice: str | None = None,
+    tool_use: str | None = None,
     **_: Any,
 ) -> dict[str, Any]:
     """Attributes of an ``llm_call`` span: OpenInference/GenAI names, no message text."""
@@ -1229,8 +1229,8 @@ def _llm_call_attributes(
     attrs["nooa.llm.purpose"] = purpose or "policy"
     if retry is not None:
         attrs["nooa.llm.retry"] = bool(retry)
-    if tool_choice:
-        attrs["nooa.llm.tool_choice"] = str(tool_choice)
+    if tool_use:
+        attrs["nooa.llm.tool_use"] = str(tool_use)
 
     model = getattr(llm_client, "model", None) or getattr(response, "model_name", None)
     if model:
