@@ -24,7 +24,7 @@ from nooa_atom.session.loader import canonical_module, load_agent_class, load_ty
 from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore, sessions_root
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 FIXTURES = Path(__file__).parent / "fixtures" / "nooa_coder_sessions"
 ROOT = "6756e6fb-0399-4273-bbd7-aa1e052e3b2f"
@@ -62,7 +62,7 @@ async def test_the_root_loads_as_an_atom_agent_without_its_nooa_coder_typed_vars
     )
     try:
         with caplog.at_level(logging.WARNING):
-            session = await registry.load(ROOT, llm=FakeLLMClient([]))
+            session = await registry.load(ROOT, llm=fake_llm())
         # Snapshot class paths recorded as nooa_coder.* are no longer mapped:
         # the vars that hold them are skipped (accepted); the rest restores.
         assert "Cannot import class 'nooa_coder." in caplog.text
@@ -89,7 +89,7 @@ async def test_a_child_loads_as_an_atom_agent(workspace):
     )
     try:
         [child_id] = [key for key, name in CHILDREN.items() if name == "Review"]
-        child = await registry.load(child_id, llm=FakeLLMClient([]))
+        child = await registry.load(child_id, llm=fake_llm())
         assert type(child._agent) is AtomAgent
     finally:
         await registry.close_all()

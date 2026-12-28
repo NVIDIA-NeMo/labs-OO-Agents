@@ -18,14 +18,19 @@ How turns map onto Chat Completions:
   define (such as ``reasoning_content``, or Gemini's ``extra_content`` on a
   tool call) are kept as ``native`` data and sent back unchanged. Audio the
   model produced goes back as the API's ``audio: {id}`` reference until it
-  expires, then as its transcript.
+  expires, then as its transcript. Images the model produced (``images`` in
+  the reply, as OpenRouter's image models send them, with ``modalities``
+  [image, text]) become ``Image`` parts and are not sent back.
 - Tool-call ids longer than the API's 40 characters are sent as ``call_`` and
   32 hex digits of their SHA-256, in the call and its result alike.
 - ``CacheBoundary`` sends nothing, unless ``prompt_cache_options`` asks for
   ``explicit`` mode: then the content part before each of the last four
   boundaries gets a ``prompt_cache_breakpoint``.
-- An ``output_type`` is asked for as ``response_format`` says (``json_schema``,
-  ``json_object``, or unset: only an instruction with the schema).
+- An ``output_type`` is asked for as ``response_format`` says: ``json_schema``
+  (the default), ``json_object`` plus an instruction with the schema, or
+  ``None`` for the instruction only. The instruction goes at the end of the
+  last user message (or in a new one), never in a trailing system message:
+  many servers take system messages only at the start.
 - ``reasoning_level`` is sent as ``reasoning_effort``, unless
   ``reasoning_settings`` has request fields for that level.
 - ``max_output_tokens`` is sent as ``max_completion_tokens`` only;
@@ -34,7 +39,9 @@ How turns map onto Chat Completions:
 What fails: content the API can't take is ``BadRequest`` before sending. A
 reply cut off at the ceiling (``length``) raises ``OutputLimit``; a
 ``content_filter`` stop or a refusal raises ``Refused``, both with the partial
-response. A reply without choices is ``BadRequest``, and so is a reply that
+response. An answer that does not fit the ``output_type`` raises
+``InvalidOutput`` with the response. A reply without choices is
+``BadRequest``, and so is a reply that
 is not a chat completion (a body that is not JSON, or JSON that is not an
 object). SDK and HTTP errors map to ``ModelError`` subclasses. Other
 exceptions are bugs and propagate.
@@ -63,16 +70,25 @@ from openai.types.chat import ChatCompletion
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
+    RejectedMedia,
     StandardSettings,
+    add_user_text,
+    call_ids,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
+    context_exceeded,
     effective_settings,
     has_media,
+    image_error,
+    invalid_output,
     json_instruction,
     keep_last_breakpoints,
     merge_fields,
+    new_call_id,
+    plain_call_id,
     read_api_key,
     request_fields,
     retry_after,
@@ -178,7 +194,9 @@ class ChatRequestFields(BaseModel):
     stop: tuple[str, ...] | None = None
     seed: int | None = None
     verbosity: Literal["low", "medium", "high"] | None = None
-    modalities: tuple[Literal["text", "audio"], ...] | None = None
+    modalities: tuple[Literal["text", "audio", "image"], ...] | None = Field(
+        default=None, description="Output kinds to ask for, e.g. [text, audio] or [image, text]"
+    )
     audio: AudioOutput | None = Field(default=None, description="Voice and format of audio output")
     service_tier: str | None = None
     prompt_cache_options: PromptCacheOptions | None = Field(
@@ -211,9 +229,7 @@ class OpenAIChatSettings(StandardSettings, ChatRequestFields):
     )
     organization: str | None = None
     project: str | None = None
-    timeout: float | None = Field(
-        default=None, gt=0, description="Seconds per request; None: the SDK's default"
-    )
+    timeout: float = Field(default=600.0, gt=0, description="Seconds per request")
     default_headers: dict[str, str] = Field(default_factory=dict)
     cache_key_header: str | None = Field(
         default=None,
@@ -248,13 +264,15 @@ class OpenAIChatSettings(StandardSettings, ChatRequestFields):
     instruction_role: Literal["system", "developer"] = "system"
     parallel_tool_calls: bool | None = None
     response_format: Literal["json_schema", "json_object"] | None = Field(
-        default=None,
-        description="How an output type is asked for; unset: only an instruction with the schema",
+        default="json_schema",
+        description="How an output type is asked for: a json_schema response format, "
+        "json_object plus the schema in the last user message, or None for that instruction only",
     )
     prompt_cache_key: str | None = Field(
         default=None,
         min_length=1,
-        description="Groups requests for prompt caching; unset: a new random key per adapter",
+        description="Groups requests for prompt caching when the request has no cache_key; "
+        "unset: a new random key per adapter",
     )
 
     @field_validator("base_url")
@@ -303,13 +321,13 @@ def connection_options() -> dict[str, Any]:
     }
 
 
-class OpenAIChatAdapter:
+class OpenAIChatAdapter(LLMAdapterBase):
     """Adapter for the OpenAI Chat Completions API; see the module docstring.
 
     Building it reads the API key and checks the capabilities: what this
     adapter can't serve (media other than images, audio, video and PDFs, audio
-    other than WAV and MP3, audio or PDF links, media output other than the
-    audio the settings turn on) is a ``ConfigError``. ``http_client`` and
+    other than WAV and MP3, audio or PDF links, media output other than images
+    and the audio the settings turn on) is a ``ConfigError``. ``http_client`` and
     ``sync_http_client`` are borrowed, for shared connection pools and tests.
     """
 
@@ -348,16 +366,28 @@ class OpenAIChatAdapter:
             "max_retries": 0,  # the LLM class is the only retry owner
             "default_headers": settings.default_headers or None,
         }
-        # unset: no timeout argument, so the SDK keeps its default (None would mean none)
-        merge_fields(options, {"timeout": settings.timeout})
+        options["timeout"] = settings.timeout
         self.settings = settings
         self.capabilities = capabilities
+        self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens = settings.max_output_tokens
         self._prompt_cache_key = settings.prompt_cache_key or uuid.uuid4().hex
         self._client = openai.AsyncOpenAI(**options, http_client=http_client)
         self._sync_client = openai.OpenAI(**options, http_client=sync_http_client)
 
+    def _cache_key(self, request: LLMRequest) -> str:
+        """The prompt cache key: the request's conversation, else the setting or a random key."""
+        return request.cache_key or self._prompt_cache_key
+
     def send(self, request: LLMRequest) -> LLMResponse:
+        """Send ``request``; a refused attachment is left out and the call made once more."""
+        return self._rejected.send(request, self._calibrating(self._send_once))
+
+    async def asend(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``send``."""
+        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
+
+    def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one Chat Completions call."""
         body, wrapped = self._body(request)
         try:
@@ -368,8 +398,8 @@ class OpenAIChatAdapter:
             raise _invalid_reply(exc) from exc
         return self._response(request, completion, wrapped)
 
-    async def asend(self, request: LLMRequest) -> LLMResponse:
-        """Async twin of ``send``."""
+    async def _asend_once(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``_send_once``."""
         body, wrapped = self._body(request)
         try:
             completion = await self._client.chat.completions.create(**body)
@@ -414,7 +444,7 @@ class OpenAIChatAdapter:
             {
                 "reasoning_effort": None if level in settings.reasoning_settings else level,
                 "max_completion_tokens": settings.max_output_tokens,
-                "prompt_cache_key": self._prompt_cache_key,
+                "prompt_cache_key": self._cache_key(request),
             },
         )
         if request.tools:
@@ -429,7 +459,7 @@ class OpenAIChatAdapter:
         if header is not None and header.lower() not in {
             name.lower() for name in settings.default_headers
         }:
-            body["extra_headers"] = {header: self._prompt_cache_key}
+            body["extra_headers"] = {header: self._cache_key(request)}
         return body, wrapped
 
     def _structured_output(self, output_type: type[BaseModel], body: dict[str, Any]) -> bool:
@@ -452,9 +482,7 @@ class OpenAIChatAdapter:
             return wrapped is not None
         if response_format == "json_object":
             body["response_format"] = {"type": "json_object"}
-        body["messages"].append(
-            {"role": self.settings.instruction_role, "content": json_instruction(schema)}
-        )
+        add_user_text(body["messages"], json_instruction(schema))
         return wrapped is not None
 
     # ---- response ----
@@ -474,20 +502,23 @@ class OpenAIChatAdapter:
         refusal = message.refusal
         parts: list[OutputPart] = []
         extras = _extras(message)
+        images = extras.pop("images", None)  # generated images: parts, not data to send back
         reasoning = _reasoning_text(extras, self.settings.reasoning_field)
         if reasoning or extras:
             parts.append(Reasoning(text=reasoning, native=extras or None))
         if content:
             parts.append(Text(text=content))
+        parts.extend(_image_parts(images))
         parts.extend(self._audio_parts(message.audio))
         reason = choice.finish_reason
         # a custom (non-function) tool call is left out; NOOA tools are functions
         calls = [call for call in message.tool_calls or [] if call.type == "function"]
-        taken = _call_ids(request) | {call.id for call in calls if call.id}
+        ids = [plain_call_id(call.id) for call in calls]
+        taken = call_ids(request) | {call_id for call_id in ids if call_id}
         for i, call in enumerate(calls):
             parts.append(
                 ToolCall(
-                    id=call.id or _new_call_id(i, taken),
+                    id=ids[i] or new_call_id(i, taken),
                     name=call.function.name,
                     arguments=call.function.arguments,
                     native=_extras(call) or None,
@@ -520,7 +551,7 @@ class OpenAIChatAdapter:
             # A turn that calls tools is not the answer yet. With "must_not"
             # the LLM class removes the calls, and reports a reply of calls only.
             return response
-        parsed = _parse(request.output_type, content, wrapped=wrapped)
+        parsed = _parse(request.output_type, content, response, wrapped=wrapped)
         return response.model_copy(update={"parsed": parsed})
 
     def _audio_parts(self, audio: Any) -> list[OutputPart]:
@@ -537,30 +568,6 @@ class OpenAIChatAdapter:
 
 
 # ---- capabilities ----
-
-
-def _call_ids(request: LLMRequest) -> set[str]:
-    """The ids of the tool calls and tool results already in the request's history."""
-    ids: set[str] = set()
-    for turn in request.turns:
-        if isinstance(turn, (Input, Output)):
-            for part in turn.parts:
-                if isinstance(part, ToolCall):
-                    ids.add(part.id)
-                elif isinstance(part, ToolResult):
-                    ids.add(part.tool_call_id)
-    return ids
-
-
-def _new_call_id(position: int, taken: set[str]) -> str:
-    """``call_<position>``, or ``call_<position>_<k>`` if that is taken; added to ``taken``."""
-    new_id = f"call_{position}"
-    k = 1
-    while new_id in taken:
-        new_id = f"call_{position}_{k}"
-        k += 1
-    taken.add(new_id)
-    return new_id
 
 
 def _check_capabilities(capabilities: Capabilities, settings: OpenAIChatSettings) -> None:
@@ -582,9 +589,15 @@ def _check_capabilities(capabilities: Capabilities, settings: OpenAIChatSettings
                 problems.append(f"{key} as links (the API takes PDFs inline only)")
         else:
             problems.append(f"{key} (the API takes images, audio, video and PDFs only)")
-    other_output = [key for key in capabilities.media_output if not key.startswith("audio/")]
+    other_output = [
+        key for key in capabilities.media_output if key.split("/")[0] not in ("image", "audio")
+    ]
     if other_output:
-        problems.append(f"media output {', '.join(other_output)} (the API produces only audio)")
+        problems.append(
+            f"media output {', '.join(other_output)} (the API produces only images and audio)"
+        )
+    if capabilities.produces("image") and "image" not in (settings.modalities or ()):
+        problems.append("image output without image in modalities")
     if settings.audio is not None:
         produced = _AUDIO_OUTPUT_TYPES[settings.audio.format]
         wrong = [
@@ -836,6 +849,8 @@ class _NotStrict(Exception):
     """The schema can't be sent in strict mode."""
 
 
+# A strict schema needs one of these: a type, or what stands for one.
+_TYPED_KEYWORDS = frozenset({"type", "anyOf", "$ref", "enum", "const"})
 _UNWALKED_KEYWORDS = frozenset(
     {
         "oneOf",
@@ -881,7 +896,7 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
     visit (``oneOf`` and ``discriminator`` of a discriminated union,
     ``prefixItems`` of a tuple, ``not``, ``if``/``then``/``else``,
     ``patternProperties`` and the like), since its subschemas would stay
-    unchecked. So is a schema whose root is not an object (a list or a
+    unchecked. So is a schema with a node that has no type (an ``Any`` field gives ``{}``). So is a schema whose root is not an object (a list or a
     union), an ``allOf`` with more than one schema, and a one-schema ``allOf``
     whose keys differ from the same keys beside it (merging them would drop a
     constraint). Plain ``$ref`` nodes are kept, so recursive models stay strict.
@@ -896,7 +911,10 @@ def _strict_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
     return strict
 
 
-def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) -> dict[str, Any]:
+def _strict_node(
+    node: Any, root: dict[str, Any], expanding: tuple[str, ...], typed: bool = True
+) -> dict[str, Any]:
+    # ``typed=False``: an ``allOf`` branch, merged into a node that has the type.
     if not isinstance(node, dict):
         raise _NotStrict("a schema that is not an object")
     unwalked = _UNWALKED_KEYWORDS.intersection(node)
@@ -921,7 +939,7 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
             raise _NotStrict("a $ref whose siblings change a constraint")
         node.clear()
         node.update({**target, **rest})  # the node's own keys win
-        return _strict_node(node, root, (*expanding, ref))
+        return _strict_node(node, root, (*expanding, ref), typed)
     if node.get("type") == "object":
         properties = node.get("properties", {})
         if not isinstance(properties, dict):
@@ -938,12 +956,16 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
     items = node.get("items")
     if isinstance(items, dict):
         node["items"] = _strict_node(items, root, expanding)
+    elif items is True:
+        raise _NotStrict("unconstrained items")  # like ``items: {}``, no type
     elif items is not None and not isinstance(items, bool):
         raise _NotStrict("items that are not one schema")
     for keyword in ("anyOf", "allOf"):
         variants = node.get(keyword)
         if isinstance(variants, list):
-            node[keyword] = [_strict_node(sub, root, expanding) for sub in variants]
+            node[keyword] = [
+                _strict_node(sub, root, expanding, typed=keyword == "anyOf") for sub in variants
+            ]
     all_of = node.pop("allOf", None)
     if all_of is not None:
         if not isinstance(all_of, list) or len(all_of) != 1:
@@ -952,6 +974,10 @@ def _strict_node(node: Any, root: dict[str, Any], expanding: tuple[str, ...]) ->
         if any(key in node and node[key] != value for key, value in branch.items()):
             raise _NotStrict("an allOf that adds to a constraint beside it")
         node.update(branch)
+    if typed and not _TYPED_KEYWORDS.intersection(node):
+        # An unconstrained schema (``{}``, from an ``Any`` field) has no type,
+        # which strict mode requires of every schema.
+        raise _NotStrict("a schema without a type")
     if "default" in node and node["default"] is None:
         node.pop("default")
     return node
@@ -982,16 +1008,36 @@ def _extras(item: Any) -> dict[str, Any]:
     return {key: value for key, value in extra.items() if value is not None}
 
 
+def _image_parts(images: Any) -> list[Image]:
+    """The ``Image`` parts for the reply's ``message.images`` (data URLs or links).
+
+    OpenRouter's image models answer with ``images``: a list of
+    ``{"type": "image_url", "image_url": {"url": ...}}``.
+    """
+    parts = []
+    for item in images or []:
+        url = item["image_url"]["url"]
+        if url[:5].lower() == "data:":
+            media_type = url[5:].split(";", 1)[0].split(",", 1)[0]
+            parts.append(Image(data_url=url, media_type=media_type or "image/png"))
+        else:
+            parts.append(Image.from_url(url))
+    return parts
+
+
 def _reasoning_text(extras: Mapping[str, Any], field: str | None) -> str:
     """The readable reasoning in the message field ``field`` names, else ``""``."""
     value = extras.get(field) if field is not None else None
     return value if isinstance(value, str) else ""
 
 
-def _parse(output_type: type[BaseModel], content: str | None, *, wrapped: bool) -> BaseModel:
-    """The answer validated into ``output_type``; ``BadRequest`` when it does not fit.
+def _parse(
+    output_type: type[BaseModel], content: str | None, response: LLMResponse, *, wrapped: bool
+) -> BaseModel:
+    """The answer validated into ``output_type``; ``InvalidOutput`` when it does not fit.
 
     ``wrapped``: the answer was asked for inside an object (``_wrapped_schema``).
+    ``response`` is the reply, carried by ``InvalidOutput``.
     """
     text = strip_fence(content or "")
     if wrapped:
@@ -999,10 +1045,7 @@ def _parse(output_type: type[BaseModel], content: str | None, *, wrapped: bool) 
     try:
         return output_type.model_validate_json(text)
     except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
+        raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
 def _usage(usage: Any, cost_field: str | None) -> LLMUsage | None:
@@ -1119,6 +1162,8 @@ def _failure(exc: openai.OpenAIError | httpx.HTTPError, request: LLMRequest) -> 
         wait = retry_after(exc.response.headers)
         if cls is MediaLimit:
             return MediaLimit(text, limit=stated_media_limit(message), retry_after=wait)
+        if cls is ContextExceeded:
+            return context_exceeded(text, message, retry_after=wait)
         return cls(text, retry_after=wait)
     if isinstance(exc, (openai.APITimeoutError, httpx.TimeoutException)):
         return CallTimeout(f"{ADAPTER_NAME}: the request timed out")
@@ -1161,9 +1206,7 @@ def _status_failure(status: int, code: str, message: str, request: LLMRequest) -
         return ConfigError  # the reply ceiling set at load is above what the model allows
     if any(phrase in text for phrase in _CONTEXT_PHRASES):
         return ContextExceeded
-    if "image" in text:
-        if "too large" in text or "too many" in text or "exceed" in text:
-            return MediaLimit
-        if "invalid" in text or "unsupported" in text or "could not" in text:
-            return MediaRejected
+    media_error = image_error(text)
+    if media_error is not None:
+        return media_error
     return BadRequest

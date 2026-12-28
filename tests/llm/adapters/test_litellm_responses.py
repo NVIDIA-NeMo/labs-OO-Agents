@@ -16,8 +16,10 @@ import sys
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
-import litellm
 import pytest
+
+# The LiteLLM SDK is an optional extra (nooa[litellm]); without it these tests do not apply.
+litellm = pytest.importorskip("litellm")
 from litellm.types.router import RetryPolicy
 from pydantic import BaseModel, Field, RootModel, ValidationError
 
@@ -34,6 +36,7 @@ from nooa.llm import (
     LLMResponse,
     LLMUsage,
     MediaLimit,
+    MediaRejected,
     MediaSupport,
     ModelError,
     Output,
@@ -827,7 +830,42 @@ async def test_json_object_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     reply = await wire.adapter.asend(request(output_type=Answer))
     assert reply.parsed == Answer(city="P", population=1)
     assert wire.body["text"]["format"] == {"type": "json_object"}
-    assert "population" in wire.body["input"][-1]["content"]
+    last = wire.body["input"][-1]
+    assert last["role"] == "user" and last["content"][0]["text"] == "Say hello."
+    [_, instruction] = last["content"]
+    assert instruction["type"] == "input_text" and "population" in instruction["text"]
+    assert all(item.get("role") != "developer" for item in wire.body["input"])
+
+
+async def test_the_schema_instruction_joins_a_last_user_message_with_parts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image = Image.from_bytes(PNG, media_type="image/png")
+    answer = output_text(json.dumps({"city": "P", "population": 1}))
+    wire = Wire(monkeypatch, OPENAI, [response(answer)], text_format=None)
+    await wire.adapter.asend(request(ask("Look:", image), output_type=Answer))
+    [item] = wire.body["input"]
+    assert item["role"] == "user"
+    kinds = [part["type"] for part in item["content"]]
+    assert kinds == ["input_text", "input_image", "input_text"]
+    assert "population" in item["content"][-1]["text"]
+
+
+async def test_the_schema_instruction_after_a_tool_output_is_a_new_user_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = output_text(json.dumps({"city": "P", "population": 1}))
+    wire = Wire(monkeypatch, OPENAI, [response(answer)], text_format="json_object")
+    turns = [
+        ask("Q"),
+        Output(parts=(ToolCall(id="call_1", name="lookup", arguments="{}"),)),
+        Input(parts=[ToolResult(tool_call_id="call_1", content="2.1 million")]),
+    ]
+    await wire.adapter.asend(request(*turns, tools=[LOOKUP], output_type=Answer))
+    items = wire.body["input"]
+    assert items[-2]["type"] == "function_call_output"
+    assert items[-1]["type"] == "message" and items[-1]["role"] == "user"
+    assert items[-1]["content"].startswith("Answer with only one JSON value")
 
 
 async def test_schema_in_instructions_through_the_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -838,7 +876,8 @@ async def test_schema_in_instructions_through_the_bridge(monkeypatch: pytest.Mon
     reply = await wire.adapter.asend(request(output_type=Answer))
     assert reply.parsed == Answer(city="P", population=1)
     assert "output_format" not in wire.body
-    assert "population" in json.dumps(wire.body["system"])
+    assert "population" not in json.dumps(wire.body.get("system"))
+    assert "population" in json.dumps(wire.body["messages"][-1])
 
 
 async def test_json_schema_through_the_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -880,15 +919,27 @@ async def test_usage_through_the_bridge(monkeypatch: pytest.MonkeyPatch) -> None
     assert reply.model_name == ANTHROPIC_MODEL
 
 
-def test_cost_reads_litellms_response_cost_first() -> None:
+def test_cost_reads_litellms_response_cost_first(monkeypatch: pytest.MonkeyPatch) -> None:
     class Priced:
         _hidden_params = {"response_cost": 0.25}
 
-    assert _cost(Priced()) == 0.25
+    assert _cost(Priced(), "openai/my-local-model") == 0.25
     Priced._hidden_params = {"response_cost": None}
-    assert _cost(Priced()) is None  # no price LiteLLM knows for the plain object
+    # no price LiteLLM knows for the plain object
+    assert _cost(Priced(), "openai/my-local-model") is None
     Priced._hidden_params = {"response_cost": 0}
-    assert _cost(Priced()) == 0.0  # a free call is 0, not unknown
+    # LiteLLM's price table is stubbed: the real one may change or be fetched
+    table = {"free/model": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}}
+
+    def model_info(model: str) -> dict:
+        if model not in table:
+            raise Exception("model isn't mapped yet")  # what LiteLLM raises
+        return table[model]
+
+    monkeypatch.setattr(litellm, "get_model_info", model_info)
+    assert _cost(Priced(), "free/model") == 0.0  # priced at 0 in the table: free
+    # 0 for a model LiteLLM has no price for: unknown, not free
+    assert _cost(Priced(), "openai/my-local-model") is None
 
 
 async def test_unknown_cost_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1141,6 +1192,8 @@ async def test_failed_response(
             {**openai_error(503, "Unavailable"), "headers": {"x-should-retry": "false"}},
             BadRequest,
         ),
+        (OPENAI, openai_error(400, "Failed to load image: cannot identify image"), MediaRejected),
+        (OPENAI, openai_error(400, "cannot identify image file <_io.BytesIO>"), MediaRejected),
         (ANTHROPIC, anthropic_error(529, "overloaded_error", "Overloaded"), Transient),
     ],
 )
@@ -1588,3 +1641,32 @@ def test_tool_schema_without_titles_stays_strict() -> None:
 
     schema = tool_schema(Tool(name="t", description="x", parameters_model=Lookup))
     assert _strict_schema(schema) == {**schema, "additionalProperties": False}
+
+
+async def test_the_requests_cache_key_is_the_prompt_cache_key_of_any_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = []
+    for _ in range(2):
+        wire = Wire(monkeypatch, OPENAI, [response()])
+        await wire.adapter.asend(request(cache_key="conversation-7"))
+        keys.append(wire.body["prompt_cache_key"])
+    assert keys == ["conversation-7", "conversation-7"]
+    # where LiteLLM's route rejects the key, the request's is left out too
+    wire = Wire(monkeypatch, ANTHROPIC, [message()])
+    await wire.adapter.asend(request(cache_key="conversation-7"))
+    assert "conversation-7" not in json.dumps(wire.body)
+
+
+async def test_context_overflow_carries_the_stated_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    overflow = openai_error(
+        400,
+        "This model's maximum context length is 262144 tokens. However, your request has "
+        "270000 input tokens. Please reduce the length of the input messages.",
+        code="context_length_exceeded",
+    )
+    wire = Wire(monkeypatch, OPENAI, [overflow])
+    failure = await fail(wire.adapter, request())
+    assert type(failure) is ContextExceeded
+    assert failure.prompt_tokens == 270_000
+    assert failure.context_window == 262_144

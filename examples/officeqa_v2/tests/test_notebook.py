@@ -75,7 +75,7 @@ def test_notebook_runs_the_agent_directly_and_opens_its_trace(tmp_path, monkeypa
         settings = []
         keys = []
         configured_environment = {
-            "LLM_MODEL": "openai/example",
+            "LLM_MODEL": "example",
             "LLM_BASE_URL": reasoning_url,
             "LLM_CLIENT_TYPE": "responses",
             "LLM_API_KEY": reasoning_key,
@@ -130,12 +130,15 @@ def test_notebook_runs_the_agent_directly_and_opens_its_trace(tmp_path, monkeypa
     async def close_client():
         clients_closed.append(True)
 
-    def make_llm(model, **options):
-        assert model == "openai/example"
-        assert options["api_base"] == reasoning_url
-        assert options["client_type"] == ("completion" if setup_mode == "self-hosted" else "responses")
-        assert options["api_key"] == reasoning_key
-        return SimpleNamespace(aclose=close_client)
+    loaded = SimpleNamespace()
+
+    def make_llm(model, base_url, **options):
+        assert model == "example"
+        assert base_url == reasoning_url
+        assert options["adapter"] == ("openai-chat" if setup_mode == "self-hosted" else "openai-responses")
+        # The key is in the variable only while the model loads.
+        assert os.environ[options["api_key_env"]] == reasoning_key
+        return loaded
 
     active_session = None
 
@@ -150,7 +153,7 @@ def test_notebook_runs_the_agent_directly_and_opens_its_trace(tmp_path, monkeypa
             active_session = None
 
     def make_agent(*, llm, corpus, index):
-        assert llm.aclose == close_client
+        assert llm is loaded
         assert index.corpus is corpus
 
         async def answer(question):
@@ -214,7 +217,8 @@ def test_notebook_runs_the_agent_directly_and_opens_its_trace(tmp_path, monkeypa
         OfficeQAAgentWithRules=make_agent,
         SearchRequest=SimpleNamespace,
     )
-    install("nooa.unifiedllm", get_llm_client=make_llm)
+    install("nooa_officeqa.llm", load_model=make_llm)
+    install("nooa.llm", close_llm_connections=close_client)
     install(
         "nooa.tracing",
         enable_tracing=lambda **kwargs: None,

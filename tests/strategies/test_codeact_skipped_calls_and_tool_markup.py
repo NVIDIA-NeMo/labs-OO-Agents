@@ -12,14 +12,17 @@ from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks import ResultStatus, ToolCallEvent
 from nooa.events import Error
+from nooa.llm import ToolCall
+from nooa.llm.testing import FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.harness_metrics import HarnessMetrics
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.codeact import (
     TEXT_ONLY_TOOL_MARKUP_NOTE,
     CodeActStrategy,
     text_only_tool_call_markup,
 )
 from nooa.strategies.codeact_v2 import CodeActV2
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 _STRATEGIES = [(CodeActV2, "python_cell"), (CodeActStrategy, "execute_python")]
 _FAILED = (
@@ -57,7 +60,7 @@ def metrics(monkeypatch):
 
 
 def _agent(responses, strategy_type, *, postconditions=()):
-    llm = FakeLLMClient(scripted_responses=responses)
+    llm = fake_llm(*responses)
     config = CodeActConfig(
         prefill=None, max_retries=5, max_iterations=10, postconditions=postconditions
     )
@@ -84,10 +87,10 @@ def _results(agent) -> dict[str, ToolCallEvent]:
     return {e.tool_call_id: e for e in agent.event_manager.values() if isinstance(e, ToolCallEvent)}
 
 
-def _tool_messages(llm: FakeLLMClient, call_index: int) -> dict[str, str]:
+def _tool_messages(llm: FakeLLM, call_index: int) -> dict[str, str]:
     return {
         m["tool_call_id"]: m["content"]
-        for m in llm.calls[call_index].messages
+        for m in request_messages(llm.requests[call_index].turns)
         if isinstance(m, Mapping) and m.get("role") == "tool"
     }
 
@@ -178,7 +181,7 @@ async def test_postcondition_crash_records_failure_and_skipped_calls(
         with pytest.raises(RuntimeError, match="postcondition") as raised:
             await agent.answer()
         assert raised.value.__cause__ is original
-        assert llm.call_count == 1
+        assert len(llm.requests) == 1
         assert agent.runs == 0
         results = _results(agent)
         assert results["c0"].result.result_status == ResultStatus.ERROR

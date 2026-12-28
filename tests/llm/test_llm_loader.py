@@ -21,10 +21,15 @@ from nooa.llm import (
     load_llm,
 )
 from nooa.llm.loader import (
+    RESERVED_KEYS,
     _connection_key,
+    _connections,
     _limiter_key,
     _parse_entry,
+    compose_config_text,
+    parse_config_text,
     read_llm_config,
+    scoped_connections,
 )
 from nooa.llm.registry import register_adapter
 from tests.llm.loader_fakes import (
@@ -505,7 +510,7 @@ def project_and_user(tmp_path, monkeypatch) -> None:
     )
 
 
-def test_old_llm_config_files_are_not_read_and_the_error_says_to_rename(tmp_path, monkeypatch):
+def test_old_llm_config_files_are_not_read_and_the_error_says_to_reconnect(tmp_path, monkeypatch):
     user = tmp_path / "user"
     project = tmp_path / "project"
     monkeypatch.setenv("NEMO_OO_USER_DIR", str(user))
@@ -515,12 +520,37 @@ def test_old_llm_config_files_are_not_read_and_the_error_says_to_rename(tmp_path
     assert read_llm_config() == {}
     message = failure(load_llm, "m").message
     assert "configured models: none" in message
-    assert str(old) in message and "rename the file to model_config.yaml" in message
+    assert str(old) in message and "set them up again with `nooa connect`" in message
+    assert "rename" not in message  # the formats differ: renaming would not work
     # an untrusted workspace's project file is not mentioned
-    assert "rename" not in failure(load_llm, "m", trust_project_config=False).message
+    assert "nooa connect" not in failure(load_llm, "m", trust_project_config=False).message
     # once a model_config.yaml configures models, the old file is not mentioned
     write(user / "model_config.yaml", "models:\n  other:\n    adapter: fake\n    model: x\n")
-    assert "rename" not in failure(load_llm, "m").message
+    assert "nooa connect" not in failure(load_llm, "m").message
+
+
+def test_only_the_old_config_variable_set_logs_a_warning_once(tmp_path, monkeypatch, caplog):
+    from nooa.llm import loader
+
+    monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+    monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path / "project"))
+    monkeypatch.delenv("NOOA_MODEL_CONFIG", raising=False)
+    monkeypatch.setattr(loader, "_warned_old_env", set())
+    old = write(tmp_path / "old.yaml", "models:\n  m:\n    adapter: fake\n    model: old\n")
+    monkeypatch.setenv("NEMO_OO_LLM_CONFIG", str(old))
+    with caplog.at_level("WARNING", logger="nooa.llm.loader"):
+        assert read_llm_config() == {}
+        read_llm_config()
+    warnings = [r.getMessage() for r in caplog.records if "NEMO_OO_LLM_CONFIG" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "no longer read" in warnings[0] and "NOOA_MODEL_CONFIG" in warnings[0]
+    assert "nooa connect" in warnings[0]
+    caplog.clear()
+    monkeypatch.setattr(loader, "_warned_old_env", set())
+    monkeypatch.setenv("NOOA_MODEL_CONFIG", str(old))  # the new variable is set: no warning
+    with caplog.at_level("WARNING", logger="nooa.llm.loader"):
+        read_llm_config()
+    assert not [r for r in caplog.records if "NEMO_OO_LLM_CONFIG" in r.getMessage()]
 
 
 def test_untrusted_workspace_ignores_the_project_file(tmp_path, monkeypatch):
@@ -675,6 +705,120 @@ async def test_close_closes_every_client_and_empties_the_cache():
     new = built().options
     assert new["http_client"] is not old["http_client"]
     assert isinstance(new["http_client"], FakeClient)
+
+
+async def test_scoped_connections_close_only_the_clients_added_inside():
+    load_entry(entry())
+    host = built().options
+    async with scoped_connections():
+        load_entry(entry(model="m-2"))  # the same endpoint: the host's clients, reused
+        assert built().options["http_client"] is host["http_client"]
+        load_entry(entry(base_url="https://other.example/v1"))
+        added = built().options
+        assert len(_connections) == 1  # built for the block alone, not shared
+    assert added["http_client"].closed == 1 and added["sync_http_client"].closed == 1
+    assert host["http_client"].closed == 0 and host["sync_http_client"].closed == 0
+    assert list(_connections) == [
+        (_connection_key(_parse_entry(entry())), asyncio.get_running_loop())
+    ]
+
+
+async def test_a_host_load_while_a_scope_is_open_keeps_its_clients():
+    scope_open = asyncio.Event()
+
+    async def host_load():
+        await scope_open.wait()
+        load_entry(entry(base_url="https://host.example/v1"))
+        return built().options
+
+    host = asyncio.create_task(host_load())  # the host's own task, outside the block
+    async with scoped_connections():
+        scope_open.set()
+        host_options = await host
+        load_entry(entry(base_url="https://other.example/v1"))
+        added = built().options
+    assert added["http_client"].closed == 1
+    assert host_options["http_client"].closed == 0
+    host_key = (
+        _connection_key(_parse_entry(entry(base_url="https://host.example/v1"))),
+        asyncio.get_running_loop(),
+    )
+    assert _connections[host_key]["http_client"] is host_options["http_client"]
+
+
+async def test_a_load_after_the_scope_ended_uses_the_shared_cache():
+    scope_ended = asyncio.Event()
+
+    async def late_load():  # started in the block, loads after it ended
+        await scope_ended.wait()
+        load_entry(entry(base_url="https://late.example/v1"))
+        return built().options
+
+    async with scoped_connections():
+        late = asyncio.create_task(late_load())
+    scope_ended.set()
+    late_options = await late
+    late_key = (
+        _connection_key(_parse_entry(entry(base_url="https://late.example/v1"))),
+        asyncio.get_running_loop(),
+    )
+    # In the shared cache, so close_llm_connections closes it.
+    assert _connections[late_key]["http_client"] is late_options["http_client"]
+    await close_llm_connections()
+    assert late_options["http_client"].closed == 1
+
+
+async def test_scoped_connections_close_also_after_an_error():
+    with pytest.raises(RuntimeError, match="boom"):
+        async with scoped_connections():
+            load_entry(entry())
+            added = built().options
+            raise RuntimeError("boom")
+    assert added["http_client"].closed == 1
+    assert not _connections
+
+
+def test_config_text_is_read_as_the_loader_reads_files(tmp_path):
+    text = "models:\n  m:\n    adapter: fake\n    levels: [off, on]\n    flag: true\n"
+    path = tmp_path / "model_config.yaml"
+    path.write_text(text)
+    assert parse_config_text(text)["models"] == read_llm_config(path, trust_project_config=False)
+    assert parse_config_text(text)["models"]["m"]["levels"] == ["off", "on"]  # not booleans
+    assert compose_config_text(text).value[0][0].value == "models"
+    assert RESERVED_KEYS == ("adapter", "capabilities")
+
+
+def test_a_load_in_another_event_loop_gets_its_own_clients():
+    """An async client belongs to its loop: two asyncio.run calls never share one."""
+
+    async def load() -> dict:
+        load_entry(entry())
+        first = built().options
+        load_entry(entry(model="m-2"))  # the same loop: shared
+        assert built().options["http_client"] is first["http_client"]
+        return first
+
+    first = asyncio.run(load())
+    second = asyncio.run(load())
+    assert second["http_client"] is not first["http_client"]
+    assert second["sync_http_client"] is not first["sync_http_client"]
+    # the first loop has closed: its clients left the cache but stay open, as
+    # an LLM loaded there may still send with its blocking client
+    assert first["sync_http_client"].closed == 0
+    assert len(_connections) == 1
+
+
+def test_close_after_several_loops_closes_only_what_can_be_closed():
+    async def load() -> dict:
+        load_entry(entry())
+        return built().options
+
+    first = asyncio.run(load())
+    second = asyncio.run(load())
+    asyncio.run(close_llm_connections())  # the loops of both loads have closed
+    assert first["http_client"].closed == 0 and second["http_client"].closed == 0
+    assert first["sync_http_client"].closed == 0 and second["sync_http_client"].closed == 0
+    assert not _connections
 
 
 async def test_close_goes_on_after_a_failing_client():

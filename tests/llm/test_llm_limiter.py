@@ -14,6 +14,7 @@ from nooa.llm import (
     ConcurrencyLimiter,
     Input,
     Limiter,
+    LLMAdapterBase,
     LLMRequest,
     LLMResponse,
     ModelError,
@@ -54,7 +55,7 @@ class FakeClock:
         await asyncio.sleep(0)
 
 
-class Gate:
+class Gate(LLMAdapterBase):
     """Adapter whose sends block until released; counts how many run at once."""
 
     def __init__(self, *script) -> None:

@@ -47,7 +47,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.llm_suite import error_case
+from tests.llm.contract.llm_suite import error_case, media_rejected_recordings
 
 OPENAI_MODEL = "gpt-4.1-mini-2025-04-14"
 ANTHROPIC_MODEL = "claude-sonnet-4-5-20250929"
@@ -221,6 +221,7 @@ OPENAI_RECORDINGS: dict[str, list[dict[str, Any]]] = {
     "error_connection": [{"raise": "connection"}, completion()],
     "error_transport_timeout": [{"raise": "timeout"}, completion()],
     **{error_case(cls): [recording, completion()] for cls, recording in OPENAI_ERRORS.items()},
+    "media_rejected": media_rejected_recordings(OPENAI_ERRORS[MediaRejected], completion()),
 }
 
 
@@ -344,6 +345,7 @@ ANTHROPIC_RECORDINGS: dict[str, list[dict[str, Any]]] = {
     "error_connection": [{"raise": "connection"}, {"raise": "connection"}, message()],
     "error_transport_timeout": [{"raise": "timeout"}, message()],
     **{error_case(cls): [recording, message()] for cls, recording in ANTHROPIC_ERRORS.items()},
+    "media_rejected": media_rejected_recordings(ANTHROPIC_ERRORS[MediaRejected], message()),
 }
 
 

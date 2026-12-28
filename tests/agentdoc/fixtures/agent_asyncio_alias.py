@@ -5,10 +5,10 @@
 import asyncio as aio
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class AgentAsyncioAlias(Agent, llm=FakeLLMClient()):
+class AgentAsyncioAlias(Agent, llm=fake_llm()):
     """Agent with asyncio alias."""
 
     async def run(self):

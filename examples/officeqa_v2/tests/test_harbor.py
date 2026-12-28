@@ -31,9 +31,9 @@ CONFIG = """
 agent: OfficeQAAgent
 concurrency: 2
 model: ${TEST_MODEL}
-api_base: http://llm.test/v1
-reasoning_effort: xhigh
-max_tokens: 1000
+base_url: http://llm.test/v1
+reasoning_level: xhigh
+max_output_tokens: 1000
 """
 # sha256 of reward.py below its six-line header: Databricks' reward.py at revision 7b9a3c15
 OFFICIAL_REWARD_SHA256 = "0d91698c87df6d889339aac36f63ae0966607f169890b0bf8b472b26bfe8138f"
@@ -62,9 +62,9 @@ def write_harbor_tasks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_the_config_takes_names_from_the_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "config.yaml"
     path.write_text(CONFIG, encoding="utf-8")
-    monkeypatch.setenv("TEST_MODEL", "openai/test")
+    monkeypatch.setenv("TEST_MODEL", "test")
     config = run.load_config(path)
-    assert (config.model, config.concurrency, config.agent) == ("openai/test", 2, "OfficeQAAgent")
+    assert (config.model, config.concurrency, config.agent) == ("test", 2, "OfficeQAAgent")
     monkeypatch.delenv("TEST_MODEL")
     with pytest.raises(ValueError, match="TEST_MODEL"):
         run.load_config(path)
@@ -163,23 +163,23 @@ def test_tasks_require_configs_and_built_data(write_harbor_tasks, tmp_path: Path
         write_harbor_tasks.write(write_harbor_tasks.EXAMPLE / "configs/officeqa_agent.yaml")
 
 
-def test_llm_client_supports_completion_and_optional_reasoning_effort() -> None:
-    client = run.llm_client(
-        run.Config(
-            agent="OfficeQAAgent",
-            concurrency=1,
-            model="openai/test",
-            api_base="http://llm.test/v1",
-            max_tokens=500,
-            client_type="completion",
-        )
+def test_llm_client_supports_chat_completions_and_an_optional_reasoning_level(monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    config = run.Config(
+        agent="OfficeQAAgent",
+        concurrency=1,
+        model="test",
+        base_url="http://llm.test/v1",
+        max_output_tokens=500,
+        adapter="openai-chat",
     )
-    assert (
-        client.config["max_tokens"] == 500
-        and "reasoning" not in client.config
-        and "reasoning_effort" not in client.config
+    client = run.llm_client(config)
+    assert (client.model, client.max_output_tokens, client.reasoning_level) == ("test", 500, None)
+    assert client.capabilities.tools
+    reasoning = run.llm_client(
+        run.Config(**{**vars(config), "adapter": "openai-responses", "reasoning_level": "xhigh"})
     )
-    asyncio.run(client.aclose())
+    assert reasoning.reasoning_level == "xhigh"
 
 
 def test_the_harbor_agent_runs_the_config_on_the_instruction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -210,10 +210,11 @@ def in_container(tmp_path: Path, index, monkeypatch: pytest.MonkeyPatch) -> Path
         monkeypatch.setattr(run, name, tmp_path / path)
     monkeypatch.setattr(run, "enable_tracing", lambda exporters: None)
     monkeypatch.setattr(REQUEST_MISSES, "handlers", [])
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     config = tmp_path / "config.yaml"
     config.write_text(
-        "agent: OfficeQAAgent\nconcurrency: 1\nmodel: openai/test\napi_base: http://llm.test/v1\n"
-        "reasoning_effort: xhigh\nmax_tokens: 1000\n",
+        "agent: OfficeQAAgent\nconcurrency: 1\nmodel: test\nbase_url: http://llm.test/v1\n"
+        "reasoning_level: xhigh\nmax_output_tokens: 1000\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(sys, "argv", ["run.py", str(config), "What is two plus two?"])

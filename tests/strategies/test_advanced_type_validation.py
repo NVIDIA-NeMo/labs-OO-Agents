@@ -15,9 +15,9 @@ from typing import Annotated, Literal, Union
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
 from nooa.strategies.generated_code import ReturnValueValidator
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
 class TestIsInstanceOf:
@@ -220,7 +220,7 @@ class TestIntegrationWithAgent:
     @pytest.mark.asyncio
     async def test_union_return_type_int(self):
         """Agent method with int | float return should accept int."""
-        llm = FakeLLMClient.with_code_responses(["return 42"])
+        llm = fake_llm("return 42")
 
         class TestAgent(Agent, llm=llm):
             @strategy(PurePythonStrategy())
@@ -234,7 +234,7 @@ class TestIntegrationWithAgent:
     @pytest.mark.asyncio
     async def test_union_return_type_float(self):
         """Agent method with int | float return should accept float."""
-        llm = FakeLLMClient.with_code_responses(["return 3.14"])
+        llm = fake_llm("return 3.14")
 
         class TestAgent(Agent, llm=llm):
             @strategy(PurePythonStrategy())
@@ -248,7 +248,7 @@ class TestIntegrationWithAgent:
     @pytest.mark.asyncio
     async def test_list_with_union_elements(self):
         """Agent method with list[int | float] return should work."""
-        llm = FakeLLMClient.with_code_responses(["return [1, 2.5, 3, 4.0]"])
+        llm = fake_llm("return [1, 2.5, 3, 4.0]")
 
         class TestAgent(Agent, llm=llm):
             @strategy(PurePythonStrategy())
@@ -262,7 +262,7 @@ class TestIntegrationWithAgent:
     @pytest.mark.asyncio
     async def test_literal_return_type(self):
         """Agent method with Literal return should work."""
-        llm = FakeLLMClient.with_code_responses(['return "success"'])
+        llm = fake_llm('return "success"')
 
         class TestAgent(Agent, llm=llm):
             @strategy(PurePythonStrategy())
@@ -276,7 +276,7 @@ class TestIntegrationWithAgent:
     @pytest.mark.asyncio
     async def test_tuple_heterogeneous_return(self):
         """Agent method with tuple[int, str, bool] return should work."""
-        llm = FakeLLMClient.with_code_responses(['return (42, "hello", True)'])
+        llm = fake_llm('return (42, "hello", True)')
 
         class TestAgent(Agent, llm=llm):
             @strategy(PurePythonStrategy())

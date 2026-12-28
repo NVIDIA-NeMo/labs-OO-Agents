@@ -127,16 +127,14 @@ class WorkspaceSettings(Skill):
         return f"Forgot `{skill_id}` in {self._workspace / '.nooa' / 'settings.yaml'}."
 
     def set_default_model(self, model: str) -> str:
-        """Save a NOOA model alias or provider/model ID for future sessions.
+        """Save a model alias (from the model config) as the default for future sessions.
 
         Does not switch the running agent or alter a resumed session's model.
-        Explicit launch overrides still take precedence; the current ACP CLI
-        uses NOOA_MODEL when set, so that override still wins.
-        Model availability and
-        credentials are checked when the model is used, not by this operation.
+        NOOA_MODEL, when set, still wins. Whether the alias loads is checked
+        when the model is used, not by this operation.
         """
         if not isinstance(model, str) or not model.strip():
-            raise ValueError("model must be a nonempty alias or provider/model ID")
+            raise ValueError("model must be a nonempty model alias")
         path = self._save({("atom", "default_model"): model.strip()})
         return f"Saved default model in {path}; the running model is unchanged."
 
@@ -285,7 +283,7 @@ class WorkspaceSettings(Skill):
             },
             "current": {
                 "active_skills": self._agent.skills.activated(),
-                "model": getattr(getattr(self._agent, "llm", None), "model", None),
+                "model": self._current_model(),
                 "live_context": _policy_summary(
                     getattr(getattr(self._agent, "render_config", None), "live_context", None)
                 ),
@@ -295,6 +293,14 @@ class WorkspaceSettings(Skill):
                 ],
             },
         }
+
+    def _current_model(self) -> str | None:
+        """The provider model id; None while the session has no model."""
+        try:
+            llm = self._agent.llm
+        except RuntimeError:
+            return None
+        return getattr(llm, "model", None)
 
     def _project_auto_connect(self) -> list[str]:
         """Read mcp_auto_connect from the project-scope settings file only.

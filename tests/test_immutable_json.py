@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from nooa._immutable_json import freeze, json_containers
-from nooa.llm_types import AssistantText
+from nooa.llm import Text
 
 
 @pytest.mark.parametrize(
@@ -25,7 +25,7 @@ from nooa.llm_types import AssistantText
 def test_native_json_rejects_non_string_object_keys(native):
     """Every object key must be a string before native state is accepted."""
     with pytest.raises(ValidationError, match="object keys must be strings"):
-        AssistantText(text="answer", native=native)
+        Text(text="answer", native=native)
 
 
 @pytest.mark.parametrize(
@@ -40,7 +40,7 @@ def test_native_json_rejects_non_string_object_keys(native):
 def test_native_json_rejects_non_finite_numbers(native):
     """Non-finite floats cannot silently turn into JSON null values."""
     with pytest.raises(ValidationError, match="finite JSON numbers"):
-        AssistantText(text="answer", native=native)
+        Text(text="answer", native=native)
 
 
 def test_valid_native_json_round_trips_without_copying_large_strings():
@@ -58,10 +58,10 @@ def test_valid_native_json_round_trips_without_copying_large_strings():
         **native,
         "nested": {"items": ["a", 2, False]},
     }
-    model = AssistantText(text="answer", native=native)
+    model = Text(text="answer", native=native)
 
     projected = json_containers(model.native)
-    restored = AssistantText.model_validate_json(model.model_dump_json())
+    restored = Text.model_validate_json(model.model_dump_json())
     assert projected == expected
     assert model.model_dump(mode="json")["native"] == expected
     assert json.loads(model.model_dump_json())["native"] == expected
@@ -72,7 +72,7 @@ def test_valid_native_json_round_trips_without_copying_large_strings():
 
 def test_valid_native_json_preserves_immutability_and_deepcopy_identity():
     """Validation does not weaken immutable storage or deep-copy sharing."""
-    model = AssistantText(text="answer", native={"nested": [{"value": 1}]})
+    model = Text(text="answer", native={"nested": [{"value": 1}]})
 
     with pytest.raises(TypeError):
         model.native["new"] = "value"

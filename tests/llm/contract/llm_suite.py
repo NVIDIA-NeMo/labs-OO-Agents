@@ -40,7 +40,8 @@ responses per case (in order):
 - ``tool_call``: a call of the ``lookup`` tool, then the answer after its result.
 - ``structured_output``: an answer that fits ``Answer``.
 - ``structured_output_mismatch``: an answer that does not fit ``Answer``
-  (edit a recorded answer, for example drop ``population``).
+  (edit a recorded answer, for example drop ``population``); the adapter
+  raises ``InvalidOutput`` with the whole response (its text and usage).
 - ``structured_output_tool_call``: a call of ``lookup`` (the request has
   tools and an output type; a turn that calls tools is not parsed).
 - ``reasoning``: an answer with provider reasoning data, then any answer
@@ -60,6 +61,9 @@ responses per case (in order):
   for each class in ``error_classes``: the provider's error that maps to it;
   ``error_case(RateLimited)`` carries a Retry-After of
   ``rate_limit_retry_after`` seconds.
+- ``media_rejected``: ``media_rejected_recordings(rejected, answer)``, made
+  from the ``error_case(MediaRejected)`` failure and any answer; the requests
+  are built in the test (``test_rejected_media_is_masked_and_retried_once``).
 - ``error_connection``: the transport fails with a connection reset.
 - ``error_transport_timeout``: the transport times out.
 
@@ -121,7 +125,9 @@ from nooa.llm import (
     ContextExceeded,
     Input,
     Instructions,
+    InvalidOutput,
     LLMAdapter,
+    LLMAdapterBase,
     LLMRequest,
     LLMResponse,
     MediaLimit,
@@ -139,6 +145,7 @@ from nooa.llm import (
     ToolResult,
     Transient,
 )
+from nooa.llm.estimate import calibrated
 from nooa.media import Audio, Image, Media, Video
 
 __all__ = [
@@ -154,11 +161,15 @@ __all__ = [
     "UnexpectedTransportError",
     "case_requests",
     "error_case",
+    "media_rejected_recordings",
 ]
 
 # a real 1x1 RGBA PNG, so endpoints that decode images accept it
 PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 PNG = base64.b64decode(PNG_BASE64)
+# another real 1x1 PNG (one red pixel): an attachment the rejection cases send next to PNG
+RED_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+RED_PNG = base64.b64decode(RED_PNG_BASE64)
 MID_INSTRUCTIONS = "From now on, answer in French."
 # long enough for providers' prompt caches, which only cache prefixes of 1024+ tokens
 LONG_INSTRUCTIONS = "Be brief.\n" + "\n".join(
@@ -173,22 +184,37 @@ ALL_ERRORS: tuple[type[ModelError], ...] = (
     MediaRejected,
     OutputLimit,
     Refused,
+    InvalidOutput,
     BadRequest,
     AuthError,
     ConfigError,
 )
 """Every ``ModelError`` subclass an adapter may raise."""
 
-HTTP_ERRORS: tuple[type[ModelError], ...] = tuple(cls for cls in ALL_ERRORS if cls is not Refused)
+HTTP_ERRORS: tuple[type[ModelError], ...] = tuple(
+    cls for cls in ALL_ERRORS if cls not in (Refused, InvalidOutput)
+)
 """The failures an adapter's API usually reports as an error response: the
 default ``error_classes``. A refusal usually comes in a normal reply (the
 ``refusal`` case); an adapter whose API also reports it as an error adds
-``Refused``."""
+``Refused``. ``InvalidOutput`` is never an error response: it is a reply
+whose answer does not fit (the ``structured_output_mismatch`` case)."""
 
 
 def error_case(cls: type[ModelError]) -> str:
     """The name of the recorded case whose provider error maps to ``cls``."""
     return f"error_{cls.__name__}"
+
+
+def media_rejected_recordings(rejected: Any, answer: Any) -> list[Any]:
+    """The ``media_rejected`` recordings, from the provider's ``MediaRejected`` failure and an answer.
+
+    In order: the image is rejected, the retry without it is answered; a
+    later request (the old image masked, a new one sent) is answered; the new
+    image is rejected, and so is the retry; a request without media is
+    rejected.
+    """
+    return [rejected, answer, answer, rejected, rejected, rejected]
 
 
 _CASE_CLASSES = {error_case(cls): cls for cls in ALL_ERRORS}
@@ -246,7 +272,7 @@ _TOOL_CASES = frozenset(
         "media_tool_result",
     }
 )
-_MEDIA_CASES = frozenset({"media_input", "media_tool_result"})
+_MEDIA_CASES = frozenset({"media_input", "media_tool_result", "media_rejected"})
 
 
 class LookupArgs(BaseModel):
@@ -658,8 +684,30 @@ class LLMAdapterContract:
         assert [c.name for c in calls] == ["lookup"]
         assert response.parsed is None
 
-    async def test_structured_output_mismatch_fails(self, mode: str) -> None:
-        await self._fail("structured_output_mismatch", mode)
+    async def test_structured_output_mismatch_raises_invalid_output_with_the_reply(
+        self, mode: str
+    ) -> None:
+        failure = await self._fail("structured_output_mismatch", mode)
+        assert type(failure) is InvalidOutput, "an answer that does not fit is not a bad request"
+        partial = failure.partial
+        assert isinstance(partial, LLMResponse), "the reply was not kept"
+        assert any(isinstance(p, Text) and p.text for p in partial.output.parts), (
+            "the answer's text was not kept"
+        )
+        assert partial.usage is not None, "the reply's usage was not kept"
+        assert partial.parsed is None
+        assert failure.validation_error, "the validation message was not kept"
+        assert len(self.wire_requests()) == 1, "the adapter asked again"
+
+    async def test_structured_output_mismatch_is_not_retried_by_the_llm(self, mode: str) -> None:
+        llm = LLM(self._adapter("structured_output_mismatch"), model="m")
+        request = case_requests("structured_output_mismatch")[0]
+        call = llm.acall(request) if mode == "async" else _sync(llm.call, request)
+        with pytest.raises(InvalidOutput) as caught:
+            await call
+        assert caught.value.partial is not None
+        assert caught.value.partial.output.replay_scope, "the LLM class did not tag the reply"
+        assert len(self.wire_requests()) == 1, "the LLM class retried"
 
     async def test_reasoning_passed_back_unchanged(self, mode: str) -> None:
         adapter, request, response = await self._run("reasoning", mode)
@@ -766,6 +814,79 @@ class LLMAdapterContract:
                 sent, part.content_hash
             ), "media another adapter produced were sent instead of a note"
         assert wire_contains(sent, "produced earlier not shown"), "the media's note was not sent"
+
+    async def test_rejected_media_is_masked_and_retried_once(self, mode: str) -> None:
+        adapter = self._adapter("media_rejected")
+        image = Image.from_bytes(PNG, media_type="image/png")
+        red = Image.from_bytes(RED_PNG, media_type="image/png")
+        note = "not shown: the provider could not read it earlier"
+        first = LLMRequest(turns=[Input(parts=["What is in this image?", image])])
+        # rejected, then sent once more without the image, with a note
+        assert isinstance(await self._send(adapter, first, mode), LLMResponse)
+        sent = self.wire_requests()
+        assert len(sent) == 2
+        assert wire_contains(sent[0], PNG_BASE64)
+        assert not wire_contains(sent[1], PNG_BASE64) and wire_contains(sent[1], note)
+        # a later request: the rejected image is masked, a new one goes out
+        later = LLMRequest(
+            turns=[
+                *first.turns,
+                Output(parts=(Text(text="A pixel."),)),
+                Input(parts=["And this one?", red]),
+            ]
+        )
+        assert isinstance(await self._send(adapter, later, mode), LLMResponse)
+        sent = self.wire_requests()
+        assert len(sent) == 3
+        assert not wire_contains(sent[2], PNG_BASE64) and wire_contains(sent[2], note)
+        assert wire_contains(sent[2], RED_PNG_BASE64)
+        # a rejected retry propagates
+        with pytest.raises(MediaRejected):
+            await self._send(adapter, LLMRequest(turns=[Input(parts=["Again.", red])]), mode)
+        sent = self.wire_requests()
+        assert len(sent) == 5 and not wire_contains(sent[4], RED_PNG_BASE64)
+        # without media there is nothing to leave out: no retry
+        with pytest.raises(MediaRejected):
+            await self._send(adapter, case_requests("text_reply")[0], mode)
+        assert len(self.wire_requests()) == 6
+
+    # ---- the token estimate's calibration ----
+
+    async def test_a_reply_calibrates_the_token_estimate(self, mode: str) -> None:
+        adapter, request, response = await self._run("text_reply", mode)
+        assert isinstance(adapter, LLMAdapterBase), "an LLM adapter inherits LLMAdapterBase"
+        assert response.usage is not None and response.usage.input_tokens
+        assert adapter._calibration == calibrated(None, request, response.usage)
+        assert adapter._calibration is not None
+
+    async def test_a_cut_off_reply_calibrates_from_its_partial_usage(self, mode: str) -> None:
+        adapter = self._adapter("cut_off")
+        failure = await self._fail("cut_off", mode, adapter=adapter)
+        assert isinstance(adapter, LLMAdapterBase)
+        usage = failure.partial.usage if failure.partial is not None else None
+        if usage is None or not usage.input_tokens:
+            pytest.skip("the cut-off reply reports no input tokens")
+        assert adapter._calibration == calibrated(None, case_requests("cut_off")[0], usage)
+
+    async def test_a_rejected_media_retry_calibrates_from_what_was_sent(self, mode: str) -> None:
+        adapter = self._adapter("media_rejected")
+        assert isinstance(adapter, LLMAdapterBase)
+        image = Image.from_bytes(PNG, media_type="image/png")
+        response = await self._send(
+            adapter, LLMRequest(turns=[Input(parts=["What is in this image?", image])]), mode
+        )
+        # the rejected attempt has no usage; the retry went out with a note, not the image
+        masked = LLMRequest(
+            turns=[
+                Input(
+                    parts=[
+                        "What is in this image?",
+                        "[image/png not shown: the provider could not read it earlier]",
+                    ]
+                )
+            ]
+        )
+        assert adapter._calibration == calibrated(None, masked, response.usage)
 
     # ---- failures ----
 

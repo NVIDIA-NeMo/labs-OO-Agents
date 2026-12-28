@@ -6,7 +6,7 @@ Prevents "system prompt bugs" where exceptions, tracebacks, or error strings
 from context building (e.g. _system_prompt(), doc(self), DynamicContext evaluation)
 end up in the system or other messages sent to the LLM.
 
-Uses FakeLLMClient to capture messages; asserts that no message content
+Uses fake_llm to capture messages; asserts that no message content
 contains common error indicators (Traceback, Exception:, etc.).
 """
 
@@ -16,8 +16,11 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
+from nooa.runtime.request_view import request_messages
 from nooa.strategies import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # Patterns that indicate an error or traceback leaked into prompt content.
 # Keep these specific enough to avoid false positives (e.g. "error" in "rounding error").
@@ -89,18 +92,16 @@ class TestInitialLlmMessagesNoErrors:
     @pytest.mark.asyncio
     async def test_first_llm_call_messages_contain_no_errors(self):
         """Messages from the first LLM call (system + task) must not contain error patterns."""
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content="",
-                    tool_calls=[_return_result_tool(42)],
-                    finish_reason="tool_calls",
-                ),
-            ]
+        scripted_llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content="",
+                tool_calls=[_return_result_tool(42)],
+                finish_reason="tool_calls",
+            ),
         )
 
-        class SimpleAgent(Agent, llm=fake_llm):
+        class SimpleAgent(Agent, llm=scripted_llm):
             @strategy(CodeActStrategy(config=CodeActConfig()))
             async def answer(self) -> int:
                 """Return the answer."""
@@ -109,11 +110,11 @@ class TestInitialLlmMessagesNoErrors:
         agent = SimpleAgent()
         await agent.answer()
 
-        assert fake_llm.call_count >= 1, "Expected at least one LLM call"
-        assert_no_error_patterns_in_messages(fake_llm.last_messages)
+        assert len(scripted_llm.requests) >= 1, "Expected at least one LLM call"
+        assert_no_error_patterns_in_messages(request_messages(scripted_llm.requests[-1].turns))
         system = "\n".join(
             _message_content_as_text(message)
-            for message in fake_llm.last_messages
+            for message in request_messages(scripted_llm.requests[-1].turns)
             if message.get("role") == "system"
         )
         assert CodeActStrategy()._restrictions_text() in system

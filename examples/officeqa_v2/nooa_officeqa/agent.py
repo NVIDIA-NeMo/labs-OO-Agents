@@ -27,9 +27,9 @@ from nemo_retriever.graph.retriever import Retriever
 from pydantic import BaseModel, ConfigDict, Field
 
 from nooa import Agent, Context, hidden, spec
+from nooa.llm import LLM
 from nooa.runtime.events import EventsApi
 from nooa.storage.markers import nosnapshot
-from nooa.unifiedllm import UnifiedLLM
 
 with hidden:
     import lancedb
@@ -426,7 +426,7 @@ class OfficeQAAgent(Agent):
         "tag for one event. Original events remain accessible by tag after collapse."
     )
 
-    def __init__(self, llm: UnifiedLLM, corpus: Corpus, index: SemanticIndex, **kwargs: Any) -> None:
+    def __init__(self, llm: LLM, corpus: Corpus, index: SemanticIndex, **kwargs: Any) -> None:
         """An agent on the corpus and its semantic index, which many agents can share."""
         super().__init__(llm=llm, **kwargs)
         self.corpus_dir = corpus.directory

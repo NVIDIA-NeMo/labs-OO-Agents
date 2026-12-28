@@ -21,9 +21,11 @@ import httpx
 import pytest
 from nooa_bench import gym_worker
 from nooa_bench.gym import BenchAgentHarness, ShellAgent, _RecordingClient
-from nooa_bench.harness import DefaultHarness, TaskSetup, check_harness, is_harness
+from nooa_bench.harness import DefaultHarness, TaskSetup, TaskTool, check_harness, is_harness
 
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, Tool, ToolCall
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 
 _RESULT = (
     "return_result(TaskResult(solution_description='s', evidence='e', how_to_verify='v', "
@@ -176,7 +178,7 @@ def model(monkeypatch):
 
     def init(client, *args, **kwargs):
         original(client, *args, **kwargs)
-        http = client._http.httpx_async
+        http = client._http
         mock = httpx.MockTransport(respond)
         http._transport = mock
         http._mounts = dict.fromkeys(http._mounts, mock)
@@ -205,7 +207,7 @@ def task_tools(monkeypatch):
     def resource_tools(schemas, **access):
         assert [schema["name"] for schema in schemas] == ["lookup"]
         return [
-            Tool(
+            TaskTool(
                 name="lookup",
                 description="Look a key up.",
                 callable=lookup,
@@ -282,17 +284,14 @@ def _direct(name: str, workdir: Path, **setup: Any):
     """The harness built by hand, as a host builds it, with a fake model that answers once."""
     task_setup = TaskSetup(workdir=str(workdir), **setup)
     if name == "shell":
-        llm: Any = FakeLLMClient([LLMResponse(content="done")], strict_exhaustion=True)
+        llm: Any = fake_llm(LLMResponse(content="done"))
         return DefaultHarness.for_agent(ShellAgent)(llm, task_setup), "done"
     cell = ToolCall(
         id="call_1",
         name="python_cell",
         arguments=json.dumps({"code": _RESULT.format(field=CASES[name].result_field)}),
     )
-    llm = FakeLLMClient(
-        [LLMResponse(content="", tool_calls=[cell], finish_reason="tool_calls")],
-        strict_exhaustion=True,
-    )
+    llm = fake_llm(LLMResponse(content="", tool_calls=[cell], finish_reason="tool_calls"))
     if name == "bench":
         return BenchAgentHarness(llm, task_setup), "finished"
     from nooa_atom.gym import AtomHarness

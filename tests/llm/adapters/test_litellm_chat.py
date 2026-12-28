@@ -13,8 +13,10 @@ import hashlib
 import json
 from typing import Annotated, Any, Literal
 
-import litellm
 import pytest
+
+# The LiteLLM SDK is an optional extra (nooa[litellm]); without it these tests do not apply.
+litellm = pytest.importorskip("litellm")
 from litellm.types.router import RetryPolicy
 from pydantic import BaseModel, Field, ValidationError
 
@@ -30,6 +32,7 @@ from nooa.llm import (
     Instructions,
     LLMRequest,
     MediaLimit,
+    MediaRejected,
     MediaSupport,
     ModelError,
     Output,
@@ -556,6 +559,24 @@ async def test_unsafe_tool_call_ids_stay_distinct(monkeypatch: pytest.MonkeyPatc
     assert uses == answered == [hashed("call.1"), "call_1"]
 
 
+async def test_a_reply_call_without_an_id_gets_a_unique_stand_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty id becomes ``call_<i>``, never one the reply or the history already uses."""
+    recording = openai_lookup(call_id="")
+    calls = recording["json"]["choices"][0]["message"]["tool_calls"]
+    calls.append({**calls[0], "id": "call_0"})
+    history = (
+        ask("Look it up."),
+        Output(parts=(ToolCall(id="call_0_1", name="lookup", arguments="{}"),)),
+        Input(parts=[ToolResult(tool_call_id="call_0_1", content="done")]),
+    )
+    wire = Wire(monkeypatch, OPENAI, [recording])
+    response = await wire.adapter.asend(request(*history, tools=[LOOKUP]))
+    ids = [p.id for p in response.output.parts if isinstance(p, ToolCall)]
+    assert ids == ["call_0_2", "call_0"]
+
+
 async def test_reasoning_content_goes_back(monkeypatch: pytest.MonkeyPatch) -> None:
     earlier = Output(
         parts=(
@@ -747,7 +768,32 @@ async def test_json_object_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     response = await wire.adapter.asend(request(output_type=Answer))
     assert response.parsed == Answer(city="P", population=1)
     assert wire.body["response_format"] == {"type": "json_object"}
-    assert "population" in wire.body["messages"][-1]["content"]
+    # the schema joins the last user message: no system message after the start
+    last = wire.body["messages"][-1]
+    assert last["role"] == "user" and "population" in json.dumps(last["content"])
+    assert all(message["role"] != "system" for message in wire.body["messages"])
+
+
+async def test_json_schema_is_the_default_response_format(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert LiteLLMChatSettings(model=OPENAI).response_format == "json_schema"
+    answer = completion(json.dumps({"city": "P", "population": 1}))
+    wire = Wire(monkeypatch, OPENAI, [answer])
+    await wire.adapter.asend(request(output_type=Answer))
+    assert wire.body["response_format"]["type"] == "json_schema"
+
+
+async def test_the_schema_instruction_follows_an_answer_as_user_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = completion(json.dumps({"city": "P", "population": 1}))
+    wire = Wire(monkeypatch, OPENAI, [answer], response_format=None)
+    turns = (Instructions(text="Be brief."), ask(), Output(parts=(Text(text="Thinking aloud."),)))
+    await wire.adapter.asend(request(*turns, output_type=Answer))
+    messages = wire.body["messages"]
+    assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
+    assert "population" in messages[-1]["content"]
 
 
 async def test_schema_in_instructions_without_formats(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -758,7 +804,10 @@ async def test_schema_in_instructions_without_formats(monkeypatch: pytest.Monkey
     response = await wire.adapter.asend(request(output_type=Answer))
     assert response.parsed == Answer(city="P", population=1)
     assert "output_format" not in wire.body
-    assert "population" in json.dumps(wire.body["system"])
+    # in the last user message: Anthropic would take a system message only at the start
+    assert wire.body["messages"][-1]["role"] == "user"
+    assert "population" in json.dumps(wire.body["messages"][-1]["content"])
+    assert "population" not in json.dumps(wire.body.get("system"))
 
 
 # ---- response mapping ----
@@ -793,7 +842,7 @@ async def test_reasoning_tokens_and_unknown_cost(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.parametrize(
     ("estimate", "cost_usd"),
-    [(0.0, 0.0), (0.25, 0.25)],
+    [(0.0, None), (0.25, 0.25)],  # 0 for a model with no price is unknown
 )
 async def test_cost_is_litellms_estimate(
     monkeypatch: pytest.MonkeyPatch, estimate: object, cost_usd: float | None
@@ -808,15 +857,27 @@ async def test_cost_is_litellms_estimate(
     assert (response.usage.cost_usd is None) == (cost_usd is None)
 
 
-def test_cost_reads_litellms_response_cost_first() -> None:
+def test_cost_reads_litellms_response_cost_first(monkeypatch: pytest.MonkeyPatch) -> None:
     class Priced:
         _hidden_params = {"response_cost": 0.25}
 
-    assert _cost(Priced()) == 0.25
+    assert _cost(Priced(), "openai/my-local-model") == 0.25
     Priced._hidden_params = {"response_cost": None}
-    assert _cost(Priced()) is None  # no price LiteLLM knows for the plain object
+    # no price LiteLLM knows for the plain object
+    assert _cost(Priced(), "openai/my-local-model") is None
     Priced._hidden_params = {"response_cost": 0}
-    assert _cost(Priced()) == 0.0  # a free call is 0, not unknown
+    # LiteLLM's price table is stubbed: the real one may change or be fetched
+    table = {"free/model": {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}}
+
+    def model_info(model: str) -> dict:
+        if model not in table:
+            raise Exception("model isn't mapped yet")  # what LiteLLM raises
+        return table[model]
+
+    monkeypatch.setattr(litellm, "get_model_info", model_info)
+    assert _cost(Priced(), "free/model") == 0.0  # priced at 0 in the table: free
+    # 0 for a model LiteLLM has no price for: unknown, not free
+    assert _cost(Priced(), "openai/my-local-model") is None
 
 
 async def test_cut_off_answer_is_output_limit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1020,6 +1081,8 @@ async def test_tool_call_reply_is_not_parsed(monkeypatch: pytest.MonkeyPatch) ->
             {**openai_error(503, "Unavailable"), "headers": {"x-should-retry": "false"}},
             BadRequest,
         ),
+        (OPENAI, openai_error(400, "Failed to load image: cannot identify image"), MediaRejected),
+        (OPENAI, openai_error(400, "cannot identify image file <_io.BytesIO>"), MediaRejected),
     ],
 )
 async def test_error_classes(
@@ -1451,3 +1514,32 @@ def test_tool_schema_without_titles_stays_strict():
 
     schema = tool_schema(Tool(name="t", description="x", parameters_model=Lookup))
     assert _strict_schema(schema) == {**schema, "additionalProperties": False}
+
+
+async def test_the_requests_cache_key_is_the_prompt_cache_key_of_any_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = []
+    for _ in range(2):
+        wire = Wire(monkeypatch, OPENAI, [completion()])
+        await wire.adapter.asend(request(cache_key="conversation-7"))
+        keys.append(wire.body["prompt_cache_key"])
+    assert keys == ["conversation-7", "conversation-7"]
+    # where LiteLLM's route rejects the key, the request's is left out too
+    wire = Wire(monkeypatch, ANTHROPIC, [message()])
+    await wire.adapter.asend(request(cache_key="conversation-7"))
+    assert "conversation-7" not in json.dumps(wire.body)
+
+
+async def test_context_overflow_carries_the_stated_sizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    overflow = openai_error(
+        400,
+        "This model's maximum context length is 262144 tokens. However, your request has "
+        "270000 input tokens. Please reduce the length of the input messages.",
+        code="context_length_exceeded",
+    )
+    wire = Wire(monkeypatch, OPENAI, [overflow])
+    failure = await fail(wire.adapter, request())
+    assert type(failure) is ContextExceeded
+    assert failure.prompt_tokens == 270_000
+    assert failure.context_window == 262_144

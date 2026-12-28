@@ -49,13 +49,17 @@ from anthropic.types import Message
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from nooa._immutable_json import json_containers
+from nooa.llm.adapter import LLMAdapterBase
 from nooa.llm.adapters._shared import (
+    RejectedMedia,
     StandardSettings,
     check_extra_fields,
     check_standard_settings,
     check_tool_name,
+    context_exceeded,
     effective_settings,
     has_media,
+    invalid_output,
     json_instruction,
     merge_fields,
     read_api_key,
@@ -269,7 +273,7 @@ def connection_options() -> dict[str, Any]:
     }
 
 
-class AnthropicMessagesAdapter:
+class AnthropicMessagesAdapter(LLMAdapterBase):
     """Adapter for the Anthropic Messages API; see the module docstring.
 
     The API key is read from ``settings.api_key_env`` here, once; a missing
@@ -314,11 +318,20 @@ class AnthropicMessagesAdapter:
         }
         self.settings = settings
         self.capabilities = capabilities
+        self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens: int = ceiling
         self._client = anthropic.AsyncAnthropic(**options, http_client=http_client)
         self._sync_client = anthropic.Anthropic(**options, http_client=sync_http_client)
 
     def send(self, request: LLMRequest) -> LLMResponse:
+        """Send ``request``; a refused attachment is left out and the call made once more."""
+        return self._rejected.send(request, self._calibrating(self._send_once))
+
+    async def asend(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``send``."""
+        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
+
+    def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one Messages call."""
         body = self._body(request)
         try:
@@ -329,8 +342,8 @@ class AnthropicMessagesAdapter:
             raise _invalid_reply(exc) from exc
         return self._response(request, message)
 
-    async def asend(self, request: LLMRequest) -> LLMResponse:
-        """Async twin of ``send``."""
+    async def _asend_once(self, request: LLMRequest) -> LLMResponse:
+        """Async twin of ``_send_once``."""
         body = self._body(request)
         try:
             message = await self._client.messages.create(**body)
@@ -462,7 +475,8 @@ class AnthropicMessagesAdapter:
             # A turn that calls tools is not the answer yet. With "must_not"
             # the LLM class removes the calls, and reports a reply of calls only.
             return response
-        return response.model_copy(update={"parsed": _parse(request.output_type, parts)})
+        parsed = _parse(request.output_type, parts, response)
+        return response.model_copy(update={"parsed": parsed})
 
 
 # ---- capabilities ----
@@ -803,16 +817,15 @@ def _check_stop(
         )
 
 
-def _parse(output_type: type[BaseModel], parts: list[Text | ToolCall | Reasoning]) -> BaseModel:
-    """The answer validated into ``output_type``; an answer that does not fit is ``BadRequest``."""
+def _parse(
+    output_type: type[BaseModel], parts: list[Text | ToolCall | Reasoning], response: LLMResponse
+) -> BaseModel:
+    """The answer validated into ``output_type``; ``InvalidOutput`` (with ``response``) if it does not fit."""
     text = "".join(part.text for part in parts if isinstance(part, Text))
     try:
         return output_type.model_validate_json(strip_fence(text))
     except ValidationError as exc:
-        raise BadRequest(
-            f"{ADAPTER_NAME}: the answer does not fit {output_type.__name__}: "
-            f"{exc.error_count()} validation error(s)",
-        ) from exc
+        raise invalid_output(ADAPTER_NAME, output_type, exc, response) from exc
 
 
 def _usage(usage: Any) -> LLMUsage | None:
@@ -873,6 +886,8 @@ def _failure(exc: anthropic.AnthropicError | httpx2.HTTPError, request: LLMReque
         wait = retry_after(exc.response.headers)
         if cls is MediaLimit:
             return MediaLimit(text, limit=stated_media_limit(message), retry_after=wait)
+        if cls is ContextExceeded:
+            return context_exceeded(text, message, retry_after=wait)
         return cls(text, retry_after=wait)
     if isinstance(exc, (anthropic.APITimeoutError, httpx2.TimeoutException)):
         return CallTimeout(f"{ADAPTER_NAME}: the request timed out")

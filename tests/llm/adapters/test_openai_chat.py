@@ -11,8 +11,10 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from typing import Annotated, Any, Literal
 
-import openai
 import pytest
+
+# The OpenAI SDK is an optional extra (nooa[openai]); without it these tests do not apply.
+openai = pytest.importorskip("openai")
 from pydantic import BaseModel, Field, RootModel, ValidationError
 
 from nooa.llm import (
@@ -24,6 +26,7 @@ from nooa.llm import (
     ContextExceeded,
     Input,
     Instructions,
+    InvalidOutput,
     LLMRequest,
     MediaLimit,
     MediaRejected,
@@ -444,6 +447,30 @@ def test_tool_call_ids_in_the_reply_are_kept_as_written() -> None:
     assert response.output.parts == (ToolCall(id=long_id, name="lookup", arguments="{}"),)
 
 
+def test_thought_signature_is_cut_from_a_proxy_tool_call_id() -> None:
+    """A LiteLLM proxy appends Gemini's signature to the id; the id keeps only its own part."""
+    signature = "AY89a1+8g+Zgpy/sig=="
+    fields = {"thought_signature": signature}
+    call = {
+        "id": f"call_123__thought__{signature}",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": "{}"},
+        "provider_specific_fields": fields,
+    }
+    adapter, replay = make(completion(None, tool_calls=[call]), completion("done"))
+    request = LLMRequest(turns=[Input(parts=["Q"])], tools=[LOOKUP])
+    response = adapter.send(request)
+    (part,) = response.output.parts
+    assert isinstance(part, ToolCall) and part.id == "call_123"
+    assert part.model_dump(mode="json")["native"] == {"provider_specific_fields": fields}
+    result = Input(parts=[ToolResult(tool_call_id=part.id, content="ok")])
+    adapter.send(request.model_copy(update={"turns": [*request.turns, response.output, result]}))
+    sent = replay.bodies[1]["messages"]
+    assert sent[1]["tool_calls"][0]["id"] == "call_123"
+    assert sent[1]["tool_calls"][0]["provider_specific_fields"] == fields  # sent back to Gemini
+    assert sent[2]["tool_call_id"] == "call_123"
+
+
 def test_tools_strict_when_the_schema_allows_it() -> None:
     class Loose(BaseModel):
         query: str
@@ -507,16 +534,40 @@ def test_structured_output_json_object_and_no_format() -> None:
         assert response.parsed == Answer(city="Paris", population=2102650)
         body = replay.bodies[0]
         assert body.get("response_format") == expected
-        last = body["messages"][-1]
-        assert last["role"] == "system" and "JSON schema" in last["content"]
-        assert '"population"' in last["content"]
+        # the schema joins the last user message: no system message after the start
+        assert [message["role"] for message in body["messages"]] == ["user"]
+        last = body["messages"][-1]["content"]
+        assert last[0] == {"type": "text", "text": "Q"}
+        assert "JSON schema" in last[-1]["text"] and '"population"' in last[-1]["text"]
+
+
+def test_json_schema_is_the_default_response_format() -> None:
+    assert OpenAIChatSettings(model=MODEL).response_format == "json_schema"
+    adapter, replay = make(completion(ANSWER))
+    adapter.send(LLMRequest(turns=[Input(parts=["Q"])], output_type=Answer))
+    body = replay.bodies[0]
+    assert body["response_format"]["type"] == "json_schema"
+    assert [message["role"] for message in body["messages"]] == ["user"]
+
+
+def test_the_schema_instruction_is_a_new_user_message_after_an_answer() -> None:
+    adapter, replay = make(completion(ANSWER), response_format=None)
+    turns = [
+        Instructions(text="Be brief."),
+        Input(parts=["Q"]),
+        Output(parts=(Text(text="Thinking aloud."),)),
+    ]
+    adapter.send(LLMRequest(turns=turns, output_type=Answer))
+    messages = replay.bodies[0]["messages"]
+    assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
+    assert '"population"' in messages[-1]["content"]
 
 
 def test_structured_output_failures() -> None:
     request = LLMRequest(turns=[Input(parts=["Q"])], output_type=Answer)
     cases = [
         (completion('{"city": "Par', finish_reason="length"), OutputLimit),
-        (completion('{"city": "Paris"}'), BadRequest),
+        (completion('{"city": "Paris"}'), InvalidOutput),
         (completion(None, refusal="I can't help with that."), Refused),
         (completion('{"city": "Pa', finish_reason="content_filter"), Refused),
     ]
@@ -631,6 +682,16 @@ _IMAGE = Image.from_bytes(PNG, media_type="image/png")
             ConfigError,
         ),
         (error(400, "Invalid image.", code="invalid_image"), MediaRejected),
+        pytest.param(
+            error(400, "Failed to load image: cannot identify image file <_io.BytesIO>"),
+            MediaRejected,
+            id="vllm-failed-to-load-image",
+        ),
+        pytest.param(
+            error(400, "cannot identify image file <_io.BytesIO>"),
+            MediaRejected,
+            id="vllm-cannot-identify-image",
+        ),
         (error(400, "Image is too large: 25 MB, max 20 MB."), MediaLimit),
         (error(413, "Request entity too large."), ContextExceeded),
         pytest.param(
@@ -1341,16 +1402,17 @@ def test_a_non_object_output_type_is_asked_for_inside_an_object(response_format:
         assert sent["strict"] is True
         schema = sent["schema"]
     else:
-        schema = json.loads(body["messages"][-1]["content"].split("\n", 1)[1])
+        schema = json.loads(body["messages"][-1]["content"][-1]["text"].split("\n", 1)[1])
     assert schema["type"] == "object" and schema["required"] == ["value"]
     assert schema["properties"]["value"]["type"] == "array"
 
 
 def test_a_non_object_output_type_without_a_format_is_not_wrapped() -> None:
-    adapter, replay = make(completion('["Paris"]'))
+    adapter, replay = make(completion('["Paris"]'), response_format=None)
     response = adapter.send(LLMRequest(turns=[Input(parts=["Q"])], output_type=_Names))
     assert response.parsed == _Names(["Paris"])
-    schema = json.loads(replay.bodies[0]["messages"][-1]["content"].split("\n", 1)[1])
+    last = replay.bodies[0]["messages"][-1]["content"][-1]["text"]
+    schema = json.loads(last.split("\n", 1)[1])
     assert schema["type"] == "array"
 
 
@@ -1358,7 +1420,7 @@ def test_an_unwrapped_answer_to_a_wrapped_schema_does_not_fit() -> None:
     adapter, _ = make(completion('{"names": ["Paris"]}'), response_format="json_schema")
     with pytest.raises(ModelError) as caught:
         adapter.send(LLMRequest(turns=[Input(parts=["Q"])], output_type=_Names))
-    assert type(caught.value) is BadRequest
+    assert type(caught.value) is InvalidOutput
 
 
 def test_custom_tool_calls_are_passed_over() -> None:
@@ -1574,3 +1636,86 @@ async def test_an_unreadable_200_reply_is_a_bad_request(body: bytes, mode: str) 
             await adapter.asend(ask("Q"))
     assert type(caught.value) is BadRequest
     assert "invalid reply" in caught.value.message
+
+
+def test_the_timeout_defaults_to_600_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    settings = OpenAIChatSettings(model="m")
+    assert settings.timeout == 600.0
+    assert OpenAIChatAdapter(settings, Capabilities())._client.timeout == 600.0
+    custom = OpenAIChatSettings(model="m", timeout=30)
+    assert OpenAIChatAdapter(custom, Capabilities())._client.timeout == 30
+
+
+# ---- generated images (OpenRouter's message.images) ----
+
+GENERATED = base64.b64encode(PNG).decode()
+
+
+def _image_reply() -> dict[str, Any]:
+    # the shape OpenRouter's image models answer with
+    image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{GENERATED}"}}
+    return completion("Here is a red square.", images=[image])
+
+
+def test_images_in_the_message_become_image_parts_and_are_not_resent() -> None:
+    adapter, replay = make(
+        _image_reply(),
+        completion("You're welcome."),
+        capabilities=Capabilities(media_output=("image/png",)),
+        modalities=("image", "text"),
+    )
+    first = ask("Draw a red square.")
+    response = adapter.send(first)
+    images = [part for part in response.output.parts if isinstance(part, Image)]
+    assert [image.data_url for image in images] == [f"data:image/png;base64,{GENERATED}"]
+    assert images[0].media_type == "image/png"
+    # nothing of the image is kept as data to send back
+    assert not [part for part in response.output.parts if isinstance(part, Reasoning)]
+    assert GENERATED not in json.dumps([getattr(p, "native", None) for p in response.output.parts])
+    assert replay.bodies[0]["modalities"] == ["image", "text"]
+    adapter.send(LLMRequest(turns=[*first.turns, response.output, Input(parts=["Thanks."])]))
+    assert GENERATED not in json.dumps(replay.bodies[1])
+
+
+def test_image_output_needs_image_in_modalities() -> None:
+    with pytest.raises(ConfigError, match="image output without image in modalities"):
+        make(capabilities=Capabilities(media_output=("image/*",)))
+    with pytest.raises(ConfigError, match="video"):
+        make(capabilities=Capabilities(media_output=("video/*",)), modalities=("text",))
+
+
+def test_the_requests_cache_key_is_the_prompt_cache_key_of_any_adapter() -> None:
+    """One conversation keeps its key across adapter instances (a reloaded session)."""
+    keys = []
+    for _ in range(2):
+        adapter, replay = make(completion())
+        adapter.send(LLMRequest(turns=[Input(parts=["Hi"])], cache_key="conversation-7"))
+        keys.append(replay.bodies[0]["prompt_cache_key"])
+    assert keys == ["conversation-7", "conversation-7"]
+    adapter, replay = make(completion(), prompt_cache_key="llm-1")
+    adapter.send(LLMRequest(turns=[Input(parts=["Hi"])]))
+    assert replay.bodies[0]["prompt_cache_key"] == "llm-1"  # no cache_key: the setting
+
+
+def test_context_overflow_carries_the_stated_sizes() -> None:
+    adapter, _ = make(
+        error(
+            400,
+            "This model's maximum context length is 128000 tokens. However, your messages "
+            "resulted in 130000 tokens. Please reduce the length of the messages.",
+            code="context_length_exceeded",
+        )
+    )
+    with pytest.raises(ContextExceeded) as caught:
+        adapter.send(ask("Q"))
+    assert caught.value.prompt_tokens == 130_000
+    assert caught.value.context_window == 128_000
+
+
+def test_context_overflow_without_sizes_has_none() -> None:
+    adapter, _ = make(error(413, "Request entity too large."))
+    with pytest.raises(ContextExceeded) as caught:
+        adapter.send(ask("Q"))
+    assert caught.value.prompt_tokens is None
+    assert caught.value.context_window is None

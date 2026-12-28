@@ -10,7 +10,8 @@ dependencies = [
     # Floor reflects the actual minimum-compatible core (bump when the cli
     # starts to require a newer core API). No auto-lockstep — published
     # wheels declare what they actually need, not what was co-released.
-    "nooa",
+    # All provider SDKs, so every adapter works out of the box.
+    "nooa[anthropic,litellm,openai]",
     "click>=8.2.1",
     # CLI config files
     "pyyaml>=6.0",

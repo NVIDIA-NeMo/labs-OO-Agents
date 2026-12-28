@@ -56,15 +56,18 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
+from pydantic import BaseModel
+
+from nooa.llm import Tool
 from nooa.setup_log import setup_event
 from nooa.skill import Skill
-from nooa.unifiedllm import Tool
 
 __all__ = [
     "HARNESS_PROTOCOL",
     "DefaultHarness",
     "Harness",
     "TaskSetup",
+    "TaskTool",
     "ToolBinder",
     "bind_mcp_servers",
     "bind_tools",
@@ -77,7 +80,31 @@ __all__ = [
 # The version of this contract, and the value of a harness class's ``harness_protocol``.
 HARNESS_PROTOCOL = 1
 
-ToolBinder = Callable[[Any, list[Tool]], None]
+
+@dataclass(frozen=True, slots=True)
+class TaskTool:
+    """A tool the environment gives the agent: what the model is told, and the function to run.
+
+    ``parameters_model`` describes the arguments; without one they are read from the
+    function's signature. :meth:`llm_tool` is the description a model request carries.
+    """
+
+    name: str
+    description: str
+    callable: Callable[..., Any]
+    parameters_model: type[BaseModel] | None = None
+
+    def llm_tool(self) -> Tool:
+        """The tool as a model request names it (no function: the strategy runs the tool)."""
+        return Tool.from_callable(
+            self.callable,
+            name=self.name,
+            description=self.description,
+            parameters_model=self.parameters_model,
+        )
+
+
+ToolBinder = Callable[[Any, list[TaskTool]], None]
 
 # What the OpenAI and Anthropic APIs accept for a function name.
 _FUNCTION_NAME_LIMIT = 64
@@ -87,7 +114,7 @@ _FUNCTION_NAME_LIMIT = 64
 _USED = frozenset({"bound", "connected", "given"})
 
 
-def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
+def _skill_method(tool: TaskTool) -> Callable[..., Awaitable[Any]]:
     """An async method with the tool's name, signature and documentation, calling the tool."""
 
     async def call(self: Any, **arguments: Any) -> Any:
@@ -129,7 +156,7 @@ def _skill_method(tool: Tool) -> Callable[..., Awaitable[Any]]:
 
 
 def tools_skill(
-    tools: Iterable[Tool], *, name: str = "TaskTools", attr: str = "task_tools"
+    tools: Iterable[TaskTool], *, name: str = "TaskTools", attr: str = "task_tools"
 ) -> Skill:
     """The task's tools as one NOOA Skill: one async method per tool, documented.
 
@@ -160,7 +187,7 @@ def _task_tools_doc(names: list[str], attr: str) -> str:
     return f"Tools provided for this task, called as `await self.{attr}.<name>(...)`: {', '.join(names)}."
 
 
-def _describe(tools: Iterable[Tool]) -> str:
+def _describe(tools: Iterable[TaskTool]) -> str:
     names = [tool.name for tool in tools]
     return f"{len(names)} tool(s): " + ", ".join(names)
 
@@ -173,7 +200,7 @@ class TaskSetup:
         The task's workspace, a directory on the machine the harness runs on. An agent that
         needs a shell opens its own there.
     ``tools``
-        The task's function tools (``nooa.unifiedllm.Tool``), ready to call. An agent with a
+        The task's function tools (:class:`TaskTool`), ready to call. An agent with a
         tool-calling loop takes them as they are; :meth:`tools_skill` offers them as one
         object with a method per tool, for an agent that writes code.
     ``mcp_servers``
@@ -207,7 +234,7 @@ class TaskSetup:
     """
 
     workdir: str
-    tools: tuple[Tool, ...] = ()
+    tools: tuple[TaskTool, ...] = ()
     mcp_servers: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     skills_dir: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
@@ -439,7 +466,7 @@ def unused_task_parts(setup: TaskSetup) -> list[str]:
     return problems
 
 
-def bind_tools(agent: Any, tools: list[Tool], *, attr: str = "task_tools") -> None:
+def bind_tools(agent: Any, tools: list[TaskTool], *, attr: str = "task_tools") -> None:
     """Put the task's tools on a plain agent, the default way.
 
     Attaches :func:`tools_skill` as ``agent.<attr>`` so an agent that writes code can call
@@ -495,7 +522,7 @@ def bind_mcp_servers(agent: Any, servers: Mapping[str, Any]) -> None:
                 )
             taken.add(name)
             description = (call.__doc__ or method).strip()
-            extra.append(Tool(name=name, description=description, callable=call))
+            extra.append(TaskTool(name=name, description=description, callable=call))
 
 
 class DefaultHarness:

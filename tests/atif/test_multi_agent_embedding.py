@@ -18,12 +18,13 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.atif import Trajectory, enable_atif
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.standalone import _atif_exporter_var
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 from tests.atif.normative import assert_atif_normative
 
-_DEFAULT = FakeLLMClient()
+_DEFAULT = fake_llm()
 
 
 def _resp(content: str) -> LLMResponse:
@@ -99,12 +100,10 @@ async def test_orchestrator_embeds_subagents_and_standalone(
 ) -> None:
     output_dir = tmp_path / "atif"
     enable_atif(output_dir=output_dir)
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(content='{"value": "a complete sentence."}'),  # produce
-            _resp(content='{"value": "ok"}'),  # verify
-            _resp(content='{"value": "ok"}'),  # classify
-        ]
+    fake = fake_llm(
+        _resp(content='{"value": "a complete sentence."}'),  # produce
+        _resp(content='{"value": "ok"}'),  # verify
+        _resp(content='{"value": "ok"}'),  # classify
     )
     assert await _Orchestrator(llm=fake).run("spec") == "a complete sentence."
 
@@ -143,15 +142,13 @@ async def test_reused_subagent_accumulates_with_per_handoff_ranges(
     output_dir = tmp_path / "atif"
     enable_atif(output_dir=output_dir)
     # Round 1: verify says revise → loop again. Round 2: ok → break.
-    fake = FakeLLMClient(
-        scripted_responses=[
-            _resp(content='{"value": "draft one"}'),  # produce r1
-            _resp(content='{"value": "revise"}'),  # verify r1
-            _resp(content='{"value": "revise"}'),  # classify r1
-            _resp(content='{"value": "draft two."}'),  # produce r2
-            _resp(content='{"value": "ok"}'),  # verify r2
-            _resp(content='{"value": "ok"}'),  # classify r2
-        ]
+    fake = fake_llm(
+        _resp(content='{"value": "draft one"}'),  # produce r1
+        _resp(content='{"value": "revise"}'),  # verify r1
+        _resp(content='{"value": "revise"}'),  # classify r1
+        _resp(content='{"value": "draft two."}'),  # produce r2
+        _resp(content='{"value": "ok"}'),  # verify r2
+        _resp(content='{"value": "ok"}'),  # classify r2
     )
     await _Orchestrator(llm=fake).run("spec", rounds=2)
 
@@ -183,9 +180,7 @@ async def test_subagent_run_top_level_after_nested_writes_own_file(
     file."""
     output_dir = tmp_path / "atif"
     enable_atif(output_dir=output_dir)
-    fake = FakeLLMClient(
-        scripted_responses=[_resp(content='{"value": "a"}'), _resp(content='{"value": "b"}')]
-    )
+    fake = fake_llm(_resp(content='{"value": "a"}'), _resp(content='{"value": "b"}'))
 
     class _Worker(Agent, llm=_DEFAULT):
         @strategy(PredictStrategy())
@@ -225,7 +220,7 @@ async def test_pure_orchestrator_standalone_only_finalizes(
         async def run(self) -> str:
             return await classify("a complete sentence.")
 
-    fake = FakeLLMClient(scripted_responses=[_resp(content='{"value": "ok"}')])
+    fake = fake_llm(_resp(content='{"value": "ok"}'))
     assert await _OnlyStandalone(llm=fake).run() == "ok"
 
     traj = _only(output_dir, "_OnlyStandalone")

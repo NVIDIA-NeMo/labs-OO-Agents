@@ -12,8 +12,9 @@ from nooa_atom.agent.work_shell import Shell, ShellOwner, shell_owner
 from nooa import Agent
 from nooa.config.truncation_config import CaptureConfig, TruncationConfig
 from nooa.decorators import strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.context_vars import capture_overflow
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _cell(code: str, i: int) -> LLMResponse:
@@ -22,11 +23,11 @@ def _cell(code: str, i: int) -> LLMResponse:
 
 class _Session(
     Agent,
-    llm=FakeLLMClient(),
+    llm=fake_llm(),
     truncation=TruncationConfig(capture=CaptureConfig(file_backed=True)),
 ):
     def __init__(self, responses: list[LLMResponse]) -> None:
-        super().__init__(llm=FakeLLMClient(responses, strict_exhaustion=True))
+        super().__init__(llm=fake_llm(*responses))
         self._shells = ShellOwner()
         self.child: _Session | None = None
         self.seen: list[bool] = []

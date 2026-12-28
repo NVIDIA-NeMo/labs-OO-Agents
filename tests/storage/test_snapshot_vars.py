@@ -387,10 +387,10 @@ class TestTaggedKeyAndNonFiniteVars:
 def _checkpoint_agent():
     """An interactive agent with agent vars and a todo, as real sessions have."""
     from nooa.interactive import InteractiveAgent
+    from nooa.llm.testing import fake_llm
     from nooa.tools.todo import TodoManager
-    from nooa.unifiedllm import FakeLLMClient
 
-    class _Agent(InteractiveAgent, llm=FakeLLMClient()):
+    class _Agent(InteractiveAgent, llm=fake_llm()):
         pass
 
     agent = _Agent()

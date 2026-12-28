@@ -7,10 +7,10 @@ from collections import Counter  # noqa: F401
 from datetime import datetime  # agentdoc: hide  # noqa: F401
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class AgentHideFromImport(Agent, llm=FakeLLMClient()):
+class AgentHideFromImport(Agent, llm=fake_llm()):
     """Agent with hide on from import."""
 
     def run(self):

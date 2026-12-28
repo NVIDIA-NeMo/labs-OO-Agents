@@ -31,7 +31,7 @@ from nooa.llm import (
     RateLimited,
     Transient,
 )
-from tests.llm.contract.llm_suite import error_case
+from tests.llm.contract.llm_suite import error_case, media_rejected_recordings
 
 MODEL = "claude-sonnet-4-6"
 SIGNATURE = "EqQBCkgIBxABGAIqQKZr4mJ9cXbF3hN0Qe5v+ZtT8sLk2Wj/pR7yU1oG6aD4fH9iK3mN5bV8cX2zQ=="
@@ -179,6 +179,7 @@ RECORDINGS: dict[str, list[dict[str, Any]]] = {
     "error_connection": [{"raise": "connection"}, message()],
     "error_transport_timeout": [{"raise": "timeout"}, message()],
     **{error_case(cls): [recording, message()] for cls, recording in ERRORS.items()},
+    "media_rejected": media_rejected_recordings(ERRORS[MediaRejected], message()),
 }
 
 

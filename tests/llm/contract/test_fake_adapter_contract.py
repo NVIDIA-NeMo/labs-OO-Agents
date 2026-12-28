@@ -28,7 +28,7 @@ from nooa.llm import (
     Transient,
 )
 from tests.llm.contract.fake_adapter import FakeChatAdapter, FakeTransport
-from tests.llm.contract.llm_suite import LLMAdapterContract, error_case
+from tests.llm.contract.llm_suite import LLMAdapterContract, error_case, media_rejected_recordings
 
 MODEL = "fake-model-1"
 RED_SQUARE = "https://example.com/red-square.png"
@@ -85,6 +85,7 @@ RECORDINGS: dict[str, list[dict[str, Any]]] = {
     "error_connection": [{"raise": "connection", "message": "connection reset by peer"}, _answer()],
     "error_transport_timeout": [{"raise": "timeout", "message": "read timed out"}, _answer()],
     **{error_case(cls): [{"error": error}, _answer()] for cls, error in _ERRORS.items()},
+    "media_rejected": media_rejected_recordings({"error": _ERRORS[MediaRejected]}, _answer()),
 }
 
 

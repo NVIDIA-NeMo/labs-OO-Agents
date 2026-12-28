@@ -2,17 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in installed-agent summarization: three capped requests per provider.
 
-Set NOOA_RUN_SUMMARIZER_E2E=1 and install release-gate-openai/anthropic registry
-aliases. Routes and credentials belong to that configuration, not this test.
+Set NOOA_RUN_SUMMARIZER_E2E=1 and add release-gate-openai (an openai-responses
+entry) and release-gate-anthropic (an anthropic-messages entry) to the model
+config. Routes, credentials and the reply ceiling belong to that configuration,
+not this test.
 Reports contain only counts; captured requests remain in memory.
 """
 
 import asyncio
 import json
 import os
-from urllib.parse import urlparse
 
 import httpx
+import httpx2
 import pytest
 
 from nooa import Agent, Context, strategy
@@ -22,9 +24,9 @@ from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.config.truncation_config import FormatConfig, TruncationConfig
 from nooa.context_blocks.events import UserEvent
 from nooa.events import Summary
+from nooa.llm import ConfigError, RetrySettings, load_llm
 from nooa.strategies import CodeActStrategy
 from nooa.strategies.codeact import return_text_as_result
-from nooa.unifiedllm import HttpConfig, RetryConfig, registry
 
 pytestmark = [
     pytest.mark.integration,
@@ -49,45 +51,53 @@ class SummaryParent(Agent):
         ...
 
 
-async def exercise_summarization(client, family, monkeypatch):
+def sdk_http_client(family):
+    """The HTTP client class the family's SDK sends with (Anthropic's SDK uses httpx2)."""
+    return httpx.AsyncClient if family == "openai" else httpx2.AsyncClient
+
+
+async def exercise_summarization(llm, family, monkeypatch):
     """Run real agent methods and require the next turn to apply the pending summary."""
     responses, bodies = [], []
     release = asyncio.Event()
     started = asyncio.Event()
-    real_call, real_send = client.acall, httpx.AsyncClient.send
-    host = urlparse(client.config["api_base"]).hostname
+    http_client = sdk_http_client(family)
+    real_call, real_send = llm.acall, http_client.send
+    path = "/responses" if family == "openai" else "/messages"
+    assert llm.max_output_tokens, "The model entry sets no reply ceiling"
     call_count = 0
-    parent_messages = None
-    parent_params = None
+    parent_request = None
 
-    async def capture(http_client, request, **kwargs):
-        if request.url.host == host and request.method == "POST":
+    async def capture(client, request, **kwargs):
+        if request.method == "POST" and request.url.path.endswith(path):
             assert len(bodies) < 3, "Provider request budget exceeded"
             body = json.loads(request.content)
             limit_key = "max_output_tokens" if family == "openai" else "max_tokens"
-            assert body.get(limit_key) == 2048, "Missing output cap on provider request"
+            assert body.get(limit_key) == llm.max_output_tokens, (
+                "Missing output cap on provider request"
+            )
             assert all(fact in json.dumps(body).lower() for fact in FACTS), (
                 "Request omitted a required fact"
             )
             bodies.append(body)
-        return await real_send(http_client, request, **kwargs)
+        return await real_send(client, request, **kwargs)
 
-    async def call(messages, **params):
-        nonlocal call_count, parent_messages, parent_params
+    async def call(request):
+        nonlocal call_count, parent_request
         call_count += 1
         assert call_count <= 3, "Model-call budget exceeded"
         if call_count == 1:
-            parent_messages = list(messages)
-            parent_params = dict(params)
+            parent_request = request
         if call_count == 2:
-            assert messages[:-1] == parent_messages, "Summary changed the parent prefix"
-            # The first summary request keeps every setting, tool_choice included:
-            # it is switched off only after a retry shows the cache survives it.
-            assert params == parent_params, "Summary changed cache-relevant settings"
+            assert request.turns[:-1] == parent_request.turns, "Summary changed the parent prefix"
+            # The first summary request keeps the tools and the tool use: tool calls
+            # are switched off only after a retry shows the cache survives it.
+            assert request.tools == parent_request.tools, "Summary changed the tools"
+            assert request.tool_use == parent_request.tool_use, "Summary changed the tool use"
             started.set()
             await release.wait()
         before = [(tag, e.id) for tag, e in parent.event_manager.items()]
-        response = await real_call(messages, **params)
+        response = await real_call(request)
         if call_count == 2:
             assert [(tag, e.id) for tag, e in parent.event_manager.items()] == before, (
                 "Summary wrote parent events or executed tools"
@@ -99,7 +109,6 @@ async def exercise_summarization(client, family, monkeypatch):
                 {
                     "family": family,
                     "call": len(responses),
-                    "finish_reason": response.finish_reason,
                     "input_tokens": usage.input_tokens if usage else None,
                     "output_tokens": usage.output_tokens if usage else None,
                     "cached_input_tokens": usage.cached_input_tokens if usage else None,
@@ -109,10 +118,10 @@ async def exercise_summarization(client, family, monkeypatch):
         )
         return response
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", capture)
-    monkeypatch.setattr(client, "acall", call)
+    monkeypatch.setattr(http_client, "send", capture)
+    monkeypatch.setattr(llm, "acall", call)
     parent = SummaryParent(
-        llm=client, truncation=TruncationConfig(event_format=FormatConfig(max_string=None))
+        llm=llm, truncation=TruncationConfig(event_format=FormatConfig(max_string=None))
     )
     parent.context["live"] = Context(expr="'summary smoke test'")
     notes = UserEvent(
@@ -200,17 +209,10 @@ async def exercise_summarization(client, family, monkeypatch):
 @pytest.mark.parametrize("family", ["openai", "anthropic"])
 async def test_installed_summarizer_applies_before_next_turn(family, monkeypatch):
     """Require a generated, applied summary and a successful continuation on real providers."""
-    registry.ensure_loaded()
     alias = f"release-gate-{family}"
-    if alias not in registry.MODELS:
-        pytest.skip(f"registry alias {alias!r} is not installed")
-    limit = {"max_output_tokens": 2048} if family == "openai" else {"max_tokens": 2048}
-    async with registry.get_llm_client(
-        alias,
-        **limit,
-        num_retries=0,
-        retry_config=RetryConfig(max_retries=0, rate_limit_extra_retries=0),
-        http_config=HttpConfig(read_timeout=120),
-    ) as client:
-        report = await exercise_summarization(client, family, monkeypatch)
+    try:
+        llm = load_llm(alias, retry=RetrySettings(max_retries=0, rate_limit_extra_retries=0))
+    except ConfigError as exc:
+        pytest.skip(f"model alias {alias!r} is not usable: {exc}")
+    report = await exercise_summarization(llm, family, monkeypatch)
     print(json.dumps(report), flush=True)

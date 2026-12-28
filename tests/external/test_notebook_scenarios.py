@@ -11,8 +11,9 @@ import asyncio
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -26,7 +27,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 # Tool base class removed - plain classes work fine
 
@@ -64,19 +65,17 @@ class SimpleAgent(Agent, llm=_TEST_LLM):
 async def test_simple_agent():
     """Test basic agent creation and execution with state modification."""
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                'self.message = "Hello from agent!"\n'
-                "self.count = 42\n"
-                'self.items = ["apple", "banana", "cherry"]\n'
-                'return "Task completed successfully"'
-            )
-        ]
+    scripted_llm = fake_llm(
+        _resp(
+            'self.message = "Hello from agent!"\n'
+            "self.count = 42\n"
+            'self.items = ["apple", "banana", "cherry"]\n'
+            'return "Task completed successfully"'
+        ),
     )
 
     # NEW API: Create agent directly (no runtime.create())
-    agent = SimpleAgent(llm=fake_llm)
+    agent = SimpleAgent(llm=scripted_llm)
 
     # Initial state
     assert agent.message is None
@@ -132,22 +131,20 @@ class AsyncAgent(Agent, llm=_TEST_LLM):
 async def test_async_agent():
     """Test agent handling concurrent async operations."""
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                "async def process_item(item):\n"
-                "    await asyncio.sleep(0.01)\n"
-                '    self.results.append(f"processed_{item}")\n'
-                "    self.completed_count += 1\n"
-                "\n"
-                "await asyncio.gather(*[process_item(item) for item in items])\n"
-                'return {"total": self.completed_count, "results": self.results}'
-            )
-        ]
+    scripted_llm = fake_llm(
+        _resp(
+            "async def process_item(item):\n"
+            "    await asyncio.sleep(0.01)\n"
+            '    self.results.append(f"processed_{item}")\n'
+            "    self.completed_count += 1\n"
+            "\n"
+            "await asyncio.gather(*[process_item(item) for item in items])\n"
+            'return {"total": self.completed_count, "results": self.results}'
+        ),
     )
 
     # NEW API: Create agent directly
-    agent = AsyncAgent(llm=fake_llm)
+    agent = AsyncAgent(llm=scripted_llm)
 
     # Initial state
     assert agent.results == []
@@ -242,7 +239,7 @@ async def test_subagents():
         worker_response,
     ]
 
-    shared_llm = FakeLLMClient(scripted_responses=all_responses)
+    shared_llm = fake_llm(*all_responses)
 
     # NEW API: Create coordinator directly (children will inherit llm_client)
     coordinator = CoordinatorAgent(llm=shared_llm)
@@ -307,20 +304,18 @@ async def test_tools():
             """
             ...
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                "sum_result = await self.calculator.add(x, y)\n"
-                "product_result = await self.calculator.multiply(x, y)\n"
-                'entry = {"add": sum_result, "multiply": product_result}\n'
-                "self.calculation_history.append(entry)\n"
-                'return {"sum": sum_result, "product": product_result}'
-            )
-        ]
+    scripted_llm = fake_llm(
+        _resp(
+            "sum_result = await self.calculator.add(x, y)\n"
+            "product_result = await self.calculator.multiply(x, y)\n"
+            'entry = {"add": sum_result, "multiply": product_result}\n'
+            "self.calculation_history.append(entry)\n"
+            'return {"sum": sum_result, "product": product_result}'
+        ),
     )
 
     # NEW API: Create agent directly
-    math_agent = MathAgent(llm=fake_llm)
+    math_agent = MathAgent(llm=scripted_llm)
 
     # Use tool through agent
     result = await math_agent.calculate(5, 3)
@@ -377,21 +372,19 @@ async def test_message_callback():
         """Capture Message."""
         messages_received.append(event.content)
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                'message("I\'m implementing the task now!")\n'
-                'self.message = "Hello from agent!"\n'
-                "self.count = 42\n"
-                'self.items = ["apple", "banana", "cherry"]\n'
-                'message("Task implementation complete!")\n'
-                'return "Task completed successfully"'
-            )
-        ]
+    scripted_llm = fake_llm(
+        _resp(
+            'message("I\'m implementing the task now!")\n'
+            'self.message = "Hello from agent!"\n'
+            "self.count = 42\n"
+            'self.items = ["apple", "banana", "cherry"]\n'
+            'message("Task implementation complete!")\n'
+            'return "Task completed successfully"'
+        ),
     )
 
     # Create agent and subscribe to message events
-    agent = SimpleAgent(llm=fake_llm)
+    agent = SimpleAgent(llm=scripted_llm)
     agent.event_manager.on("Message", capture_message)
 
     # Call method
@@ -413,19 +406,17 @@ async def test_no_reasoning_events_emitted():
         """Capture Reasoning."""
         reasoning_received.append(event.content)
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                'self.message = "Hello from agent!"\n'
-                "self.count = 42\n"
-                'self.items = ["apple", "banana", "cherry"]\n'
-                'return "Task completed successfully"'
-            )
-        ]
+    scripted_llm = fake_llm(
+        _resp(
+            'self.message = "Hello from agent!"\n'
+            "self.count = 42\n"
+            'self.items = ["apple", "banana", "cherry"]\n'
+            'return "Task completed successfully"'
+        ),
     )
 
     # Create agent and subscribe to reasoning events
-    agent = SimpleAgent(llm=fake_llm)
+    agent = SimpleAgent(llm=scripted_llm)
     agent.event_manager.on("Reasoning", capture_reasoning)
 
     result = await agent.perform_task()
@@ -484,20 +475,18 @@ async def test_variable_substitution():
     def capture_message(event):
         messages.append(event.content)
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            _resp(
-                "message(\n"
-                '    f"There is {len(self.queue)} item left in the queue: {self.queue}. "\n'
-                '    f"{len(self.processed)} item has been processed: {self.processed}. "\n'
-                "    f\"{'I am currently busy processing.' if self.is_processing else 'I am idle.'}\"\n"
-                ")"
-            )
-        ]
+    scripted_llm = fake_llm(
+        _resp(
+            "message(\n"
+            '    f"There is {len(self.queue)} item left in the queue: {self.queue}. "\n'
+            '    f"{len(self.processed)} item has been processed: {self.processed}. "\n'
+            "    f\"{'I am currently busy processing.' if self.is_processing else 'I am idle.'}\"\n"
+            ")"
+        ),
     )
 
     # Create agent and subscribe to messages
-    agent = QueueStatusAgent(llm=fake_llm)
+    agent = QueueStatusAgent(llm=scripted_llm)
     agent.event_manager.on("Message", capture_message)
 
     # Set up state

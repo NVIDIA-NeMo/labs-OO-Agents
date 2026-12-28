@@ -18,8 +18,10 @@ from nooa.agentdoc.visibility import (
     filter_mro_module_globals,
     iter_agent_mro_modules,
 )
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 from tests.helpers import cross_module_child, cross_module_parent
 from tests.helpers.cross_module_child import ChildAgent
 from tests.helpers.cross_module_parent import ParentAgent
@@ -101,7 +103,7 @@ def test_single_module_parent_still_works():
 @pytest.mark.asyncio
 async def test_execution_context_lists_parent_symbols():
     """The <execution_context> block lists parent-module types and functions for the child."""
-    agent = ChildAgent(llm=FakeLLMClient())
+    agent = ChildAgent(llm=fake_llm())
     strat = CodeActStrategy()
 
     class _Runtime:
@@ -122,9 +124,7 @@ async def test_execution_context_lists_parent_symbols():
 async def test_child_can_call_parent_module_symbols():
     """A CodeAct child runs execute_python() calling the parent module's
     shared_util(SHARED_CONSTANT) and returns the result without NameError."""
-    llm = FakeLLMClient(
-        scripted_responses=[_exec_python_resp("return_result(shared_util(SHARED_CONSTANT))")]
-    )
+    llm = fake_llm(_exec_python_resp("return_result(shared_util(SHARED_CONSTANT))"))
     agent = ChildAgent(llm=llm)
     result = await agent.child_task()
     assert result == 14  # shared_util(7) == 14, no NameError

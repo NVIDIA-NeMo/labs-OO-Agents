@@ -40,8 +40,9 @@ docstring describes only the current task. `{self.language}` is appropriate
 because it is trusted configuration not present in the method signature.
 
 Pass `Image`, `Audio`, `Video`, or PDF `File` objects as method arguments.
-CodeAct can also use `show()` while generated code runs. Set the model's
-`media_inputs` to the formats it accepts. See [media inputs](../media.md).
+CodeAct can also use `show()` while generated code runs. The model's config
+entry lists the media types it takes (`capabilities.media_input`, by MIME type).
+See [media](../media.md).
 
 The `text` parameter is already rendered by the strategy. Do not repeat it as
 `{text}` in the docstring.

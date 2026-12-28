@@ -35,7 +35,9 @@ class Router(Agent, llm=llm):
 Predict serializes the inputs, asks the provider for structured output, and
 validates it. It cannot call methods or execute Python during that attempt.
 Validation failures can cause additional provider attempts, but there is no
-iterative tool-using loop.
+iterative tool-using loop. An answer that does not fit the return type (the
+model layer raises `nooa.llm.InvalidOutput` with the reply) stays in history,
+and Predict asks the model to repair it with the validation error.
 
 ## CodeAct: inspect, act, and iterate
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -22,9 +22,10 @@ from nooa.llm._history import apply_history_rule
 from nooa.llm._retry import raise_as_failure, send_with_retries, send_with_retries_sync
 from nooa.llm.adapter import LLMAdapter
 from nooa.llm.capabilities import Capabilities
-from nooa.llm.errors import BadRequest, ModelError
+from nooa.llm.errors import BadRequest, InvalidOutput, ModelError
+from nooa.llm.estimate import Part
 from nooa.llm.limiter import Limiter
-from nooa.llm.types import LLMRequest, LLMResponse, LLMUsage, Text, ToolCall
+from nooa.llm.types import LLMRequest, LLMResponse, LLMUsage, Text, ToolCall, Turn
 from nooa.media import Audio, Image, Video
 
 __all__ = ["LLM", "RetrySettings"]
@@ -80,7 +81,7 @@ def public_endpoint(endpoint: str | None) -> str | None:
 
 
 class LLM:
-    """A model to call: ``model``, ``capabilities``, ``acall`` and ``call``.
+    """A model to call: ``model``, ``capabilities``, ``acall``, ``call`` and ``estimate_tokens``.
 
     ``model`` is the provider model id of the loaded entry (such as
     ``"gpt-5-2025-08"``), for logs and traces.
@@ -94,7 +95,7 @@ class LLM:
     entry's endpoint address; ``None``: the adapter's default address). With
     the adapter's class and ``model`` it makes the ``replay_scope`` the ``LLM``
     sets on every output it returns, also on the partial response of
-    ``OutputLimit`` and ``Refused``. The history rule keeps the provider
+    ``OutputLimit``, ``Refused`` and ``InvalidOutput``. The history rule keeps the provider
     data (``native``, reasoning, produced media) of earlier outputs only
     when their scope is this one, so two ``LLM`` objects read each other's
     provider data only when they use the same adapter class, endpoint and
@@ -103,6 +104,11 @@ class LLM:
     secret in the address reaches the stored history or traces.
 
     ``sleep`` and ``sleep_sync`` wait between retries; tests replace them.
+
+    ``estimate_tokens`` estimates the input tokens of a request, or of some
+    turns and parts; the adapter estimates them (see ``LLMAdapterBase``),
+    synchronously and locally, and calibrates its estimate from the usage
+    of the requests it sends.
 
     The ``LLM`` checks each reply's usage against the ``LLMUsage`` counting
     rule; when the known counts break it, it keeps them as reported and logs
@@ -229,6 +235,29 @@ class LLM:
             self._tag_partial(exc, request)
             raise_as_failure(exc)
 
+    def estimate_tokens(self, items: LLMRequest | Sequence[Turn | Part]) -> int:
+        """The estimated input tokens of a request, or of some turns and parts.
+
+        Synchronous and local by contract: it never awaits and makes no
+        network call or other I/O. For turns and parts the estimate counts
+        only those items, with no per-request or per-message overhead, so it
+        is additive: ``estimate_tokens([a, b]) == estimate_tokens([a]) +
+        estimate_tokens([b])``. A ``str`` part is text (``Content``), and a
+        bare ``str`` given as ``items`` counts as one text part, not as a
+        sequence of characters. A request counts its turns plus its tools and
+        output type; the default estimate adds no overhead to that. An
+        adapter that overrides the estimate may add a request-level overhead
+        (e.g. the framing of the tool list), but only for an ``LLMRequest``,
+        so turns and parts stay additive.
+
+        A request is estimated as given: ``call``/``acall`` first apply the
+        history rule (turns this model can't take are masked, other scopes'
+        provider data left out), so what is sent can be a little smaller.
+        The adapter calibrates against what it actually sent, so the ratio
+        itself is not skewed by that difference.
+        """
+        return self._adapter.estimate_tokens(items)
+
     def _prepare(self, request: LLMRequest) -> LLMRequest:
         """Check the request, then apply the history rule to a copy of it."""
         capabilities = self.capabilities
@@ -272,7 +301,7 @@ class LLM:
         )
 
     def _tag_partial(self, exc: Exception, request: LLMRequest) -> None:
-        """Tag the partial response of a failure (``OutputLimit``, ``Refused``) like a response.
+        """Tag the partial response of a failure (``OutputLimit``, ``Refused``, ``InvalidOutput``) like a response.
 
         The partial loses its tool calls when ``request`` says the model must
         not call one, and keeps its failure type even with no part left.
@@ -337,7 +366,8 @@ def _held_to(request: LLMRequest, response: LLMResponse) -> LLMResponse:
     Some models call a tool even though the request said they must not, so
     their ``ToolCall`` parts are removed from the output. A reply left with
     no answer (no text and no media, only reasoning or nothing) is a
-    ``BadRequest``, not retried.
+    ``BadRequest``, not retried; an answer left that does not fit the
+    request's ``output_type`` is ``InvalidOutput``, as from an adapter.
     """
     if request.tool_use != "must_not":
         return response
@@ -359,5 +389,10 @@ def _held_to(request: LLMRequest, response: LLMResponse) -> LLMResponse:
         try:
             update["parsed"] = request.output_type.model_validate_json("".join(texts))
         except ValidationError as exc:
-            raise BadRequest("the answer does not fit the output type") from exc
+            raise InvalidOutput(
+                f"the answer does not fit {request.output_type.__name__}: "
+                f"{exc.error_count()} validation error(s)",
+                partial=response.model_copy(update=update),
+                validation_error=str(exc),
+            ) from exc
     return response.model_copy(update=update)

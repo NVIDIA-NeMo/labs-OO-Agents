@@ -23,11 +23,11 @@ from pydantic import BaseModel
 
 from nooa import Agent
 from nooa.errors.storage import DeserializationError
+from nooa.llm.testing import fake_llm
 from nooa.storage.markers import snapshotable
 from nooa.storage.serialization import deserialize, serialize
 from nooa.storage.snapshot import AgentSnapshot, StaticContextBlock
 from nooa.storage.snapshot_vars import SnapshotVars
-from nooa.unifiedllm import FakeLLMClient
 
 KINDS = ("dataclass", "pydantic", "dict_class")
 SIDE_EFFECTS: list[str] = []
@@ -322,7 +322,7 @@ class TestNoNewModuleImports:
         assert calls == []
 
 
-class _Holder(Agent, llm=FakeLLMClient()):
+class _Holder(Agent, llm=fake_llm()):
     value: int = 0
 
 

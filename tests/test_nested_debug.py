@@ -6,9 +6,10 @@ import asyncio
 
 from nooa.agent import Agent
 from nooa.decorators import strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.actor import ActorRuntime
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -22,7 +23,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class DebugAgent(Agent, llm=_TEST_LLM):
@@ -46,17 +47,15 @@ async def main():
     print("DEBUGGING NESTED GENERATION RETURN VALUES")
     print("=" * 80)
 
-    fake_llm = FakeLLMClient(
-        scripted_responses=[
-            # Outer method generation
-            _resp("Calling inner"),
-            # Inner method generation
-            _resp("Returning value"),
-        ]
+    scripted_llm = fake_llm(
+        # Outer method generation
+        _resp("Calling inner"),
+        # Inner method generation
+        _resp("Returning value"),
     )
 
     agent_instance = DebugAgent()
-    agent_instance._llm = fake_llm
+    agent_instance._llm = scripted_llm
     _runtime = ActorRuntime(agent=agent_instance)  # noqa: F841
 
     print("\n1. Calling outer method...")
@@ -64,7 +63,7 @@ async def main():
 
     print("\n2. Results:")
     print(f"   - Outer returned: {repr(result)}")
-    print(f"   - LLM call count: {fake_llm.call_count}")
+    print(f"   - LLM call count: {len(scripted_llm.requests)}")
     print(f"   - Trace: {agent_instance.trace}")
 
     print("\n3. Analysis:")

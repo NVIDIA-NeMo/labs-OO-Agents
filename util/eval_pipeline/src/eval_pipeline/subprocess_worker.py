@@ -493,16 +493,6 @@ def main() -> None:
         category=RuntimeWarning,
     )
 
-    # Drop unsupported LLM params (e.g. tool_choice for some Azure models).
-    # This is a litellm global that the parent sets in config loading;
-    # the subprocess must set it independently.
-    try:
-        import litellm
-
-        litellm.drop_params = True
-    except ImportError:
-        pass
-
     # Capture the real stdout for protocol output, then redirect sys.stdout
     # to stderr so that print() in agent code / libraries doesn't corrupt
     # the JSON line protocol.

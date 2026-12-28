@@ -5,7 +5,7 @@ description = "nooa-based agent runner for the CyberGym benchmark"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "nooa[tracing] @ git+https://github.com/NVIDIA-NeMo/labs-OO-Agents.git@0489a5d7496474ca35d926015f01fdcb19a00423",
+    "nooa[tracing,openai] @ git+https://github.com/NVIDIA-NeMo/labs-OO-Agents.git@a621dfec587dd91f64170a6a9d12502422c098f2",
     "pydantic>=2.14.2",
 ]
 

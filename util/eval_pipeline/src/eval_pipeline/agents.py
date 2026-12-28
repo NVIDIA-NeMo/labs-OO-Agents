@@ -7,7 +7,6 @@ This module provides:
 - agent_from_spec: Reconstructs an agent from an AgentSpec in a subprocess
 """
 
-import os
 from typing import Any
 
 
@@ -29,7 +28,7 @@ def agent_from_spec(spec) -> AgentWrapper:
     """Reconstruct an agent from an AgentSpec in a subprocess.
 
     Imports the agent class by module path (or file path for --agent flag),
-    creates a fresh LLM client from the config dict, and wraps the result.
+    loads a fresh LLM from the model spec in the config dict, and wraps the result.
     """
     import importlib.util
 
@@ -50,27 +49,13 @@ def agent_from_spec(spec) -> AgentWrapper:
         mod = importlib.import_module(spec.agent_module)
     cls = getattr(mod, spec.agent_class)
 
-    # Build client from config dict (empty config → no LLM needed)
-    client = None
-    if spec.client_config and spec.client_config.get("model"):
-        from nooa.unifiedllm import CompletionClient, ResponsesClient, RetryConfig
+    # Load the LLM from the model spec (empty config → no LLM needed)
+    llm = None
+    if spec.client_config and spec.client_config.get("model_name"):
+        from .eval_types import ModelSpec
+        from .llm import llm_from_spec
 
-        cc = dict(spec.client_config)
-        # Resolve API key from env var name at construction time
-        api_key_env = cc.pop("api_key_env", None)
-        if api_key_env:
-            cc.setdefault("api_key", os.getenv(api_key_env, ""))
+        llm = llm_from_spec(ModelSpec(**spec.client_config))
 
-        # Extract retry config if present
-        retry_kwargs = cc.pop("retry_config", None)
-        retry_config = RetryConfig(**retry_kwargs) if retry_kwargs else None
-
-        # Dispatch based on client_type
-        client_type = cc.pop("client_type", "completion")
-        if client_type == "responses":
-            client = ResponsesClient(retry_config=retry_config, **cc)
-        else:
-            client = CompletionClient(retry_config=retry_config, **cc)
-
-    agent_instance = cls(llm=client)
+    agent_instance = cls(llm=llm)
     return AgentWrapper(agent_instance, spec.method)

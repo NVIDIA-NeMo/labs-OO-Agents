@@ -15,8 +15,8 @@ from typing import Literal
 
 from nooa.context_blocks import EventBase, Metadata
 from nooa.context_blocks.events import AssistantEvent, ToolCallEvent, UserEvent
+from nooa.llm_types import LLMResponse
 from nooa.storage.sqlite import _CONTEXT_BLOCKS_TYPES, SQLiteEventBackend
-from nooa.unifiedllm import LLMResponse
 
 # ---------------------------------------------------------------------------
 # _CONTEXT_BLOCKS_TYPES sanity

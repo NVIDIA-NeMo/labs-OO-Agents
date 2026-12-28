@@ -16,6 +16,7 @@ import ast
 
 import pytest
 
+from nooa.llm.testing import fake_llm
 from nooa.runtime.code_validator import (
     BlockingCallValidator,
     REPLPolicyValidator,
@@ -25,7 +26,6 @@ from nooa.runtime.code_validator import (
     ValidationError,
     strip_redundant_imports,
 )
-from nooa.unifiedllm import FakeLLMClient
 
 # =============================================================================
 # Fixtures
@@ -85,7 +85,7 @@ def agent_context():
     """
     from nooa.agent import Agent
 
-    class TestAgent(Agent, llm=FakeLLMClient()):
+    class TestAgent(Agent, llm=fake_llm()):
         async def process(self) -> dict:
             """Process something."""
             ...
@@ -962,7 +962,7 @@ class TestREPLPolicyValidator:
             # Create a mock agent class to test against
             from nooa.agent import Agent
 
-            class TestAgent(Agent, llm=FakeLLMClient()):
+            class TestAgent(Agent, llm=fake_llm()):
                 async def fetch_data(self):
                     return []
 
@@ -1055,7 +1055,7 @@ result = helper(self, 5)
             """Correctly awaited async method calls are allowed."""
             from nooa.agent import Agent
 
-            class TestAgent(Agent, llm=FakeLLMClient()):
+            class TestAgent(Agent, llm=fake_llm()):
                 async def fetch_data(self):
                     return []
 
@@ -1071,7 +1071,7 @@ result = helper(self, 5)
             """Async methods in gather patterns don't need individual await."""
             from nooa.agent import Agent
 
-            class TestAgent(Agent, llm=FakeLLMClient()):
+            class TestAgent(Agent, llm=fake_llm()):
                 async def process(self, item):
                     return item * 2
 
@@ -1091,7 +1091,7 @@ results = await asyncio.gather(*tasks)
             """Async methods in generator expressions for gather are allowed."""
             from nooa.agent import Agent
 
-            class TestAgent(Agent, llm=FakeLLMClient()):
+            class TestAgent(Agent, llm=fake_llm()):
                 async def process(self, item):
                     return item * 2
 
@@ -1216,7 +1216,7 @@ while True:
         """Awaiting a sync method is unnecessary and wastes tokens."""
         from nooa.agent import Agent
 
-        class TestAgent(Agent, llm=FakeLLMClient()):
+        class TestAgent(Agent, llm=fake_llm()):
             def sync_method(self):
                 """A synchronous method."""
                 return 42
@@ -1449,7 +1449,7 @@ class TestClassAssignmentValidator:
             """Validator blocks: ClassName.method = value"""
             from nooa.agent import Agent
 
-            class TestAgent(Agent, llm=FakeLLMClient()):
+            class TestAgent(Agent, llm=fake_llm()):
                 async def process(self) -> dict:
                     """Process something."""
                     ...
@@ -1466,7 +1466,7 @@ class TestClassAssignmentValidator:
             """Validator blocks factory function that assigns to class."""
             from nooa.agent import Agent
 
-            class TestAgent(Agent, llm=FakeLLMClient()):
+            class TestAgent(Agent, llm=fake_llm()):
                 async def process(self) -> dict:
                     """Process something."""
                     ...
@@ -1490,12 +1490,12 @@ TestAgent.process = _make_method()
             """Validator blocks assignment to sub-agent classes."""
             from nooa.agent import Agent
 
-            class ChildAgent(Agent, llm=FakeLLMClient()):
+            class ChildAgent(Agent, llm=fake_llm()):
                 async def work(self) -> str:
                     """Do work."""
                     ...
 
-            class ParentAgent(Agent, llm=FakeLLMClient()):
+            class ParentAgent(Agent, llm=fake_llm()):
                 async def process(self) -> dict:
                     """Process something."""
                     ...
@@ -1515,7 +1515,7 @@ TestAgent.process = _make_method()
             """Validator blocks augmented assignment to class attributes."""
             from nooa.agent import Agent
 
-            class TestAgent(Agent, llm=FakeLLMClient()):
+            class TestAgent(Agent, llm=fake_llm()):
                 counter = 0
 
                 async def process(self) -> dict:
@@ -1547,12 +1547,12 @@ TestAgent.process = _make_method()
             """Validator blocks assignment to parent classes via MRO."""
             from nooa.agent import Agent
 
-            class BaseAgent(Agent, llm=FakeLLMClient()):
+            class BaseAgent(Agent, llm=fake_llm()):
                 async def base_method(self) -> str:
                     """Base method."""
                     ...
 
-            class ChildAgent(BaseAgent, llm=FakeLLMClient()):
+            class ChildAgent(BaseAgent, llm=fake_llm()):
                 async def process(self) -> dict:
                     """Process something."""
                     ...
@@ -1674,10 +1674,10 @@ result.value = 42
             """setattr on sub-agent classes must also be rejected."""
             from nooa.agent import Agent
 
-            class ChildAgent(Agent, llm=FakeLLMClient()):
+            class ChildAgent(Agent, llm=fake_llm()):
                 async def work(self) -> str: ...
 
-            class ParentAgent(Agent, llm=FakeLLMClient()):
+            class ParentAgent(Agent, llm=fake_llm()):
                 async def process(self) -> dict: ...
 
             # Assign after class definition to avoid NameError

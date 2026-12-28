@@ -6,9 +6,9 @@ Every call records its ``Task``; Atom's view leaves a repeated one out of a
 request while an identical earlier one is still in the history.
 """
 
-import json
 from types import SimpleNamespace
 
+from atom_test_agents import CellLLM, python_cell
 from nooa_atom.agent.base import _ATOM_VIEW
 from nooa_atom.agent.task_message import once_per_prompt
 
@@ -17,7 +17,6 @@ from nooa.config import CodeActConfig
 from nooa.default_context_view import CodeActV2View
 from nooa.events import LLMResponse, Task
 from nooa.strategies.codeact_v2 import CodeActV2
-from nooa.unifiedllm import FakeLLMClient, ToolCall
 
 MARKER = "Follow the long standing instructions of this method."
 HEADER = "## Task: handle"
@@ -31,13 +30,7 @@ print("collapsed")
 
 
 def _cell(call_id: str, code: str) -> LLMResponse:
-    return LLMResponse(
-        content="",
-        tool_calls=(
-            ToolCall(id=call_id, name="python_cell", arguments=json.dumps({"code": code})),
-        ),
-        finish_reason="tool_calls",
-    )
+    return python_cell(code, call_id)
 
 
 def _finish(call_id: str) -> LLMResponse:
@@ -57,7 +50,7 @@ class _TagSpy(CodeActV2):
 
 
 def _agent(responses, view=_ATOM_VIEW):
-    llm = FakeLLMClient(scripted_responses=responses)
+    llm = CellLLM(responses)
 
     class TurnAgent(Agent, llm=llm):
         @strategy(_TagSpy(config=CodeActConfig(prefill=None)), context_view=view)

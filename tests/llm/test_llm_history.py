@@ -10,6 +10,7 @@ from nooa.llm import (
     Capabilities,
     Input,
     Instructions,
+    LLMAdapterBase,
     LLMRequest,
     LLMResponse,
     MediaSupport,
@@ -35,7 +36,7 @@ EVERYTHING = Capabilities(
 )
 
 
-class Recorder:
+class Recorder(LLMAdapterBase):
     """Adapter that answers "ok" and keeps what it was sent."""
 
     def __init__(self, capabilities: Capabilities) -> None:

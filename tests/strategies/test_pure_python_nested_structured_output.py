@@ -10,8 +10,9 @@ method decorated with @strategy(PredictStrategy()) in the same turn.
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 @pytest.mark.asyncio
@@ -55,7 +56,7 @@ return summaries''',
         ),
     ]
 
-    llm = FakeLLMClient(scripted_responses=responses)
+    llm = fake_llm(*responses)
 
     class SummarizeBatchAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -69,7 +70,7 @@ return summaries''',
 
     # Verify
     assert result == ["Document summary"]
-    assert llm.call_count == 2  # One for parent, one for nested helper
+    assert len(llm.requests) == 2  # One for parent, one for nested helper
     # helpers are plain callables, never attached to the agent.
     assert not hasattr(agent_instance, "_summarize_doc")
 
@@ -117,7 +118,7 @@ return results''',
         ),
     ]
 
-    llm = FakeLLMClient(scripted_responses=responses)
+    llm = fake_llm(*responses)
 
     class BatchProcessor(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -129,4 +130,4 @@ return results''',
     result = await agent_instance.process_batch(["a", "b", "c"])
 
     assert result == ["processed_a", "processed_b", "processed_c"]
-    assert llm.call_count == 4  # 1 parent + 3 nested calls
+    assert len(llm.requests) == 4  # 1 parent + 3 nested calls

@@ -1245,6 +1245,7 @@ def _llm_call_attributes(
         # The served response id: joins this span to provider and Gym records.
         attrs["gen_ai.response.id"] = raw_id
 
+    # The reasoning level the LLM was loaded with (None: the model's default).
     level = getattr(llm_client, "reasoning_level", None)
     attrs["nooa.llm.reasoning.level"] = str(level) if level is not None else "default"
     if exception_type:
@@ -1262,19 +1263,22 @@ def _llm_call_attributes(
     reasoning_tokens = 0
     attrs["nooa.llm.usage_reported"] = usage is not None
     if usage is not None:
-        reasoning_tokens = int(getattr(usage, "reasoning_tokens", 0) or 0)
+        reported_reasoning = getattr(usage, "reasoning_tokens", None)
+        reasoning_tokens = int(reported_reasoning or 0)
         token_attrs = {
             SpanAttributes.LLM_TOKEN_COUNT_PROMPT: usage.input_tokens,
             SpanAttributes.LLM_TOKEN_COUNT_COMPLETION: usage.output_tokens,
             SpanAttributes.LLM_TOKEN_COUNT_TOTAL: usage.total_tokens,
             "llm.token_count.prompt_details.cache_read": usage.cached_input_tokens,
             "llm.token_count.prompt_details.cache_write": usage.cache_write_input_tokens,
-            "llm.token_count.completion_details.reasoning": reasoning_tokens,
+            "llm.token_count.completion_details.reasoning": reported_reasoning,
             "gen_ai.usage.input_tokens": usage.input_tokens,
             "gen_ai.usage.output_tokens": usage.output_tokens,
         }
+        # A count the provider did not report is left off the span, not set to 0.
         for key, value in token_attrs.items():
-            attrs[key] = int(value or 0)
+            if value is not None:
+                attrs[key] = int(value)
         if usage.cost_usd:
             attrs["llm.cost.total"] = float(usage.cost_usd)
 

@@ -45,7 +45,7 @@ _USER_SKILL_DIRS = (
     Path(".claude/skills"),
     Path(".claude/commands"),
 )
-_LLM_CONFIG = Path(".nooa/llm_config.yaml")
+_MODEL_CONFIG = Path(".nooa/model_config.yaml")
 
 
 def load_skills_dirs(
@@ -98,7 +98,7 @@ def untrusted_workspace_notice(workspace: str | Path) -> str | None:
 
     None when it is trusted, or has none of its own: no skill directory that
     ``load_skills_dirs`` leaves out, nothing in ``.nooa/skills`` and no
-    ``.nooa/llm_config.yaml``.
+    ``.nooa/model_config.yaml``.
     """
     root = Path(workspace).expanduser().resolve()
     if is_trusted(root):
@@ -112,7 +112,7 @@ def untrusted_workspace_notice(workspace: str | Path) -> str | None:
     parts = []
     if off or has_saved:
         parts.append("skills")
-    if (root / _LLM_CONFIG).is_file():
+    if (root / _MODEL_CONFIG).is_file():
         parts.append("model settings")
     return untrusted_notice(root, " and ".join(parts)) if parts else None
 

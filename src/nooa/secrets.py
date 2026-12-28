@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Load API keys from ``secrets.yaml`` into ``os.environ``, and save new ones.
 
-Secrets live in ``secrets.yaml`` next to ``llm_config.yaml`` and
+Secrets live in ``secrets.yaml`` next to ``model_config.yaml`` and
 ``settings.yaml``, in the same directories, and are found through the same
 :func:`nooa.layered_config.load_layered_yaml` helper.
 
@@ -13,7 +13,7 @@ Schema — a single ``env:`` mapping of env-var name → value::
       NVIDIA_INFERENCE_API_KEY: sk-...
       ANTHROPIC_API_KEY: sk-ant-...
 
-This matches how model entries in ``llm_config.yaml`` name their key
+This matches how model entries in ``model_config.yaml`` name their key
 (``api_key_env: NVIDIA_INFERENCE_API_KEY``): the model entry names the
 environment variable, and the variable holds the secret.
 

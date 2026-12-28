@@ -13,6 +13,7 @@ from nooa.llm import (
     CallTimeout,
     ConfigError,
     ContextExceeded,
+    InvalidOutput,
     MediaLimit,
     MediaRejected,
     ModelError,
@@ -32,6 +33,7 @@ CLASSES = (
     MediaRejected,
     OutputLimit,
     Refused,
+    InvalidOutput,
     BadRequest,
     AuthError,
     ConfigError,
@@ -107,6 +109,28 @@ def test_media_limit_carries_the_stated_count():
         MediaLimit("x", limit=-1)
 
 
+def test_context_exceeded_carries_the_stated_sizes():
+    failure = ContextExceeded("too long", prompt_tokens=270_000, context_window=262_144)
+    assert (failure.prompt_tokens, failure.context_window) == (270_000, 262_144)
+    plain = ContextExceeded("too long")
+    assert (plain.prompt_tokens, plain.context_window) == (None, None)
+    assert repr(plain) == "ContextExceeded('too long')"
+    assert repr(failure) == (
+        "ContextExceeded('too long', prompt_tokens=270000, context_window=262144)"
+    )
+    restored = pickle.loads(pickle.dumps(ContextExceeded("x", prompt_tokens=5, retry_after=1.0)))
+    assert (type(restored), restored.prompt_tokens, restored.context_window) == (
+        ContextExceeded,
+        5,
+        None,
+    )
+    assert restored.retry_after == 1.0
+    with pytest.raises(ValueError):
+        ContextExceeded("x", prompt_tokens=-1)
+    with pytest.raises(ValueError):
+        ContextExceeded("x", context_window=-1)
+
+
 def test_can_chain_the_original_error():
     try:
         try:
@@ -138,7 +162,17 @@ def test_refused_carries_reason_and_partial_response():
     assert bare.reason is None and bare.partial is None
 
 
-@pytest.mark.parametrize("cls", [OutputLimit, Refused])
+def test_invalid_output_carries_the_reply_and_the_validation_message():
+    partial = _partial()
+    failure = InvalidOutput("does not fit", partial=partial, validation_error="city: missing")
+    assert (failure.partial, failure.validation_error) == (partial, "city: missing")
+    bare = InvalidOutput("does not fit")
+    assert bare.partial is None and bare.validation_error == ""
+    restored = pickle.loads(pickle.dumps(failure))
+    assert restored.validation_error == "city: missing"
+
+
+@pytest.mark.parametrize("cls", [OutputLimit, Refused, InvalidOutput])
 def test_pickle_keeps_the_partial_response_without_the_raw_one(cls):
     failure = cls("stopped", partial=_partial(raw=lambda: None), retry_after=3.0)
     restored = pickle.loads(pickle.dumps(failure))
