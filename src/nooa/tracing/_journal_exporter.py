@@ -70,15 +70,15 @@ class JournalExporter(SpanExporter):
         ``_Destination`` refcount only helps when the *same* callback
         is shared).
         """
-        import litellm
-
         from nooa.tracing._litellm_journal import (
             _INSTALL_LOCK,
             MessageJournalCallback,
+            _journal_callbacks,
         )
 
         with _INSTALL_LOCK:
-            for cb in litellm.callbacks:
+            callbacks = _journal_callbacks()
+            for cb in callbacks:
                 # FileMessageJournalCallback subclasses MessageJournalCallback
                 # to reuse normalization, but is a different sink.  Match the
                 # exact class so exporter construction order cannot mix them.
@@ -87,7 +87,7 @@ class JournalExporter(SpanExporter):
                     return cb
 
             cb = MessageJournalCallback(self._base_url)
-            litellm.callbacks.append(cb)
+            callbacks.append(cb)
             return cb
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
@@ -107,9 +107,11 @@ class JournalExporter(SpanExporter):
         about-to-hit-zero, decide to install a fresh callback, while we're
         still in the middle of the rewrite).
         """
-        import litellm
-
-        from nooa.tracing._litellm_journal import _INSTALL_LOCK, flush_pending
+        from nooa.tracing._litellm_journal import (
+            _INSTALL_LOCK,
+            _remove_journal_callback,
+            flush_pending,
+        )
 
         # Join the journal callback's daemon-thread POSTs before tearing
         # down. OTel's built-in atexit hook calls ``TracerProvider.shutdown``
@@ -122,7 +124,7 @@ class JournalExporter(SpanExporter):
         with _INSTALL_LOCK:
             self._callback.remove_destination(self._base_url)
             if not self._callback.has_destinations():
-                litellm.callbacks = [c for c in litellm.callbacks if c is not self._callback]
+                _remove_journal_callback(self._callback)
 
         self._span_exporter.shutdown()
 

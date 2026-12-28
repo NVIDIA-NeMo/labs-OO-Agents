@@ -193,26 +193,6 @@ def register_harness_metrics_extension[E: HarnessMetricsExtension](cls: type[E])
     return cls
 
 
-# unifiedllm metric events a package records, by event name (see register_llm_metric_event).
-_LLM_METRIC_EVENTS: dict[str, Callable[[HarnessMetrics, Any], None]] = {}
-
-
-def register_llm_metric_event(event: str, handler: Callable[[HarnessMetrics, Any], None]) -> None:
-    """Record unifiedllm metric event ``event`` with ``handler(metrics, detail)``.
-
-    unifiedllm reports events by name through a callback (it does not import the
-    runtime); the session's bridge passes the core events to :class:`HarnessMetrics`
-    and every other event to the handler registered here, typically one that
-    records on the package's extension. Registering ``event`` again replaces it.
-    """
-    _LLM_METRIC_EVENTS[event] = handler
-
-
-def llm_metric_event_handler(event: str) -> Callable[[HarnessMetrics, Any], None] | None:
-    """The handler registered for unifiedllm metric ``event``, or None."""
-    return _LLM_METRIC_EVENTS.get(event)
-
-
 # ── HarnessMetrics ──────────────────────────────────────────────────
 
 
@@ -270,31 +250,9 @@ class HarnessMetrics(BaseModel):
     validation_errors: list[ErrorRecord] = Field(default_factory=list)
     predict_retries: list[str] = Field(default_factory=list)
     block_syntax_errors: list[str] = Field(default_factory=list)
-    llm_api_errors: list[str] = Field(default_factory=list)
 
-    # ── Content/Reasoning (from unifiedllm via callback) ──
-    think_tags_extracted: int = 0
-    malformed_think_tag_fixed: int = 0
+    # ── Content/Reasoning ──
     content_to_reasoning_fallback: int = 0
-    reasoning_as_structured_output: int = 0
-
-    # ── JSON Cleanup (from unifiedllm via callback) ──
-    json_fence_removed: int = 0
-    json_control_chars_removed: int = 0
-    json_escape_fixed: int = 0
-    json_nested_extraction: int = 0
-    json_double_decoded: int = 0
-
-    # ── LLM Admission (from unifiedllm via callback) ──
-    llm_queue_admissions: int = 0
-    llm_queue_queued: int = 0
-    llm_queue_call_cap_rejections: int = 0
-    llm_queue_full_rejections: int = 0
-    llm_queue_timeouts: int = 0
-    llm_queue_cancellations: int = 0
-    llm_queue_unavailable_errors: int = 0
-    llm_queue_max_depth: int = 0
-    llm_queue_wait: TimingStat = Field(default_factory=TimingStat)
 
     # ── Code Execution ──
     exec_python_total: int = 0
@@ -383,7 +341,7 @@ class HarnessMetrics(BaseModel):
     # Method names follow a consistent pattern: match the field name
     # in singular form so call sites read clearly and are greppable.
     #   hm.fence_removal("```python")  →  appends to fence_removals
-    #   hm.think_tag_extracted()       →  increments think_tags_extracted
+    #   hm.predict_retry("...")        →  appends to predict_retries
 
     # Code Sanitization
     def fence_removal(self, detail: str) -> None:
@@ -490,66 +448,10 @@ class HarnessMetrics(BaseModel):
     def block_syntax_error(self, detail: str) -> None:
         self._append(self.block_syntax_errors, detail)
 
-    def llm_api_error(self, detail: str) -> None:
-        self._append(self.llm_api_errors, detail)
-
-    # Content/Reasoning (dispatched from unifiedllm callback)
+    # Content/Reasoning
     # Note: methods use record_ prefix to avoid Pydantic field/method name collisions.
-    def record_think_tag_extracted(self) -> None:
-        self.think_tags_extracted += 1
-
-    def record_malformed_think_tag(self) -> None:
-        self.malformed_think_tag_fixed += 1
-
     def record_content_to_reasoning_fallback(self) -> None:
         self.content_to_reasoning_fallback += 1
-
-    def record_reasoning_as_structured_output(self) -> None:
-        self.reasoning_as_structured_output += 1
-
-    # JSON Cleanup (dispatched from unifiedllm callback)
-    def record_json_fence_removed(self) -> None:
-        self.json_fence_removed += 1
-
-    def record_json_control_chars_removed(self) -> None:
-        self.json_control_chars_removed += 1
-
-    def record_json_escape_fixed(self) -> None:
-        self.json_escape_fixed += 1
-
-    def record_json_nested_extraction(self) -> None:
-        self.json_nested_extraction += 1
-
-    def record_json_double_decoded(self) -> None:
-        self.json_double_decoded += 1
-
-    # LLM admission (dispatched from unifiedllm callback)
-    def record_llm_queue(self, detail: Any) -> None:
-        """Accumulate admission outcomes, keeping rejected attempts out of admissions."""
-        if not isinstance(detail, dict):
-            return
-        outcome = detail.get("outcome")
-        if outcome in ("immediate", "admitted_after_wait"):
-            self.llm_queue_admissions += 1
-        elif outcome == "call_cap":
-            self.llm_queue_call_cap_rejections += 1
-        elif outcome == "queue_full":
-            self.llm_queue_full_rejections += 1
-        elif outcome == "timeout":
-            self.llm_queue_timeouts += 1
-        elif outcome == "cancelled":
-            self.llm_queue_cancellations += 1
-        elif outcome == "unavailable":
-            self.llm_queue_unavailable_errors += 1
-
-        if detail.get("queued") is True:
-            self.llm_queue_queued += 1
-        queue_depth = detail.get("queue_depth")
-        if isinstance(queue_depth, int) and not isinstance(queue_depth, bool):
-            self.llm_queue_max_depth = max(self.llm_queue_max_depth, queue_depth)
-        wait_s = detail.get("wait_s")
-        if isinstance(wait_s, int | float) and not isinstance(wait_s, bool):
-            self.llm_queue_wait.record(float(wait_s))
 
     # Code Execution
     def exec_python(self, *, success: bool) -> None:
@@ -1057,129 +959,12 @@ _SPAN_SCHEMA: tuple[SchemaEntry, ...] = (
         lambda m: m.block_syntax_errors,
         True,
     ),
-    SchemaEntry(
-        "harness.llm_api_error.count",
-        "LLM API errors",
-        "Error Recovery",
-        lambda m: len(m.llm_api_errors),
-    ),
-    SchemaEntry(
-        "harness.llm_api_error.details",
-        "LLM API error details",
-        "Error Recovery",
-        lambda m: m.llm_api_errors,
-        True,
-    ),
     # Content/Reasoning
-    SchemaEntry(
-        "harness.think_tags_extracted",
-        "Think tags extracted",
-        "Content/Reasoning",
-        lambda m: m.think_tags_extracted,
-    ),
-    SchemaEntry(
-        "harness.malformed_think_tag_fixed",
-        "Malformed think tag fixed",
-        "Content/Reasoning",
-        lambda m: m.malformed_think_tag_fixed,
-    ),
     SchemaEntry(
         "harness.content_to_reasoning_fallback",
         "Content-to-reasoning fallback",
         "Content/Reasoning",
         lambda m: m.content_to_reasoning_fallback,
-    ),
-    SchemaEntry(
-        "harness.reasoning_as_structured_output",
-        "Reasoning as structured output",
-        "Content/Reasoning",
-        lambda m: m.reasoning_as_structured_output,
-    ),
-    # JSON Cleanup
-    SchemaEntry(
-        "harness.json_fence_removed",
-        "JSON fence removed",
-        "JSON Cleanup",
-        lambda m: m.json_fence_removed,
-    ),
-    SchemaEntry(
-        "harness.json_control_chars_removed",
-        "JSON control chars removed",
-        "JSON Cleanup",
-        lambda m: m.json_control_chars_removed,
-    ),
-    SchemaEntry(
-        "harness.json_escape_fixed",
-        "JSON escape fixed",
-        "JSON Cleanup",
-        lambda m: m.json_escape_fixed,
-    ),
-    SchemaEntry(
-        "harness.json_nested_extraction",
-        "JSON nested extraction",
-        "JSON Cleanup",
-        lambda m: m.json_nested_extraction,
-    ),
-    SchemaEntry(
-        "harness.json_double_decoded",
-        "JSON double-decoded",
-        "JSON Cleanup",
-        lambda m: m.json_double_decoded,
-    ),
-    # LLM Admission
-    SchemaEntry(
-        "harness.llm_queue.admissions",
-        "Admitted provider attempts",
-        "LLM Admission",
-        lambda m: m.llm_queue_admissions,
-    ),
-    SchemaEntry(
-        "harness.llm_queue.queued",
-        "Queued provider attempts",
-        "LLM Admission",
-        lambda m: m.llm_queue_queued,
-    ),
-    SchemaEntry(
-        "harness.llm_queue.call_cap_rejections",
-        "Admission call-cap rejections",
-        "LLM Admission",
-        lambda m: m.llm_queue_call_cap_rejections,
-    ),
-    SchemaEntry(
-        "harness.llm_queue.full_rejections",
-        "Admission queue-full rejections",
-        "LLM Admission",
-        lambda m: m.llm_queue_full_rejections,
-    ),
-    SchemaEntry(
-        "harness.llm_queue.timeouts",
-        "Admission timeouts",
-        "LLM Admission",
-        lambda m: m.llm_queue_timeouts,
-    ),
-    SchemaEntry(
-        "harness.llm_queue.cancellations",
-        "Admission cancellations",
-        "LLM Admission",
-        lambda m: m.llm_queue_cancellations,
-    ),
-    SchemaEntry(
-        "harness.llm_queue.unavailable_errors",
-        "Admission unavailable errors",
-        "LLM Admission",
-        lambda m: m.llm_queue_unavailable_errors,
-    ),
-    SchemaEntry(
-        "harness.llm_queue.max_depth",
-        "Maximum admission queue depth",
-        "LLM Admission",
-        lambda m: m.llm_queue_max_depth,
-    ),
-    *_timing_schema_entries(
-        "harness.llm_queue.wait",
-        "Admission queue wait",
-        "LLM Admission",
-        lambda m: m.llm_queue_wait,
     ),
     # Code Execution
     SchemaEntry(

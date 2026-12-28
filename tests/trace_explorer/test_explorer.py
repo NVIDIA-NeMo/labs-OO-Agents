@@ -1811,3 +1811,104 @@ class TestHarnessTelemetryUnknownKeys:
         other = text.split("  Other\n", 1)[1]
         assert "shell_busy_rejected.count:" in other and " 2" in other
         assert "fence_removal" not in other
+
+
+# =============================================================================
+# llm_call spans (native adapters)
+# =============================================================================
+
+
+def _llm_call_span(span_id: str, parent: str, gen_id: str, start: int, end: int) -> dict:
+    return {
+        "name": "llm_call",
+        "spanId": span_id,
+        "parentSpanId": parent,
+        "startTimeUnixNano": str(start),
+        "endTimeUnixNano": str(end),
+        "attributes": _otlp_attrs(
+            {
+                "openinference.span.kind": "CHAIN",
+                "agent.name": "UsageAgent",
+                "generation.id": gen_id,
+                "llm.model_name": "native-model",
+                "llm.token_count.prompt": 120,
+                "llm.token_count.completion": 30,
+                "llm.token_count.total": 150,
+            }
+        ),
+        "status": {"code": 1},
+        "events": [],
+    }
+
+
+def _usage_trace(with_acompletion: bool) -> list[dict]:
+    gen_id = "11111111-2222-3333-4444-555555555555"
+    agent = make_agent_span(
+        span_id="aaaaaaaaaaaaaaaa",
+        agent_name="UsageAgent",
+        method_name="run",
+        start_time=1000000000,
+        end_time=2000000000,
+        result="ok",
+    )
+    gen = {
+        "name": "generation",
+        "spanId": "bbbbbbbbbbbbbbbb",
+        "parentSpanId": "aaaaaaaaaaaaaaaa",
+        "startTimeUnixNano": "1100000000",
+        "endTimeUnixNano": "1900000000",
+        "attributes": _otlp_attrs(
+            {
+                "openinference.span.kind": "CHAIN",
+                "agent.name": "UsageAgent",
+                "agent.method": "run",
+                "generation.strategy": "CODEACT",
+                "generation.id": gen_id,
+            }
+        ),
+        "status": {"code": 1},
+        "events": [],
+    }
+    spans = [
+        agent,
+        gen,
+        _llm_call_span("cccccccccccccccc", gen["spanId"], gen_id, 1200000000, 1500000000),
+    ]
+    if with_acompletion:
+        spans.append(
+            make_llm_span(
+                span_id="dddddddddddddddd",
+                parent_span_id=gen["spanId"],
+                messages=[("user", "hi")],
+                response="hello",
+                tool_calls=[],
+                start_time=1250000000,
+                end_time=1450000000,
+            )
+        )
+    return spans
+
+
+class TestLlmCallSpans:
+    """Native adapters record an LLM call only as an ``llm_call`` span."""
+
+    async def test_an_llm_call_span_is_an_llm_turn_with_its_usage(self):
+        trace_file = create_trace_file(_usage_trace(with_acompletion=False))
+        try:
+            trace = await TraceExplorer.from_file(trace_file)
+            turns = [t for t in trace.sessions[0].turns if isinstance(t, LLMTurn)]
+            assert len(turns) == 1
+            assert turns[0].token_counts == {"prompt": 120, "completion": 30, "total": 150}
+            assert turns[0].model == "native-model"
+        finally:
+            trace_file.unlink()
+
+    async def test_the_same_call_recorded_by_acompletion_is_counted_once(self):
+        trace_file = create_trace_file(_usage_trace(with_acompletion=True))
+        try:
+            trace = await TraceExplorer.from_file(trace_file)
+            turns = [t for t in trace.sessions[0].turns if isinstance(t, LLMTurn)]
+            assert len(turns) == 1
+            assert turns[0].span_id == "dddddddddddddddd"  # the provider span, with messages
+        finally:
+            trace_file.unlink()

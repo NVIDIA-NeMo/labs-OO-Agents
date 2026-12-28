@@ -10,10 +10,10 @@ import os  # noqa: F401
 import sys  # agentdoc: hide  # noqa: F401
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class AgentHideMultiple(Agent, llm=FakeLLMClient()):
+class AgentHideMultiple(Agent, llm=fake_llm()):
     """Agent with multiple hide patterns."""
 
     def run(self):

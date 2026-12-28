@@ -379,9 +379,9 @@ class TestInheritedUnannotatedAgentAttrs:
 
     def test_agent_subclass_inherits_bare_tool_attrs(self):
         from nooa import Agent
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        fake_llm = FakeLLMClient([])
+        scripted_llm = fake_llm()
 
         class _Shell:
             """Stand-in for ShellTools."""
@@ -389,7 +389,7 @@ class TestInheritedUnannotatedAgentAttrs:
         class _Todos:
             """Stand-in for TodoManager."""
 
-        class BaseAgent(Agent, llm=fake_llm):
+        class BaseAgent(Agent, llm=scripted_llm):
             shell = _Shell()
             todos = _Todos()
 

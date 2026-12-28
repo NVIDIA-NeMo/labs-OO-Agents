@@ -4,7 +4,7 @@
 
 The cached renderer splits an agent's system blocks into a static, cacheable
 prefix and the *live context*: blocks re-evaluated every turn (``state``,
-``todo_status``, ``context_usage``, anything from ``set_dynamic``).
+``todo_status``, ``context_usage``, user ``Context(expr=...)`` blocks).
 
 A :data:`LiveContextPolicy` is one of three kinds, each carrying only the
 parameters it reads:

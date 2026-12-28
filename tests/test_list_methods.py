@@ -5,11 +5,11 @@
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class SimpleAgent(Agent, llm=_TEST_LLM):

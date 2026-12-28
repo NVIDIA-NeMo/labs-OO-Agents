@@ -3,7 +3,8 @@
 """Agent-facing MCP per-server tool base and factory.
 
 Dynamic per-server tool classes inherit from MCPTool. Each instance keeps its own sessions with
-its server, opened through its client (a token refresh replaces the client; copies share it).
+its server, opened through its client (copies share it). An OAuth client's provider (the MCP
+SDK's ``OAuthClientProvider``, ``nooa.mcp.auth``) refreshes its token within the request.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import contextlib
 import contextvars
 import copy
 import enum
+import functools
 import inspect
 import json
 import logging
@@ -29,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol, assert_never
+from urllib.parse import urlsplit
 
 import anyio
 import httpx2
@@ -36,8 +39,14 @@ import mcp.client.stdio as sdk_stdio
 from mcp.shared.exceptions import MCPError
 from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT, PaginatedRequestParams
 
+from .auth import (
+    DEFAULT_REDIRECT_URI,
+    BrowserSignIn,
+    FileTokenStorage,
+    SignInRequired,
+    oauth_provider,
+)
 from .client import SessionExpired, create_mcp_client
-from .oauth import handle_mcp_oauth
 
 _MAX_MCP_TOOL_DISCOVERY_PAGES = 10_000
 _DEFAULT_MCP_TOOL_DISCOVERY_TIMEOUT = timedelta(minutes=5)
@@ -634,8 +643,7 @@ def _make_dynamic_class(
         "_tool_method_names",
         "_tool_output_schemas",
         "_tool_read_only",
-        "_server_name",  # these three: what MCPTool.__init__ sets on the instance
-        "_refresh_ctx",
+        "_server_name",  # these two: what MCPTool.__init__ sets on the instance
         "_session_owner",
         *dir(MCPTool),
     }
@@ -702,6 +710,20 @@ logger = logging.getLogger(__name__)
 
 # How long a failed call waits for its session's holder to report why the session ended.
 _OWNER_REPORT_SECONDS = 2.0
+# A call to an HTTP session (SSE or streamable HTTP; stdio is never pinged: a dead process shows
+# as "Connection closed") idle longer than this (no call in flight and none ended since) waits
+# for a ping first: a transport may have lost an idle session and told nobody. Only a ping that
+# fails as a broken transport (``_breaks_session``) ends the session, and the call, not sent yet,
+# goes to a new one. A ping with no answer within ``_PING_SECONDS`` keeps it (a busy server is
+# alive): the calls go out on it, under their own timeout. A server's error answer to a ping (it
+# may not know ``ping``) keeps it too. A ping whose HTTP 401 the client's auth flow took over
+# (``SessionWatch.refused``: a refresh, perhaps a person's sign-in) has no deadline, as an opening
+# has none: its callers or a close end it.
+_IDLE_PING_SECONDS = 60.0
+_PING_SECONDS = 10.0
+# A legacy SSE session idle this long is pinged in the background, so that its stream does not
+# go quiet for the SDK's ``sse_read_timeout`` (5 minutes), which ends it. The same rules apply.
+_KEEPALIVE_SECONDS = 120.0
 # How long a close waits at least for a session to close before it cancels the teardown
 # (``_close_seconds``).
 _CLOSE_SECONDS = 5.0
@@ -744,13 +766,22 @@ class MCPCallNotSent(ConnectionError, RuntimeError):
 class MCPCallOutcomeUnknown(ConnectionError, RuntimeError):
     """A tool call was sent and failed without an answer: it may have run, and is not repeated."""
 
-    def __init__(self, server: str, tool: str, cause: str | BaseException) -> None:
+    def __init__(
+        self, server: str, tool: str, cause: str | BaseException, *, broke: bool = False
+    ) -> None:
         details = cause if isinstance(cause, str) else _describe_exceptions([cause])
         if isinstance(cause, MCPError) and cause.error.code == REQUEST_TIMEOUT:
             details += "; it may still be running, and the session goes on"
+        # ``broke``: the call's session ended under it (and takes no further call).
+        reachable = (
+            " The server is probably still reachable: the next call opens a new session."
+            if broke
+            else ""
+        )
         super().__init__(
             f"MCP server {server!r}: the call to {tool!r} failed ({details}); its outcome is "
-            "unknown, so it was not repeated. Check whether it took effect before calling it again."
+            f"unknown, so it was not repeated.{reachable} Check whether it took effect before "
+            "calling it again."
         )
         if isinstance(cause, BaseException):
             self.__cause__ = cause
@@ -821,6 +852,8 @@ class Session(Protocol):
     """The part of the MCP SDK's ``ClientSession`` a session owner uses."""
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any: ...
+
+    async def send_ping(self) -> Any: ...
 
 
 class Client(Protocol):
@@ -912,6 +945,16 @@ class _CallFinished:
 
 
 @dataclass(frozen=True, eq=False)
+class _Pinged:
+    """The ping of ``conn``'s idle session ended (``ping``: its task, ``_ping``), or, ``late``,
+    reached its deadline (``_PING_SECONDS``) unanswered."""
+
+    conn: _Conn
+    ping: asyncio.Task[BaseException | None]
+    late: bool = False
+
+
+@dataclass(frozen=True, eq=False)
 class _Refreshed:
     """The token refresh after ``refusal`` ended: the client to open on, or None if it failed."""
 
@@ -919,7 +962,14 @@ class _Refreshed:
     refusal: BaseException
 
 
-_Event = _CallCancelled | _Opened | _SessionLeft | _CallFinished | _Refreshed
+@dataclass(frozen=True, eq=False)
+class _KeepAlive:
+    """``conn``'s legacy SSE session may be idle long enough for a background ping."""
+
+    conn: _Conn
+
+
+_Event = _CallCancelled | _Opened | _SessionLeft | _CallFinished | _Pinged | _KeepAlive | _Refreshed
 
 
 # --- what an attempt says, and the owner's records -----------------------------------------------
@@ -957,6 +1007,10 @@ class _Conn:
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     session: Session | None = None  # once it opened
     calls: set[_CallRecord] = field(default_factory=set)  # in flight on it
+    used: float = 0.0  # the owner loop's time it opened or its last call ended: idle since then
+    ping: asyncio.Task[BaseException | None] | None = None  # pinged before calls go out
+    refusals: int = 0  # the 401s its auth flow took over before the ping (``_refusals``)
+    keepalive: asyncio.TimerHandle | None = None  # the next background ping (legacy SSE)
 
 
 @dataclass(eq=False)
@@ -1075,12 +1129,13 @@ class _SessionOwner:
         self, server: str, client: Client, refresh: Refresh | None = None, *, retired: bool = False
     ) -> None:
         self.server = server
-        # The tool and its shallow copies (``adopt``), weakly: by default a token refresh goes
-        # through any of them still alive (``_refresher``).
+        # The tool and its shallow copies (``adopt``), weakly.
         # By identity: a subclass may define ``__eq__`` without ``__hash__``, and equal shallow
         # copies are still users of their own.
         self._tools: weakref.WeakValueDictionary[int, MCPTool] = weakref.WeakValueDictionary()
-        self._refresh = refresh if refresh is not None else _refresher(self._tools)
+        # A hook for clients whose token lives outside an ``httpx2.Auth``: none is built in. An
+        # OAuth client's provider refreshes within the request, so its 401s never reach here.
+        self._refresh = refresh
         self._inbox: _Inbox[Message | _Event] = _Inbox(f"mcp-{server}", self._take, self._busy)
         self._lock = threading.RLock()  # for ``_shut`` and ``_users``, which any thread uses
         self._shut = retired  # a close was submitted: later calls are answered at once
@@ -1093,6 +1148,9 @@ class _SessionOwner:
         self._pending: collections.deque[_CallRecord] = collections.deque()  # wait for a session
         self._records: dict[_Call, _CallRecord] = {}  # every call not answered yet
         self._refreshing: asyncio.Task[Client | None] | None = None
+        # Every ping not ended yet, also one given up (late, or its callers left) that still
+        # cleans up: a close waits for them.
+        self._pings: set[asyncio.Task[BaseException | None]] = set()
         self._closes: list[concurrent.futures.Future[object]] = []  # answered once closed
 
     # --- any thread --------------------------------------------------------------------------
@@ -1154,7 +1212,7 @@ class _SessionOwner:
     # --- the owner's thread: the one place the state changes ----------------------------------
 
     def _busy(self) -> bool:
-        return bool(self._conns or self._records or self._refreshing or self._closes)
+        return bool(self._conns or self._records or self._refreshing or self._pings or self._closes)
 
     def _take(self, item: Message | _Event) -> None:
         try:
@@ -1187,12 +1245,18 @@ class _SessionOwner:
                 self._close(item.future)
             case _Opened(conn=conn, session=session):
                 if conn is self._conn:  # else replaced or stopped while it opened
-                    conn.session = session
+                    conn.session, conn.used = session, asyncio.get_running_loop().time()
                     self._state = _State.OPEN
+                    if _transport(conn.client) == "sse":
+                        self._keep_alive(conn)
             case _SessionLeft(conn=conn, error=error):
                 self._left(conn, error)
             case _CallFinished(record=record, outcome=outcome):
                 self._finished(record, outcome)
+            case _Pinged(conn=conn, ping=ping, late=late):
+                self._pinged(conn, ping, late=late)
+            case _KeepAlive(conn=conn):
+                self._keep_alive(conn, due=True)
             case _Refreshed(client=client, refusal=refusal):
                 self._refreshed(client, refusal)
             case _:
@@ -1213,7 +1277,10 @@ class _SessionOwner:
             case _State.OPEN if self._pending:
                 self._send_pending()
             case _State.RETIRING | _State.RETIRED if not (
-                self._conns or self._refreshing or any(r.task for r in self._records.values())
+                self._conns
+                or self._refreshing
+                or self._pings
+                or any(r.task for r in self._records.values())
             ):
                 for future in self._closes:
                     _settle(future)
@@ -1229,6 +1296,14 @@ class _SessionOwner:
             self._drain(conn)
             for record in list(self._pending):
                 self._fail(record, MCPCallNotSent(self.server, record.call.name, failure))
+            return
+        if conn.ping is not None:
+            return  # the calls wait for the ping's answer (``_pinged``)
+        idle = asyncio.get_running_loop().time() - conn.used > _IDLE_PING_SECONDS
+        if not conn.calls and idle and _transport(conn.client) != "stdio":
+            # Idle: a transport may have lost the session and told nobody. Nothing is sent on it
+            # before its ping ended.
+            self._ping(conn)
             return
         while self._pending:
             record = self._pending.popleft()
@@ -1250,6 +1325,11 @@ class _SessionOwner:
         self._pending.remove(record)
         if not self._pending and self._state is _State.OPENING:
             self._drain(self._conn)
+        elif not self._pending and self._conn is not None and self._conn.ping is not None:
+            # Nobody waits for the ping any more: it stops (it may wait for a person to sign
+            # in), and the session stays; the next call pings it again.
+            _cancel_once(self._conn.ping)
+            self._conn.ping = None
 
     def _replace(self, client: Client) -> None:
         """New sessions open on ``client``: an opening stops (nothing was sent on it, and its
@@ -1272,7 +1352,11 @@ class _SessionOwner:
         token refresh stops; the sessions close (a bounded wait)."""
         self._closes.append(future)
         waiting = "the session was closed while it " + (
-            "waited for a token refresh" if self._refreshing else "opened"
+            "waited for a token refresh"
+            if self._refreshing
+            else "was pinged"
+            if self._conn is not None and self._conn.ping is not None
+            else "opened"
         )
         if self._refreshing is not None:
             self._refreshing.cancel()
@@ -1294,11 +1378,17 @@ class _SessionOwner:
             self._stop(conn)
             # A server that hangs can hold the teardown: a bounded wait, then it is cancelled.
             asyncio.get_running_loop().call_later(_close_seconds(), conn.task.cancel)
+        for ping in self._pings:
+            _cancel_once(ping)
+            # The same bound for a ping's cleanup (one given up on before is cancelled already).
+            asyncio.get_running_loop().call_later(_close_seconds(), ping.cancel)
         self._conn = None
         self._state = _State.RETIRING
 
     def _left(self, conn: _Conn, error: BaseException | None) -> None:
         self._conns.discard(conn)
+        if conn.ping is not None:
+            _cancel_once(conn.ping)  # its waiting calls go to the next session
         if conn is not self._conn:
             return  # stopped or drained before: its calls had their answers or get them
         opening = self._state is _State.OPENING
@@ -1313,6 +1403,7 @@ class _SessionOwner:
         conn, record.task, record.conn = record.conn, None, None
         if conn is not None:
             conn.calls.discard(record)
+            conn.used = asyncio.get_running_loop().time()
             if conn is not self._conn or (outcome is not None and outcome.breaks):
                 self._drain(conn)  # it takes no new call, and closes after its last one
         name = record.call.name
@@ -1329,8 +1420,88 @@ class _SessionOwner:
                 # The server lost the session under a read-only call: once more, on a new one.
                 record.resent = True
                 self._pending.appendleft(record)
-            case _Outcome(value=error):
-                self._fail(record, MCPCallOutcomeUnknown(self.server, name, _error(error)))
+            case _Outcome(value=error) as failed:
+                unknown = MCPCallOutcomeUnknown(
+                    self.server, name, _error(error), broke=failed.breaks
+                )
+                self._fail(record, unknown)
+
+    def _pinged(
+        self, conn: _Conn, ping: asyncio.Task[BaseException | None], *, late: bool = False
+    ) -> None:
+        """The ping of ``conn``'s idle session ended: the waiting calls go to it, or, when it
+        failed, to a new session (nothing was sent on this one). ``late``: it reached its
+        deadline, which fails it but while its auth flow handles a 401 (a sign-in)."""
+        if not late:
+            self._pings.discard(ping)
+        if ping is not conn.ping:
+            return  # given up on before: it only cleaned up
+        if late:
+            if ping.done():
+                return  # it ended in time: its own report follows
+            if _refusals(conn.session) > conn.refusals:
+                return  # its auth flow took over a 401: no deadline, as for an opening
+            conn.ping = None
+            _cancel_once(ping)  # its cleanup is not waited for here (a close waits for it)
+            # A busy server is alive: the calls go out on the session, under their own timeout.
+            logger.warning(
+                "MCP server %r: no answer to a ping in %ss; the session is kept",
+                self.server,
+                _PING_SECONDS,
+            )
+        else:
+            conn.ping = None
+            if ping.cancelled():  # stopped: closed, drained or left
+                return
+            error = ping.result()
+            if error is not None and (_breaks_session(error) or _failed_with(conn.session)):
+                # The drain takes it off the call path now, before its teardown ends: the
+                # waiting calls go to a new session (``_advance``).
+                logger.warning(
+                    "MCP server %r: its idle session is gone (%s); a new session replaces it",
+                    self.server,
+                    _type_and_status(error),
+                )
+                self._drain(conn)
+                return
+            if error is not None:  # the SDK's own timeout: the server is alive
+                logger.warning(
+                    "MCP server %r: a ping got no answer (%s); the session is kept",
+                    self.server,
+                    _type_and_status(error),
+                )
+        conn.used = asyncio.get_running_loop().time()
+        if conn.keepalive is not None:
+            self._keep_alive(conn)
+
+    def _ping(self, conn: _Conn) -> None:
+        """Ping ``conn``'s session; the calls that arrive meanwhile wait for it (``_pinged``)."""
+        loop = asyncio.get_running_loop()
+        conn.ping = ping = self._spawn(_ping(conn.session), lambda done: _Pinged(conn, done))
+        conn.refusals = _refusals(conn.session)
+        self._pings.add(ping)
+        # The owner's deadline, not the ping's: a ping given up on is cancelled, and its cleanup
+        # (which a close waits for) does not hold the calls back.
+        deadline = loop.call_later(
+            _PING_SECONDS, lambda: self._inbox.put(_Pinged(conn, ping, late=True))
+        )
+        ping.add_done_callback(lambda _: deadline.cancel())
+
+    def _keep_alive(self, conn: _Conn, *, due: bool = False) -> None:
+        """Legacy SSE: ping ``conn``'s session once it was idle ``_KEEPALIVE_SECONDS`` (``due``:
+        its timer fired), and set the timer again; a stopped session has none."""
+        if conn.keepalive is not None:
+            conn.keepalive.cancel()
+        conn.keepalive = None
+        if conn is not self._conn or conn.session is None or conn.stop.is_set():
+            return
+        loop = asyncio.get_running_loop()
+        wait = conn.used + _KEEPALIVE_SECONDS - loop.time()
+        if due and wait <= 0:
+            if conn.ping is None and not conn.calls:
+                self._ping(conn)  # its answer (``_pinged``) sets the timer again
+            wait = _KEEPALIVE_SECONDS
+        conn.keepalive = loop.call_later(max(wait, 0.0), lambda: self._inbox.put(_KeepAlive(conn)))
 
     def _not_opened(self, record: _CallRecord, error: BaseException) -> None:
         """``record``'s session could not open: the call was not sent.
@@ -1383,6 +1554,11 @@ class _SessionOwner:
 
     def _stop(self, conn: _Conn) -> None:
         conn.stop.set()
+        if conn.keepalive is not None:
+            conn.keepalive.cancel()
+            conn.keepalive = None
+        if conn.ping is not None:
+            _cancel_once(conn.ping)
         if conn.session is None:
             conn.task.cancel()  # still opening, perhaps waiting for a person to sign in
 
@@ -1434,6 +1610,40 @@ async def _stopped_or_failed(stop: asyncio.Event, session: Any) -> BaseException
     finally:
         stopping.cancel()
     return _failed_with(session)
+
+
+def _cancel_once(task: asyncio.Task[Any]) -> None:
+    """Cancel ``task`` unless it was cancelled already: a second cancellation would cut its
+    cleanup short (``_close``'s bound does that on purpose)."""
+    if not task.cancelling():
+        task.cancel()
+
+
+def _refusals(session: Any) -> int:
+    """How many 401s ``session``'s auth flow took over so far (``SessionWatch.refusals``)."""
+    refusals = getattr(session, "nooa_refusals", None)
+    count = refusals() if callable(refusals) else 0
+    return count if isinstance(count, int) else 0
+
+
+def _transport(client: Client) -> str | None:
+    """``client``'s transport (``MCPBaseClient.transport``), if it says."""
+    transport = getattr(client, "transport", None)
+    return transport if isinstance(transport, str) else None
+
+
+async def _ping(session: Session) -> BaseException | None:
+    """Ping ``session``: None when the server answered, an error answer too; else why not.
+
+    No deadline of its own: the owner gives up on it after ``_PING_SECONDS`` (``_pinged``).
+    """
+    try:
+        await session.send_ping()
+    except MCPError as exc:
+        return exc if _closed(exc) or exc.error.code == REQUEST_TIMEOUT else None
+    except Exception as exc:  # the transport failed
+        return exc
+    return None
 
 
 # --- the owner's tasks: a session's and a call attempt's; they report, they change no state ---
@@ -1585,30 +1795,21 @@ class MCPTool:
     >>>         return await self._call_tool("definition", {"filepath": filepath, "line": line})
     """
 
-    def __init__(
-        self,
-        client: Any,
-        server_name: str,
-        refresh_ctx: dict[str, Any] | None = None,
-    ) -> None:
+    def __init__(self, client: Any, server_name: str) -> None:
         """Initialize with client and server name.
 
         Args:
-            client: MCP client for this tool instance
+            client: MCP client for this tool instance. An OAuth client
+                (``nooa.mcp.auth.AuthorizedHTTPClient``) refreshes its token itself.
             server_name: Name of the server this tool instance targets
-            refresh_ctx: Optional context for auto-refreshing OAuth on a 401
-                during a tool call (server_url + oauth params + transport bits).
-                When present, a session refused with 401 while it opens refreshes the
-                access token and opens again; the call had not been sent.
         """
         self._server_name = server_name
-        self._refresh_ctx = refresh_ctx or {}
         self._session_owner = _SessionOwner(server_name, client)
         self._session_owner.adopt(self)
 
     @property
     def _client(self) -> Any:
-        """The client sessions open on: its owner's (a token refresh replaces it)."""
+        """The client sessions open on: its owner's."""
         return self._owner().client
 
     @_client.setter
@@ -1663,6 +1864,13 @@ class MCPTool:
             # Surface the *real* cause: a streaming MCP transport otherwise masks a 401 behind
             # ResponseNotRead / an opaque TaskGroup ExceptionGroup.
             details = _describe_exceptions(_flatten_exceptions(exc))
+            if any(isinstance(leaf, SignInRequired) for leaf in _flatten_exceptions(exc)):
+                raise MCPCallNotSent(
+                    self._server_name,
+                    tool_name,
+                    "the server needs a new OAuth sign-in, which a tool call does not start. "
+                    f"Re-authenticate with `/mcp connect {self._server_name}`. [{details}]",
+                ) from exc
             if _unauthorized(exc):
                 # The owner reports a 401 after sending as outcome unknown: this one refused the
                 # opening (after a refresh, or with none), so the call was not sent.
@@ -1755,73 +1963,16 @@ class MCPTool:
             fresh.adopt(clone)
         return clone
 
-    async def _refresh_access_token(self) -> Client | None:
-        """Refresh the OAuth access token: a client that carries it, or None if that failed.
-
-        Uses the cached refresh token via ``handle_mcp_oauth`` (use_cache=True),
-        so no human interaction is needed when a valid refresh token exists. The tool's owner
-        calls it after an opening was refused with HTTP 401 (``_refresher``) and opens on it.
-        """
-        ctx = self._refresh_ctx
-        server_url = ctx.get("server_url")
-        if not server_url:
-            return None
-        try:
-            token = await handle_mcp_oauth(
-                server_url=server_url,
-                redirect_uri=ctx.get("redirect_uri", "http://localhost:0/callback"),
-                client_id=ctx.get("client_id"),
-                scope=ctx.get("scope"),
-                open_browser=False,  # unattended refresh — never launch a browser
-                manual=False,
-                use_cache=True,
-            )
-            headers = dict(ctx.get("headers") or {})
-            headers["Authorization"] = f"{token.token_type} {token.access_token}"
-            # Without the configured timeout the rebuilt client silently falls
-            # back to the 60s factory default, so a server deliberately given a
-            # longer one starts failing after its first token refresh.
-            timeout = ctx.get("tool_call_timeout")
-            return create_mcp_client(
-                transport=ctx.get("transport"),
-                url=server_url,
-                command=ctx.get("command"),
-                args=ctx.get("args"),
-                env=ctx.get("env"),
-                headers=headers,
-                **({"tool_call_timeout": timeout} if timeout is not None else {}),
-            )
-        except Exception:
-            return None
-
-
-def _refresher(tools: weakref.WeakValueDictionary[int, MCPTool]) -> Refresh:
-    """An owner's ``refresh``: ``_refresh_access_token`` of any of its ``tools`` still alive that
-    has a refresh context (a shallow copy that outlived the original too). Weakly: the owner must
-    not keep its tools alive, as a dropped tool closes its session."""
-
-    async def refresh() -> Client | None:
-        for tool in list(tools.values()):
-            if tool._refresh_ctx:
-                return await tool._refresh_access_token()
-        return None
-
-    return refresh
-
 
 def _create_tool_instance(
     server_name: str,
     client: Any,
     tools_result: Any,
-    refresh_ctx: dict[str, Any] | None = None,
 ) -> MCPTool:
     """Build the dynamic per-server tool class from a completed ``list_tools``.
 
     Shared by the sync and async factories: from here on the work is pure CPU
     on an already-connected client, so it is identical either way.
-
-    ``refresh_ctx`` is stashed on the instance so that a 401 can refresh the OAuth token:
-    cached access tokens can expire between connect and call.
     """
     tool_specs = []
     for tool in tools_result.tools:
@@ -1840,7 +1991,7 @@ def _create_tool_instance(
 
     dynamic_class = _make_dynamic_class(server_name, tool_specs, MCPTool)
     instance = object.__new__(dynamic_class)
-    instance.__init__(client, server_name, refresh_ctx=refresh_ctx)
+    instance.__init__(client, server_name)
     return instance
 
 
@@ -2070,15 +2221,7 @@ class MCPManager:
             tool_call_timeout=tool_call_timeout,
         )
         tools_result = await _list_server_tools(server_name, client, discovery_timeout)
-        refresh_ctx = {
-            "server_url": "",
-            "tool_call_timeout": tool_call_timeout,
-            "transport": "stdio",
-            "command": command,
-            "args": args,
-            "env": env,
-        }
-        return _create_tool_instance(server_name, client, tools_result, refresh_ctx)
+        return _create_tool_instance(server_name, client, tools_result)
 
     @staticmethod
     async def create_url_server(
@@ -2097,30 +2240,35 @@ class MCPManager:
         from their client. This async factory connects and lists tools without
         routing through the synchronous config/OAuth wrapper.
 
-        ``use_oauth_cache=False`` gives the tool no token refresh: a 401 reaches the caller
-        as the server's refusal, and the process's OAuth cache is never looked up. Use it
-        when ``headers`` carry an identity the calls must never leave (a grant for one
-        principal, such as a Gym rollout's).
+        Without an ``Authorization`` header and with ``use_oauth_cache`` (the default), the
+        client uses the user's MCP sign-in (``nooa.mcp.auth.token_file()``) for ``url`` through
+        a non-interactive provider: a cached token is sent and refreshed, but a 401 that needs
+        a new sign-in fails (``SignInRequired``), never opening a browser or registering a
+        client. ``use_oauth_cache=False`` (or an ``Authorization`` header) gives the tool no
+        OAuth at all: a 401 reaches the caller as the server's refusal, and the cache is never
+        looked up. Use it when ``headers`` carry an identity the calls must never leave (a
+        grant for one principal, such as a Gym rollout's).
         """
         if transport not in ("sse", "streamable-http"):
             raise ValueError(f"Unsupported URL MCP transport {transport!r}")
         resolved_headers = dict(headers or {})
+        has_authorization = any(key.lower() == "authorization" for key in resolved_headers)
+        oauth: dict[str, Any] = {}
+        if use_oauth_cache and not has_authorization:
+            signin = BrowserSignIn(server_name=server_name)
+            oauth = {
+                "auth": oauth_provider(signin, FileTokenStorage(url), interactive=False),
+                "signin": signin,
+            }
         client = create_mcp_client(
             transport=transport,
             url=url,
             headers=resolved_headers,
             tool_call_timeout=tool_call_timeout,
+            **oauth,
         )
         tools_result = await _list_server_tools(server_name, client, discovery_timeout)
-        if not use_oauth_cache:
-            return _create_tool_instance(server_name, client, tools_result, None)
-        refresh_ctx = {
-            "server_url": url,
-            "tool_call_timeout": tool_call_timeout,
-            "headers": resolved_headers,
-            "transport": transport,
-        }
-        return _create_tool_instance(server_name, client, tools_result, refresh_ctx)
+        return _create_tool_instance(server_name, client, tools_result)
 
     @staticmethod
     def create_from_server(
@@ -2163,9 +2311,9 @@ class MCPManager:
             oauth_open_browser: Whether to automatically open browser for OAuth. Defaults to config, then True.
             oauth_manual: Use out-of-band OAuth (link + pasted code). Defaults to config, then False.
             oauth_browser_open: Async hook to open the auth URL in a reachable browser (host handoff).
-            oauth_timeout: Maximum seconds allowed for the OAuth flow itself.
-                When set, it must not exceed ``discovery_timeout`` and may have
-                less time available after the initial connection attempt.
+            oauth_timeout: Maximum seconds a sign-in waits for the browser or the pasted
+                address. When set, it must not exceed ``discovery_timeout``, which also
+                bounds the sign-in.
             mcp_file: Path to .mcp.json file (default: .mcp.json in cwd)
             servers: Optional inline server config from the host's settings.
             tool_call_timeout: How long one tool call may take before it fails.
@@ -2213,6 +2361,22 @@ class MCPManager:
             "oauth_redirect_uri", "http://127.0.0.1:0/callback"
         )
         oauth_scope = oauth_scope or config_server.get("oauth_scope")
+        # A pre-registered client's secret goes only to its authorization server: the
+        # configured one, else one on the MCP server's own origin.
+        oauth_client_secret = config_server.get("oauth_client_secret")
+        oauth_authorization_server = config_server.get("oauth_authorization_server")
+        # ``oauth_grant: "client_credentials"``: a machine client (configured ID and secret)
+        # renews its token unattended; never mixed with an authorization-code sign-in.
+        oauth_grant = config_server.get("oauth_grant") or "authorization_code"
+        if oauth_grant not in ("authorization_code", "client_credentials"):
+            raise ValueError(
+                f"Unsupported oauth_grant {oauth_grant!r} for MCP server {server_name!r}"
+            )
+        if oauth_grant == "client_credentials" and not (oauth_client_id and oauth_client_secret):
+            raise ValueError(
+                f"MCP server {server_name!r}: oauth_grant 'client_credentials' needs "
+                "oauth_client_id and oauth_client_secret"
+            )
         oauth_open_browser = bool(
             oauth_open_browser
             if oauth_open_browser is not None
@@ -2222,12 +2386,54 @@ class MCPManager:
             oauth_manual if oauth_manual is not None else config_server.get("oauth_manual", False)
         )
 
-        # Create one deadline shared by initial discovery, OAuth, and retry.
+        # Create one deadline shared by connection, OAuth sign-in and discovery.
         deadline, timeout_seconds = _tool_discovery_deadline(discovery_timeout)
         if oauth_timeout is not None and oauth_timeout > timeout_seconds:
             raise ValueError("oauth_timeout must not exceed discovery_timeout")
 
-        # Create client and connect
+        # An HTTP server signs in through the MCP SDK's OAuth provider: on a 401 it
+        # discovers the authorization server, registers a client if needed, signs in
+        # and retries within the request; later it refreshes the token the same way.
+        provider = None
+        oauth: dict[str, Any] = {}
+        # An explicit Authorization header is the caller's identity: no cached OAuth token
+        # may replace it (as in ``create_url_server``).
+        has_authorization = any(key.lower() == "authorization" for key in headers)
+        if transport != "stdio" and url and not has_authorization:
+            signin = BrowserSignIn(
+                redirect_uri=oauth_redirect_uri,
+                open_browser=oauth_open_browser,
+                manual=oauth_manual,
+                code_prompt=oauth_code_prompt,
+                browser_open=oauth_browser_open,
+                server_name=server_name,
+                **({"timeout": oauth_timeout} if oauth_timeout is not None else {}),
+            )
+            storage = FileTokenStorage(
+                url,
+                client_id=oauth_client_id,
+                client_secret=oauth_client_secret,
+                authorization_server=oauth_authorization_server,
+                grant=oauth_grant,
+                redirect_uri=(
+                    oauth_redirect_uri
+                    if urlsplit(oauth_redirect_uri).port != 0
+                    else DEFAULT_REDIRECT_URI
+                ),
+            )
+            provider = oauth_provider(
+                signin,
+                storage,
+                scope=oauth_scope,
+                authorization_server=oauth_authorization_server,
+                grant=oauth_grant,
+            )
+            provider.before_sign_in = functools.partial(signin.prepare, provider)
+            # A sign-in that ends before its callback (discovery failed, cancelled) must not
+            # leave the loopback listener ``prepare`` bound.
+            provider.after_sign_in = signin.close_listener
+            oauth = {"auth": provider, "signin": signin}
+
         client = create_mcp_client(
             transport=transport,
             url=url,
@@ -2236,10 +2442,12 @@ class MCPManager:
             env=env,
             headers=headers,
             tool_call_timeout=tool_call_timeout,
+            **oauth,
         )
 
-        # Connect and list tools (with OAuth retry if needed)
-        tools_result = None
+        # Connect and list tools. The provider's lock and sign-in wait are taken on
+        # this ``_run_sync`` loop, then left: the tool's session owner uses them next,
+        # on its own loop, never both at once.
         try:
             tools_result = _run_sync(
                 _run_before_discovery_deadline(
@@ -2248,81 +2456,12 @@ class MCPManager:
                     timeout_seconds=timeout_seconds,
                 )
             )
-        except Exception as e:
-            exceptions = e.exceptions if isinstance(e, ExceptionGroup) else [e]
-
-            auth_exceptions = [
-                ex
-                for ex in exceptions
-                if isinstance(ex, httpx2.HTTPStatusError) and ex.response.status_code == 401
-            ]
-            non_auth_exceptions = [ex for ex in exceptions if ex not in auth_exceptions]
-
-            if auth_exceptions:
-                try:
-                    token = _run_sync(
-                        _run_before_discovery_deadline(
-                            lambda: handle_mcp_oauth(
-                                server_url=url or config_server.get("url") or "",
-                                redirect_uri=oauth_redirect_uri,
-                                client_id=oauth_client_id,
-                                scope=oauth_scope,
-                                open_browser=oauth_open_browser,
-                                manual=oauth_manual,
-                                code_prompt=oauth_code_prompt,
-                                browser_open=oauth_browser_open,
-                                timeout=oauth_timeout,
-                            ),
-                            deadline=deadline,
-                            timeout_seconds=timeout_seconds,
-                        )
-                    )
-                    headers["Authorization"] = f"{token.token_type} {token.access_token}"
-
-                    client = create_mcp_client(
-                        transport=transport,
-                        url=url,
-                        command=command,
-                        args=args,
-                        env=env,
-                        headers=headers,
-                        tool_call_timeout=tool_call_timeout,
-                    )
-
-                    tools_result = _run_sync(
-                        _run_before_discovery_deadline(
-                            lambda: _connect_and_list_all_tools(client),
-                            deadline=deadline,
-                            timeout_seconds=timeout_seconds,
-                        )
-                    )
-                except Exception as retry_error:
-                    all_exceptions = auth_exceptions + [retry_error] + non_auth_exceptions
-                    details = _describe_exceptions(all_exceptions)
-                    raise RuntimeError(
-                        "Connection failed after OAuth authentication"
-                        + (f": {details}" if details else "")
-                    ) from retry_error
-
-            if non_auth_exceptions:
-                if len(non_auth_exceptions) == 1:
-                    raise non_auth_exceptions[0] from e
-                raise ExceptionGroup(
-                    "Non-authentication errors during connection", non_auth_exceptions
-                ) from e
-
-        # Parse tools
-        assert tools_result is not None, "tools_result must be set by connect or OAuth retry"
-        refresh_ctx = {
-            "server_url": url or config_server.get("url") or "",
-            "tool_call_timeout": tool_call_timeout,
-            "redirect_uri": oauth_redirect_uri,
-            "client_id": oauth_client_id,
-            "scope": oauth_scope,
-            "headers": headers,
-            "transport": transport,
-            "command": command,
-            "args": args,
-            "env": env,
-        }
-        return _create_tool_instance(server_name, client, tools_result, refresh_ctx)
+        except ExceptionGroup as e:
+            if len(e.exceptions) == 1:
+                raise e.exceptions[0] from e
+            raise
+        if provider is not None:
+            # Later sessions refresh the token, but never start a sign-in nobody may be
+            # there to answer: a reconnect does that.
+            provider.interactive = False
+        return _create_tool_instance(server_name, client, tools_result)

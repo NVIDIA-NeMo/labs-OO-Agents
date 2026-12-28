@@ -343,7 +343,8 @@ def test_object_like_keeps_empty_fields_by_default(registered) -> None:
 
 
 def test_a_tool_call_only_llm_response_shows_its_tool_calls() -> None:
-    from nooa.unifiedllm import LLMResponse, ToolCall
+    from nooa.llm import ToolCall
+    from nooa.llm_types import LLMResponse
 
     response = LLMResponse.model_validate(
         {"content": "", "tool_calls": [ToolCall(id="c1", name="run", arguments="{}")]}

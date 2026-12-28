@@ -8,17 +8,17 @@ import pytest
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
+from nooa.llm import ToolCall
+from nooa.llm.testing import FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 
-def _client(
-    code: str, tool_name: str, *, recovery_code: str = "return_result(42)"
-) -> FakeLLMClient:
+def _client(code: str, tool_name: str, *, recovery_code: str = "return_result(42)") -> FakeLLM:
     """Script one attempted binding followed by a valid completion."""
-    return FakeLLMClient(
-        scripted_responses=[
+    return fake_llm(
+        *[
             LLMResponse(
                 tool_calls=[
                     ToolCall(
@@ -30,8 +30,7 @@ def _client(
                 finish_reason="tool_calls",
             )
             for index, cell in enumerate([code, recovery_code])
-        ],
-        strict_exhaustion=True,
+        ]
     )
 
 
@@ -91,7 +90,7 @@ async def test_rejected_cell_does_not_poison_completion(strategy_type, binding):
         assert "reserved" in outputs[0].error
         assert "result" in outputs[0].error
         assert not outputs[1].error
-        assert len(llm.calls) == 2
+        assert len(llm.requests) == 2
     finally:
         await agent.aclose()
 
@@ -145,7 +144,7 @@ async def test_all_advertised_helpers_are_protected(strategy_type, name, binding
         assert f"`{name}` is reserved" in outputs[0].error
         assert not outputs[1].error
         assert "ready" in outputs[1].stdout
-        assert len(llm.calls) == 2
+        assert len(llm.requests) == 2
     finally:
         await agent.aclose()
 
@@ -185,7 +184,7 @@ async def test_binding_and_missing_await_are_reported_together(strategy_type, na
         assert f"`{name}` is reserved" in outputs[0].error
         assert "`work` is async and must be called with `await`" in outputs[0].error
         assert not outputs[1].error
-        assert len(llm.calls) == 2
+        assert len(llm.requests) == 2
     finally:
         await agent.aclose()
 
@@ -235,7 +234,7 @@ async def test_deep_cell_is_rejected_and_next_cell_can_complete(strategy_type, d
         else:
             assert "`return_result` is reserved" in outputs[0].error
         assert not outputs[1].error
-        assert len(llm.calls) == 2
+        assert len(llm.requests) == 2
     finally:
         await agent.aclose()
 
@@ -296,7 +295,7 @@ async def test_semantic_syntax_error_precedes_helper_compilation(strategy_type, 
         assert "Code validation failed" not in outputs[0].error
         assert "must be called with `await`" not in outputs[0].error
         assert not outputs[1].error
-        assert len(llm.calls) == 2
+        assert len(llm.requests) == 2
     finally:
         await agent.aclose()
 
@@ -339,6 +338,6 @@ async def test_independent_local_bindings_remain_valid(strategy_type, code):
         outputs = list(agent.events.query(type="PythonOutput"))
         assert len(outputs) == 2
         assert all(not output.error for output in outputs)
-        assert len(llm.calls) == 2
+        assert len(llm.requests) == 2
     finally:
         await agent.aclose()

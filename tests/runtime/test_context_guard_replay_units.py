@@ -11,11 +11,10 @@ from __future__ import annotations
 import pytest
 
 from nooa.events import Message
+from nooa.llm_types import LLMResponse
 from nooa.runtime.actor import _collapse_oldest
-from nooa.unifiedllm import LLMResponse
 from tests.runtime.test_context_guard import (
     EVENT_CHARS,
-    MAX_TOKENS,
     WINDOW,
     A,
     generate,
@@ -91,7 +90,7 @@ async def test_guard_never_archives_half_a_tool_turn():
     tool_turn(agent, [f"c{i}" for i in range(12)])
     for _ in range(2):
         agent.event_manager.add(Message(content="y" * EVENT_CHARS))
-    await generate(agent, llm, max_tokens=MAX_TOKENS)
+    await generate(agent, llm)
     assert guard_summaries(agent)
     kept = [agent.event_manager[tag] for tag in agent.event_manager.keys()]
     responses = {e.id for e in kept if isinstance(e, LLMResponse) and e.replay_tool_calls}

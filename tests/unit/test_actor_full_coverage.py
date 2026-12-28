@@ -17,8 +17,10 @@ from nooa import Agent, strategy
 from nooa.config import CodeActConfig
 from nooa.context_blocks.models import ContextWindowStats
 from nooa.context_blocks.renderer import RenderResult
+from nooa.llm import ToolCall
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.codeact import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse, ToolCall
 
 # These tests inspect live blocks in the assembled request: the dynamic policy.
 pytestmark = pytest.mark.usefixtures("dynamic_live_context")
@@ -36,7 +38,7 @@ _EMPTY_STATS = ContextWindowStats(
 # Helpers
 # ---------------------------------------------------------------------------
 
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def _resp(content: str, tool_calls: list | None = None) -> LLMResponse:
@@ -99,19 +101,17 @@ class TestCurrentCallProperty:
                 """Do it."""
                 ...
 
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # Capture current_call onto the agent instance
-                _resp(
-                    "",
-                    tool_calls=[
-                        _tool_call("self._captured_call = self.runtime.current_call"),
-                    ],
-                ),
-                _resp("", tool_calls=[_return_result(result=42)]),
-            ]
+        scripted_llm = fake_llm(
+            # Capture current_call onto the agent instance
+            _resp(
+                "",
+                tool_calls=[
+                    _tool_call("self._captured_call = self.runtime.current_call"),
+                ],
+            ),
+            _resp("", tool_calls=[_return_result(result=42)]),
         )
-        agent = _Agent(llm=fake_llm)
+        agent = _Agent(llm=scripted_llm)
         result = await agent.task()
         assert result == 42
         # The current_call was captured during execution
@@ -149,8 +149,8 @@ class TestNonStringLLMContent:
             tool_calls=[_return_result(result=99)],
             finish_reason="tool_calls",
         )
-        fake_llm = FakeLLMClient(scripted_responses=[numeric_resp])
-        agent = _Agent(llm=fake_llm)
+        scripted_llm = fake_llm(numeric_resp)
+        agent = _Agent(llm=scripted_llm)
         result = await agent.task()
         assert result == 99
 
@@ -591,8 +591,8 @@ class TestDynamicContextEvalFailure:
         agent = _Agent()
         runtime = agent.runtime
 
-        # Use set_dynamic to add a DynamicContext with a broken expression
-        agent.context.set_dynamic("bad_block", "1 / 0")
+        # Register a context expression that fails during evaluation
+        agent.context.set("bad_block", expr="1 / 0")
 
         # Now call _prepare_context which resolves DynamicContext blocks
         method = type(agent).task
@@ -637,7 +637,7 @@ class TestDynamicContextResultNone:
         agent = _Agent()
         runtime = agent.runtime
 
-        agent.context.set_dynamic("none_block", "None")
+        agent.context.set("none_block", expr="None")
 
         method = type(agent).task
         blocks = await runtime._prepare_context(method)
@@ -679,7 +679,7 @@ class TestDynamicContextNonStringResult:
         agent.my_list = [1, 2, 3]
         runtime = agent.runtime
 
-        agent.context.set_dynamic("list_block", "self.my_list")
+        agent.context.set("list_block", expr="self.my_list")
 
         method = type(agent).task
         blocks = await runtime._prepare_context(method)

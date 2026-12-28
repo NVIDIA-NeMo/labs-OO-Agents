@@ -94,9 +94,7 @@ models:
     temperature: 1.0
     top_p: 1.0
     max_tokens: 16384
-    # Retry on empty content (reasoning models sometimes return only reasoning)
     max_retries: 3
-    retry_on_empty_content: true
 
   nvidia_nim/openai/gpt-oss-120b:
     name: "GPT-OSS 120B"
@@ -110,9 +108,7 @@ models:
     temperature: 1.0
     top_p: 1.0
     max_tokens: 16384
-    # Retry on empty content (reasoning models sometimes return only reasoning)
     max_retries: 3
-    retry_on_empty_content: true
 
   # =========================================================================
   # NVIDIA Internal Models (inference-api.nvidia.com)

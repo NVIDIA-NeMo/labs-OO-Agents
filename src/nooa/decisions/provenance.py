@@ -11,7 +11,7 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from nooa.decisions.client import DecisionQuestion
+    from nooa.decisions.requests import DecisionQuestion
 
 
 def question_digest(questions: Mapping[str, DecisionQuestion]) -> str:

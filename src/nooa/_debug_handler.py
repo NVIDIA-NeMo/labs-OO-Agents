@@ -246,8 +246,7 @@ _LLM_STACK_PATTERNS = [
     ("anthropic/", "Anthropic SDK"),
     ("google/generativeai", "Google AI SDK"),
     # Our wrappers
-    ("unifiedllm", "UnifiedLLM"),
-    ("completion_client", "CompletionClient"),
+    ("nooa/llm/", "nooa.llm"),
 ]
 
 

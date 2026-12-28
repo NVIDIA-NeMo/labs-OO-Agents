@@ -8,7 +8,7 @@ Python 3.13+ strips docstring indentation at compile time; 3.12 keeps it.
 
 from nooa import Agent
 from nooa.default_context_view import resolve_agent_system_prompt
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
 class _Indented(Agent):
@@ -20,7 +20,7 @@ class _Indented(Agent):
 
 
 def test_system_prompt_is_the_cleaned_class_docstring():
-    agent = _Indented(llm=FakeLLMClient([]))
+    agent = _Indented(llm=fake_llm())
     assert resolve_agent_system_prompt(agent) == (
         "First line.\n\nSecond paragraph, indented in the source.\n"
         "    Nested line keeps its relative indent."
@@ -34,4 +34,4 @@ def test_raw_indented_docstring_is_cleaned():
         pass
 
     Raw.__doc__ = "Top.\n\n    Body {1 + 1}.\n    "
-    assert resolve_agent_system_prompt(Raw(llm=FakeLLMClient([]))) == "Top.\n\nBody 2."
+    assert resolve_agent_system_prompt(Raw(llm=fake_llm())) == "Top.\n\nBody 2."

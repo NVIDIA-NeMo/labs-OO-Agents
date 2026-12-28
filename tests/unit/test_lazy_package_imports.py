@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-_HEAVY = ("litellm", "nooa.strategies", "nooa.unifiedllm")
+_HEAVY = ("litellm", "nooa.strategies")
 
 
 @pytest.mark.parametrize("statement", ["import nooa", "import nooa.runtime"])
@@ -21,15 +21,14 @@ def test_package_import_does_not_load_the_llm_stack(statement):
 
 def test_lazy_names_resolve_to_the_defining_objects():
     import nooa
-    import nooa.llm_config
+    import nooa.llm_types
     import nooa.strategies
-    import nooa.unifiedllm
-    from nooa import CodeActStrategy, LLMResponse, llm_config_chain, set_default_strategy
+    from nooa import CodeActStrategy, LLMResponse, set_default_strategy
 
     assert CodeActStrategy is nooa.strategies.CodeActStrategy
     assert set_default_strategy is nooa.strategies.set_default_strategy
-    assert LLMResponse is nooa.unifiedllm.LLMResponse
-    assert llm_config_chain is nooa.llm_config.llm_config_chain
+    assert LLMResponse is nooa.llm_types.LLMResponse
+    assert not hasattr(nooa, "llm_config_chain")
     for name in nooa._LAZY:
         assert name in nooa.__all__
         assert getattr(nooa, name) is not None
@@ -175,9 +174,7 @@ def test_cell_namespace_has_builtin_providers_without_importing_them_first():
     assert _run(code) == "True"
 
 
-@pytest.mark.parametrize(
-    "module", ["nooa.errors", "nooa.llm_types", "nooa._platform", "nooa.unifiedllm"]
-)
+@pytest.mark.parametrize("module", ["nooa.errors", "nooa.llm_types", "nooa._platform", "nooa.llm"])
 def test_module_imports_first_in_a_fresh_interpreter(module):
     """Import cycles the eager ``nooa/__init__`` used to hide (it loaded Agent first)."""
     assert _run(f"import {module}\nprint('ok')") == "ok"

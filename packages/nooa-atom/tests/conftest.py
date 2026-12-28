@@ -44,12 +44,10 @@ async def make_session(sessions_dir, tmp_path):
     Returns ``(session, llm)``. The fake model is strict: a model call with
     no scripted response left fails the turn, so tests see extra calls.
     """
-    from atom_test_agents import plain_agent_factory
+    from atom_test_agents import CellLLM, plain_agent_factory
     from nooa_atom.session.options import SessionOptions
     from nooa_atom.session.session import Session
     from nooa_atom.session.store import SessionStore
-
-    from nooa.unifiedllm import FakeLLMClient
 
     made = []
 
@@ -60,7 +58,7 @@ async def make_session(sessions_dir, tmp_path):
         start: bool = True,
         llm=None,
     ):
-        llm = llm if llm is not None else FakeLLMClient(list(responses), strict_exhaustion=True)
+        llm = llm if llm is not None else CellLLM(list(responses))
         store = SessionStore(sessions_dir)
         options = SessionOptions(
             workspace=tmp_path,

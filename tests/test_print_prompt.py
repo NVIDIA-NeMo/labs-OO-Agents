@@ -5,9 +5,9 @@
 import pytest
 
 from nooa import Agent, build_prompt_data
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
-_LLM = FakeLLMClient()
+_LLM = fake_llm()
 
 
 class _TestAgent(Agent, llm=_LLM):

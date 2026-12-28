@@ -15,10 +15,10 @@ from pydantic import ValidationError
 
 from nooa import Agent
 from nooa.config import CodeActConfig
+from nooa.llm.testing import fake_llm
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.codeact_v2 import CodeActV2
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import FakeLLMClient
 
 ARC = Path(__file__).resolve().parents[1] / "examples/arc_agi_3"
 
@@ -74,7 +74,7 @@ async def test_prebuilt_legacy_config_fails_before_namespace_or_prefill(
         pytest.fail("Legacy configuration reached namespace entry")
 
     monkeypatch.setattr("nooa.strategies.codeact.enter_call_namespace", enter_namespace)
-    llm = FakeLLMClient([])
+    llm = fake_llm()
     agent = Agent(llm=llm)
     state = {"untouched": 1}
     call = CurrentCall(
@@ -82,7 +82,7 @@ async def test_prebuilt_legacy_config_fails_before_namespace_or_prefill(
     )
     with pytest.raises(ValueError, match="OS sandbox backend.*removed"):
         await strategy.execute(agent.runtime, call)
-    assert not llm.calls
+    assert not llm.requests
     assert state == {"untouched": 1}
     assert call.execution_namespace is None
 

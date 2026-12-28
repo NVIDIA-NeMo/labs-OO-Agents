@@ -21,7 +21,7 @@ def test_store_returns_the_single_session_info_model(sessions_dir):
     with store.create(model="m", agent="pkg:Agent") as handle:
         assert isinstance(handle.info, SessionInfo)
         assert handle.info.status == "on_disk"
-        assert handle.info.usage == Usage()
+        assert handle.info.usage == Usage.zero()
         session_id = handle.id
 
     info = store.get(session_id)

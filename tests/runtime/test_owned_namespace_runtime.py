@@ -7,13 +7,13 @@ import asyncio
 import pytest
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.runtime.execution_namespace import ExecutionNamespace
 from nooa.strategies.codeact import CodeActStrategy
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import FakeLLMClient
 
 
-class CellAgent(Agent, llm=FakeLLMClient()):
+class CellAgent(Agent, llm=fake_llm()):
     pass
 
 
@@ -268,14 +268,11 @@ async def test_owned_namespace_middleware_modification_and_identity():
 
 
 async def test_real_strategy_helper_invocation_and_once_only_defaults():
-    from nooa.unifiedllm import LLMResponse
+    from nooa.llm_types import LLMResponse
 
     agent = CellAgent(
-        llm=FakeLLMClient(
-            [
-                LLMResponse(content='{"value": "classified"}', finish_reason="stop"),
-            ],
-            strict_exhaustion=True,
+        llm=fake_llm(
+            LLMResponse(content='{"value": "classified"}', finish_reason="stop"),
         )
     )
     ns = namespace()
@@ -297,7 +294,7 @@ return value, seen
         )
     assert result.error is None, result.error
     assert result.returned_value == ("classified", ["default"])
-    assert len(agent.llm.calls) == 1
+    assert len(agent.llm.requests) == 1
 
 
 async def test_retained_helper_traceback_keeps_original_source_across_handle_counters():

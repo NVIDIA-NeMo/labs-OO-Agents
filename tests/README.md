@@ -73,8 +73,8 @@ Trace explorer cache, client, database queries, filtered loading, OTLP span conv
 ### `tracing/` - Tracing pipeline
 Span context isolation, exporters, journal invariants, metadata, OpenInference conformance, OTLP probing, secret scrubbing, subprocess hooks, viewer attributes, and wire-format stripping.
 
-### `unifiedllm/` - Unified LLM client
-Provider detection, cache control, context windows, retries, HTTP config/logging, JSON parsing, schema sanitization, Responses client behavior, strict schema fallback, and tool schema cleanup.
+### `llm/` - Model layer (`nooa.llm`)
+Adapters and their wire formats, the config loader, retries and the limiter, the history rule, decision models, Connect, and the guard that the old LLM stack stays gone.
 
 ### `unit/` - Isolated unit tests
 Focused coverage for context vars, actor behavior, prompts, pragma replacements, skill loading, strategy behavior, utilities, and remaining coverage gaps.

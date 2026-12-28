@@ -91,80 +91,46 @@ def _nemo_relay_patched():
 # ===========================================================================
 
 
+def _llm_ctx(*texts):
+    from nooa.llm import Input, LLMRequest
+    from nooa.runtime.middleware import LLMCallContext
+
+    turns = tuple(Input(parts=(text,)) for text in texts or ("hi",))
+    return LLMCallContext(request=LLMRequest(turns=turns))
+
+
 class TestNemoRelayLLMMiddleware:
-    """Tests for nemo_relay_llm_middleware (lines 92–184)."""
-
-    async def _run_llm_middleware(self, fake_nemo_relay, nm, ctx_kwargs=None, nxt_response=None):
-        """Helper: build ctx/nxt and run nemo_relay_llm_middleware."""
-        from nooa.runtime.middleware import LLMCallContext
-
-        ctx = LLMCallContext(
-            messages=[{"role": "user", "content": "hello"}],
-            params={"temperature": 0.7, "api_key": "secret", "tools": ["tool"]},
-            agent=None,
-        )
-        if ctx_kwargs:
-            for k, v in ctx_kwargs.items():
-                setattr(ctx, k, v)
-
-        # Build the inner result ctx
-        result_ctx = LLMCallContext(
-            messages=ctx.messages,
-            params=ctx.params,
-            agent=None,
-        )
-        if nxt_response is not None:
-            result_ctx.response = nxt_response
-
-        async def nxt(c):
-            return result_ctx
-
-        return await nm.nemo_relay_llm_middleware(ctx, nxt)
+    """Tests for nemo_relay_llm_middleware."""
 
     async def test_llm_middleware_calls_nemo_relay_execute(self):
         with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
-            await self._run_llm_middleware(fake_nemo_relay, nm)
-            fake_nemo_relay.llm.execute.assert_called_once()
-
-    async def test_llm_middleware_strips_sensitive_keys(self):
-        """The wrapper should receive a request without api_key / base_url."""
-        with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
-            captured_request = {}
-
-            async def capturing_execute(*args, **kwargs):
-                request = args[1]
-                wrapper = args[2]
-                captured_request["req"] = request
-                await wrapper(request)
-
-            fake_nemo_relay.llm.execute.side_effect = capturing_execute
-
-            from nooa.runtime.middleware import LLMCallContext
-
-            ctx = LLMCallContext(
-                messages=[{"role": "user", "content": "hi"}],
-                params={"api_key": "SECRET", "temperature": 0.5},
-            )
-            result_ctx = LLMCallContext(messages=ctx.messages, params={})
+            ctx = _llm_ctx("hello")
 
             async def nxt(c):
-                return result_ctx
+                return c
 
             await nm.nemo_relay_llm_middleware(ctx, nxt)
-            # LLMRequest was constructed — first positional arg to fake cls is {}
-            # (the second positional arg is safe_params without api_key)
+            fake_nemo_relay.llm.execute.assert_called_once()
+
+    async def test_llm_middleware_sends_only_messages(self):
+        """Relay sees the messages; no model settings, tools or secrets."""
+        with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
+            ctx = _llm_ctx("hi")
+
+            async def nxt(c):
+                return c
+
+            await nm.nemo_relay_llm_middleware(ctx, nxt)
             call_args = nm.LLMRequest.call_args
             assert call_args is not None
-            _, safe_params = call_args[0]
-            assert "api_key" not in safe_params
-            assert "tools" not in safe_params
+            headers, content = call_args[0]
+            assert headers == {}
+            assert content == {"messages": [{"role": "user", "content": "hi"}]}
 
     async def test_llm_middleware_returns_captured_ctx(self):
         with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
-            from nooa.runtime.middleware import LLMCallContext
-
-            ctx = LLMCallContext(messages=[{"role": "user", "content": "hi"}], params={})
-            inner = LLMCallContext(messages=ctx.messages, params={})
+            ctx = _llm_ctx()
+            inner = _llm_ctx()
 
             async def nxt(c):
                 return inner
@@ -175,73 +141,67 @@ class TestNemoRelayLLMMiddleware:
     async def test_llm_middleware_guardrail_blocks_raises(self):
         """When nemo_relay.llm.execute() never invokes _wrapper, raise RuntimeError."""
         with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
-            # Override execute to NOT call the wrapper (simulates guardrail block)
+
             async def blocking_execute(*args, **kwargs):
                 pass  # don't call wrapper
 
             fake_nemo_relay.llm.execute.side_effect = blocking_execute
 
-            from nooa.runtime.middleware import LLMCallContext
-
-            ctx = LLMCallContext(messages=[{"role": "user", "content": "hi"}], params={})
-
             async def nxt(c):
                 return c
 
             with pytest.raises(RuntimeError, match="NeMo Relay guardrail blocked the LLM call"):
-                await nm.nemo_relay_llm_middleware(ctx, nxt)
+                await nm.nemo_relay_llm_middleware(_llm_ctx(), nxt)
 
-    async def test_llm_middleware_with_agent_model(self):
-        """Model name is extracted from ctx.agent._llm.model.
-
-        We test this by verifying that nemo_relay.llm.execute receives the model name
-        from the mock agent, not from ctx (which has no agent in this test).
-        """
+    async def test_llm_middleware_without_client_uses_empty_model_name(self):
         with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
             captured_calls = []
 
             async def recording_execute(*args, **kwargs):
-                model_name_pos = args[0]
-                wrapper = args[2]
-                request = args[1]
-                captured_calls.append(model_name_pos)
-                await wrapper(request)
+                captured_calls.append(args[0])
+                await args[2](args[1])
 
             fake_nemo_relay.llm.execute.side_effect = recording_execute
 
-            from nooa.runtime.middleware import LLMCallContext
-
-            # agent=None is fine; model extraction returns "" in that case
-            ctx = LLMCallContext(
-                messages=[{"role": "user", "content": "hi"}], params={}, agent=None
-            )
-            inner = LLMCallContext(messages=ctx.messages, params={})
-
             async def nxt(c):
-                return inner
+                return c
 
-            await nm.nemo_relay_llm_middleware(ctx, nxt)
-            # model_name is "" because agent is None
+            await nm.nemo_relay_llm_middleware(_llm_ctx(), nxt)
             assert captured_calls[0] == ""
 
-    async def test_llm_middleware_response_none_returns_empty(self):
-        """When response is None, wrapper returns {}."""
-        with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
-            from nooa.runtime.middleware import LLMCallContext
+    async def test_llm_middleware_model_name_comes_from_the_client(self):
+        from nooa.llm.testing import fake_llm
 
-            ctx = LLMCallContext(messages=[{"role": "user", "content": "hi"}], params={})
-            inner = LLMCallContext(messages=ctx.messages, params={})
-            inner.response = None
+        with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
+            captured_calls = []
+
+            async def recording_execute(*args, **kwargs):
+                captured_calls.append(args[0])
+                await args[2](args[1])
+
+            fake_nemo_relay.llm.execute.side_effect = recording_execute
+            ctx = _llm_ctx().model_copy(update={"client": fake_llm(model="relay-model")})
+
+            async def nxt(c):
+                return c
+
+            await nm.nemo_relay_llm_middleware(ctx, nxt)
+            assert captured_calls[0] == "relay-model"
+
+    async def test_llm_middleware_response_none_returns_empty(self):
+        """When response is None, the wrapper returns {} and the ctx comes back."""
+        with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
+            ctx = _llm_ctx()
+            inner = _llm_ctx()
 
             async def nxt(c):
                 return inner
 
-            # Should not raise, captured_ctx is inner
             result = await nm.nemo_relay_llm_middleware(ctx, nxt)
             assert result is inner
 
     async def test_llm_middleware_request_intercept_propagates_messages(self):
-        """When NeMo Relay request intercept modifies messages, they propagate to ctx."""
+        """Messages a Relay request intercept adds go back into the request's turns."""
         with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
             new_messages = [
                 {"role": "system", "content": "You are helpful"},
@@ -250,51 +210,20 @@ class TestNemoRelayLLMMiddleware:
 
             async def intercepting_execute(*args, **kwargs):
                 request = args[1]
-                wrapper = args[2]
-                # Simulate NeMo Relay modifying the request
                 request.content = {"messages": new_messages}
-                await wrapper(request)
+                await args[2](request)
 
             fake_nemo_relay.llm.execute.side_effect = intercepting_execute
-
-            from nooa.runtime.middleware import LLMCallContext
-
-            ctx = LLMCallContext(messages=[{"role": "user", "content": "hi"}], params={})
-            inner = LLMCallContext(messages=ctx.messages, params={})
+            ctx = _llm_ctx("hi")
+            original = ctx.request.turns
 
             async def nxt(c):
-                return inner
+                return c
 
             await nm.nemo_relay_llm_middleware(ctx, nxt)
-            # ctx.messages should be updated to new_messages
-            assert ctx.messages == new_messages
-
-    async def test_llm_middleware_request_intercept_propagates_params(self):
-        """When NeMo Relay request intercept modifies temperature, it propagates."""
-        with _nemo_relay_patched() as (nm, fake_nemo_relay, _):
-
-            async def intercepting_execute(*args, **kwargs):
-                request = args[1]
-                wrapper = args[2]
-                request.content = {"temperature": 0.1, "seed": 42}
-                await wrapper(request)
-
-            fake_nemo_relay.llm.execute.side_effect = intercepting_execute
-
-            from nooa.runtime.middleware import LLMCallContext
-
-            ctx = LLMCallContext(
-                messages=[{"role": "user", "content": "hi"}],
-                params={"temperature": 0.9},
-            )
-            inner = LLMCallContext(messages=ctx.messages, params=ctx.params)
-
-            async def nxt(c):
-                return inner
-
-            await nm.nemo_relay_llm_middleware(ctx, nxt)
-            assert ctx.params["temperature"] == 0.1
-            assert ctx.params["seed"] == 42
+            assert len(ctx.request.turns) == 2
+            assert "You are helpful" in str(ctx.request.turns[0])
+            assert ctx.request.turns[1] == original[0]
 
 
 class TestNemoRelayToolMiddleware:
@@ -972,15 +901,6 @@ class TestMediaCapture:
         with patch.dict(sys.modules, {"matplotlib": None, "matplotlib.figure": None}):
             result = _try_matplotlib_to_content_block("not a figure")
         assert result is None
-
-    def test_image_alias(self):
-        """image_to_content_block is an alias for media_to_content_block."""
-        from nooa.runtime.media_capture import (
-            image_to_content_block,
-            media_to_content_block,
-        )
-
-        assert image_to_content_block is media_to_content_block
 
 
 # ===========================================================================

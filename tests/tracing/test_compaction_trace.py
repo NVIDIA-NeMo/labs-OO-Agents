@@ -292,7 +292,7 @@ async def test_generation_error_is_recorded_on_the_generation_span(traced):
         errored = [
             s
             for s in traced.get_finished_spans()
-            if s.name == "generation" and s.attributes.get("error.type") == "GenerationError"
+            if s.name == "generation" and s.attributes.get("error.type") == "OutputTokensExhausted"
         ]
         assert errored
         assert len(span_events(traced, "nooa.feedback")) >= 1

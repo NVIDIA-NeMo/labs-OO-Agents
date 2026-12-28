@@ -111,9 +111,9 @@ def _print_warnings_to_stderr():
 
 async def test_in_process_backend_result_stderr_is_rewritten():
     from nooa import Agent
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    class LocalAgent(Agent, llm=FakeLLMClient()):
+    class LocalAgent(Agent, llm=fake_llm()):
         pass
 
     agent = LocalAgent()
@@ -132,9 +132,9 @@ async def test_cancelled_cell_partial_stderr_is_rewritten():
     import pytest
 
     from nooa import Agent
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    class LocalAgent(Agent, llm=FakeLLMClient()):
+    class LocalAgent(Agent, llm=fake_llm()):
         pass
 
     agent = LocalAgent()

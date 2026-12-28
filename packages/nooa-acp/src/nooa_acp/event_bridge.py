@@ -34,6 +34,7 @@ from nooa.agentdoc import pformat, truncating_pformat
 from nooa.context_blocks.events import EventBase, ResultStatus, ToolCallEvent
 from nooa.events import LLMResponse, PythonOutput
 from nooa.interactive import AgentMessage
+from nooa.runtime.context_limits import llm_context_limits
 
 # ACP owns stdout for JSON-RPC; diagnostics belong on stderr, which is where
 # the logging default sends them.
@@ -98,7 +99,7 @@ class ACPEventBridge:
         # Partial stdout/stderr of a cancelled cell, shown on its card when
         # fail_open_tools closes it.
         self._cancelled_output: dict[str, str] = {}
-        self._cost_usd = 0.0
+        self._cost_usd: float | None = 0.0  # None once a call's cost is unknown
         self._unsubscribers: list[Callable[[], None]] = [
             agent.event_manager.on("AgentMessage", self._on_agent_message),
             agent.event_manager.on("ToolCallEvent", self._on_tool_call),
@@ -288,16 +289,21 @@ class ACPEventBridge:
         usage = event.usage
         if usage is None:
             return
-        self._cost_usd += usage.cost_usd
-        context_window = getattr(self.agent.llm, "context_window", None)
-        if context_window is None:
+        if self._cost_usd is not None:
+            self._cost_usd = None if usage.cost_usd is None else self._cost_usd + usage.cost_usd
+        context_window = llm_context_limits(self.agent.llm).context_window
+        # The context in use is unknown when the call did not report its input.
+        if context_window is None or usage.input_tokens is None:
             return
         self._enqueue(
             UsageUpdate(
                 session_update="usage_update",
                 used=usage.input_tokens,
                 size=max(context_window, usage.input_tokens),
-                cost=Cost(amount=self._cost_usd, currency="USD"),
+                # An unknown total is left out, never sent as a smaller sum.
+                cost=None
+                if self._cost_usd is None
+                else Cost(amount=self._cost_usd, currency="USD"),
             )
         )
 

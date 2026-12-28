@@ -21,9 +21,9 @@ SAVE = textwrap.dedent(
     from nooa.decisions.types import Instructions, Threshold
     from nooa.prompts import PromptData
     from nooa.storage.snapshot import AgentSnapshot
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     agent.prompt = PromptData(
         **{f.name: ("x" if f.name in {"task_prompt", "strategy_name"} else None)
            for f in dataclasses.fields(PromptData)}
@@ -40,10 +40,10 @@ LOAD = textwrap.dedent(
     import json, sys
     from nooa import Agent
     from nooa.storage.snapshot import AgentSnapshot
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
     snapshot = AgentSnapshot.model_validate_json(sys.stdin.read())
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     skipped = snapshot.restore(agent)
     print(json.dumps({
         "skipped": sorted(skipped),

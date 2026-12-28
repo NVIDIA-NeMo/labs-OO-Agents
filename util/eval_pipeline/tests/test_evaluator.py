@@ -130,6 +130,25 @@ test_suite: []
 # =============================================================================
 
 
+class TestSubprocessEngineModels:
+    """The subprocess engine needs models it can load again in each worker."""
+
+    def test_a_model_object_is_rejected_with_the_fix(self, tmp_path):
+        """A model given as an object can't reach the worker: a clear error, not a worker without an LLM."""
+        import asyncio
+
+        evaluator = Evaluator(models={"m": object()}, output_dir=tmp_path)
+        evaluator.add_test(
+            name="sentiment",
+            agent_class=MockAgent,
+            method="classify",
+            data=[{"kwargs": {"text": "I love this"}, "expected": "positive"}],
+            scorers=[MockScorer()],
+        )
+        with pytest.raises(ValueError, match="model_config.yaml alias"):
+            asyncio.run(evaluator.run(engine_type="subprocess", quiet=True, no_files=True))
+
+
 class TestAddTest:
     """Tests for Evaluator.add_test()."""
 

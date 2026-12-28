@@ -8,15 +8,15 @@ from datetime import UTC, datetime
 from unittest.mock import patch
 
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.storage import SQLiteStorageManager
-from nooa.unifiedllm import CompletionClient
 
 
 def _make_storage() -> SQLiteStorageManager:
     return SQLiteStorageManager(":memory:")
 
 
-class _SimpleAgent(Agent, llm=CompletionClient(model="openai/gpt-4o-mini", api_key="test")):
+class _SimpleAgent(Agent, llm=fake_llm()):
     value: int = 0
 
 

@@ -71,6 +71,17 @@ class AtomLimits(BaseModel):
             )
         ),
     ] = 10_000
+    status_line_chars: Annotated[
+        int,
+        Field(
+            description=(
+                "Characters kept of the status line (Done.explanation) a delegated "
+                "turn's TaskResult gets: the first line of its report, else of its "
+                "solution description. A longer line keeps its first characters and "
+                "an omission notice; Done.result keeps the whole TaskResult."
+            )
+        ),
+    ] = 200
 
     @model_validator(mode="after")
     def _check(self) -> "AtomLimits":
@@ -81,6 +92,7 @@ class AtomLimits(BaseModel):
                 "instructions_file_chars",
                 "instructions_total_chars",
                 "deadline_command_chars",
+                "status_line_chars",
             )
             if getattr(self, name) <= 0
         ]

@@ -6,8 +6,8 @@ import pytest
 from pydantic import BaseModel
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
 class UserProfile(BaseModel):
@@ -23,7 +23,7 @@ async def test_pure_python_validation_pydantic_dict_conversion():
     """Test that dict returns are converted to Pydantic models."""
     # LLM returns code that produces a dict (REPL-style)
     code = 'return {"username": "alice", "email": "alice@example.com", "age": 30}'
-    llm = FakeLLMClient.with_code_responses([code])
+    llm = fake_llm(code)
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -45,11 +45,9 @@ async def test_pure_python_validation_pydantic_dict_conversion():
 async def test_pure_python_validation_pydantic_error_triggers_retry():
     """Test that Pydantic validation errors trigger regeneration."""
     # First attempt: missing required field, Second attempt: valid (REPL-style)
-    llm = FakeLLMClient.with_code_responses(
-        [
-            'return {"username": "alice", "email": "alice@example.com"}',
-            'return {"username": "bob", "email": "bob@example.com", "age": 25}',
-        ]
+    llm = fake_llm(
+        'return {"username": "alice", "email": "alice@example.com"}',
+        'return {"username": "bob", "email": "bob@example.com", "age": 25}',
     )
 
     class TestAgent(Agent, llm=llm):
@@ -63,13 +61,13 @@ async def test_pure_python_validation_pydantic_error_triggers_retry():
 
     assert isinstance(result, UserProfile)
     assert result.username == "bob"
-    assert llm.call_count == 2
+    assert len(llm.requests) == 2
 
 
 @pytest.mark.asyncio
 async def test_pure_python_validation_string_type():
     """Test that string return types are validated."""
-    llm = FakeLLMClient.with_code_responses(['return "Alice"'])
+    llm = fake_llm('return "Alice"')
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -87,7 +85,7 @@ async def test_pure_python_validation_string_type():
 @pytest.mark.asyncio
 async def test_pure_python_validation_int_type():
     """Test that int return types are validated."""
-    llm = FakeLLMClient.with_code_responses(["return 42"])
+    llm = fake_llm("return 42")
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -105,7 +103,7 @@ async def test_pure_python_validation_int_type():
 @pytest.mark.asyncio
 async def test_pure_python_validation_list_type():
     """Test that list return types are validated."""
-    llm = FakeLLMClient.with_code_responses(['return ["apple", "banana", "cherry"]'])
+    llm = fake_llm('return ["apple", "banana", "cherry"]')
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -123,7 +121,7 @@ async def test_pure_python_validation_list_type():
 @pytest.mark.asyncio
 async def test_pure_python_validation_dict_type():
     """Test that dict return types are validated."""
-    llm = FakeLLMClient.with_code_responses(['return {"key": "value", "enabled": True}'])
+    llm = fake_llm('return {"key": "value", "enabled": True}')
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -142,7 +140,7 @@ async def test_pure_python_validation_dict_type():
 async def test_pure_python_validation_wrong_basic_type_triggers_retry():
     """Test that wrong basic types trigger regeneration."""
     # First attempt: returns string instead of int, Second attempt: correct type (REPL-style)
-    llm = FakeLLMClient.with_code_responses(['return "not an int"', "return 42"])
+    llm = fake_llm('return "not an int"', "return 42")
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -155,13 +153,13 @@ async def test_pure_python_validation_wrong_basic_type_triggers_retry():
 
     assert isinstance(result, int)
     assert result == 42
-    assert llm.call_count == 2
+    assert len(llm.requests) == 2
 
 
 @pytest.mark.asyncio
 async def test_pure_python_validation_no_annotation_skips():
     """Test that methods without annotations skip validation."""
-    llm = FakeLLMClient.with_code_responses(['return {"anything": "goes"}'])
+    llm = fake_llm('return {"anything": "goes"}')
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -180,7 +178,7 @@ async def test_pure_python_validation_no_annotation_skips():
 async def test_pure_python_validation_optional_type():
     """Test that Optional[T] types work correctly."""
     # Test returning None (REPL-style)
-    llm = FakeLLMClient.with_code_responses(["return None"])
+    llm = fake_llm("return None")
 
     class TestAgent(Agent, llm=llm):
         @strategy(PurePythonStrategy())
@@ -193,7 +191,7 @@ async def test_pure_python_validation_optional_type():
     assert result is None
 
     # Test returning actual value (REPL-style)
-    llm2 = FakeLLMClient.with_code_responses(['return "Alice"'])
+    llm2 = fake_llm('return "Alice"')
 
     class TestAgent2(Agent, llm=llm2):
         @strategy(PurePythonStrategy())
