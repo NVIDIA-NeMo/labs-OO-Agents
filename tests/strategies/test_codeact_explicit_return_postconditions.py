@@ -1,0 +1,106 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""``return value`` in a cell runs the method's postconditions, as ``return_result(value)`` does."""
+
+import pytest
+
+from nooa import Agent, strategy
+from nooa.config import CodeActConfig
+from nooa.errors import GenerationError
+from nooa.events import PythonOutput
+from nooa.interactive import Done, InteractiveAgent
+from nooa.llm.testing import fake_llm, tool_reply
+from nooa.strategies import codeact, codeact_v2
+from nooa.strategy_validation import InvariantError
+
+STRATEGIES = [codeact.CodeActStrategy, codeact_v2.CodeActStrategy]
+FORMS = ["return {}", "return_result({})"]
+
+
+def _cell(code, n=0):
+    return tool_reply("execute_python", {"code": code}, call_id=f"c{n}")
+
+
+def _agent(strategy_type, condition, replies, return_type=int, **config):
+    class Picker(Agent):
+        @strategy(strategy_type(config=CodeActConfig(postconditions=[condition], **config)))
+        async def pick(self) -> return_type:
+            """Pick an even number."""
+            ...
+
+    llm = fake_llm(*replies)
+    return Picker(llm=llm), llm
+
+
+def _even(seen):
+    def must_be_even(agent, result, call):
+        seen.append(result)
+        if result is not None and result % 2:
+            raise InvariantError("the number must be even")
+
+    return must_be_even
+
+
+@pytest.mark.parametrize("strategy_type", STRATEGIES)
+@pytest.mark.parametrize("form", FORMS)
+async def test_rejected_value_goes_back_to_the_model(strategy_type, form):
+    seen = []
+    replies = [_cell("print('work')\n" + form.format(3)), _cell(form.format(4), 1)]
+    agent, llm = _agent(strategy_type, _even(seen), replies)
+
+    assert await agent.pick() == 4
+    assert seen == [3, 4]
+    assert len(llm.requests) == 2
+    first = next(e for e in agent.event_manager.values() if isinstance(e, PythonOutput))
+    assert first.stdout == "work\n"
+    assert "the number must be even" in first.stderr
+    assert "retry 1 of" in first.stderr
+    assert first.value is None
+
+
+@pytest.mark.parametrize("strategy_type", STRATEGIES)
+@pytest.mark.parametrize("form", FORMS)
+async def test_both_forms_share_the_retry_limit(strategy_type, form):
+    replies = [_cell(form.format(3), n) for n in range(3)]
+    agent, llm = _agent(strategy_type, _even([]), replies, max_result_retries=1)
+
+    with pytest.raises(GenerationError, match="after 2 attempts"):
+        await agent.pick()
+    assert len(llm.requests) == 2
+
+
+@pytest.mark.parametrize("strategy_type", STRATEGIES)
+@pytest.mark.parametrize("form", FORMS)
+async def test_broken_postcondition_is_not_hidden(strategy_type, form):
+    def broken(agent, result, call):
+        raise KeyError("bug in the check")
+
+    agent, _ = _agent(strategy_type, broken, [_cell(form.format(4))])
+    with pytest.raises(RuntimeError, match="postcondition 'broken' failed"):
+        await agent.pick()
+
+
+async def test_none_method_checks_state_on_return():
+    def must_be_saved(agent, result, call):
+        if not getattr(agent, "saved", False):
+            raise InvariantError("save first")
+
+    replies = [_cell("return None"), _cell("self.saved = True\nreturn None", 1)]
+    agent, llm = _agent(codeact.CodeActStrategy, must_be_saved, replies, return_type=None)
+    assert await agent.pick() is None
+    assert len(llm.requests) == 2
+
+
+async def test_child_session_cannot_finish_without_a_report():
+    code = "from nooa.interactive import Done, TaskResult\n"
+    report = (
+        "TaskResult(solution_description='did it', evidence='tests pass', how_to_verify='run it')"
+    )
+    llm = fake_llm(
+        _cell(code + "return Done(explanation='finished')"),
+        _cell(code + f"return Done(explanation='finished', result={report})", 1),
+    )
+    done = await InteractiveAgent(llm=llm).handle_work({"task": ["write the report"]})
+    assert isinstance(done, Done)
+    assert done.result is not None
+    assert len(llm.requests) == 2

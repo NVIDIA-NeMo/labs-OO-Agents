@@ -2319,38 +2319,79 @@ Standard Python builtins and agent instance (`self`) are available."""
             logger.debug(
                 "[CODEACT] Detected explicit return statement - attempting auto-completion"
             )
+            success, validated = False, None
             try:
                 success, validated = self._try_validate_return_value(
                     result.returned_value,
                     return_type,
                     method_name,
                 )
-                if success:
-                    # Add execution output event
+            except Exception as e:
+                logger.debug(f"[CODEACT] Auto-completion validation error: {e}, continuing loop")
+            if success:
+                # The value fits the type, so this ends the call exactly as
+                # return_result(value) would: its postconditions run too.
+                rejection = None
+                try:
+                    run_postconditions(runtime.agent, validated, call, self.config.postconditions)
+                except InvariantError as e:
+                    try:
+                        rejection = self._reject_result(e, validated, return_type, runtime, session)
+                    except GenerationError:
+                        runtime.event_manager.update(
+                            tool_call_event_id,
+                            result=ToolResult(
+                                tool_call_id=tool_call.id,
+                                content="return validation failed (session exhausted).",
+                                result_status=ResultStatus.ERROR,
+                            ),
+                        )
+                        raise
+                if rejection is not None:
+                    runtime.event_manager.update(
+                        tool_call_event_id,
+                        result=ToolResult(
+                            tool_call_id=tool_call.id,
+                            content="status: error",
+                            result_status=ResultStatus.ERROR,
+                        ),
+                    )
+                    note = f"return validation error: {rejection}"
                     runtime.event_manager.add(
                         PythonOutput(
                             tool_call_id=tool_call.id,
                             execution_count=execution_count,
                             stdout=result.stdout,
-                            stderr=result.stderr,
-                            value=result.returned_value,
+                            stderr=f"{result.stderr}\n{note}" if result.stderr else note,
                             explicit_return=result.explicit_return,
-                            execution_status=ResultStatus.COMPLETE,
+                            execution_status=ResultStatus.ERROR,
                             images=result.images,
                         )
                     )
-                    get_harness_metrics().explicit_return_completed()
-                    # Record a trace-only completion marker. Both CodeAct variants
-                    # omit this marker from provider replay: it was not an LLM call.
-                    self._emit_synthetic_inline_return(runtime, validated)
-                    logger.info("[CODEACT] Auto-completed task from explicit return statement")
-                    return ("TASK_COMPLETE", validated)
-                # Validation failed - continue with normal flow
-                logger.debug(
-                    "[CODEACT] Auto-completion validation failed (type mismatch), continuing loop"
+                    return None
+                # Add execution output event
+                runtime.event_manager.add(
+                    PythonOutput(
+                        tool_call_id=tool_call.id,
+                        execution_count=execution_count,
+                        stdout=result.stdout,
+                        stderr=result.stderr,
+                        value=result.returned_value,
+                        explicit_return=result.explicit_return,
+                        execution_status=ResultStatus.COMPLETE,
+                        images=result.images,
+                    )
                 )
-            except Exception as e:
-                logger.debug(f"[CODEACT] Auto-completion validation error: {e}, continuing loop")
+                get_harness_metrics().explicit_return_completed()
+                # Record a trace-only completion marker. Both CodeAct variants
+                # omit this marker from provider replay: it was not an LLM call.
+                self._emit_synthetic_inline_return(runtime, validated)
+                logger.info("[CODEACT] Auto-completed task from explicit return statement")
+                return ("TASK_COMPLETE", validated)
+            # Validation failed - continue with normal flow
+            logger.debug(
+                "[CODEACT] Auto-completion validation failed (type mismatch), continuing loop"
+            )
 
         # Note: Bare expressions (IPython-style) are shown as "Out[n]:" but do NOT auto-complete.
         # Only explicit `return x` statements can auto-complete the task.
@@ -2592,44 +2633,12 @@ Standard Python builtins and agent instance (`self`) are available."""
             json.JSONDecodeError,
         ) as e:
             exception = e
-            metrics = get_harness_metrics()
-            metrics.validation_error(type(e).__name__, str(e)[:500])
             # Pass actual value for better "Got: {...}" error messages
             actual_value = normalized_args.get("result") if normalized_args else None
-            error_msg = format_validation_error(
-                e, return_type, actual_value, runtime.truncation_config
+            error_msg = self._reject_result(
+                e, actual_value, return_type, runtime, session, form=form
             )
-            if not isinstance(e, InvariantError):
-                call_hint = return_call_hint(return_type, form, self._python_tool_name())
-                doc_hint = return_doc_hint(return_type, session.session_locals)
-                if call_hint and doc_hint:
-                    call_hint = f"{call_hint}\n{doc_hint}"
-                if call_hint:
-                    error_msg = f"{error_msg}\n{call_hint}"
-            logger.debug(f"[CODEACT] return_result validation failed: {e}")
-
-            # Invalid results have their own budget; they are retryable cell
-            # errors, so they do not count toward the session's error_count.
-            # The budget counts retries after the first invalid value: 0 ends
-            # the run on the first one, N allows N more tries.
-            session.result_error_count += 1
-            attempts = session.result_error_count
-            budget = self.config.max_result_retries
-            if budget is None:
-                # max_retries counts errors (N of them end the run): N-1 retries.
-                budget = max(session.max_retries - 1, 0)
-            if attempts > budget:
-                raise ResultValidationLimitExceeded(
-                    f"return_result validation failed after {attempts} attempts "
-                    f"({budget} retries allowed).\n"
-                    f"Last error:\n{error_msg}"
-                ) from e
-
-            # Offered back to the model as a cell error it can retry on.
-            metrics.return_result_invalid(type(e).__name__)
-            # The alias form's hint already says how to finish (in the cell).
-            fix = "" if form == "alias" else ": fix the value and call return_result again"
-            return (None, f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget}).")
+            return (None, error_msg)
 
         except BaseException as error:
             exception = error
@@ -2647,6 +2656,55 @@ Standard Python builtins and agent instance (`self`) are available."""
                 exception=exception,
                 execution_id=execution_id,
             )
+
+    def _reject_result(
+        self,
+        e: Exception,
+        actual_value: Any,
+        return_type: Any,
+        runtime: RuntimeServices,
+        session: CodeActSession,
+        *,
+        form: ReturnForm = "cell",
+    ) -> str:
+        """Count an invalid result and return the message that lets the model retry.
+
+        Raises ``ResultValidationLimitExceeded`` once the retries are used up.
+        """
+        metrics = get_harness_metrics()
+        metrics.validation_error(type(e).__name__, str(e)[:500])
+        error_msg = format_validation_error(e, return_type, actual_value, runtime.truncation_config)
+        if not isinstance(e, InvariantError):
+            call_hint = return_call_hint(return_type, form, self._python_tool_name())
+            doc_hint = return_doc_hint(return_type, session.session_locals)
+            if call_hint and doc_hint:
+                call_hint = f"{call_hint}\n{doc_hint}"
+            if call_hint:
+                error_msg = f"{error_msg}\n{call_hint}"
+        logger.debug(f"[CODEACT] return_result validation failed: {e}")
+
+        # Invalid results have their own budget; they are retryable cell
+        # errors, so they do not count toward the session's error_count.
+        # The budget counts retries after the first invalid value: 0 ends
+        # the run on the first one, N allows N more tries.
+        session.result_error_count += 1
+        attempts = session.result_error_count
+        budget = self.config.max_result_retries
+        if budget is None:
+            # max_retries counts errors (N of them end the run): N-1 retries.
+            budget = max(session.max_retries - 1, 0)
+        if attempts > budget:
+            raise ResultValidationLimitExceeded(
+                f"return_result validation failed after {attempts} attempts "
+                f"({budget} retries allowed).\n"
+                f"Last error:\n{error_msg}"
+            ) from e
+
+        # Offered back to the model as a cell error it can retry on.
+        metrics.return_result_invalid(type(e).__name__)
+        # The alias form's hint already says how to finish (in the cell).
+        fix = "" if form == "alias" else ": fix the value and call return_result again"
+        return f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget})."
 
     def _emit_synthetic_inline_return(self, runtime: RuntimeServices, value: Any) -> None:
         """Emit a synthetic ``return_result`` :class:`ToolCallEvent` for the
