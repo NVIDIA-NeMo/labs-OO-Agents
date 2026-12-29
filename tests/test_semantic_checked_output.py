@@ -9,6 +9,8 @@ Rejected or the check failed: it is dropped, so nothing the call printed
 
 import asyncio
 import json
+import os
+import re
 import sys
 
 import pytest
@@ -27,6 +29,8 @@ from nooa.events import PythonOutput, ResultStatus, SemanticCheckRecord
 from nooa.llm import ToolCall
 from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse
+from nooa.overflow import OverflowDir
+from nooa.runtime.context_vars import capture_overflow
 from nooa.strategies import CodeActStrategy, CodeActV2
 
 CANARY = "CANARY-held-output-91c2"
@@ -229,7 +233,8 @@ async def test_held_output_is_bounded_by_the_capture_limits(capsys):
     assert len(out) < 200
     assert err.startswith("stderr ") and err.endswith("e" * 9 + "\n")
     assert "chars omitted" in err
-    assert len(err) < 100
+    assert "no file has it" in err  # outside a cell: no file
+    assert len(err) < 120
 
 
 async def test_bounded_hold_still_drops_everything_on_rejection(capsys):
@@ -297,3 +302,100 @@ async def test_held_output_past_the_head_room_but_not_cut_is_released_as_written
     await Unbroken().fetch("accept")
     out, _ = capsys.readouterr()
     assert out == "x" * 31 + "y" * 5
+
+
+FILED = TruncationConfig(
+    capture=CaptureConfig(max_stdout=40, max_stderr=20, tail=10, file_backed=True)
+)
+
+
+class FiledChatty(Agent, llm=fake_llm(), truncation=FILED):
+    @checked
+    async def fetch(self, text: str) -> Screened:
+        for index in range(1000):
+            print(f"line {index}")
+        return Screened(text=text)
+
+
+def _overflow_path(stdout: str) -> str:
+    match = re.search(r"full output: (\S+)\]", stdout)
+    assert match, stdout
+    return match.group(1)
+
+
+@pytest.mark.parametrize("strategy_type", [CodeActStrategy, CodeActV2])
+async def test_cell_overflow_file_holds_the_whole_output_of_an_accepted_checked_call(
+    strategy_type,
+):
+    """The hold spills past its limit to an overflow file and releases all of it to the cell."""
+    llm = fake_llm(
+        _cell(strategy_type, "print('before')\nawait self.fetch('accept')", "accepted-cell"),
+        _cell(strategy_type, "await self.fetch('reject')", "rejected-cell"),
+        _cell(strategy_type, 'return_result("done")', "done-cell"),
+    )
+
+    class Worker(FiledChatty, llm=llm, truncation=FILED):
+        @strategy(strategy_type(config=CodeActConfig(prefill=None)))
+        async def run(self) -> str:
+            """Fetch, then return done."""
+            ...
+
+    whole = "before\n" + "".join(f"line {index}\n" for index in range(1000))
+    agent = Worker()
+    with OverflowDir() as folder:
+        token = capture_overflow.set(folder)
+        try:
+            assert await agent.run() == "done"
+            outputs = {
+                e.tool_call_id: e
+                for e in agent.event_manager.values()
+                if isinstance(e, PythonOutput)
+            }
+            accepted = outputs["accepted-cell"]
+            assert "not kept" not in accepted.stdout
+            with open(_overflow_path(accepted.stdout), encoding="utf-8") as file:
+                assert file.read() == whole
+            rejected = outputs["rejected-cell"]
+            assert "line" not in rejected.stdout
+            # The accepted cell's file is the only one left: the holds' own files are gone.
+            assert os.listdir(folder.path) == [os.path.basename(_overflow_path(accepted.stdout))]
+        finally:
+            capture_overflow.reset(token)
+            await agent.aclose()
+
+
+async def test_hold_longer_than_one_overflow_file_says_no_file_has_the_cut_part():
+    """The rest does not fit one file: the cut line says so, and no hold file is left."""
+    llm = fake_llm(
+        _cell(CodeActV2, "await self.fetch('accept')", "accepted-cell"),
+        _cell(CodeActV2, 'return_result("done")', "done-cell"),
+    )
+
+    class Worker(FiledChatty, llm=llm, truncation=FILED):
+        @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
+        async def run(self) -> str:
+            """Fetch, then return done."""
+            ...
+
+    agent = Worker()
+    with OverflowDir(file_bytes=100) as folder:
+        token = capture_overflow.set(folder)
+        try:
+            assert await agent.run() == "done"
+            [accepted] = [
+                e
+                for e in agent.event_manager.values()
+                if isinstance(e, PythonOutput) and e.tool_call_id == "accepted-cell"
+            ]
+            # The cell's notice names only a prefix of its file, never the whole output.
+            assert "holds the first 100 of" in accepted.stdout
+            assert "full output:" not in accepted.stdout
+            # The file is a true prefix: the hold forwarded its own file's start first.
+            [name] = os.listdir(folder.path)
+            with open(os.path.join(folder.path, name), encoding="utf-8") as file:
+                prefix = file.read()
+            whole = "".join(f"line {index}\n" for index in range(1000))
+            assert len(prefix) == 100 and whole.startswith(prefix)
+        finally:
+            capture_overflow.reset(token)
+            await agent.aclose()

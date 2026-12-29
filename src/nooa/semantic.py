@@ -507,9 +507,19 @@ class _HeldOutput:
     The hold is bounded like a cell's capture (``TruncationConfig.capture``
     ``max_stdout``/``max_stderr`` and ``tail``, in force when entered): per
     stream it keeps the head in order with the other stream's writes, and a
-    rolling tail of the rest, which ``release`` emits after the held writes
-    behind ``render_output``'s cut line. No overflow file is written.
+    rolling tail of the rest. Under a capture that is file-backed (as
+    ``nooa.runtime.actor._make_capture_stream`` decides: ``overflow_files``
+    and ``capture.file_backed``), the rest also goes to an overflow file in
+    the capture's folder, and ``release`` forwards all of it from there, so
+    the capture (and its own overflow file) gets the whole output. Without
+    that file (no capture, not file-backed, no room in the folder, or the
+    rest is longer than one file) ``release`` emits the rest behind
+    ``render_output``'s cut line, which says nothing keeps the cut part.
+    The hold's own file is deleted on release and on drop.
     """
+
+    # The cut line's note when no file keeps a held stream's cut part.
+    CUT_NOTE: ClassVar[str] = "Cut before capture; no file has it."
 
     def __init__(self) -> None:
         self.chunks: list[tuple[str, str]] = []
@@ -517,6 +527,7 @@ class _HeldOutput:
         self._limits: dict[str, int] = {}  # set on the first enter; re-entering keeps them
         self._room: dict[str, int] = {}  # head chars each stream may still hold in order
         self._rest: dict[str, Any] = {}  # a stream's writes past its head: a TextStream
+        self._folders: dict[str, Any] = {}  # the OverflowDir a stream's rest spills to
 
     def __enter__(self) -> _HeldOutput:
         # Lazy: the runtime imports this module.
@@ -526,18 +537,28 @@ class _HeldOutput:
         from nooa.runtime.actor import _stderr_buffer_var, _stdout_buffer_var
         from nooa.runtime.stream_wrappers import ContextVarStream
 
+        variables = ((_stdout_buffer_var, "stdout"), (_stderr_buffer_var, "stderr"))
         if not self._limits:
-            capture = effective(TruncationConfig).capture
+            config = effective(TruncationConfig)
+            capture = config.capture
             self._limits = {"stdout": capture.max_stdout, "stderr": capture.max_stderr}
             self._tail = capture.tail
             self._room = {
                 name: limit - self._tail_of(limit) for name, limit in self._limits.items()
             }
+            if config.overflow_files and capture.file_backed:
+                self._folders = {
+                    name: folder
+                    for variable, name in variables
+                    # Only a capture (a cell's, or an outer hold) bounds what the
+                    # release forwards; the terminal gets the cut line.
+                    if variable.get() is not None and (folder := _capture_folder()) is not None
+                }
         if not isinstance(sys.stdout, ContextVarStream):
             sys.stdout = ContextVarStream(sys.stdout, _stdout_buffer_var, "stdout")
         if not isinstance(sys.stderr, ContextVarStream):
             sys.stderr = ContextVarStream(sys.stderr, _stderr_buffer_var, "stderr")
-        for variable, name in ((_stdout_buffer_var, "stdout"), (_stderr_buffer_var, "stderr")):
+        for variable, name in variables:
             self._tokens.append((variable, variable.set(_HeldStream(self, name))))
         return self
 
@@ -555,7 +576,7 @@ class _HeldOutput:
         return min(limit, self._tail if self._tail is not None else limit // 2)
 
     def hold(self, name: str, data: str) -> None:
-        """Hold one write: in order while its stream's head has room, else in its tail."""
+        """Hold one write: in order while its stream's head has room, else in its rest."""
         room = self._room.get(name, 0)
         if room and name not in self._rest:
             self.chunks.append((name, data[:room]))
@@ -568,7 +589,10 @@ class _HeldOutput:
             from nooa.snapshot import TextStream
 
             rest = self._rest[name] = TextStream(
-                unit="chars", head=0, tail=self._tail_of(self._limits.get(name, 0))
+                unit="chars",
+                head=0,
+                tail=self._tail_of(self._limits.get(name, 0)),
+                overflow=self._folders.get(name),
             )
         rest.write(data)
 
@@ -576,28 +600,87 @@ class _HeldOutput:
         """Forward the held output, in order, to the streams in force now; cut streams last."""
         import sys
 
-        from nooa.snapshot import render_output
+        from nooa.snapshot import Text, render_output
 
         chunks, self.chunks = self.chunks, []
         rests, self._rest = self._rest, {}
-        ends: dict[str, str] = {}
-        for name, data in chunks:
-            (sys.stdout if name == "stdout" else sys.stderr).write(data)
-            ends[name] = data
-        for name, rest in rests.items():
-            kept = rest.close()
-            if kept.complete:
-                # Past the head room but within the tail: nothing was cut.
-                (sys.stdout if name == "stdout" else sys.stderr).write(kept.head + kept.tail)  # type: ignore[operator]
-                continue
-            separator = "" if ends.get(name, "\n").endswith("\n") else "\n"
-            text = render_output(kept)
-            (sys.stdout if name == "stdout" else sys.stderr).write(separator + text)
+        try:
+            ends: dict[str, str] = {}
+            for name, data in chunks:
+                (sys.stdout if name == "stdout" else sys.stderr).write(data)
+                ends[name] = data
+            for name, rest in rests.items():
+                stream = sys.stdout if name == "stdout" else sys.stderr
+                kept = rest.snapshot()
+                if kept.complete:
+                    # Past the head room but within the tail: nothing was cut.
+                    stream.write(kept.head)
+                    continue
+                end = ends.get(name, "\n")
+                forwarded = None if kept.full is None else _forward_file(kept.full.path, stream)
+                if forwarded is not None:
+                    count, end = forwarded
+                    behind = kept.length - len(kept.tail)  # chars before the kept tail
+                    if count >= behind:
+                        # The file reached the tail (always, when the file is not cut).
+                        stream.write(kept.tail[count - behind :])
+                        continue
+                    # The file is cut: what came after it up to the tail is gone.
+                    kept = Text(
+                        head="",
+                        tail=kept.tail,
+                        length=kept.length - count,
+                        unit="chars",
+                        reason="max_length",
+                    )
+                else:
+                    kept = rest.close(delete=True)
+                separator = "" if end.endswith("\n") else "\n"
+                stream.write(separator + render_output(kept, note=self.CUT_NOTE))
+        finally:
+            for rest in rests.values():
+                rest.close(delete=True)
 
     def drop(self) -> None:
-        """Discard the held output."""
+        """Discard the held output, and delete its overflow files."""
+        rests, self._rest = self._rest, {}
         self.chunks = []
-        self._rest = {}
+        for rest in rests.values():
+            rest.close(delete=True)
+
+
+def _capture_folder() -> Any:
+    """The overflow folder a file-backed cell capture uses: the session's, else the default."""
+    from nooa.overflow import OverflowDir
+    from nooa.runtime.context_vars import capture_overflow
+
+    folder = capture_overflow.get()
+    return folder if folder is not None else OverflowDir.default()
+
+
+def _forward_file(path: str, stream: Any) -> tuple[int, str] | None:
+    """Write the UTF-8 overflow file at ``path`` to ``stream`` in chunks.
+
+    Returns the chars written and the last of them (``"\\n"`` when none), or
+    None when the file cannot be read.
+    """
+    import codecs
+
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
+    count, last = 0, "\n"
+    try:
+        file = open(path, "rb")  # noqa: SIM115 -- closed below; nothing written before it opens
+    except OSError:
+        return None
+    with file:
+        final = False
+        while not final:
+            chunk = file.read(1 << 16)
+            final = not chunk
+            if text := decoder.decode(chunk, final=final):
+                stream.write(text)
+                count, last = count + len(text), text[-1]
+    return count, last
 
 
 @dataclass
