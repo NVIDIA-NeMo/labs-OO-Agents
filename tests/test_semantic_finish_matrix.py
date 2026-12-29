@@ -10,6 +10,7 @@ cell receipt text, that no rejected value or reason reaches anything the
 model sees, and that the exhaustion error has no exception chain.
 """
 
+import asyncio
 import json
 
 import pytest
@@ -18,7 +19,7 @@ from nooa import Agent, InvariantError, SemanticType, strategy
 from nooa.config import CodeActConfig, PredictConfig
 from nooa.context_blocks import Metadata, ToolCallEvent
 from nooa.errors import ResultValidationLimitExceeded
-from nooa.events import PythonOutput, ResultStatus
+from nooa.events import PythonOutput, ResultStatus, SemanticCheckRecord
 from nooa.llm import ToolCall
 from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse
@@ -256,3 +257,46 @@ async def test_predict_exhausted(postconditions):
     assert caught.value.__cause__ is None and caught.value.__context__ is None
     assert REASON_CANARY not in _model_visible(agent, llm, caught.value)
     _assert_user_ran_first(postconditions, 1)
+
+
+class Stalled(SemanticType):
+    text: str
+
+    @classmethod
+    async def validate_semantic(cls, value, ctx):
+        STALLED[0].set()
+        await asyncio.Event().wait()  # cancelled while the check is awaited
+
+
+STALLED: list[asyncio.Event] = []  # set by the running test's loop
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+@pytest.mark.parametrize("form", FORMS)
+async def test_cancelled_while_the_semantic_check_is_awaited(variant, form):
+    """A cancel during an async semantic check records one CANCELLED output and re-raises."""
+    STALLED[:] = [asyncio.Event()]
+    code = "print('cell ran')\n" + FORMS[form].replace("Screened", "Stalled").format("'ok'")
+    llm = fake_llm(_cell(variant, code, "c0"))
+
+    class Writer(Agent, llm=llm):
+        @strategy(variant(config=CodeActConfig(prefill=None)))
+        async def write(self, notes: str = "notes") -> Stalled:
+            """Write a text."""
+            ...
+
+    agent = Writer()
+    task = asyncio.ensure_future(agent.write())
+    await asyncio.wait_for(STALLED[0].wait(), timeout=10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    outputs = [e for e in agent.event_manager.values() if isinstance(e, PythonOutput)]
+    assert len(outputs) == 1
+    [output] = outputs
+    assert output.tool_call_id == "c0"
+    assert output.execution_status == ResultStatus.CANCELLED
+    assert output.stdout == "cell ran\n"
+    assert output.value is None
+    # A check that never decided leaves no outcome record.
+    assert not [e for e in agent.event_manager.values() if isinstance(e, SemanticCheckRecord)]

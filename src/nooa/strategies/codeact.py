@@ -2361,8 +2361,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         except GenerationError as error:  # record the cell's output, then raise
             validated, validation_error, exhausted = None, str(error), error
         except asyncio.CancelledError:
-            # A cancel while the value is checked (a postcondition) ends the
-            # call: the cell ran, so its output is kept, as for a cell cancelled
+            # A cancel while the value is checked (an awaited postcondition or
+            # semantic return check) ends the call: the cell ran, so its output is kept, as for a cell cancelled
             # while it runs (``_record_cancelled_cell``). The cell ran to its
             # end, so its output is the whole result; the receipt is not
             # rewritten. ``_execute_code`` has returned, so it records nothing.

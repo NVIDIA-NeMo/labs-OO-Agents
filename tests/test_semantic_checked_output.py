@@ -7,6 +7,7 @@ Rejected or the check failed: it is dropped, so nothing the call printed
 (possibly the rejected content) reaches the model's history.
 """
 
+import asyncio
 import json
 import sys
 
@@ -22,7 +23,7 @@ from nooa import (
     strategy,
 )
 from nooa.config import CodeActConfig
-from nooa.events import PythonOutput
+from nooa.events import PythonOutput, ResultStatus, SemanticCheckRecord
 from nooa.llm import ToolCall
 from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse
@@ -138,5 +139,67 @@ async def test_cell_output_of_checked_calls(strategy_type):
         assert CANARY not in str(llm.requests[1])
         assert CANARY in str(llm.requests[2])
         assert str(llm.requests[3]).count(CANARY) == str(llm.requests[2]).count(CANARY)
+    finally:
+        await agent.aclose()
+
+
+class Stalled(SemanticType):
+    text: str
+
+    @classmethod
+    async def validate_semantic(cls, value, ctx):
+        STALLED[0].set()
+        await asyncio.Event().wait()  # cancelled while the check is awaited
+
+
+STALLED: list[asyncio.Event] = []  # set by the running test's loop
+
+
+class StalledFetcher(Agent, llm=fake_llm()):
+    @checked
+    async def fetch(self) -> Stalled:
+        print(f"held {CANARY}")
+        return Stalled(text="x")
+
+
+async def test_direct_call_cancelled_in_its_check_drops_output_and_restores_streams(capsys):
+    """A cancel during the check: no verdict, so the held output is dropped; streams work after."""
+    STALLED[:] = [asyncio.Event()]
+    agent = StalledFetcher()
+    task = asyncio.ensure_future(agent.fetch())
+    await asyncio.wait_for(STALLED[0].wait(), timeout=10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    print("after")
+    out, err = capsys.readouterr()
+    assert CANARY not in out + err
+    assert out == "after\n"
+    assert not [e for e in agent.event_manager.values() if isinstance(e, SemanticCheckRecord)]
+
+
+@pytest.mark.parametrize("strategy_type", [CodeActStrategy, CodeActV2])
+async def test_cell_cancelled_in_a_checked_calls_check(strategy_type):
+    STALLED[:] = [asyncio.Event()]
+    llm = fake_llm(_cell(strategy_type, "print('before')\nawait self.fetch()", "c0"))
+
+    class Worker(StalledFetcher, llm=llm):
+        @strategy(strategy_type(config=CodeActConfig(prefill=None)))
+        async def run(self) -> str:
+            """Fetch."""
+            ...
+
+    agent = Worker()
+    try:
+        task = asyncio.ensure_future(agent.run())
+        await asyncio.wait_for(STALLED[0].wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        outputs = [e for e in agent.event_manager.values() if isinstance(e, PythonOutput)]
+        [output] = outputs
+        assert output.execution_status == ResultStatus.CANCELLED
+        assert "before" in output.stdout
+        assert CANARY not in output.stdout + output.stderr
     finally:
         await agent.aclose()
