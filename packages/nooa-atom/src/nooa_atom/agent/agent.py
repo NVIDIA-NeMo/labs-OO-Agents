@@ -47,6 +47,7 @@ from nooa_atom.tools.todo_list import Todo, TodoList  # noqa: F401
 with hidden:
     import contextvars
     import inspect
+    import logging
     import re
     import sys
     import time
@@ -64,6 +65,7 @@ with hidden:
     from nooa.strategies.codeact import current_cell_tag
     from nooa.strategy_validation import InvariantError
     from nooa.tools import TodoManager
+    from nooa.tools.shell_lifecycle import shell_service_scope
     from nooa.tools.shell_tools import FileWrite, Match
     from nooa_atom.agent import work_shell
     from nooa_atom.agent.base import _ATOM_VIEW, AtomAgentBase, session_title_request  # noqa: F401
@@ -79,6 +81,12 @@ with hidden:
     from nooa_atom.agent.roles import CONTRACTS, TurnPolicy, contract_for
 
 __all__ = ["AtomAgent", "Files"]
+
+with hidden:
+    _logger = logging.getLogger(__name__)
+
+    _REFLECTION_MAX_OUTPUT_TOKENS = 2048
+    """The reply ceiling the done reflection loads its model with (a bounded plan)."""
 
 
 class Files:
@@ -294,6 +302,8 @@ class AtomCodeAct(CodeActV2):
             for var, token in reversed(tokens):
                 var.reset(token)
         if isinstance(result, TaskResult):
+            if contract is not None and contract.settle_work:
+                await owner.accept_handoff(result)
             result = finished(result)
         if (
             call.method_name == "handle"
@@ -399,8 +409,8 @@ class AtomCodeAct(CodeActV2):
 
     def _build_execute_python_tool(self) -> Any:
         tool = super()._build_execute_python_tool()
-        tool.description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
-        return tool
+        description = tool.description.replace(_LEGACY_TOOL_HINT, _TOOL_HINT)
+        return tool.model_copy(update={"description": description})
 
 
 # ---- turn conditions ---------------------------------------------------------
@@ -492,19 +502,84 @@ def require_settled_work(agent: Any, result: Any, call: Any) -> None:
     """Unattended turns: ``Done`` leaves no running command, task or request behind.
 
     Idle resources (an open shell or kept subagent with nothing in flight)
-    may stay; the session closes them.
+    may stay; the session closes them. Under a host's
+    ``preserve_background_services()`` scope a ``TaskResult`` may name jobs in
+    ``leave_running``: those are accepted and left running when the session
+    closes, and the refusal of any other running job names that field and
+    says that a Shell's background processes stay up.
     """
     if not isinstance(result, (Done, TaskResult)):
         return
-    live = [job.name for job in agent.jobs.running() if _active(job)]
+    running = {job.name: job for job in agent.jobs.running() if _active(job)}
+    keeps = shell_service_scope.get() is not None  # a host that keeps a Shell's processes
+    leave = list(dict.fromkeys(getattr(result, "leave_running", None) or ()))
+    handoff = _check_leave_running(leave, running, keeps) if leave else {}
+    live = [name for name in running if name not in leave]
     if live:
         names = ", ".join(repr(name) for name in live)
         finished = type(result).__name__
+        # Closing the session cancels a job, which stops its command. Under a service scope
+        # the agent can name the jobs to keep (their commands are left to the host), and a
+        # Shell's background processes stay up.
+        services = (
+            " To finish and leave a job running, for a server that must still answer after "
+            f"you finish, name it: TaskResult(..., leave_running=[{names}]). A Shell's "
+            "background processes stay up too: `await sh.run('cmd > cmd.log 2>&1 &')`."
+            if keeps
+            else ""
+        )
         raise InvariantError(
             f"{finished} while work still runs: {names}. Await it, cancel it "
             "(await self.jobs.get(name).cancel()), or return Waiting(on=[...]) until it "
-            "delivers. Idle shells and subagents may stay open."
+            "delivers. Idle shells and subagents may stay open." + services
         )
+    agent._shells.propose_handoff(handoff)
+
+
+@hidden
+def _check_leave_running(
+    leave: list[str], running: dict[str, Job], keeps: bool
+) -> dict[Job, Shell]:
+    """``TaskResult.leave_running`` names running jobs whose Shell command a host can keep."""
+    shown = ", ".join(repr(name) for name in leave)
+    if not keeps:
+        raise InvariantError(
+            f"leave_running names {shown}, but nothing keeps a job running after this task "
+            "ends here: jobs stop when you finish. Cancel them or wait for them, and return "
+            "the TaskResult without leave_running."
+        )
+    unknown = [name for name in leave if name not in running]
+    if unknown:
+        raise InvariantError(
+            "leave_running names no running job: "
+            + ", ".join(repr(name) for name in unknown)
+            + ". Running jobs: "
+            + (", ".join(repr(name) for name in running) or "none")
+            + "."
+        )
+    handoff = {}
+    for name in leave:
+        job = running[name]
+        shell = _launched_shell(job._work)
+        if shell is None:
+            raise InvariantError(
+                "Only a job that runs a Shell command can be left running, as in "
+                f"self.jobs.launch(sh.run('cmd'), name=...): {name!r} is not one. "
+                "Cancel it or wait for it."
+            )
+        if shell in handoff.values():
+            raise InvariantError("Only one foreground command per Shell can be left running.")
+        handoff[job] = shell
+    return handoff
+
+
+@hidden
+def _launched_shell(work: Any) -> Shell | None:
+    """Recognize a direct Shell.run at launch, even before its task is scheduled."""
+    if not inspect.iscoroutine(work) or work.cr_code is not Shell.run.__code__:
+        return None
+    frame = work.cr_frame
+    return frame.f_locals["self"] if frame is not None else None
 
 
 _CHILD_ASKS: Annotated[str, hidden] = (
@@ -689,9 +764,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     Make small, focused edits and preserve unrelated changes in the worktree.
     Verify with real commands before you claim anything; say what you did not
     check. Follow the newest steering from your user or parent within
-    higher-priority rules. An explicit task authorization (for example to
-    install or provision what the task needs) is approval; otherwise ask
-    before destructive or outside-the-workspace actions.
+    higher-priority rules.
 
     ``self.files`` reads and edits files, ``self.todo`` is your plan for multi-step work (activate the
     item you work on, append findings and checks to its ``comments``, complete
@@ -747,6 +820,10 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
     _done_reflection: Annotated[bool, hidden, nosnapshot]
     _reflection_candidate: Annotated[Any, hidden, nosnapshot]
     _reflection_gate: Annotated[_ReflectionGate, hidden, nosnapshot]
+    # The host's loader for this agent's model with other load settings, and
+    # the reflection's model it loaded (see set_model_loader).
+    _model_loader: Annotated[Any, hidden, nosnapshot]
+    _reflection_llm: Annotated[Any, hidden, nosnapshot]
     _namespace_restart_notified: Annotated[bool, hidden, nosnapshot]
     _session_namespace_was_live: Annotated[bool, hidden]
     # What the host preloads into python_cell (``preload``), and its imports once resolved.
@@ -797,6 +874,8 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
         self._handle_namespace = None
         self._done_reflection = experimental_done_reflection
         self._reflection_candidate = None
+        self._model_loader = None
+        self._reflection_llm = None
         self._namespace_restart_notified = False
         self._session_namespace_was_live = False
         # Core's ``self.producers`` (QueueManager.spawn helpers) is not Atom's:
@@ -1115,6 +1194,9 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
             raise RuntimeError("an executing turn cannot close its own agent")
         try:
             try:
+                # A selected command may itself be running on a resource job's Shell.
+                # Transfer it before ordinary resource-first cancellation closes that bash.
+                await self._shells.handoff_on_close()
                 await self.jobs.aclose()
             finally:
                 await self._shells.aclose()
@@ -1131,11 +1213,46 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
         await reflect_accepted_done(self, outcome)
 
     @hidden
+    @no_trace
+    def set_model_loader(self, load: Any) -> None:
+        """Set how this agent's model is loaded again with other load settings, or ``None``.
+
+        The session calls it whenever its model changes: ``load(**settings)``
+        returns the session's model (same alias and reasoning level) loaded
+        with ``settings`` (``nooa.llm.load_llm`` load settings). The done
+        reflection uses it for its own model with a lower reply ceiling.
+        """
+        self._model_loader = load
+        self._reflection_llm = None
+
+    @hidden
+    @no_trace
+    def _reflection_model(self) -> Any:
+        """The done reflection's model: the agent's model with a 2048-token reply ceiling.
+
+        Loaded once per model with the session's loader. Without a loader (a
+        model the host gave), or when that load fails, the agent's own model.
+        """
+        if self._reflection_llm is None and self._model_loader is not None:
+            try:
+                self._reflection_llm = self._model_loader(
+                    max_output_tokens=_REFLECTION_MAX_OUTPUT_TOKENS
+                )
+            except Exception:
+                _logger.warning(
+                    "The reflection's model could not be loaded with a %d-token reply "
+                    "ceiling; it uses the agent's model",
+                    _REFLECTION_MAX_OUTPUT_TOKENS,
+                    exc_info=True,
+                )
+                self._model_loader = None
+        return self._reflection_llm if self._reflection_llm is not None else self.llm
+
+    @hidden
     @strategy(
         PredictStrategy(
             config=PredictConfig(
                 max_retries=1,
-                max_tokens=2048,
                 max_param_chars=28000,
             )
         ),
@@ -1144,6 +1261,7 @@ class AtomAgent(  # pyright: ignore[reportGeneralTypeIssues]
             event_format=FormatConfig(max_string=40000, max_length=200, max_depth=8),
         ),
         context_view=CurrentCallPredictView(),
+        llm=lambda self: self._reflection_model(),
     )
     async def _reflect_done_plan(self, request: dict[str, Any]) -> DoneReflectionPlan:
         """Internal bounded reflection after an already-delivered accepted Done.

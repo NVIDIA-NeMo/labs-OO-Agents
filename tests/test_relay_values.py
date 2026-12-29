@@ -10,16 +10,21 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 import pytest
+from pydantic import BaseModel
 
 relay = pytest.importorskip("nemo_relay")
 
 from nooa import nemo_relay_middleware as adapter
 from nooa._relay_codec import LocalValues as Values
 from nooa.events import ExecutionResult
-from nooa.llm_types import LLMResponse
+from nooa.llm import LLMRequest, LLMResponse, Output, Text
 from nooa.nemo_relay_middleware import nemo_relay_llm_middleware as llm_middleware
 from nooa.nemo_relay_middleware import nemo_relay_tool_middleware as tool_middleware
 from nooa.runtime.middleware import ExecutePythonContext, LLMCallContext
+
+
+class RetainedOutput(BaseModel):
+    value: int
 
 
 @dataclass
@@ -197,7 +202,9 @@ async def test_json_replacement_releases_discarded_python_result(tables):
     async def downstream(ctx):
         item = Box(1)
         references.append(weakref.ref(item))
-        ctx.response = LLMResponse(content="original", parsed=item)
+        ctx.response = LLMResponse(
+            parsed=item, output=Output(parts=(Text(text="original"),)), model_name="test-model"
+        )
         return ctx
 
     async def replace(name, request, context, nxt):
@@ -208,7 +215,7 @@ async def test_json_replacement_releases_discarded_python_result(tables):
     name = uuid4().hex
     relay.intercepts.register_llm_execution(name, 1, replace)
     try:
-        result = await llm_middleware(LLMCallContext(messages=[]), downstream)
+        result = await llm_middleware(LLMCallContext(request=LLMRequest(turns=())), downstream)
         assert result.response.parsed == {"replacement": 42}
         gc.collect()
         assert references[0]() is None
@@ -228,7 +235,9 @@ async def test_tables_close_on_errors(phase, tables):
         phases.append("callback")
         if phase == "callback":
             raise callback_error
-        ctx.response = LLMResponse(content="original", parsed=Box(1))
+        ctx.response = LLMResponse(
+            parsed=Box(1), output=Output(parts=(Text(text="original"),)), model_name="test-model"
+        )
         return ctx
 
     async def fail(name, request, context, nxt):
@@ -237,13 +246,18 @@ async def test_tables_close_on_errors(phase, tables):
         if phase == "relay":
             raise interceptor_error
         phases.append("decode")
-        return {"parts": [{"kind": "not-a-part"}]}
+        return {
+            "output": {"kind": "output", "parts": [{"kind": "not-a-part"}]},
+            "model_name": "invalid",
+        }
 
     name = uuid4().hex
     relay.intercepts.register_llm_execution(name, 1, fail)
     try:
         with pytest.raises((FileNotFoundError, ValueError)) as caught:
-            await llm_middleware(LLMCallContext(messages=[], params={"local": Box(0)}), downstream)
+            await llm_middleware(
+                LLMCallContext(request=LLMRequest(turns=(), output_type=RetainedOutput)), downstream
+            )
         if phase == "callback":
             assert caught.value is callback_error
             assert phases == ["callback"]
@@ -277,7 +291,9 @@ async def test_values_stay_alive_through_awaited_cancellation_cleanup(repeat_can
             finished.set()
 
     task = asyncio.create_task(
-        llm_middleware(LLMCallContext(messages=[], params={"local": Box(0)}), downstream)
+        llm_middleware(
+            LLMCallContext(request=LLMRequest(turns=(), output_type=RetainedOutput)), downstream
+        )
     )
     try:
         await asyncio.wait_for(entered.wait(), 5)
@@ -311,7 +327,9 @@ async def test_native_cancellation_does_not_cancel_finally_twice(tables):
             await asyncio.sleep(0.05)
             finished.set()
 
-    task = asyncio.create_task(llm_middleware(LLMCallContext(messages=[]), downstream))
+    task = asyncio.create_task(
+        llm_middleware(LLMCallContext(request=LLMRequest(turns=())), downstream)
+    )
     await asyncio.wait_for(entered.wait(), 5)
     task.cancel("once")
     with pytest.raises(asyncio.CancelledError):
@@ -334,7 +352,9 @@ async def test_wait_for_timeout_finishes_cleanup_and_releases_values(tables):
             finished.set()
 
     task = asyncio.create_task(
-        llm_middleware(LLMCallContext(messages=[], params={"local": Box(0)}), downstream)
+        llm_middleware(
+            LLMCallContext(request=LLMRequest(turns=(), output_type=RetainedOutput)), downstream
+        )
     )
     await asyncio.wait_for(entered.wait(), 5)
     with pytest.raises(TimeoutError):
@@ -362,7 +382,9 @@ async def test_uncooperative_cleanup_is_bounded_and_table_expires(tables, caplog
             finished.set()
 
     task = asyncio.create_task(
-        llm_middleware(LLMCallContext(messages=[], params={"local": Box(0)}), downstream)
+        llm_middleware(
+            LLMCallContext(request=LLMRequest(turns=(), output_type=RetainedOutput)), downstream
+        )
     )
     try:
         await asyncio.wait_for(entered.wait(), 5)

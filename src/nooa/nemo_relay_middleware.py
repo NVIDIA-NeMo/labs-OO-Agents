@@ -32,7 +32,7 @@ Requirements:
 Redaction:
     Relay sanitize-response guardrails affect telemetry; execution intercepts
     select the actual return. Event sanitizers must cover both canonical
-    ``data.parts`` and derived ``category_profile.annotated_response``.
+    ``data.output.parts`` and derived ``category_profile.annotated_response``.
     See ``docs/relay.md`` for the integration contract and wire format.
 """
 
@@ -52,9 +52,9 @@ from nooa._relay_codec import (
     LocalValues,
     NooaCodec,
     decode_execution,
-    decode_message,
+    decode_request,
     decode_response,
-    encode_message,
+    encode_request,
     encode_response,
     tool_payload,
 )
@@ -163,18 +163,10 @@ def _require_relay() -> None:
         raise ImportError(_INSTALL_MSG)
 
 
-# Keys stripped from params before exposing to NeMo Relay guardrails/events.
-_SENSITIVE_KEYS: frozenset[str] = frozenset({"api_key", "api_base", "base_url"})
-
-
-def _extract_model_name(agent: Any) -> str:
-    """Return the model name from an agent's LLM client, if available."""
-    if agent is None:
-        return ""
-    llm = getattr(agent, "_llm", None)
-    if llm is None:
-        return ""
-    return getattr(llm, "model", "")
+def _extract_model_name(ctx: Any) -> str:
+    """The provider model id of the loaded LLM this call goes to."""
+    client = ctx.client or getattr(ctx.agent, "_llm", None)
+    return getattr(client, "model", "") or ""
 
 
 # ---------------------------------------------------------------------------
@@ -192,54 +184,25 @@ async def nemo_relay_llm_middleware(ctx: LLMCallContext, nxt: LLMCallNext) -> LL
     assert nemo_relay is not None
     relay = nemo_relay
     with LocalValues() as values:
-        params = dict(ctx.params)
-        model = params.pop(
-            "model", ctx.client.model if ctx.client else _extract_model_name(ctx.agent)
-        )
-        defaults = getattr(ctx.client, "config", {}) if ctx.client is not None else {}
-        headers = params.pop("extra_headers", defaults.get("extra_headers", {})) or {}
-        credentials = {key: params.pop(key) for key in _SENSITIVE_KEYS if key in params}
-        tools = params.get("tools") or []
-        output_model = params.get("output_model")
-        request = relay.LLMRequest(
-            headers,
-            {
-                "model": model,
-                "messages": [encode_message(message) for message in ctx.messages],
-                "params": {key: values.encode(value) for key, value in params.items()},
-                "event_ids": sorted(ctx.event_ids),
-                "schemas": {
-                    "tools": [
-                        {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.get_parameter_schema(),
-                        }
-                        for tool in tools
-                    ],
-                    "output": output_model.model_json_schema() if output_model else None,
-                },
-            },
-        )
+        model = _extract_model_name(ctx)
+        content: dict[str, Any] = {
+            "request": encode_request(ctx.request, values),
+            "event_ids": sorted(ctx.event_ids),
+        }
+        request = relay.LLMRequest({}, content)
 
         async def execute(request):
             content = request.content
             invocation = ctx.model_copy(
                 update={
-                    "messages": [decode_message(message) for message in content["messages"]],
+                    "request": decode_request(content["request"], values),
                     "event_ids": frozenset(content["event_ids"]),
-                    "params": {
-                        **credentials,
-                        **{key: values.decode(value) for key, value in content["params"].items()},
-                        "model": content["model"],
-                        "extra_headers": request.headers,
-                    },
                     "response": None,
                 }
             )
             completed = await nxt(invocation)
             response = encode_response(completed.response, values)
-            response["model_name"] = response["model_name"] or content["model"]
+            response["model_name"] = response["model_name"] or model
             response["_nooa_context"] = values.reference(completed)
             return response
 

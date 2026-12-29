@@ -5,10 +5,10 @@
 import pytest
 
 from nooa import Agent, strategy
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
-class EvalAgent(Agent, llm=FakeLLMClient()):
+class EvalAgent(Agent, llm=fake_llm()):
     """Agent with state for evaluation tests."""
 
     def __init__(self, **kwargs):
@@ -158,7 +158,7 @@ class TestDocIncludesCurrentMethod:
                 captured_doc = result
                 return "done"
 
-        class DocTestAgent(Agent, llm=FakeLLMClient()):
+        class DocTestAgent(Agent, llm=fake_llm()):
             """A test agent."""
 
             @strategy(CapturingStrategy())
@@ -197,7 +197,7 @@ class TestDocIncludesCurrentMethod:
 
         capturing = CapturingStrategy()
 
-        class StableDocAgent(Agent, llm=FakeLLMClient()):
+        class StableDocAgent(Agent, llm=fake_llm()):
             """A test agent."""
 
             @strategy(capturing)
@@ -231,7 +231,7 @@ class TestDocIncludesCurrentMethod:
                 captured_doc = await runtime.evaluate_expression("doc(self)")
                 return "done"
 
-        class SingleMethodAgent(Agent, llm=FakeLLMClient()):
+        class SingleMethodAgent(Agent, llm=fake_llm()):
             """An agent with only one method."""
 
             @strategy(CapturingStrategy())
@@ -474,7 +474,7 @@ class TestDocstringExpansionWithArgs:
                 # Return a valid result to avoid generation
                 return "done"
 
-        class DocstringAgent(Agent, llm=FakeLLMClient()):
+        class DocstringAgent(Agent, llm=fake_llm()):
             @strategy(CapturingStrategy())
             async def analyze(self, data: list) -> str:
                 """Analyze {len(data)} items from the dataset."""
@@ -501,7 +501,7 @@ class TestDocstringExpansionWithArgs:
                 captured_docstring = call.docstring
                 return "done"
 
-        class DocstringAgent(Agent, llm=FakeLLMClient()):
+        class DocstringAgent(Agent, llm=fake_llm()):
             @strategy(CapturingStrategy())
             async def process(self, name: str, count: int = 10) -> str:
                 """Process {name} with {count} iterations."""
@@ -527,7 +527,7 @@ class TestDocstringExpansionWithArgs:
                 captured_docstring = call.docstring
                 return "done"
 
-        class DocstringAgent(Agent, llm=FakeLLMClient()):
+        class DocstringAgent(Agent, llm=fake_llm()):
             @strategy(CapturingStrategy())
             async def process(self, data: list) -> str:
                 """Process data. Unknown: {unknown_var}."""

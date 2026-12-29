@@ -1,20 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Typed decision declarations, clients, and schema support."""
+"""Typed decision declarations, request types and schema support.
 
-from nooa.decisions.client import (
-    DecisionAuthenticationError,
-    DecisionClient,
-    DecisionClientError,
-    DecisionModel,
-    DecisionRefusedError,
-    DecisionRequest,
-    DecisionResponse,
-    DecisionTransportError,
-    InvalidDecisionResponseError,
-    UnifiedDecisionModel,
-)
+Decision models are loaded with ``nooa.llm.load_decision_model`` (a
+``nooa.llm.DecisionModel``); ``decisions_from_llm`` answers decision
+questions with a chat model instead.
+"""
+
+from nooa.decisions.llm_adapter import decisions_from_llm
 from nooa.decisions.media import DecisionAttachment
+from nooa.decisions.requests import DecisionRequest, DecisionResponse
 from nooa.decisions.types import (
     BooleanDecision,
     ChoiceDecision,
@@ -25,6 +20,7 @@ from nooa.decisions.types import (
     ScoreDecision,
     Threshold,
 )
+from nooa.llm.decision_model import DecisionModel
 
 __all__ = [
     "BooleanDecision",
@@ -32,18 +28,12 @@ __all__ = [
     "Criteria",
     "Decision",
     "DecisionAttachment",
-    "DecisionAuthenticationError",
-    "DecisionClient",
-    "DecisionClientError",
     "DecisionModel",
     "DecisionModelRequiredError",
-    "DecisionRefusedError",
     "DecisionRequest",
     "DecisionResponse",
-    "DecisionTransportError",
     "Instructions",
-    "InvalidDecisionResponseError",
     "ScoreDecision",
     "Threshold",
-    "UnifiedDecisionModel",
+    "decisions_from_llm",
 ]

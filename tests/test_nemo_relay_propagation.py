@@ -9,13 +9,13 @@ on the supported Relay integration, without live model calls.
 
 import asyncio
 from contextlib import contextmanager
-from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
 
 relay = pytest.importorskip("nemo_relay")
 from nooa import Agent
+from nooa.llm.testing import fake_llm
 from nooa.nemo_relay_middleware import install_nemo_relay, nemo_relay_scope
 from nooa.runtime.middleware import MIDDLEWARE_AGENT_CALL, AgentCallContext
 
@@ -66,7 +66,7 @@ async def _function_events(events):
 
 @pytest.mark.parametrize("use_helper", [False, True], ids=["ambient-install", "scope-helper"])
 async def test_concurrent_calls_keep_explicit_session_root(relay_events, use_helper):
-    agent = Agent(llm=MagicMock())
+    agent = Agent(llm=fake_llm())
     first_started = asyncio.Event()
     second_started = asyncio.Event()
     first_finished = asyncio.Event()
@@ -120,7 +120,7 @@ async def test_concurrent_calls_keep_explicit_session_root(relay_events, use_hel
 
 @pytest.mark.parametrize("nested_helper", [False, True], ids=["methods", "nested-scope"])
 async def test_same_task_nesting_keeps_scope_local_subscribers(relay_events, nested_helper):
-    agent = Agent(llm=MagicMock())
+    agent = Agent(llm=fake_llm())
     local_events = []
     root = str(uuid4())
     handles = {}
@@ -164,7 +164,7 @@ async def test_same_task_nesting_keeps_scope_local_subscribers(relay_events, nes
 
 @pytest.mark.parametrize("failure", [ValueError, asyncio.CancelledError])
 async def test_failed_call_restores_ambient_stack(relay_events, failure):
-    agent = Agent(llm=MagicMock())
+    agent = Agent(llm=fake_llm())
     root = str(uuid4())
 
     async def fail(ctx):
@@ -194,7 +194,7 @@ async def test_failed_call_restores_ambient_stack(relay_events, failure):
 
 @pytest.mark.parametrize("failure_point", ["push", "capture"])
 async def test_setup_failure_restores_ambient_stack(relay_events, monkeypatch, failure_point):
-    agent = Agent(llm=MagicMock())
+    agent = Agent(llm=fake_llm())
     root = str(uuid4())
     push = relay.scope.push
     capture = relay.capture_propagation_context
@@ -233,7 +233,7 @@ async def test_setup_failure_restores_ambient_stack(relay_events, monkeypatch, f
 
 
 async def test_distinct_concurrent_sessions_do_not_share_roots(relay_events):
-    agent = Agent(llm=MagicMock())
+    agent = Agent(llm=fake_llm())
     roots = [str(uuid4()), str(uuid4())]
     ready = [asyncio.Event(), asyncio.Event()]
     parents = {}
@@ -266,7 +266,7 @@ async def test_distinct_concurrent_sessions_do_not_share_roots(relay_events):
 
 
 async def test_external_cancellation_restores_child_and_parent_context(relay_events):
-    agent = Agent(llm=MagicMock())
+    agent = Agent(llm=fake_llm())
     root = str(uuid4())
     started = asyncio.Event()
 
@@ -308,7 +308,7 @@ async def test_external_cancellation_restores_child_and_parent_context(relay_eve
 
 @pytest.mark.parametrize("child_task", [False, True], ids=["same-task", "child-task"])
 async def test_scope_local_delivery_at_task_boundary(relay_events, child_task):
-    agent = Agent(llm=MagicMock())
+    agent = Agent(llm=fake_llm())
     local_events = []
     root = str(uuid4())
     stacks = {}
@@ -343,7 +343,7 @@ async def test_nested_method_keeps_scope_local_tool_guardrail(relay_events):
     from nooa.nemo_relay_middleware import nemo_relay_tool_middleware
     from nooa.runtime.middleware import ExecutePythonContext
 
-    agent = Agent(llm=MagicMock())
+    agent = Agent(llm=fake_llm())
     checked = []
 
     def deny(name, args):
@@ -370,7 +370,7 @@ async def test_nested_method_keeps_scope_local_tool_guardrail(relay_events):
 
 
 async def test_native_scope_inside_managed_scope_parents_same_task_method(relay_events):
-    agent = Agent(llm=MagicMock())
+    agent = Agent(llm=fake_llm())
 
     async def body(ctx):
         ctx.result = 42
@@ -387,7 +387,7 @@ async def test_native_scope_inside_managed_scope_parents_same_task_method(relay_
 
 @pytest.mark.parametrize("failure", [ValueError, asyncio.CancelledError])
 async def test_same_task_failure_keeps_parent_locals(relay_events, failure):
-    agent = Agent(llm=MagicMock())
+    agent = Agent(llm=fake_llm())
     local_events = []
 
     async def fail(ctx):

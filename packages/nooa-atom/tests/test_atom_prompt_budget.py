@@ -24,7 +24,9 @@ from nooa_atom.session.options import SessionOptions
 from nooa_atom.session.registry import SessionRegistry
 from nooa_atom.session.store import SessionStore
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.adapters._shared import tool_schema
+from nooa.llm.testing import fake_llm
+from nooa.runtime.request_view import request_messages
 
 ATOM = "nooa_atom.agent:AtomAgent"
 RESULT = "return_result(TaskResult(solution_description='a', evidence='b', how_to_verify='c'))"
@@ -267,7 +269,7 @@ async def _first_call(spec, method, tmp_path, sessions_dir):
     """Run one turn and return the first call's messages, workspace, and provider tools."""
     code = RESULT if method != "handle" else "return_result(Done(explanation='x'))"
     response = python_cell(code, "call_1")
-    llm = FakeLLMClient([response], strict_exhaustion=True)
+    llm = fake_llm(response)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
@@ -284,7 +286,7 @@ async def _first_call(spec, method, tmp_path, sessions_dir):
         await asyncio.wait_for(root.prompt("hello"), 30)
     finally:
         await registry.close_all()
-    return llm.calls[0].messages, workspace, llm.last_tools
+    return request_messages(llm.requests[0].turns), workspace, llm.requests[-1].tools
 
 
 def _message_sizes(messages, workspace):
@@ -335,7 +337,8 @@ async def test_first_call_prompt_stays_within_budget(spec, method, tmp_path, ses
     assert "source_dir" not in manager_doc
     sizes = _message_sizes(messages, workspace)
     descriptions = sum(len(tool.description) for tool in tools)
-    schemas = [tool.get_parameter_schema() for tool in tools]
+    # What every adapter sends as the parameters.
+    schemas = [tool_schema(tool) for tool in tools]
     schema_chars = len(json.dumps(schemas, sort_keys=True, separators=(",", ":")))
     payload = [
         {
@@ -469,9 +472,7 @@ async def test_installed_skills_are_counted_not_listed(monkeypatch, tmp_path, se
         "nooa.skill_registry.entry_points",
         lambda *, group: [*importlib.metadata.entry_points(group=group), *extra],
     )
-    llm = FakeLLMClient(
-        [python_cell("return_result(Done(explanation='x'))", "call_1")], strict_exhaustion=True
-    )
+    llm = fake_llm(python_cell("return_result(Done(explanation='x'))", "call_1"))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     registry = SessionRegistry(SessionStore(sessions_dir), agent_factory=create_session_agent)
@@ -482,7 +483,7 @@ async def test_installed_skills_are_counted_not_listed(monkeypatch, tmp_path, se
         await asyncio.wait_for(root.prompt("hello"), 30)
     finally:
         await registry.close_all()
-    rendered = "\n".join(str(m.get("content", "")) for m in llm.calls[0].messages)
+    rendered = "\n".join(str(m.get("content", "")) for m in request_messages(llm.requests[0].turns))
     # The skills block (#517 P04) is the manager's state, not the inventory:
     # installed skills are a count with the search call, never named.
     block = rendered.split('<skills expr="self.skills.status()">\n', 1)[1].split("</skills>")[0]

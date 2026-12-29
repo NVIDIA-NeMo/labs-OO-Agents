@@ -22,20 +22,30 @@ import pytest
 
 from nooa import Agent
 from nooa.events import Message
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import FAKE_CAPABILITIES, FakeAdapter, FakeLLM
 
 # These tests inspect live blocks in the assembled request: the dynamic policy.
 pytestmark = pytest.mark.usefixtures("dynamic_live_context")
 
 
-class _FakeLLM(FakeLLMClient):
+class _FakeLLM(FakeLLM):
     """FakeLLM with a settable context_window for tests."""
 
-    _cw = 200_000
-
-    @property
-    def context_window(self):  # type: ignore[override]
-        return self._cw
+    def __init__(
+        self,
+        context_window: int = 4096,
+        *,
+        model: str = "anthropic/claude-3-5-sonnet-20240620",
+        max_output_tokens: int | None = None,
+    ) -> None:
+        capabilities = FAKE_CAPABILITIES.model_copy(update={"context_window": context_window})
+        adapter = FakeAdapter(
+            strict=False,
+            capabilities=capabilities,
+            model=model,
+            max_output_tokens=max_output_tokens,
+        )
+        super().__init__(adapter)
 
     def count_tokens(self, text: str) -> int:
         # Lean on litellm's real tokenizer — tests assert against it.
@@ -46,14 +56,8 @@ class _FakeLLM(FakeLLMClient):
 
 
 def _mk_llm(context_window: int) -> _FakeLLM:
-    class _LLM(_FakeLLM):
-        _cw = context_window
-
-    # Pin model so the runtime's model_context_window resolution works.
-    llm = _LLM()
-    # Monkey-patch .model to something litellm recognizes (matches _FakeLLM.count_tokens).
-    llm.model = "anthropic/claude-3-5-sonnet-20240620"  # type: ignore[attr-defined]
-    return llm
+    # A model litellm recognizes (matches _FakeLLM.count_tokens).
+    return _FakeLLM(context_window, model="anthropic/claude-3-5-sonnet-20240620")
 
 
 class TestStructuredPayloadSafetyNet:
@@ -101,7 +105,7 @@ class TestStructuredPayloadSafetyNet:
         assert stats is not None
         # Structured count is well under the window — nothing to prune.
         structured = litellm.token_counter(model=agent._llm.model, messages=messages)
-        assert structured < int(agent._llm.context_window * 0.70)
+        assert structured < int(agent._llm.capabilities.context_window * 0.70)
 
     @pytest.mark.asyncio
     @pytest.mark.asyncio
@@ -112,17 +116,20 @@ class TestStructuredPayloadSafetyNet:
         surfaces the error."""
         import litellm
 
-        class NoWindowLLM(FakeLLMClient):
-            model = "anthropic/claude-3-5-sonnet-20240620"
-
-            @property
-            def context_window(self):  # type: ignore[override]
-                return None  # explicitly missing
-
+        class NoWindowLLM(FakeLLM):
             def count_tokens(self, text: str) -> int:
                 return litellm.token_counter(model=self.model, text=text)
 
-        llm = NoWindowLLM()
+        no_window = FAKE_CAPABILITIES.model_copy(
+            update={"context_window": None}
+        )  # explicitly missing
+        llm = NoWindowLLM(
+            FakeAdapter(
+                strict=False,
+                capabilities=no_window,
+                model="anthropic/claude-3-5-sonnet-20240620",
+            )
+        )
 
         class A(Agent, llm=llm):
             async def respond(self, prompt: str) -> str:
@@ -232,64 +239,22 @@ class TestTokenCounterRegression:
         # Requirement 1: default context budget = half the usable window
         # (window minus the default 4096-token output reserve).
         reserve = agent._truncation.response_reserve_tokens
-        assert stats.max_context_tokens == (agent._llm.context_window - reserve) // 2
+        assert stats.max_context_tokens == (agent._llm.capabilities.context_window - reserve) // 2
         # Requirement 2: the over-budget context block was evicted to enforce
         # the cap (eviction counts tokens internally via the LLM counter).
         assert stats.context_blocks_dropped >= 1
 
 
 class TestMaxOutputTokensBudget:
-    """The safety net must account for ``max_output_tokens`` when computing
-    the input budget.  With ``max_tokens=64000`` on a 131072-token window
-    the old ``ctx_window * 0.70 = 91750`` cap was too generous -- the real
-    safe limit is ``131072 - 64000 = 67072``.  The fix passes
-    ``max_output_tokens`` into ``_build_messages`` so the cap tightens.
+    """The input budget comes from the model's window and its reply reserve.
+
+    The reply ceiling is fixed when the LLM is loaded, so a request carries
+    no per-call ``max_output_tokens``.
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.asyncio
-    async def test_small_max_tokens_uses_default_cap(self):
-        """When max_tokens is small (< 30 % of ctx_window), the default
-        70 % heuristic is already tighter and should win.  No regression.
-        """
-        from nooa.events import Message
-
-        llm = _mk_llm(200_000)
-
-        class A(Agent, llm=llm):
-            async def respond(self, prompt: str) -> str:
-                """Respond to {prompt}."""
-                ...
-
-        agent = A()
-        for _ in range(5):
-            agent.event_manager.add(Message(content="small message"))
-
-        method = type(agent).respond
-        from nooa.runtime.actor import _current_llm_var
-
-        token = _current_llm_var.set(agent._llm)
-        try:
-            messages = await agent.runtime._build_messages(
-                method,
-                call_args=(agent, "hi"),
-                call_kwargs={},
-                max_output_tokens=4096,
-            )
-        finally:
-            _current_llm_var.reset(token)
-
-        assert messages is not None
-        stats = agent.runtime._last_context_stats
-        assert stats is not None
-        # Nothing should be dropped — session is tiny.
-        assert stats.events_dropped == 0
-
-    @pytest.mark.asyncio
     async def test_none_max_output_tokens_falls_back(self):
-        """When max_output_tokens is None (not passed), the old 70 %
-        heuristic must be used — no crash from None arithmetic.
-        """
+        """Without a per-call reply cap the default budget is used, without a crash."""
         from nooa.events import Message
 
         llm = _mk_llm(200_000)
@@ -312,7 +277,6 @@ class TestMaxOutputTokensBudget:
                 method,
                 call_args=(agent, "hi"),
                 call_kwargs={},
-                # max_output_tokens not passed — defaults to None
             )
         finally:
             _current_llm_var.reset(token)
@@ -320,76 +284,8 @@ class TestMaxOutputTokensBudget:
         assert messages is not None
 
 
-class _ContextWindowExceededError(Exception):
-    """Test double for litellm.ContextWindowExceededError."""
-
-    pass
-
-
-class TestContextWindowRecovery:
-    """When the LLM API rejects with ContextWindowExceededError, generate()
-    should reduce max_tokens and retry once instead of propagating the error.
-    """
-
-    @pytest.mark.asyncio
-    async def test_recovery_reduces_max_tokens_and_retries(self):
-        """Simulates the KDD crash: first acall raises ContextWindowExceeded,
-        recovery retries with reduced max_tokens and succeeds."""
-        from unittest.mock import patch
-
-        from nooa.events import Message
-        from nooa.runtime.actor import (
-            _current_llm_var,
-            _current_method_var,
-        )
-
-        llm = _mk_llm(131_072)
-
-        class A(Agent, llm=llm):
-            async def respond(self, prompt: str) -> str:
-                """Respond to {prompt}."""
-                ...
-
-        agent = A()
-        agent.event_manager.add(Message(content="hello"))
-
-        error = _ContextWindowExceededError(
-            "This model's maximum context length is 131072 tokens. "
-            "However, you requested 64000 output tokens and your prompt "
-            "contains at least 67073 input tokens, for a total of at least "
-            "131073 tokens."
-        )
-
-        call_count = 0
-        received_max_tokens = []
-
-        original_acall = llm.acall
-
-        async def mock_acall(messages, **kw):
-            nonlocal call_count
-            call_count += 1
-            received_max_tokens.append(kw.get("max_tokens"))
-            if call_count == 1:
-                raise error
-            return await original_acall(messages, **kw)
-
-        method = type(agent).respond
-        llm_token = _current_llm_var.set(llm)
-        method_token = _current_method_var.set(method)
-        try:
-            with patch.object(llm, "acall", side_effect=mock_acall):
-                _response, _event_id = await agent.runtime.generate(tools=[], max_tokens=64000)
-        finally:
-            _current_llm_var.reset(llm_token)
-            _current_method_var.reset(method_token)
-
-        assert call_count == 2, f"Expected 2 calls (fail + retry), got {call_count}"
-        assert received_max_tokens[0] == 64000, "First call should use original max_tokens"
-        assert received_max_tokens[1] is not None
-        assert received_max_tokens[1] < 64000, (
-            f"Retry max_tokens ({received_max_tokens[1]}) should be less than original (64000)"
-        )
-        assert received_max_tokens[1] >= 1024, "Retry max_tokens should be >= minimum"
+class TestNonOverflowErrors:
+    """Errors other than a context overflow propagate unchanged."""
 
     @pytest.mark.asyncio
     async def test_non_context_window_errors_still_propagate(self):
@@ -412,7 +308,7 @@ class TestContextWindowRecovery:
         agent = A()
         agent.event_manager.add(Message(content="hello"))
 
-        async def mock_acall(messages, **kw):
+        async def mock_acall(request, **kw):
             raise RuntimeError("Some other API error")
 
         method = type(agent).respond
@@ -421,114 +317,7 @@ class TestContextWindowRecovery:
         try:
             with patch.object(llm, "acall", side_effect=mock_acall):
                 with pytest.raises(RuntimeError, match="Some other API error"):
-                    await agent.runtime.generate(tools=[], max_tokens=4096)
+                    await agent.runtime.generate(tools=[])
         finally:
             _current_llm_var.reset(llm_token)
             _current_method_var.reset(method_token)
-
-    @pytest.mark.asyncio
-    async def test_recovery_gives_up_when_budget_too_small(self):
-        """If the prompt is so large that even minimal output won't fit,
-        recovery should re-raise instead of retrying with a useless budget."""
-        from unittest.mock import patch
-
-        from nooa.events import Message
-        from nooa.runtime.actor import (
-            _current_llm_var,
-            _current_method_var,
-        )
-
-        llm = _mk_llm(131_072)
-
-        class A(Agent, llm=llm):
-            async def respond(self, prompt: str) -> str:
-                """Respond to {prompt}."""
-                ...
-
-        agent = A()
-        agent.event_manager.add(Message(content="hello"))
-
-        error = _ContextWindowExceededError(
-            "This model's maximum context length is 131072 tokens. "
-            "However, you requested 64000 output tokens and your prompt "
-            "contains at least 130500 input tokens."
-        )
-
-        async def mock_acall(messages, **kw):
-            raise error
-
-        method = type(agent).respond
-        llm_token = _current_llm_var.set(llm)
-        method_token = _current_method_var.set(method)
-        try:
-            with patch.object(llm, "acall", side_effect=mock_acall):
-                with pytest.raises(_ContextWindowExceededError):
-                    await agent.runtime.generate(tools=[], max_tokens=64000)
-        finally:
-            _current_llm_var.reset(llm_token)
-            _current_method_var.reset(method_token)
-
-
-class TestEndToEndSmallContextWindow:
-    """Integration test: FakeLLM with a tiny context window exercises both
-    the proactive safety net and the reactive recovery path.
-    """
-
-    @pytest.mark.asyncio
-    @pytest.mark.asyncio
-    async def test_recovery_fires_on_token_estimation_error(self):
-        """Simulate the case where the safety net's token count is slightly
-        off and the API still rejects. Recovery should reduce max_tokens
-        and succeed on retry."""
-        from unittest.mock import patch
-
-        from nooa.events import Message
-        from nooa.runtime.actor import (
-            _current_llm_var,
-            _current_method_var,
-        )
-
-        llm = _mk_llm(4096)
-
-        class A(Agent, llm=llm):
-            async def respond(self, prompt: str) -> str:
-                """Respond to {prompt}."""
-                ...
-
-        agent = A()
-        agent.event_manager.add(Message(content="hello world"))
-
-        # First call: raises ContextWindowExceeded (simulating tokenizer gap)
-        # Second call: succeeds with reduced max_tokens
-        call_count = 0
-        received_max_tokens = []
-        original_acall = llm.acall
-
-        async def mock_acall(messages, **kw):
-            nonlocal call_count
-            call_count += 1
-            received_max_tokens.append(kw.get("max_tokens"))
-            if call_count == 1:
-                raise _ContextWindowExceededError(
-                    "This model's maximum context length is 4096 tokens. "
-                    "However, you requested 2048 output tokens and your prompt "
-                    "contains at least 2500 input tokens, for a total of at "
-                    "least 4548 tokens."
-                )
-            return await original_acall(messages, **kw)
-
-        method = type(agent).respond
-        llm_token = _current_llm_var.set(llm)
-        method_token = _current_method_var.set(method)
-        try:
-            with patch.object(llm, "acall", side_effect=mock_acall):
-                _response, _event_id = await agent.runtime.generate(tools=[], max_tokens=2048)
-        finally:
-            _current_llm_var.reset(llm_token)
-            _current_method_var.reset(method_token)
-
-        assert call_count == 2
-        assert received_max_tokens[0] == 2048
-        # Recovery: 4096 - 2500 - margin(~82) = ~1514
-        assert received_max_tokens[1] < 2048
-        assert received_max_tokens[1] >= 1024  # above minimum

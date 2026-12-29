@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 
 [options]
@@ -1623,24 +1623,24 @@ wheels = [
 
 [[package]]
 name = "nooa"
-version = "0.0.12"
-source = { registry = "https://pypi.org/simple" }
+version = "0.0.14.dev758"
+source = { git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=a621dfec587dd91f64170a6a9d12502422c098f2#a621dfec587dd91f64170a6a9d12502422c098f2" }
 dependencies = [
     { name = "anyio" },
     { name = "filelock", marker = "sys_platform == 'win32'" },
     { name = "httpx" },
-    { name = "litellm" },
-    { name = "msgpack" },
     { name = "openinference-instrumentation-litellm" },
+    { name = "psutil", marker = "os_name == 'posix' and sys_platform != 'linux'" },
     { name = "pydantic" },
+    { name = "python-dotenv" },
+    { name = "pyyaml" },
     { name = "urllib3" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/c5/0f/6da1d107e98b7c65c5ff7e12564d75052d027d34f303a9052c8c86e74a62/nooa-0.0.12.tar.gz", hash = "sha256:76c9f65b826de7ab5974c0c166e75fdb65512d499400b8736c8d9149afcbe3d4", size = 4497583, upload-time = "2026-11-06T20:16:46.085Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/e7/f9/02a93d263bfb99285f97370214a814e2312743d55d7935e511274559e5e8/nooa-0.0.12-py3-none-any.whl", hash = "sha256:a37df385db3874dd347a63934cea3e316541ea3cd64e3096f3f84cd03fcd636f", size = 1415123, upload-time = "2026-11-06T20:16:44.36Z" },
 ]
 
 [package.optional-dependencies]
+openai = [
+    { name = "openai" },
+]
 tracing = [
     { name = "openinference-instrumentation" },
     { name = "openinference-instrumentation-litellm" },
@@ -1658,7 +1658,7 @@ dependencies = [
     { name = "huggingface-hub" },
     { name = "lancedb" },
     { name = "nemo-retriever" },
-    { name = "nooa", extra = ["tracing"] },
+    { name = "nooa", extra = ["openai", "tracing"] },
     { name = "numpy" },
     { name = "pandas" },
     { name = "pyarrow" },
@@ -1680,7 +1680,7 @@ requires-dist = [
     { name = "huggingface-hub", specifier = ">=1" },
     { name = "lancedb", specifier = ">=0.41,<0.42" },
     { name = "nemo-retriever", specifier = "==26.12.1" },
-    { name = "nooa", extras = ["tracing"], specifier = "==0.0.12" },
+    { name = "nooa", extras = ["tracing", "openai"], git = "https://github.com/NVIDIA-NeMo/labs-OO-Agents.git?rev=a621dfec587dd91f64170a6a9d12502422c098f2" },
     { name = "numpy", specifier = ">=2,<3" },
     { name = "pandas", specifier = ">=2,<3" },
     { name = "pyarrow", specifier = ">=16" },
@@ -2181,6 +2181,16 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/fc/1b/dcc64f358fcb51811b58ae40b3d28f820725f116d86487cc20bd4b130701/protobuf-7.36.2-cp310-abi3-win32.whl", hash = "sha256:912c1221170e16c08d1f086762f563dd61ff83c18b5fa6652952dfaded66f728", size = 442998, upload-time = "2026-09-17T20:07:55.826Z" },
     { url = "https://files.pythonhosted.org/packages/8a/55/b77bda4e5e5f5971fb51b07663694690e9afdb9402136c16a522bd621cad/protobuf-7.36.2-cp310-abi3-win_amd64.whl", hash = "sha256:a300819d441e078a5608c0d3c709796bb548136058fda017ae51d425b44fd353", size = 456514, upload-time = "2026-09-17T20:07:57.188Z" },
     { url = "https://files.pythonhosted.org/packages/e4/04/d52c7016b04b6c5108f26691f9d33ec82a9b65d041f1a9c771137693d618/protobuf-7.36.2-py3-none-any.whl", hash = "sha256:bdb3a345d48db958e6ce1f18e508beb0cc981d64f24088427549c866cd039f1e", size = 179806, upload-time = "2026-09-17T20:07:58.211Z" },
+]
+
+[[package]]
+name = "psutil"
+version = "7.2.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/aa/c6/d1ddf4abb55e93cebc4f2ed8b5d6dbad109ecb8d63748dd2b20ab5e57ebe/psutil-7.2.2.tar.gz", hash = "sha256:0746f5f8d406af344fd547f1c8daa5f5c33dbc293bb8d6a16d80b4bb88f59372", size = 493740, upload-time = "2026-01-28T18:14:54.428Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e7/36/5ee6e05c9bd427237b11b3937ad82bb8ad2752d72c6969314590dd0c2f6e/psutil-7.2.2-cp36-abi3-macosx_10_9_x86_64.whl", hash = "sha256:ed0cace939114f62738d808fdcecd4c869222507e266e574799e9c0faa17d486", size = 129090, upload-time = "2026-01-28T18:15:22.168Z" },
+    { url = "https://files.pythonhosted.org/packages/80/c4/f5af4c1ca8c1eeb2e92ccca14ce8effdeec651d5ab6053c589b074eda6e1/psutil-7.2.2-cp36-abi3-macosx_11_0_arm64.whl", hash = "sha256:1a7b04c10f32cc88ab39cbf606e117fd74721c831c98a27dc04578deb0c16979", size = 129859, upload-time = "2026-01-28T18:15:23.795Z" },
 ]
 
 [[package]]

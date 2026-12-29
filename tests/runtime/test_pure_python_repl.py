@@ -14,10 +14,10 @@ These tests complement test_execute_code.py with specific REPL-style behavior te
 import pytest
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 # Module-level test LLM
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 @pytest.fixture

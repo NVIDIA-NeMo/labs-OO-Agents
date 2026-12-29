@@ -14,23 +14,13 @@ import signal
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 import nooa.tools._bash_session as bash_session
-from nooa.tools._bash_session import BashSession
-
-# _alive reads /proc/<pid>/status: elsewhere every process would look dead. (os.kill(pid, 0)
-# would not do either: it counts a zombie as alive.)
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="checks liveness in /proc")
-
-
-def _alive(pid: int) -> bool:
-    try:
-        return "zombie" not in Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
-    except OSError:
-        return False
+from nooa.tools import BashSession, process_tree
+from tests.process_liveness import alive as _alive
+from tests.process_liveness import wait_pid
 
 
 async def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
@@ -45,10 +35,8 @@ async def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
 async def _abandon(session: BashSession, command: str, ready: Path | None = None) -> None:
     """Cancel a call while ``command`` runs (after it writes ``ready``), as a cell timeout does."""
     call = asyncio.create_task(session.run(command, timeout=60))
-    for _ in range(250):
-        await asyncio.sleep(0.02)
-        if ready is None or (ready.exists() and ready.read_text().strip()):
-            break
+    if ready is not None:
+        await wait_pid(ready)
     await asyncio.sleep(0.2)
     assert not call.done(), "the command finished before the cancel"
     call.cancel()
@@ -308,48 +296,23 @@ async def test_a_target_close_could_not_check_is_retried_by_the_next_call(
     """close() keeps a target it skipped, so the next call can still kill it."""
     proc = await asyncio.create_subprocess_exec("sleep", "60")
     reap.append(proc.pid)
-    identity = bash_session._process_start_time(proc.pid)
+    identity = process_tree.process_identity(proc.pid)
     s = BashSession(cwd=tmp_path)
     try:
         await s.run("true")
-        s._unkilled = {proc.pid: identity}
-        real_start_time = bash_session._process_start_time
-        monkeypatch.setattr(bash_session, "_process_start_time", lambda pid: None)
-        await s.close()  # e.g. /proc could not be read: no signal sent
-        assert _alive(proc.pid)
-        monkeypatch.setattr(bash_session, "_process_start_time", real_start_time)
+        s._process_owner.retained = {proc.pid: identity}
+        real_start_time = process_tree.process_identity
+        monkeypatch.setattr(process_tree, "process_identity", lambda pid: None)
+        old = s._process
+        with pytest.raises(RuntimeError, match="ownership"):
+            await s.close()
+        with pytest.raises(RuntimeError, match="cleanup is incomplete"):
+            await s.run("true")
+        assert s._process is old and _alive(old.pid) and _alive(proc.pid)
+        monkeypatch.setattr(process_tree, "process_identity", real_start_time)
+        await s.close()
         await s.run("true")
         await asyncio.wait_for(proc.wait(), 2)
-    finally:
-        await s.close()
-
-
-async def test_without_process_identities_the_next_call_kills_no_retained_pid(
-    tmp_path, reap, monkeypatch
-):
-    """Off Linux a PID has no recorded start time: by the next call it may name another process."""
-    monkeypatch.setattr(bash_session, "_SIGTERM_GRACE", 1.0)
-    monkeypatch.setattr(bash_session, "sys", SimpleNamespace(platform="darwin"))
-    s = BashSession(cwd=tmp_path)
-    pid_file = tmp_path / "child.pid"
-    ignores_term = (
-        "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-        f"open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
-    )
-    try:
-        child = f"{shlex.quote(sys.executable)} -c {shlex.quote(ignores_term)}"
-        parent = f"trap 'sleep 1; exit 0' TERM; {child} & wait; wait"
-        await _abandon(s, f"sh -c {shlex.quote(parent)}", ready=pid_file)
-        orphan = int(pid_file.read_text())
-        reap.append(orphan)
-        with pytest.raises(TimeoutError):  # cancelled within the SIGTERM grace
-            await asyncio.wait_for(s.run("echo second", timeout=10), timeout=0.5)
-        await asyncio.sleep(1.5)
-
-        out, err, code = await s.run("echo third", timeout=10)
-
-        assert (out, err, code) == ("third", "", 0)
-        assert _alive(orphan)  # as on main: not signalled, since its PID may have been reused
     finally:
         await s.close()
 
@@ -417,3 +380,24 @@ async def test_run_stream_after_a_cancelled_call(tmp_path):
         assert ("stdout", "streamed bar\n") in items and items[-1] == ("__done__", "0,0")
     finally:
         await s.close()
+
+
+async def test_call_cancelled_as_its_sentinel_arrives_leaves_the_sentinel_to_recovery():
+    # The sentinel reaches the reader in the loop iteration in which the call is
+    # cancelled. A read that had taken the line would lose it, and recovery would stop,
+    # as timed out, a command that had finished. No bash is needed: only the reader.
+    session = BashSession()
+    reader = session._control_reader = asyncio.StreamReader()
+    session._outstanding_sentinel = "sentinel"
+    call = asyncio.create_task(session._read_control_until("sentinel", 30))
+    while reader._waiter is None:  # until the call waits for its control line
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    reader.feed_data(b"sentinel\n")
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert session._outstanding_sentinel == "sentinel"
+
+    assert await session._read_control_until("sentinel", 1.0) == ([], False)
+    assert session._outstanding_sentinel is None

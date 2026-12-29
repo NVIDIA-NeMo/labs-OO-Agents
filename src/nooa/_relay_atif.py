@@ -74,6 +74,8 @@ def _normalize_atif(trajectory: dict[str, Any]) -> dict[str, Any]:
     for index, step in enumerate(steps):
         extra = step.get("extra")
         response = extra.get("llm_response", {}) if isinstance(extra, dict) else {}
+        if isinstance(response, dict) and isinstance(response.get("output"), dict):
+            response = response["output"]
         message = response.get("message") if isinstance(response, dict) else None
         if isinstance(response, dict) and isinstance(response.get("parts"), list):
             parts = _objects(response["parts"])

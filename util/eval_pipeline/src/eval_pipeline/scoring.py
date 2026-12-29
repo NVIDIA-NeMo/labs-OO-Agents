@@ -28,38 +28,12 @@ from nooa import Agent, strategy
 from nooa.agentdoc import pformat as _pformat
 from nooa.strategies import PredictStrategy
 
+from .llm import llm_from_spec
 from .model_factory import client as model_client
 from .models import ExecutionResult, ScoreResult, ScoringContext
 
 if TYPE_CHECKING:
     from nooa.trace_explorer import TraceExplorer
-
-
-def _client_from_spec(spec):
-    """Create LLM client from ModelSpec."""
-    import os
-
-    from nooa.unifiedllm import CompletionClient
-
-    api_key = os.environ.get(spec.api_key_env, "")
-
-    # Build extra_body for reasoning model parameters
-    extra_body = {}
-    if spec.reasoning_effort:
-        extra_body["reasoning_effort"] = spec.reasoning_effort
-    if spec.max_thinking_tokens:
-        extra_body["nvext"] = {"max_thinking_tokens": spec.max_thinking_tokens}
-
-    kwargs = {
-        "model": spec.model_name,
-        "api_base": spec.endpoint,
-        "api_key": api_key,
-        "max_tokens": spec.max_tokens or 4096,
-    }
-    if extra_body:
-        kwargs["extra_body"] = extra_body
-
-    return CompletionClient(**kwargs)
 
 
 # Scorers take the full ScoringContext and extract what they need.
@@ -1060,7 +1034,7 @@ class LLMJudgeScorer:
                 from .eval_types import ModelSpec
 
                 model_spec = ModelSpec(**model_spec)
-            self._llm = _client_from_spec(model_spec)
+            self._llm = llm_from_spec(model_spec)
         elif model:
             self._llm = model_client(model)
         else:
@@ -1252,7 +1226,7 @@ class LLMMethodologyScorer:
                 from .eval_types import ModelSpec
 
                 model_spec = ModelSpec(**model_spec)
-            self._llm = _client_from_spec(model_spec)
+            self._llm = llm_from_spec(model_spec)
         elif model:
             self._llm = model_client(model)
         else:

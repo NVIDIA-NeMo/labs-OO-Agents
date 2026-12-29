@@ -23,28 +23,28 @@ from nooa_memory.config import ReflectionPolicy
 
 from nooa import Agent
 from nooa.events import Task
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm import Input, LLMRequest
+from nooa.llm.testing import FakeAdapter, FakeLLM, fake_llm
 
 
-class MemAgent(MemoryToolsMixin, Agent, llm=FakeLLMClient()):
+class MemAgent(MemoryToolsMixin, Agent, llm=fake_llm()):
     pass
 
 
-class ScriptedLLM:
-    """A stand-in LLM: sync .call() answering via a function of the prompt."""
+class ScriptedLLM(FakeLLM):
+    """A fake ``nooa.llm.LLM`` answering each request with a function of its prompt."""
 
     def __init__(self, answer):
         self.answer = answer  # Callable[[str], str]
         self.calls: list[str] = []
+        super().__init__(FakeAdapter(*[self._reply] * 50))
 
-    def call(self, messages, **kwargs):
-        prompt = messages[-1]["content"]
+    def _reply(self, request: LLMRequest) -> str:
+        (turn,) = request.turns
+        assert isinstance(turn, Input)
+        (prompt,) = turn.parts
         self.calls.append(prompt)
-
-        class _Resp:
-            content = self.answer(prompt)
-
-        return _Resp()
+        return self.answer(prompt)
 
 
 def _install(agent, *, reasoner=None, reconciler=None, **cfg_kw):

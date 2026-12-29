@@ -12,14 +12,14 @@ from nooa import Agent
 from nooa._relay_atif import _provider_calls
 from nooa._relay_telemetry import inspection_snapshot
 from nooa.events import ExecutionResult
+from nooa.llm.testing import fake_llm
 from nooa.runtime.middleware import AgentCallContext, ExecutePythonContext
-from nooa.unifiedllm import FakeLLMClient
 
 relay = pytest.importorskip("nemo_relay")
 from nooa import nemo_relay_middleware as middleware  # noqa: E402
 
 
-class ReviewAgent(Agent, llm=FakeLLMClient()):
+class ReviewAgent(Agent, llm=fake_llm()):
     pass
 
 

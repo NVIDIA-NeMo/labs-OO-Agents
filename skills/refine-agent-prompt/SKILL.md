@@ -12,14 +12,14 @@ context blocks, and real arguments — then work through diagnostic questions to
 
 ## Step 1: Render the prompt
 
-Use `nooa.print_prompt` with a `FakeLLMClient` to render without making a real LLM call:
+Use `nooa.print_prompt` with a fake LLM (`fake_llm()`) to render without making a real LLM call:
 
 ```python
 import asyncio, nooa
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
-class DemoAgent(Agent, llm=FakeLLMClient()):
+class DemoAgent(Agent, llm=fake_llm()):
     async def respond(self, message: str) -> str:
         """Answer the user's message."""
         ...
@@ -35,7 +35,7 @@ For a custom agent loaded from a file:
 
 ```python
 import asyncio, importlib.util, sys, nooa
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 spec = importlib.util.spec_from_file_location("agent_module", "path/to/my_agent.py")
 mod = importlib.util.module_from_spec(spec)
@@ -43,7 +43,7 @@ sys.modules["agent_module"] = mod
 spec.loader.exec_module(mod)
 
 async def main():
-    agent = mod.MyAgent(llm=FakeLLMClient())
+    agent = mod.MyAgent(llm=fake_llm())
     await nooa.print_prompt(agent.respond, "example user message here")
 
 asyncio.run(main())
@@ -79,7 +79,7 @@ The `<execution_context>` block lists every symbol available in the REPL.
 Scan **Imported items** and ask: does the LLM have any reason to call this directly?
 
 **Should usually be hidden:** framework internals (`SkillManager`, `TokenBudgetSummarizer`),
-base classes (`InteractiveAgent`, `Agent`), LLM client classes (`FakeLLMClient`, `get_llm_client`),
+base classes (`InteractiveAgent`, `Agent`), LLM loaders and fakes (`load_llm`, `fake_llm`),
 internal config (`CodeActConfig`, `SummarizationConfig`, `AgentConfig`),
 pydantic internals (`BaseModel`, `Field`), private helpers (anything starting with `_`).
 

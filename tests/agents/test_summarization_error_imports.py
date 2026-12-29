@@ -23,7 +23,6 @@ def _run(code: str) -> str:
     "statement",
     [
         "import nooa.errors",
-        "import nooa.unifiedllm.errors",
         "from nooa.errors import SummarizationError",
         "import nooa.runtime.actor",
         "import nooa.config",
@@ -33,9 +32,9 @@ def _run(code: str) -> str:
 def test_summarization_error_modules_import_first_in_a_fresh_interpreter(statement):
     code = (
         f"{statement}\n"
-        "from nooa.errors import SummarizationError\n"
-        "from nooa.unifiedllm.errors import TERMINAL_LLM_ERRORS\n"
-        "print(SummarizationError in TERMINAL_LLM_ERRORS)\n"
+        "from nooa.errors import NemoOOAgentsRuntimeError, SummarizationError\n"
+        "import nooa.runtime.actor\n"
+        "print(issubclass(SummarizationError, NemoOOAgentsRuntimeError))\n"
     )
     assert _run(code) == "True"
 

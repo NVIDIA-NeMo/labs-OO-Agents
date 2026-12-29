@@ -1113,6 +1113,43 @@ class OpenInferenceHooks:
             span.set_status(Status(StatusCode.OK))
         span.end(end_time=end_time_ns)
 
+    def on_trace_event(
+        self,
+        name: str,
+        attributes: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Add a recorded event (summary, failure, debug note) to the innermost active span.
+
+        Span events carry the event's structured attributes, so a trace shows
+        when history was compacted or a turn went wrong, next to the spans of
+        that turn. With no active span (nothing traced), the event is skipped.
+        """
+        spans = _get_active_spans()
+        span = next(reversed(spans.values()), None) if spans else None
+        if span is None:
+            # A resumed generator method can run in a task whose registry is empty while
+            # its span is the current OpenTelemetry span (as in capture_trace_context).
+            current = trace.get_current_span()
+            if current.get_span_context().is_valid:
+                span = current
+        if span is None:
+            return
+        clean: dict[str, Any] = {}
+        for key, value in (attributes or {}).items():
+            if value is None:
+                continue
+            if isinstance(value, (list, tuple)):
+                value = [
+                    str(item) if not isinstance(item, (bool, int, float, str)) else item
+                    for item in value
+                ]
+            elif not isinstance(value, (bool, int, float, str)):
+                value = str(value)
+            clean[key] = value
+        with contextlib.suppress(Exception):
+            span.add_event(name, attributes=clean, timestamp=time.time_ns())
+
     def _find_current_call_id(self) -> str | None:
         """Find the current agent call_id from active spans."""
         active = _get_active_spans()
@@ -1171,6 +1208,9 @@ def _llm_call_attributes(
     turn_number: int | None = None,
     strategy: str | None = None,
     llm_client: Any = None,
+    purpose: str | None = None,
+    retry: bool | None = None,
+    tool_use: str | None = None,
     **_: Any,
 ) -> dict[str, Any]:
     """Attributes of an ``llm_call`` span: OpenInference/GenAI names, no message text."""
@@ -1191,6 +1231,12 @@ def _llm_call_attributes(
         attrs["nooa.llm.turn_index"] = turn_number
     if strategy:
         attrs["generation.strategy"] = strategy
+    # "compaction" for a summarizer's call; agent turns carry "policy".
+    attrs["nooa.llm.purpose"] = purpose or "policy"
+    if retry is not None:
+        attrs["nooa.llm.retry"] = bool(retry)
+    if tool_use:
+        attrs["nooa.llm.tool_use"] = str(tool_use)
 
     model = getattr(llm_client, "model", None) or getattr(response, "model_name", None)
     if model:
@@ -1199,7 +1245,13 @@ def _llm_call_attributes(
     raw_model = getattr(getattr(response, "raw_response", None), "model", None)
     if isinstance(raw_model, str) and raw_model:
         attrs["gen_ai.response.model"] = raw_model
+    raw = getattr(response, "raw_response", None)
+    raw_id = raw.get("id") if isinstance(raw, dict) else getattr(raw, "id", None)
+    if isinstance(raw_id, str) and raw_id:
+        # The served response id: joins this span to provider and Gym records.
+        attrs["gen_ai.response.id"] = raw_id
 
+    # The reasoning level the LLM was loaded with (None: the model's default).
     level = getattr(llm_client, "reasoning_level", None)
     attrs["nooa.llm.reasoning.level"] = str(level) if level is not None else "default"
     if exception_type:
@@ -1217,19 +1269,22 @@ def _llm_call_attributes(
     reasoning_tokens = 0
     attrs["nooa.llm.usage_reported"] = usage is not None
     if usage is not None:
-        reasoning_tokens = int(getattr(usage, "reasoning_tokens", 0) or 0)
+        reported_reasoning = getattr(usage, "reasoning_tokens", None)
+        reasoning_tokens = int(reported_reasoning or 0)
         token_attrs = {
             SpanAttributes.LLM_TOKEN_COUNT_PROMPT: usage.input_tokens,
             SpanAttributes.LLM_TOKEN_COUNT_COMPLETION: usage.output_tokens,
             SpanAttributes.LLM_TOKEN_COUNT_TOTAL: usage.total_tokens,
             "llm.token_count.prompt_details.cache_read": usage.cached_input_tokens,
             "llm.token_count.prompt_details.cache_write": usage.cache_write_input_tokens,
-            "llm.token_count.completion_details.reasoning": reasoning_tokens,
+            "llm.token_count.completion_details.reasoning": reported_reasoning,
             "gen_ai.usage.input_tokens": usage.input_tokens,
             "gen_ai.usage.output_tokens": usage.output_tokens,
         }
+        # A count the provider did not report is left off the span, not set to 0.
         for key, value in token_attrs.items():
-            attrs[key] = int(value or 0)
+            if value is not None:
+                attrs[key] = int(value)
         if usage.cost_usd:
             attrs["llm.cost.total"] = float(usage.cost_usd)
 

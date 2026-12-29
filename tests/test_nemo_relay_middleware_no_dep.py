@@ -1,18 +1,13 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for NeMo Relay middleware when nemo_relay is NOT installed.
-
-These tests verify that install_nemo_relay() and nemo_relay_scope() raise ImportError
-with helpful install instructions when nemo_relay is not available. They run
-regardless of whether nemo_relay is installed by monkeypatching the flag.
-"""
+"""Codec and optional dependency checks for the typed LLM boundary."""
 
 from unittest.mock import MagicMock
 
 import pytest
 
 import nooa.nemo_relay_middleware as nm
-from nooa.unifiedllm import AssistantReasoning, AssistantText, LLMResponse, LLMUsage
+from nooa.llm import LLMResponse, LLMUsage, Output, Reasoning, Text
 
 
 def test_complete_response_roundtrip_keeps_opaque_parts_and_live_values():
@@ -20,19 +15,23 @@ def test_complete_response_roundtrip_keeps_opaque_parts_and_live_values():
 
     raw = object()
     response = LLMResponse(
-        raw_response=raw,
-        parts=(
-            AssistantReasoning(text="reasoning", native={"encrypted_content": "opaque"}),
-            AssistantText(text="answer"),
+        output=Output(
+            parts=(
+                Reasoning(text="reasoning", native={"encrypted_content": "opaque"}),
+                Text(text="answer"),
+            ),
+            replay_scope="provider-model",
         ),
+        raw_response=raw,
         parsed={"value": 42},
+        model_name="test-model",
         usage=LLMUsage(input_tokens=12, output_tokens=3),
     )
     with LocalValues() as values:
         payload = encode_response(response, values)
-        assert payload["parts"][0]["native"] == {"encrypted_content": "opaque"}
+        assert payload["output"]["parts"][0]["native"] == {"encrypted_content": "opaque"}
         restored = decode_response(payload, values)
-        assert restored.parts == response.parts
+        assert restored.output == response.output
         assert restored.raw_response is raw
         assert restored.parsed is response.parsed
         assert restored.usage == response.usage

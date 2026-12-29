@@ -149,7 +149,7 @@ class ReturnTypeDemoAgent(Agent, llm=llm):
 
 
 # ---------------------------------------------------------------------------
-# 1. Attach a correlation header to model requests
+# 1. Attach a correlation header to Relay telemetry
 # ---------------------------------------------------------------------------
 
 
@@ -158,7 +158,7 @@ def _add_tracing_header(
     request: nemo_relay.LLMRequest,
     annotated: nemo_relay.AnnotatedLLMRequest | None,
 ) -> nemo_relay.LLMRequestInterceptOutcome:
-    """Attach a correlation header to the model request and Relay telemetry."""
+    """Attach a correlation header to Relay telemetry; loaded LLM settings own HTTP."""
     updated = nemo_relay.LLMRequest(
         {**request.headers, "X-NemoOO-Trace": "quickstart-15"}, request.content
     )

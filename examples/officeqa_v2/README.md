@@ -14,7 +14,7 @@ Two agent variants are included, differing only in their prompt:
 ## Published benchmark results
 
 Three runs of each agent across all 90 questions in Harbor ([below](#2-evaluate-with-harbor)), using **GPT-6.1 Sol**
-(OpenAI Responses API, `reasoning_effort: xhigh`, `max_tokens: 32768`, 20-minute timeout per question) and **NVIDIA
+(OpenAI Responses API, reasoning effort `xhigh`, 32,768-token reply ceiling, 20-minute timeout per question) and **NVIDIA
 Nemotron 3.5 Embed 1B** for semantic retrieval:
 
 | Agent | Individual runs | Mean | Spread |
@@ -45,7 +45,7 @@ from nooa_officeqa.agent import Corpus, OfficeQAAgent, SemanticIndex
 
 corpus = Corpus(CORPUS)
 index = SemanticIndex(INDEX, corpus)
-agent = OfficeQAAgent(llm=llm, corpus=corpus, index=index)  # llm: UnifiedLLM, e.g. from nooa_officeqa.harbor.run
+agent = OfficeQAAgent(llm=llm, corpus=corpus, index=index)  # llm: a nooa.llm LLM, e.g. from nooa_officeqa.llm.load_model
 result = await agent.answer("What were the total Medicare outlays in FY1994?")
 print(result.final_answer, result.rationale)
 ```
@@ -106,8 +106,11 @@ default hosted embedding endpoint (`https://integrate.api.nvidia.com/v1`), regis
 [build.nvidia.com](https://build.nvidia.com) to obtain an `nvapi-...` API key for trial and evaluation use (or point
 `EMBEDDING_BASE_URL` at a self-hosted NVIDIA NIM endpoint).
 
-Agent and model settings (`agent`, `concurrency`, `client_type`, `reasoning_effort`, `max_tokens`) live in
-`configs/officeqa_agent.yaml` and `configs/officeqa_agent_rules.yaml`. For provider-specific options, refer to your
+Agent and model settings (`agent`, `concurrency`, `adapter`, `reasoning_level`, `max_output_tokens`) live in
+`configs/officeqa_agent.yaml` and `configs/officeqa_agent_rules.yaml`. `model` is the endpoint's own model id and
+`base_url` its API base URL (from `LLM_MODEL` and `LLM_BASE_URL`); `adapter` is `openai-responses` (the default, the
+OpenAI Responses API) or `openai-chat` (Chat Completions). [`nooa_officeqa/llm.py`](nooa_officeqa/llm.py) turns them
+into one NOOA model config entry and loads it; the key is read from `OPENAI_API_KEY`. For provider-specific options, refer to your
 endpoint provider, NOOA's [model configuration](../../docs/model-configuration.md), and
 [NeMo Retriever](https://github.com/NVIDIA/NeMo-Retriever).
 

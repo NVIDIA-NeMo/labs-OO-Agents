@@ -23,7 +23,17 @@ from typing import Any
 from unittest.mock import MagicMock
 
 from nooa.events import ExecutionResult
-from nooa.llm_types import LLMResponse
+from nooa.llm import (
+    CacheBoundary,
+    Input,
+    LLMRequest,
+    LLMResponse,
+    LLMUsage,
+    Output,
+    Reasoning,
+    Text,
+)
+from nooa.llm.testing import fake_llm
 from nooa.nemo_relay_middleware import (
     export_nemo_relay_atif,
     install_nemo_relay,
@@ -38,7 +48,7 @@ from nooa.runtime.middleware import (
     ExecutePythonContext,
     LLMCallContext,
 )
-from nooa.unifiedllm import CacheBoundary
+from nooa.runtime.request_view import request_messages
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -54,13 +64,16 @@ async def _nemo_relay_scope():
 
 
 # ---------------------------------------------------------------------------
-# Fake LLMResponse (mirrors unifiedllm.LLMResponse dataclass)
+# Fake model reply (nooa.llm.LLMResponse)
 # ---------------------------------------------------------------------------
 
 
 def FakeLLMResponse(content: str = "hello") -> LLMResponse:
+    # no model name of its own: Relay gets the one of the LLM the call goes to
     return LLMResponse(
-        content=content, finish_reason="stop", usage={"input_tokens": 10, "output_tokens": 5}
+        output=Output(parts=(Text(text=content),)),
+        usage=LLMUsage(input_tokens=10, output_tokens=5),
+        model_name="",
     )
 
 
@@ -80,27 +93,21 @@ def FakeExecutionResult(**kwargs):
 
 
 def _make_real_agent(model_name: str = "test-model"):
-    """Create a real Agent with a mock LLM for model_name extraction."""
-    from unittest.mock import MagicMock
-
+    """Create a real Agent whose LLM is a fake with ``model_name``."""
     from nooa.agent import Agent
 
-    mock_llm = MagicMock()
-    mock_llm.model = model_name
-
-    class _TestAgent(Agent, llm=mock_llm):
+    class _TestAgent(Agent, llm=fake_llm(model=model_name)):
         pass
 
     return _TestAgent()
 
 
 def _make_llm_ctx(
-    messages: list[dict[str, Any]] | None = None,
+    turns: tuple[Any, ...] | None = None,
     agent: Any = None,
 ) -> LLMCallContext:
     return LLMCallContext(
-        messages=messages or [{"role": "user", "content": "hi"}],
-        params={},
+        request=LLMRequest(turns=turns or (Input(parts=("hi",)),)),
         agent=agent,
         runtime=None,
     )
@@ -126,30 +133,25 @@ class TestLLMRequestIntercepts:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "first",
-        [
-            {"role": "user", "content": "Start"},
-            CacheBoundary(),
-        ],
+        [Input(parts=("Start",)), CacheBoundary()],
     )
     async def test_noop_relay_roundtrip_preserves_response_identity(self, first):
-        """The downstream client receives the original response after relay JSON."""
-        from nooa.llm_types import AssistantReasoning, LLMResponse
-
-        turn = LLMResponse(
-            parts=(AssistantReasoning(native={"encrypted_content": "opaque"}),),
+        """The downstream client receives the request as it was after relay JSON."""
+        turn = Output(
+            parts=(Reasoning(native={"encrypted_content": "opaque"}),),
             replay_scope="responses:openai:test",
         )
-        messages = [first, turn]
-        ctx = _make_llm_ctx(messages=messages)
-        seen: list[list[dict[str, Any]]] = []
+        ctx = _make_llm_ctx(turns=(first, turn))
+        original = ctx.request
+        seen: list[LLMRequest] = []
         intercepted = []
 
         def inspect_request(name, request, annotated):
-            intercepted.append(request.content["messages"])
+            intercepted.append(request.content["request"]["turns"])
             return nemo_relay.LLMRequestInterceptOutcome(request, annotated)
 
         async def nxt(c):
-            seen.append(c.messages)
+            seen.append(c.request)
             c.response = FakeLLMResponse()
             return c
 
@@ -160,13 +162,10 @@ class TestLLMRequestIntercepts:
             nemo_relay.intercepts.deregister_llm_request("roundtrip-spy")
 
         assert intercepted[0][1]["parts"][0]["native"] == {"encrypted_content": "opaque"}
-        if isinstance(first, CacheBoundary):
-            assert isinstance(ctx.messages[0], CacheBoundary)
-            assert isinstance(seen[0][0], CacheBoundary)
-        assert len(seen[0]) == len(messages)
-        assert seen[0][1].parts == turn.parts
-        assert seen[0][1] is not turn
-        assert "opaque" not in json.dumps([dict(message) for message in seen[0]])
+        assert seen[0] == original
+        assert isinstance(seen[0].turns[0], type(first))
+        assert seen[0].turns[1].parts == turn.parts
+        assert seen[0].turns[1].replay_scope == turn.replay_scope
 
     @pytest.mark.asyncio
     async def test_request_intercept_injects_header(self):
@@ -208,7 +207,7 @@ class TestLLMRequestIntercepts:
             result = await nemo_relay_llm_middleware(ctx, nxt)
 
             # The middleware should have completed successfully
-            assert result.response.content == fake_resp.content
+            assert result.response.output == fake_resp.output
             await nemo_relay.subscribers.flush_async()
             assert captured_headers["X-Test-Header"] == "test-value"
 
@@ -221,7 +220,7 @@ class TestLLMRequestIntercepts:
         """A request intercept that modifies messages is propagated to nxt().
 
         This verifies that the modified LLMRequest from NeMo Relay request intercepts
-        is applied back to ctx.messages before calling the rest of the middleware
+        is applied back to ctx.request before calling the rest of the middleware
         chain, so the actual LLM call sees the intercepted messages.
         """
         nxt_saw_messages: list[list] = []
@@ -232,20 +231,19 @@ class TestLLMRequestIntercepts:
             # Must return a new LLMRequest — NeMo Relay serializes through Rust/JSON,
             # so in-place mutations on the original object are lost.
             new_content = dict(req.content)
-            msgs = list(new_content.get("messages", []))
-            msgs.insert(0, {"role": "system", "content": "INJECTED BY INTERCEPT"})
-            new_content["messages"] = msgs
+            turns = new_content["request"]["turns"]
+            turns.insert(0, {"kind": "instructions", "text": "INJECTED BY INTERCEPT"})
             return nemo_relay.LLMRequestInterceptOutcome(
                 nemo_relay.LLMRequest(req.headers, new_content), annotated
             )
 
         nemo_relay.intercepts.register_llm_request("test-inject", 1, False, _intercept)
         try:
-            ctx = _make_llm_ctx(messages=[{"role": "user", "content": "hello"}])
+            ctx = _make_llm_ctx(turns=(Input(parts=("hello",)),))
 
             async def nxt(c):
                 # Capture what nxt() actually sees
-                nxt_saw_messages.append(list(c.messages))
+                nxt_saw_messages.append(request_messages(c.request.turns))
                 c.response = FakeLLMResponse()
                 return c
 
@@ -313,7 +311,7 @@ class TestLLMSanitizeResponse:
         subscriber_saw: list[Any] = []
 
         def _sanitize(response: dict, context: Any) -> dict:
-            for part in response["parts"]:
+            for part in response["output"]["parts"]:
                 if part["kind"] == "text":
                     part["text"] = part["text"].replace("hello", "[REDACTED]")
             return response
@@ -342,14 +340,14 @@ class TestLLMSanitizeResponse:
             result = await nemo_relay_llm_middleware(ctx, nxt)
 
             # Caller gets original (NeMo Relay design: sanitize is for observability)
-            assert result.response.content == "hello world"
+            assert result.response.output == fake_resp.output
 
             # Subscriber should see the sanitized version
             await nemo_relay.subscribers.flush_async()  # event dispatch is async in nemo_relay
             assert len(subscriber_saw) > 0, "Subscriber should have received at least one event"
             last_output = subscriber_saw[-1]
             assert isinstance(last_output, dict), f"Expected dict output, got {type(last_output)}"
-            msg = last_output["parts"][0]
+            msg = last_output["output"]["parts"][0]
             assert isinstance(msg, dict), f"Expected 'message' to be a dict, got {type(msg)}"
             assert msg.get("text") == "[REDACTED] world"
         finally:
@@ -369,7 +367,8 @@ class TestLLMSanitizeResponse:
             return c
 
         result = await nemo_relay_llm_middleware(ctx, nxt)
-        assert result.response.content == "original text"
+        assert result.response.output == fake_resp.output
+        assert result.response.output.parts == (Text(text="original text"),)
 
 
 # ===================================================================
@@ -603,14 +602,11 @@ class TestModelNameExtraction:
 
     @pytest.mark.asyncio
     async def test_effective_client_overrides_agent_default(self):
-        from nooa.unifiedllm import FakeLLMClient
-
         events = []
         nemo_relay.subscribers.register("effective-model-spy", events.append)
         try:
             ctx = _make_llm_ctx(agent=_make_real_agent("default-model"))
-            client = FakeLLMClient()
-            client.model = "override-model"
+            client = fake_llm(model="override-model")
             ctx = ctx.model_copy(update={"client": client})
 
             async def nxt(c):
@@ -709,7 +705,7 @@ class TestATIFExport:
         "value,error", [(42, None), ({"answer": 42}, None), (None, ValueError("bad input"))]
     )
     async def test_atif_messages_usage_and_tool_correlation(self, value, error):
-        from nooa.llm_types import AssistantReasoning, AssistantText, LLMUsage, ToolCall
+        from nooa.llm import ToolCall
 
         exporter = nemo_relay.AtifExporter(
             session_id="semantic-test", agent_name="test-agent", agent_version="0.1"
@@ -718,11 +714,16 @@ class TestATIFExport:
         try:
             ctx = _make_llm_ctx(agent=_make_real_agent("test-model"))
             response = LLMResponse(
-                parts=(
-                    AssistantText(text="Computing the answer"),
-                    AssistantReasoning(text="public rationale", native={"secret": "private-state"}),
-                    ToolCall(id="call-exact-id", name="execute_python", arguments='{"code":"42"}'),
+                output=Output(
+                    parts=(
+                        Text(text="Computing the answer"),
+                        Reasoning(text="public rationale", native={"secret": "private-state"}),
+                        ToolCall(
+                            id="call-exact-id", name="execute_python", arguments='{"code":"42"}'
+                        ),
+                    )
                 ),
+                model_name="test-model",
                 usage=LLMUsage(input_tokens=12, output_tokens=3, cached_input_tokens=8),
             )
 
@@ -742,7 +743,7 @@ class TestATIFExport:
             assert (
                 await nemo_relay_tool_middleware(exec_ctx, execute)
             ).result.error is execution.error
-            assert completed.response.parts == response.parts
+            assert completed.response.output.parts == response.output.parts
             await nemo_relay.subscribers.flush_async()
             trajectory = await export_nemo_relay_atif(exporter)
             assert trajectory["schema_version"] == "ATIF-v1.7"
@@ -1264,71 +1265,6 @@ class TestAgentCallNoneReturn:
 # ===================================================================
 # Regression: LLM intercepts propagate non-message params
 # ===================================================================
-
-
-class TestLLMRequestInterceptParamPropagation:
-    """Verify that LLM request intercepts can modify params beyond messages."""
-
-    @pytest.mark.asyncio
-    async def test_temperature_intercept_propagated(self):
-        """A request intercept that changes temperature is seen by nxt()."""
-        nxt_saw_params: list[dict] = []
-
-        def _intercept(
-            name: str, req: nemo_relay.LLMRequest, annotated: nemo_relay.AnnotatedLLMRequest | None
-        ) -> nemo_relay.LLMRequestInterceptOutcome:
-            new_content = dict(req.content)
-            new_content["params"]["temperature"] = {"kind": "json", "value": 0.0}
-            return nemo_relay.LLMRequestInterceptOutcome(
-                nemo_relay.LLMRequest(req.headers, new_content), annotated
-            )
-
-        nemo_relay.intercepts.register_llm_request("test-temp", 1, False, _intercept)
-        try:
-            ctx = _make_llm_ctx()
-            ctx.params["temperature"] = 0.7  # original value
-
-            async def nxt(c):
-                nxt_saw_params.append(dict(c.params))
-                c.response = FakeLLMResponse()
-                return c
-
-            await nemo_relay_llm_middleware(ctx, nxt)
-
-            assert len(nxt_saw_params) == 1
-            assert nxt_saw_params[0]["temperature"] == 0.0
-        finally:
-            nemo_relay.intercepts.deregister_llm_request("test-temp")
-
-    @pytest.mark.asyncio
-    async def test_max_tokens_intercept_propagated(self):
-        """A request intercept that limits max_tokens is seen by nxt()."""
-        nxt_saw_params: list[dict] = []
-
-        def _intercept(
-            name: str, req: nemo_relay.LLMRequest, annotated: nemo_relay.AnnotatedLLMRequest | None
-        ) -> nemo_relay.LLMRequestInterceptOutcome:
-            new_content = dict(req.content)
-            new_content["params"]["max_tokens"] = {"kind": "json", "value": 100}
-            return nemo_relay.LLMRequestInterceptOutcome(
-                nemo_relay.LLMRequest(req.headers, new_content), annotated
-            )
-
-        nemo_relay.intercepts.register_llm_request("test-maxtok", 1, False, _intercept)
-        try:
-            ctx = _make_llm_ctx()
-            ctx.params["max_tokens"] = 4096
-
-            async def nxt(c):
-                nxt_saw_params.append(dict(c.params))
-                c.response = FakeLLMResponse()
-                return c
-
-            await nemo_relay_llm_middleware(ctx, nxt)
-
-            assert nxt_saw_params[0]["max_tokens"] == 100
-        finally:
-            nemo_relay.intercepts.deregister_llm_request("test-maxtok")
 
 
 # ===================================================================

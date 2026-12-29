@@ -6,8 +6,8 @@ from typing import Any
 
 from nooa.errors import GenerationError
 from nooa.interactive import InteractiveAgent
+from nooa.llm.testing import fake_llm
 from nooa.strategies.codeact import MAX_ITERATIONS_MESSAGE, OUTPUT_TOKENS_EXHAUSTED_MESSAGE
-from nooa.unifiedllm import FakeLLMClient
 
 MESSAGES = {
     # The messages CodeActStrategy raises, from the constants it raises them with.
@@ -21,7 +21,7 @@ MESSAGES = {
 }
 
 
-class LimitAgent(InteractiveAgent, llm=FakeLLMClient()):
+class LimitAgent(InteractiveAgent, llm=fake_llm()):
     """Every turn fails with the GenerationError named by the prompt text."""
 
     async def handle(self, notification: dict[str, list[Any]]) -> Any:
@@ -29,7 +29,7 @@ class LimitAgent(InteractiveAgent, llm=FakeLLMClient()):
         raise GenerationError(MESSAGES[text])
 
 
-class BrokenAgent(InteractiveAgent, llm=FakeLLMClient()):
+class BrokenAgent(InteractiveAgent, llm=fake_llm()):
     """Every turn fails with an ordinary exception."""
 
     async def handle(self, notification: dict[str, list[Any]]) -> Any:

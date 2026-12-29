@@ -9,11 +9,12 @@ from nooa import strategy
 from nooa.agent import Agent
 from nooa.config.strategy_config import PredictConfig
 from nooa.errors import GenerationError
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies import PredictStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class TestCreateResponseModel:
@@ -176,20 +177,18 @@ class TestPredictStrategyIntegration:
 
         # LLM returns JSON matching Person schema
         content = '{"name": "Alice", "age": 30}'
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content=content,
-                    tool_calls=[],
-                    finish_reason="stop",
-                    reasoning=None,
-                    usage=None,
-                ),
-            ]
+        scripted_llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content=content,
+                tool_calls=[],
+                finish_reason="stop",
+                reasoning=None,
+                usage=None,
+            ),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PredictStrategy())
             async def get_person(self) -> Person:
                 """Return a person."""
@@ -201,7 +200,7 @@ class TestPredictStrategyIntegration:
         assert isinstance(result, Person)
         assert result.name == "Alice"
         assert result.age == 30
-        assert fake_llm.call_count == 1
+        assert len(scripted_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_basic_type_generation(self):
@@ -209,20 +208,18 @@ class TestPredictStrategyIntegration:
 
         # LLM returns JSON with "value" field (wrapped by strategy)
         content = '{"value": "Hello, World!"}'
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content=content,
-                    tool_calls=[],
-                    finish_reason="stop",
-                    reasoning=None,
-                    usage=None,
-                ),
-            ]
+        scripted_llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content=content,
+                tool_calls=[],
+                finish_reason="stop",
+                reasoning=None,
+                usage=None,
+            ),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PredictStrategy())
             async def get_greeting(self) -> str:
                 """Return a greeting."""
@@ -233,7 +230,7 @@ class TestPredictStrategyIntegration:
 
         assert result == "Hello, World!"
         assert isinstance(result, str)
-        assert fake_llm.call_count == 1
+        assert len(scripted_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_validation_retry(self):
@@ -247,28 +244,26 @@ class TestPredictStrategyIntegration:
         # Second response: complete and valid
         content1 = '{"name": "Bob"}'  # Missing age
         content2 = '{"name": "Bob", "age": 25}'  # Complete
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content=content1,
-                    tool_calls=[],
-                    finish_reason="stop",
-                    reasoning=None,
-                    usage=None,
-                ),
-                LLMResponse(
-                    raw_response=None,
-                    content=content2,
-                    tool_calls=[],
-                    finish_reason="stop",
-                    reasoning=None,
-                    usage=None,
-                ),
-            ]
+        scripted_llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content=content1,
+                tool_calls=[],
+                finish_reason="stop",
+                reasoning=None,
+                usage=None,
+            ),
+            LLMResponse(
+                raw_response=None,
+                content=content2,
+                tool_calls=[],
+                finish_reason="stop",
+                reasoning=None,
+                usage=None,
+            ),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PredictStrategy())
             async def get_person(self) -> Person:
                 """Return a person."""
@@ -280,7 +275,7 @@ class TestPredictStrategyIntegration:
         assert isinstance(result, Person)
         assert result.name == "Bob"
         assert result.age == 25
-        assert fake_llm.call_count == 2  # Retry after validation error
+        assert len(scripted_llm.requests) == 2  # Retry after validation error
 
     @pytest.mark.asyncio
     async def test_max_retries_exhausted(self):
@@ -292,8 +287,8 @@ class TestPredictStrategyIntegration:
 
         # Always return invalid data (missing age)
         content = '{"name": "Invalid"}'
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
+        scripted_llm = fake_llm(
+            *[
                 LLMResponse(
                     raw_response=None,
                     content=content,
@@ -306,7 +301,7 @@ class TestPredictStrategyIntegration:
             ]
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PredictStrategy(config=PredictConfig(max_retries=3)))
             async def get_person(self) -> Person:
                 """Return a person."""
@@ -318,7 +313,7 @@ class TestPredictStrategyIntegration:
             await agent_instance.get_person()
 
         assert "failed after 3 attempts" in str(exc_info.value)
-        assert fake_llm.call_count == 3  # max_retries = 3
+        assert len(scripted_llm.requests) == 3  # max_retries = 3
 
     @pytest.mark.asyncio
     async def test_method_arguments_available(self):
@@ -329,20 +324,18 @@ class TestPredictStrategyIntegration:
 
         # LLM should use the 'name' argument in context
         content = '{"message": "Hello, World!"}'
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content=content,
-                    tool_calls=[],
-                    finish_reason="stop",
-                    reasoning=None,
-                    usage=None,
-                ),
-            ]
+        scripted_llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content=content,
+                tool_calls=[],
+                finish_reason="stop",
+                reasoning=None,
+                usage=None,
+            ),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PredictStrategy())
             async def greet(self, name: str) -> Greeting:
                 """Generate a greeting for the given name."""
@@ -353,15 +346,15 @@ class TestPredictStrategyIntegration:
 
         assert isinstance(result, Greeting)
         assert "World" in result.message or "Hello" in result.message
-        assert fake_llm.call_count == 1
+        assert len(scripted_llm.requests) == 1
 
     @pytest.mark.asyncio
     async def test_no_return_type_raises_error(self):
         """Test that missing return type annotation raises GenerationError."""
 
-        fake_llm = FakeLLMClient(scripted_responses=[])
+        scripted_llm = fake_llm()
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PredictStrategy())
             async def get_data(self):
                 """Get some data."""
@@ -384,20 +377,18 @@ class TestPredictStrategyIntegration:
 
         # LLM returns valid Person (Optional unwraps to Person)
         content = '{"name": "Diana", "age": 28}'
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                LLMResponse(
-                    raw_response=None,
-                    content=content,
-                    tool_calls=[],
-                    finish_reason="stop",
-                    reasoning=None,
-                    usage=None,
-                ),
-            ]
+        scripted_llm = fake_llm(
+            LLMResponse(
+                raw_response=None,
+                content=content,
+                tool_calls=[],
+                finish_reason="stop",
+                reasoning=None,
+                usage=None,
+            ),
         )
 
-        class TestAgent(Agent, llm=fake_llm):
+        class TestAgent(Agent, llm=scripted_llm):
             @strategy(PredictStrategy())
             async def find_person(self) -> Person | None:
                 """Find a person (might return None)."""

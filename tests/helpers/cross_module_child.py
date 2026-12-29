@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 from nooa import strategy
+from nooa.llm.testing import fake_llm
 from nooa.strategies import CodeActStrategy
-from nooa.unifiedllm import FakeLLMClient
 from tests.helpers.cross_module_parent import ParentAgent
 
 # Child-module symbols.
@@ -14,7 +14,7 @@ CHILD_CONSTANT = 99
 COLLIDING_NAME = "from-child"  # collides with the parent module; leaf must win
 
 
-_CHILD_LLM = FakeLLMClient()
+_CHILD_LLM = fake_llm()
 
 
 class ChildAgent(ParentAgent, llm=_CHILD_LLM):

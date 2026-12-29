@@ -21,21 +21,20 @@ import pytest
 
 from nooa import Agent
 from nooa.errors import DynamicMethodAdditionError
+from nooa.llm.testing import FakeLLM, fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.context_vars import _parent_agent_var
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
-def make_fake_llm() -> FakeLLMClient:
-    """Create a FakeLLMClient with a default response."""
-    return FakeLLMClient(
-        scripted_responses=[
-            LLMResponse(
-                raw_response=None,
-                content="test",
-                tool_calls=[],
-                finish_reason="stop",
-            )
-        ]
+def make_fake_llm() -> FakeLLM:
+    """Create a fake_llm with a default response."""
+    return fake_llm(
+        LLMResponse(
+            raw_response=None,
+            content="test",
+            tool_calls=[],
+            finish_reason="stop",
+        ),
     )
 
 

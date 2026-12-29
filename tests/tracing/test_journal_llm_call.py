@@ -8,7 +8,8 @@ import litellm
 import pytest
 
 from nooa.events import DebugTrace, Error
-from nooa.llm_types import AssistantText, CacheBoundary, LLMResponse, ToolCall
+from nooa.llm import Text, ToolCall
+from nooa.llm_types import CacheBoundary, LLMResponse
 from nooa.tracing import journal_llm_call, set_session
 from nooa.tracing._context_sideband import (
     JournalPayload,
@@ -55,7 +56,7 @@ def _resolved(writer: FakeWriter, call: dict, key: str) -> list[dict]:
 
 def _assistant(text: str, *calls: ToolCall, usage: dict | None = None) -> LLMResponse:
     return LLMResponse(
-        parts=(AssistantText(text=text), *calls),
+        parts=(Text(text=text), *calls),
         finish_reason="tool_calls" if calls else "stop",
         usage=usage,
         model_name="gym-policy",

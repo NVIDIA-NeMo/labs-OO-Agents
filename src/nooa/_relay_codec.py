@@ -11,7 +11,20 @@ from uuid import uuid4
 from nooa._relay_telemetry import _bridge_json, inspection_snapshot
 from nooa.config import TruncationConfig, effective
 from nooa.events import _NO_RETURN, ExecutionResult
-from nooa.llm_types import CacheBoundary, LLMResponse, LLMUsage
+from nooa.llm.types import (
+    CacheBoundary,
+    Input,
+    Instructions,
+    LLMRequest,
+    LLMResponse,
+    LLMUsage,
+    Output,
+    Reasoning,
+    Tool,
+    ToolCall,
+    ToolResult,
+)
+from nooa.llm.types import Text as OutputText
 from nooa.snapshot import Limits, Text, capture, render_output, render_python, render_trace
 from nooa.strategies.codeact import _ReturnResultSignal
 
@@ -78,94 +91,179 @@ class LocalValues:
         raise ValueError(f"Unknown Relay value kind: {value['kind']!r}")
 
 
-def encode_message(message):
-    if isinstance(message, LLMResponse):
+def _encode_content(part, values):
+    if isinstance(part, str):
+        return part
+    if isinstance(part, ToolResult):
         return {
-            "role": "assistant",
-            "parts": message.model_dump(mode="json", include={"parts"})["parts"],
-            "replay_scope": message.replay_scope,
-            "finish_reason": message.finish_reason,
-            "provider_finish_reason": message.provider_finish_reason,
+            "kind": "tool_result",
+            "tool_call_id": part.tool_call_id,
+            "content": part.content
+            if isinstance(part.content, str)
+            else [_encode_content(piece, values) for piece in part.content],
         }
-    if isinstance(message, CacheBoundary):
-        return {"kind": "nooa.cache_boundary", "value": message.model_dump(mode="json")}
-    return message
+    return values.reference(part)
 
 
-def decode_message(message):
-    if message.get("role") == "assistant" and "parts" in message:
-        return LLMResponse.model_validate(message)
-    if message.get("kind") == "nooa.cache_boundary":
-        return CacheBoundary.model_validate(message["value"])
-    return message
+def _decode_content(part, values) -> Any:
+    if isinstance(part, str):
+        return part
+    if part.get("kind") == "python_ref":
+        return values.decode(part)
+    content = part["content"]
+    return ToolResult(
+        tool_call_id=part["tool_call_id"],
+        content=content
+        if isinstance(content, str)
+        else tuple(_decode_content(piece, values) for piece in content),
+    )
+
+
+def encode_turn(turn, values):
+    if isinstance(turn, Input):
+        return {"kind": "input", "parts": [_encode_content(part, values) for part in turn.parts]}
+    if isinstance(turn, Output):
+        return {
+            "kind": "output",
+            "replay_scope": turn.replay_scope,
+            "parts": [
+                part.model_dump(mode="json")
+                if isinstance(part, (OutputText, Reasoning, ToolCall))
+                else values.reference(part)
+                for part in turn.parts
+            ],
+        }
+    return turn.model_dump(mode="json")
+
+
+def decode_turn(data, values):
+    kind = data["kind"]
+    if kind == "input":
+        return Input(parts=tuple(_decode_content(part, values) for part in data["parts"]))
+    if kind == "output":
+        return Output(
+            parts=tuple(
+                values.decode(part) if part.get("kind") == "python_ref" else part
+                for part in data["parts"]
+            ),
+            replay_scope=data.get("replay_scope"),
+        )
+    if kind == "instructions":
+        return Instructions.model_validate(data)
+    if kind == "cache_boundary":
+        return CacheBoundary.model_validate(data)
+    raise ValueError(f"Unknown turn kind: {kind!r}")
+
+
+def encode_request(request, values):
+    return {
+        "turns": [encode_turn(turn, values) for turn in request.turns],
+        "tools": [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters_model": values.reference(tool.parameters_model),
+                "schema": tool.parameters_model.model_json_schema(),
+            }
+            for tool in request.tools
+        ],
+        "output_type": None
+        if request.output_type is None
+        else {
+            "reference": values.reference(request.output_type),
+            "schema": request.output_type.model_json_schema(),
+        },
+        "tool_use": request.tool_use,
+        "cache_key": request.cache_key,
+    }
+
+
+def decode_request(data, values):
+    output_type = data.get("output_type")
+    return LLMRequest(
+        turns=tuple(decode_turn(turn, values) for turn in data["turns"]),
+        tools=tuple(
+            Tool(
+                name=tool["name"],
+                description=tool["description"],
+                parameters_model=values.decode(tool["parameters_model"]),
+            )
+            for tool in data.get("tools", [])
+        ),
+        output_type=None if output_type is None else values.decode(output_type["reference"]),
+        tool_use=data.get("tool_use", "may"),
+        cache_key=data.get("cache_key"),
+    )
 
 
 def encode_response(response, values):
-    data = response.model_dump(
-        mode="json",
-        include={
-            "parts",
-            "replay_scope",
-            "usage",
-            "finish_reason",
-            "provider_finish_reason",
-            "model_name",
-            "generation_id",
-            "dynamic_context",
-        },
-    )
-    data["parsed"] = values.encode(response.parsed)
-    data["raw_response"] = values.encode(response.raw_response)
-    return data
+    return {
+        "output": encode_turn(response.output, values),
+        "usage": None if response.usage is None else response.usage.model_dump(mode="json"),
+        "model_name": response.model_name,
+        "parsed": values.reference(response.parsed),
+        "raw_response": values.reference(response.raw_response),
+    }
 
 
 def decode_response(data, values):
-    response = _response(data)
-    response.parsed = values.decode(data.get("parsed", LocalValues.json(None)))
-    response.raw_response = values.decode(data.get("raw_response", LocalValues.json(None)))
-    return response
-
-
-def _response(data):
-    # The wire usage is already normalized; don't normalize zero-valued fields
-    # a second time through LLMResponse's provider-input adapter.
-    data = dict(data)
-    if data.get("usage") is not None:
-        data["usage"] = LLMUsage.model_validate(data["usage"])
-    return LLMResponse.model_validate(data)
+    return LLMResponse(
+        output=Output.model_validate(decode_turn(data["output"], values)),
+        usage=None if data.get("usage") is None else LLMUsage.model_validate(data["usage"]),
+        model_name=data["model_name"],
+        parsed=values.decode(data.get("parsed", LocalValues.json(None))),
+        raw_response=values.decode(data.get("raw_response", LocalValues.json(None))),
+    )
 
 
 class NooaCodec:
-    """Standard response annotation derived from canonical parts for Relay/ATIF.
+    """Derive native Relay observations from the typed response's public parts."""
 
-    Request edits use the canonical parts directly. No duplicate public content
-    is stored. The response's public view is derived only for observability.
-    """
-
-    def decode_response(self, data):
-        response = _response(data)
-        usage = response.usage
+    def decode_response(self, response):
+        data = response
+        parts = data["output"]["parts"]
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(part["text"] for part in parts if part.get("kind") == "text"),
+        }
+        reasoning = "".join(part["text"] for part in parts if part.get("kind") == "reasoning")
+        if reasoning:
+            message["reasoning_content"] = reasoning
+        calls = [
+            {
+                "id": part["id"],
+                "type": "function",
+                "function": {"name": part["name"], "arguments": part["arguments"]},
+            }
+            for part in parts
+            if part.get("kind") == "tool_call"
+        ]
+        if calls:
+            message["tool_calls"] = calls
         completion = {
-            "model": response.model_name,
+            "model": data["model_name"],
             "choices": [
-                {
-                    "index": 0,
-                    "finish_reason": response.finish_reason,
-                    "message": response.public_message(),
-                }
+                {"index": 0, "finish_reason": "tool_calls" if calls else "stop", "message": message}
             ],
         }
+        usage = data.get("usage")
         if usage is not None:
-            completion["usage"] = {
-                "prompt_tokens": usage.input_tokens,
-                "completion_tokens": usage.output_tokens,
-                "total_tokens": usage.total_tokens,
-                "prompt_tokens_details": {"cached_tokens": usage.cached_input_tokens},
-                "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens},
-                "cache_creation_input_tokens": usage.cache_write_input_tokens,
+            counts = {
+                "prompt_tokens": usage.get("input_tokens"),
+                "completion_tokens": usage.get("output_tokens"),
+                "cache_creation_input_tokens": usage.get("cache_write_input_tokens"),
             }
-            if usage.cost_usd:
-                completion["usage"]["cost_usd"] = usage.cost_usd
+            if usage.get("input_tokens") is not None and usage.get("output_tokens") is not None:
+                counts["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
+            if usage.get("cached_input_tokens") is not None:
+                counts["prompt_tokens_details"] = {"cached_tokens": usage["cached_input_tokens"]}
+            if usage.get("reasoning_tokens") is not None:
+                counts["completion_tokens_details"] = {
+                    "reasoning_tokens": usage["reasoning_tokens"]
+                }
+            if usage.get("cost_usd") is not None:
+                counts["cost_usd"] = usage["cost_usd"]
+            completion["usage"] = {key: value for key, value in counts.items() if value is not None}
         import nemo_relay as relay  # type: ignore[import]
 
         return relay.codecs.OpenAIChatCodec().decode_response(completion)

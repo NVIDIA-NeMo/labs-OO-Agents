@@ -240,16 +240,16 @@ async def test_real_relay_export_preserves_late_redaction():
     relay = pytest.importorskip("nemo_relay")
     from nooa import Agent
     from nooa.events import ExecutionResult
-    from nooa.llm_types import LLMResponse, ToolCall
+    from nooa.llm import LLMRequest, LLMResponse, Output, Text, ToolCall
+    from nooa.llm.testing import fake_llm
     from nooa.nemo_relay_middleware import (
         nemo_relay_llm_middleware,
         nemo_relay_scope,
         nemo_relay_tool_middleware,
     )
     from nooa.runtime.middleware import ExecutePythonContext, LLMCallContext
-    from nooa.unifiedllm import FakeLLMClient
 
-    class AuditAgent(Agent, llm=FakeLLMClient()):
+    class AuditAgent(Agent, llm=fake_llm()):
         pass
 
     exporter = relay.AtifExporter(
@@ -268,16 +268,19 @@ async def test_real_relay_export_preserves_late_redaction():
                     root, "late-redactor", 2**31 - 1, redact
                 )
                 ctx.response = cast(Any, LLMResponse)(
-                    content="SECRET",
-                    tool_calls=[
-                        ToolCall(
-                            id="provider-1", name="execute_python", arguments='{"code":"pass"}'
+                    model_name="test-model",
+                    output=Output(
+                        parts=(
+                            Text(text="SECRET"),
+                            ToolCall(
+                                id="provider-1", name="execute_python", arguments='{"code":"pass"}'
+                            ),
                         )
-                    ],
+                    ),
                 )
                 return ctx
 
-            await nemo_relay_llm_middleware(LLMCallContext(messages=[]), model)
+            await nemo_relay_llm_middleware(LLMCallContext(request=LLMRequest(turns=())), model)
 
             async def tool(ctx):
                 ctx.result = ExecutionResult(returned_value={"safe": "value"})
@@ -304,16 +307,16 @@ async def test_native_interleaved_calls_are_attributed_to_their_issuing_model_st
     relay = pytest.importorskip("nemo_relay")
     from nooa import Agent
     from nooa.events import ExecutionResult
-    from nooa.llm_types import LLMResponse, ToolCall
+    from nooa.llm import LLMRequest, LLMResponse, Output, Text, ToolCall
+    from nooa.llm.testing import fake_llm
     from nooa.nemo_relay_middleware import (
         nemo_relay_llm_middleware,
         nemo_relay_scope,
         nemo_relay_tool_middleware,
     )
     from nooa.runtime.middleware import ExecutePythonContext, LLMCallContext
-    from nooa.unifiedllm import FakeLLMClient
 
-    agent = Agent(llm=FakeLLMClient())
+    agent = Agent(llm=fake_llm())
     exporter = relay.AtifExporter(
         session_id="interleaved", agent_name="agent", agent_version="test"
     )
@@ -324,16 +327,19 @@ async def test_native_interleaved_calls_are_attributed_to_their_issuing_model_st
 
                 async def model(ctx, identity=identity):
                     ctx.response = LLMResponse(
-                        content=identity,
-                        tool_calls=[
-                            ToolCall(
-                                id=identity, name="execute_python", arguments='{"code":"pass"}'
+                        model_name="test-model",
+                        output=Output(
+                            parts=(
+                                Text(text=identity),
+                                ToolCall(
+                                    id=identity, name="execute_python", arguments='{"code":"pass"}'
+                                ),
                             )
-                        ],
+                        ),
                     )
                     return ctx
 
-                await nemo_relay_llm_middleware(LLMCallContext(messages=[]), model)
+                await nemo_relay_llm_middleware(LLMCallContext(request=LLMRequest(turns=())), model)
             for identity in ("a", "b"):
 
                 async def execute(ctx, identity=identity):

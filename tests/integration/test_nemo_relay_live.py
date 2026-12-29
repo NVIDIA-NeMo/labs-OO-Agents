@@ -29,9 +29,9 @@ with hidden:
     from dotenv import dotenv_values
 
     from nooa._relay_codec import LocalValues
-    from nooa.llm_types import LLMResponse, ToolCall
+    from nooa.llm import LLMResponse, Output, ToolCall, close_llm_connections, load_llm
+    from nooa.llm.testing import fake_llm
     from nooa.nemo_relay_middleware import nemo_relay_scope
-    from nooa.unifiedllm import CompletionClient, ResponsesClient
 
 
 class RelayAnswer(BaseModel):
@@ -49,11 +49,11 @@ class RelayLiveObject:
 def _live_settings(env):
     key = env.get("NVIDIA_INFERENCE_API_KEY") or env.get("NVIDIA_INTERNAL_API_KEY")
     if key:
-        model = env.get("NOOA_RELAY_LIVE_MODEL", "openai/azure/openai/gpt-6.1-sol")
+        model = env.get("NOOA_RELAY_LIVE_MODEL", "azure/openai/gpt-6.1-sol")
         base = "https://inference-api.nvidia.com/v1"
     else:
         key = env.get("OPENAI_API_KEY")
-        model = env.get("NOOA_RELAY_LIVE_MODEL", "gpt-5-mini")
+        model = env.get("NOOA_RELAY_LIVE_MODEL", "gpt-5.4-mini")
         base = "https://api.openai.com/v1"
     if not key:
         raise ValueError("Live Relay test requires existing model credentials")
@@ -79,16 +79,29 @@ def test_live_credentials_reject_other_endpoints(credential, base):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_live_relay_nested_concurrent_atif(tmp_path):
+async def test_live_relay_nested_concurrent_atif(tmp_path, monkeypatch):
     if os.getenv("NOOA_RUN_RELAY_LIVE") != "1":
         pytest.skip("Set NOOA_RUN_RELAY_LIVE=1 for paid model calls")
     relay = pytest.importorskip("nemo_relay")
     env = {**dotenv_values(".env"), **os.environ}
     model, base, key = _live_settings(env)
-    client = ResponsesClient(
-        model, api_base=base, api_key=key, max_tokens=4096, reasoning={"effort": "low"}
+    monkeypatch.setenv("NOOA_RELAY_LIVE_KEY", key)
+    client = load_llm(
+        "relay-live",
+        config={
+            "relay-live": {
+                "adapter": "openai-responses",
+                "model": model,
+                "base_url": base,
+                "api_key_env": "NOOA_RELAY_LIVE_KEY",
+                "max_output_tokens": 4096,
+                "reasoning_level": "low",
+                "text_format": "json_schema",
+                "capabilities": {"tools": True, "reasoning_levels": ["low"]},
+            }
+        },
     )
-    default_client = CompletionClient("unused-default-model")
+    default_client = fake_llm(model="unused-default-model")
 
     class LiveRelayAgent(Agent, llm=default_client):
         def __init__(self):
@@ -181,17 +194,18 @@ async def test_live_relay_nested_concurrent_atif(tmp_path):
 
             async def cached_response(name, request, context, nxt):
                 response = LLMResponse(
-                    tool_calls=[
-                        ToolCall(
-                            id="synthetic-return", name="return_result", arguments='{"result": 123}'
+                    output=Output(
+                        parts=(
+                            ToolCall(
+                                id="synthetic-return",
+                                name="return_result",
+                                arguments='{"result": 123}',
+                            ),
                         )
-                    ],
-                    finish_reason="tool_calls",
+                    ),
                     model_name="relay-replacement",
                 )
-                return response.model_dump(
-                    mode="json", include={"parts", "finish_reason", "model_name"}
-                )
+                return response.model_dump(mode="json", include={"output", "model_name"})
 
             remove_count = agent.event_manager.intercept("llm_call", count_provider)
             relay.intercepts.register_llm_execution("live-cache", 1, cached_response)
@@ -227,7 +241,10 @@ async def test_live_relay_nested_concurrent_atif(tmp_path):
         provider_ids = {
             call["id"]
             for step in steps
-            for call in step.get("extra", {}).get("llm_response", {}).get("parts", [])
+            for call in step.get("extra", {})
+            .get("llm_response", {})
+            .get("output", {})
+            .get("parts", [])
             if call["kind"] == "tool_call"
         }
         host_calls = []
@@ -235,7 +252,7 @@ async def test_live_relay_nested_concurrent_atif(tmp_path):
             calls = {c["tool_call_id"] for c in step.get("tool_calls", [])}
             if step.get("metrics"):
                 response = step["extra"]["llm_response"]
-                issued = {c["id"] for c in response["parts"] if c["kind"] == "tool_call"}
+                issued = {c["id"] for c in response["output"]["parts"] if c["kind"] == "tool_call"}
                 # Relay also exports host-generated cells with synthetic IDs.
                 # Only provider-issued IDs establish which model chose a call.
                 assert calls & provider_ids == issued
@@ -262,5 +279,4 @@ async def test_live_relay_nested_concurrent_atif(tmp_path):
         await relay.subscribers.flush_async()
         exporter.deregister("nooa-live-atif")
         relay.subscribers.deregister("nooa-live-events")
-        await client.aclose()
-        await default_client.aclose()
+        await close_llm_connections()

@@ -13,13 +13,19 @@ relay = pytest.importorskip("nemo_relay")
 from nooa._relay_codec import (
     LocalValues,
     NooaCodec,
-    decode_message,
-    decode_response,
-    encode_message,
+    decode_request,
+    encode_request,
     encode_response,
 )
 from nooa.events import ExecutionResult
-from nooa.llm_types import CacheBoundary, LLMResponse, LLMUsage
+from nooa.llm.errors import Refused
+from nooa.llm.types import CacheBoundary, LLMRequest, LLMResponse, LLMUsage, Output, Text
+
+
+def response(text):
+    return LLMResponse(output=Output(parts=(Text(text=text),)), model_name="synthetic")
+
+
 from nooa.nemo_relay_middleware import nemo_relay_llm_middleware, nemo_relay_tool_middleware
 from nooa.runtime.middleware import ExecutePythonContext, LLMCallContext
 
@@ -33,44 +39,43 @@ def isolated_scope():
         yield
 
 
-@pytest.mark.parametrize("reason", [None, "content_filter", "refusal"])
-def test_refusal_classification_survives_native_roundtrip(reason):
-    response = LLMResponse(content="blocked", finish_reason="error", provider_finish_reason=reason)
+@pytest.mark.asyncio
+async def test_refusal_preserves_exception_and_partial_response():
+    partial = response("blocked")
+    failure = Refused("refused", partial=partial)
+
+    async def downstream(ctx):
+        raise failure
+
+    with pytest.raises(Refused) as raised:
+        await nemo_relay_llm_middleware(LLMCallContext(request=LLMRequest(turns=())), downstream)
+    assert raised.value is failure
+    assert raised.value.partial is partial
+
+
+def test_cache_boundary_transport_preserves_typed_turn():
+    request = LLMRequest(turns=(CacheBoundary(),))
     with LocalValues() as values:
-        wire = relay.LLMRequest({}, encode_response(response, values)).content
-        restored = decode_response(wire, values)
-    assert restored.provider_finish_reason == reason
-    assert restored.refused == response.refused
-    history = decode_message(relay.LLMRequest({}, encode_message(response)).content)
-    assert history.provider_finish_reason == reason
-    assert history.refused == response.refused
-
-
-def test_cache_boundary_transport_preserves_typed_and_plain_markers():
-    boundary = CacheBoundary()
-    for original in (boundary, dict(boundary)):
-        wire = relay.LLMRequest({}, encode_message(original)).content
-        restored = decode_message(wire)
-        assert isinstance(restored, CacheBoundary) == isinstance(original, CacheBoundary)
-        assert dict(restored) == dict(original)
+        restored = decode_request(
+            relay.LLMRequest({}, encode_request(request, values)).content, values
+        )
+    assert isinstance(restored.turns[0], CacheBoundary)
 
 
 @pytest.mark.parametrize("reported", [0.0, 1.25])
 def test_reported_cost_reaches_native_annotation(reported):
     response = LLMResponse(
-        content="ok",
-        usage=LLMUsage(input_tokens=3, output_tokens=2, total_tokens=5, cost_usd=reported),
+        output=Output(parts=(Text(text="ok"),)),
+        model_name="synthetic",
+        usage=LLMUsage(input_tokens=3, output_tokens=2, cost_usd=reported),
     )
     with LocalValues() as values:
         annotation = NooaCodec().decode_response(encode_response(response, values))
-    if reported:
-        assert annotation.usage["cost"] == {
-            "currency": "USD",
-            "source": "provider_reported",
-            "total": reported,
-        }
-    else:
-        assert "cost" not in annotation.usage
+    assert annotation.usage["cost"] == {
+        "currency": "USD",
+        "source": "provider_reported",
+        "total": reported,
+    }
 
 
 @pytest.mark.asyncio
@@ -87,11 +92,11 @@ async def test_concurrent_continuations_forward_their_own_request(kind):
         if entered == 2:
             both_entered.set()
         await asyncio.wait_for(both_entered.wait(), 5)
-        label = ctx.messages[0]["content"] if kind == "llm" else ctx.code
-        assert ctx.params["local"] is local
+        label = ctx.request.turns[0].parts[0] if kind == "llm" else ctx.code
+        assert (ctx.context_view if kind == "llm" else ctx.params["local"]) is local
         seen.append(label)
         return ctx.model_copy(
-            update={"response": LLMResponse(content=label)}
+            update={"response": response(label)}
             if kind == "llm"
             else {"result": ExecutionResult(returned_value=label)}
         )
@@ -99,7 +104,7 @@ async def test_concurrent_continuations_forward_their_own_request(kind):
     async def choose_llm(name, request, context, nxt):
         def branch(label):
             content = request.content
-            content["messages"] = [{"role": "user", "content": label}]
+            content["request"]["turns"] = [{"kind": "input", "parts": [label]}]
             return relay.LLMRequest(request.headers, content)
 
         first, _ = await asyncio.gather(nxt(branch("first")), nxt(branch("second")))
@@ -119,9 +124,9 @@ async def test_concurrent_continuations_forward_their_own_request(kind):
     try:
         if kind == "llm":
             result = await nemo_relay_llm_middleware(
-                LLMCallContext(messages=[], params={"local": local}), downstream
+                LLMCallContext(request=LLMRequest(turns=()), context_view=local), downstream
             )
-            assert result.response.content == "first"
+            assert result.response.output.parts[0].text == "first"
         else:
             result = await nemo_relay_tool_middleware(
                 ExecutePythonContext(code="original", params={"local": local}), downstream
@@ -142,13 +147,13 @@ async def test_selected_result_preserves_its_completed_context(kind):
     completed_contexts = {}
 
     async def downstream(ctx):
-        label = ctx.messages[0]["content"] if kind == "llm" else ctx.code
+        label = ctx.request.turns[0].parts[0] if kind == "llm" else ctx.code
         if kind == "llm":
             completed = ctx.model_copy(
                 update={
                     "event_ids": frozenset({label}),
-                    "params": {"selected": label},
-                    "response": LLMResponse(content=label),
+                    "request": ctx.request.model_copy(update={"cache_key": label}),
+                    "response": response(label),
                 }
             )
         else:
@@ -165,9 +170,9 @@ async def test_selected_result_preserves_its_completed_context(kind):
         results = []
         for label in ("first", "second"):
             content = request.content
-            content["messages"] = [{"role": "user", "content": label}]
+            content["request"]["turns"] = [{"kind": "input", "parts": [label]}]
             results.append(await nxt(relay.LLMRequest(request.headers, content)))
-        results[0]["parts"][0]["text"] = "edited"
+        results[0]["output"]["parts"][0]["text"] = "edited"
         return results[0]
 
     async def choose_tool(context, nxt):
@@ -184,16 +189,18 @@ async def test_selected_result_preserves_its_completed_context(kind):
         relay.intercepts.register_tool_execution(name, 1, choose_tool)
     try:
         if kind == "llm":
-            result = await nemo_relay_llm_middleware(LLMCallContext(messages=[]), downstream)
+            result = await nemo_relay_llm_middleware(
+                LLMCallContext(request=LLMRequest(turns=())), downstream
+            )
             assert result.event_ids == frozenset({"first"})
-            assert result.response.content == "edited"
+            assert result.response.output.parts[0].text == "edited"
         else:
             result = await nemo_relay_tool_middleware(
                 ExecutePythonContext(code="original"), downstream
             )
             assert result.result.returned_value == "edited"
         assert result is completed_contexts["first"]
-        assert result.params == {"selected": "first"}
+        assert (result.request.cache_key if kind == "llm" else result.params["selected"]) == "first"
     finally:
         (
             relay.intercepts.deregister_llm_execution

@@ -8,17 +8,18 @@ from nooa import Agent, CacheBoundary, ContextAssemblyError, strategy
 from nooa.context_blocks import UnsupportedContextLayout
 from nooa.default_context_view import CodeActView, PredictView, PurePythonView
 from nooa.events import Error, Feedback
+from nooa.llm import LLMRequest
+from nooa.llm.testing import FakeAdapter, FakeLLM
 from nooa.strategies import CodeActStrategy, PredictStrategy
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
-class CountingClient(FakeLLMClient):
+class CountingClient(FakeLLM):
     calls = 0
 
-    async def acall(self, messages, **kwargs):
+    async def acall(self, request: LLMRequest):
         self.calls += 1
-        return await super().acall(messages, **kwargs)
+        return await super().acall(request)
 
 
 def broken_view(base: type, failure: str):
@@ -51,7 +52,7 @@ async def test_view_failure_fails_once_without_model_calls_or_feedback(
     make_strategy, view_base, failure
 ):
     view = broken_view(view_base, failure)
-    client = CountingClient()
+    client = CountingClient(FakeAdapter(strict=False))
 
     class Example(Agent, llm=client):
         @strategy(make_strategy(), context_view=view)
@@ -87,7 +88,7 @@ async def test_second_cache_boundary_fails_once_without_model_calls_or_feedback(
                 yield item
             yield CacheBoundary()
 
-    client = CountingClient()
+    client = CountingClient(FakeAdapter(strict=False))
 
     class Example(Agent, llm=client):
         @strategy(make_strategy(), context_view=TwoBoundaries())

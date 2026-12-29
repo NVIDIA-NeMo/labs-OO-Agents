@@ -16,8 +16,8 @@ no_cache: true
 description: "Phase 3 advanced capability tests — helper reuse, iterative refinement, subagent chaining"
 
 # =============================================================================
-# MODELS — resolved from the unifiedllm registry.
-# NVIDIA aliases ship in the nemo-oo-agents-nvidia package — install it (or the [nvidia] extra). No env var needed.
+# MODELS — aliases from the model_config.yaml chain. Run `nooa config show`
+# to see which files load.
 # =============================================================================
 
 agent_models:

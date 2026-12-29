@@ -208,15 +208,15 @@ async def test_real_relay_nested_callback_scopes_end_after_repeated_cancellation
     from uuid import uuid4
 
     from nooa import Agent
+    from nooa.llm.testing import fake_llm
     from nooa.nemo_relay_middleware import (
         nemo_relay_agent_call_middleware,
         nemo_relay_scope,
         nemo_relay_tool_middleware,
     )
     from nooa.runtime.middleware import AgentCallContext, ExecutePythonContext
-    from nooa.unifiedllm import FakeLLMClient
 
-    class TestAgent(Agent, llm=FakeLLMClient()):
+    class TestAgent(Agent, llm=fake_llm()):
         pass
 
     entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()

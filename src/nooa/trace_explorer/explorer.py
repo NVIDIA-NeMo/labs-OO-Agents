@@ -1179,13 +1179,38 @@ def _populate_session_turns(
     _populate_session_turns_from_generation(session, gen_key, spans, span_index)
 
 
+def _without_duplicate_llm_calls(
+    turn_spans: list[tuple[str, dict, str]],
+) -> list[tuple[str, dict, str]]:
+    """``turn_spans`` without each ``llm_call`` span that an ``acompletion`` span also records.
+
+    Both record one call when LiteLLM's instrumentor is active: the
+    ``acompletion`` span starts inside the ``llm_call`` span's time range,
+    in the same generation. Native adapters have only ``llm_call``.
+    """
+    completions = [
+        (_short_id(gen_id), span.get("start_time", 0))
+        for kind, span, gen_id in turn_spans
+        if kind == "llm"
+    ]
+    kept = []
+    for kind, span, gen_id in turn_spans:
+        if kind == "llm_call":
+            start = span.get("start_time", 0)
+            end = span.get("end_time") or start + span.get("duration_ns", 0)
+            if any(key == _short_id(gen_id) and start <= when <= end for key, when in completions):
+                continue
+        kept.append((kind, span, gen_id))
+    return kept
+
+
 def _populate_session_turns_from_generation(
     session: AgentSession,
     gen_key: str,
     spans: list[dict[str, Any]],
     span_index: dict[str, dict],
 ) -> None:
-    """Populate turns from generation/acompletion/execution spans."""
+    """Populate turns from generation/acompletion/llm_call/execution spans."""
     # Find all generation spans for this session
     all_gen_spans = [
         s
@@ -1219,19 +1244,28 @@ def _populate_session_turns_from_generation(
                         break
                 parent_id = parent_span.get("parent_span_id")
 
+        elif span_name == "llm_call":
+            # The runtime's own record of an LLM round-trip, with its reported
+            # usage. On the litellm path the provider's ``acompletion`` span
+            # (with the messages) records the same call; that one is kept.
+            call_gen_id = span_attrs.get("generation.id", "")
+            if _short_id(call_gen_id) == gen_key:
+                turn_spans.append(("llm_call", span, call_gen_id))
+
         elif span_name == "code_execution":
             if span_attrs.get("agent.name") == session.agent_name:
                 exec_gen_id = span_attrs.get("generation.id", "")
                 if _short_id(exec_gen_id) == gen_key or _short_id(exec_gen_id) in session_gen_ids:
                     turn_spans.append(("exec", span, exec_gen_id))
 
+    turn_spans = _without_duplicate_llm_calls(turn_spans)
     turn_spans.sort(key=lambda x: x[1].get("start_time", 0))
 
     for span_type, span, gen_id in turn_spans:
         attrs = span.get("attributes", {})
         duration_ns = span.get("duration_ns", 0)
 
-        if span_type == "llm":
+        if span_type in ("llm", "llm_call"):
             turn = LLMTurn(
                 session_id=_short_id(gen_id),
                 messages=_extract_messages(attrs),

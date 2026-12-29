@@ -425,6 +425,7 @@ async def test_unattended_done_waits_for_running_work(registry, options, models)
     assert outcome.result.report == "R"
     feedback = _prompt(models, None, 1)
     assert "TaskResult while work still runs: \\'nap\\'." in feedback  # the idle shell may stay
+    assert "stay up" not in feedback  # no host keeps services: no hint to start one
 
 
 async def test_interactive_done_may_leave_background_work(registry, options, models):
@@ -650,11 +651,9 @@ def test_cells_see_only_the_unified_modules_names():
 async def _agent(tmp_path):
     from nooa_atom.agent.agent import AtomAgent
 
-    from nooa.unifiedllm import FakeLLMClient
+    from nooa.llm.testing import fake_llm
 
-    return AtomAgent(
-        llm=FakeLLMClient([]), cwd=tmp_path, libs_dir=tmp_path / "libs", skills_dirs=[]
-    )
+    return AtomAgent(llm=fake_llm(), cwd=tmp_path, libs_dir=tmp_path / "libs", skills_dirs=[])
 
 
 async def test_status_counts_unread_by_sender_never_by_value(tmp_path):

@@ -7,30 +7,28 @@ import sys
 
 from nooa_acp.server import serve
 
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import FakeLLM, fake_llm, tool_reply
 
 
-def llm_factory() -> FakeLLMClient:
+def llm_factory() -> FakeLLM:
     if "--shell" in sys.argv:
         # Blocks inside a real shell command, so cancellation exercises
         # ActivityShellTools.run rather than a bare asyncio wait.
-        return FakeLLMClient.with_tool_call(
-            "execute_python",
-            {"code": "await self.shell.run('sleep 30', timeout=30)"},
+        return fake_llm(
+            tool_reply("execute_python", {"code": "await self.shell.run('sleep 30', timeout=30)"})
         )
     if "--blocking" in sys.argv:
-        return FakeLLMClient.with_tool_call(
+        return fake_llm(tool_reply("execute_python", {"code": "await asyncio.Event().wait()"}))
+    return fake_llm(
+        tool_reply(
             "execute_python",
-            {"code": "await asyncio.Event().wait()"},
+            {
+                "code": (
+                    "self.message('NOOA ACP smoke test passed.')\n"
+                    "return_result(Done(explanation='smoke test complete'))"
+                )
+            },
         )
-    return FakeLLMClient.with_tool_call(
-        "execute_python",
-        {
-            "code": (
-                "self.message('NOOA ACP smoke test passed.')\n"
-                "return_result(Done(explanation='smoke test complete'))"
-            )
-        },
     )
 
 

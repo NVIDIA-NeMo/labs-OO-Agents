@@ -16,7 +16,8 @@ relay = pytest.importorskip("nemo_relay")
 
 from nooa import Agent
 from nooa.events import ExecutionResult
-from nooa.llm_types import AssistantReasoning, AssistantText, LLMResponse
+from nooa.llm import LLMRequest, LLMResponse, Output, Reasoning, Text
+from nooa.llm.testing import fake_llm
 from nooa.nemo_relay_middleware import (
     nemo_relay_agent_call_middleware,
     nemo_relay_llm_middleware,
@@ -24,10 +25,9 @@ from nooa.nemo_relay_middleware import (
     nemo_relay_tool_middleware,
 )
 from nooa.runtime.middleware import AgentCallContext, ExecutePythonContext, LLMCallContext
-from nooa.unifiedllm import FakeLLMClient
 
 
-class ReviewAgent(Agent, llm=FakeLLMClient()):
+class ReviewAgent(Agent, llm=fake_llm()):
     pass
 
 
@@ -128,10 +128,13 @@ async def test_sanitizers_redact_chat_responses_and_tool_values():
 
             async def model(ctx):
                 ctx.response = LLMResponse(
-                    parts=(
-                        AssistantText(text="SECRET answer"),
-                        AssistantReasoning(text="SECRET rationale"),
-                    )
+                    output=Output(
+                        parts=(
+                            Text(text="SECRET answer"),
+                            Reasoning(text="SECRET rationale"),
+                        )
+                    ),
+                    model_name="test-model",
                 )
                 return ctx
 
@@ -139,7 +142,7 @@ async def test_sanitizers_redact_chat_responses_and_tool_values():
                 ctx.result = ExecutionResult(returned_value="SECRET tool")
                 return ctx
 
-            await nemo_relay_llm_middleware(LLMCallContext(messages=[]), model)
+            await nemo_relay_llm_middleware(LLMCallContext(request=LLMRequest(turns=())), model)
             await nemo_relay_tool_middleware(ExecutePythonContext(code="pass"), execute)
         await relay.subscribers.flush_async()
         outputs = [e.data for e in events if getattr(e, "scope_category", None) == "end"]
@@ -150,8 +153,8 @@ async def test_sanitizers_redact_chat_responses_and_tool_values():
             for e in events
             if getattr(e, "category", None) == "llm" and e.scope_category == "end"
         )
-        assert llm["parts"][0]["text"] == "REDACTED answer"
-        assert llm["parts"][1]["text"] == "REDACTED rationale"
+        assert llm["output"]["parts"][0]["text"] == "REDACTED answer"
+        assert llm["output"]["parts"][1]["text"] == "REDACTED rationale"
     finally:
         relay.guardrails.deregister_llm_sanitize_response("review-legacy")
         relay.guardrails.deregister_tool_sanitize_response("review-legacy")
@@ -173,21 +176,23 @@ async def test_max_priority_event_sanitizer_redacts_chat_responses():
             )
 
             async def model(ctx):
-                ctx.response = LLMResponse(content="SECRET answer")
+                ctx.response = LLMResponse(
+                    output=Output(parts=(Text(text="SECRET answer"),)), model_name="test-model"
+                )
                 return ctx
 
             async def execute(ctx):
                 ctx.result = ExecutionResult(returned_value="SECRET tool")
                 return ctx
 
-            await nemo_relay_llm_middleware(LLMCallContext(messages=[]), model)
+            await nemo_relay_llm_middleware(LLMCallContext(request=LLMRequest(turns=())), model)
             await nemo_relay_tool_middleware(ExecutePythonContext(code="pass"), execute)
         await relay.subscribers.flush_async()
         outputs = [e.data for e in events if getattr(e, "scope_category", None) == "end"]
         assert "SECRET" not in json.dumps(outputs)
         assert "REDACTED answer" in json.dumps(outputs)
         assert "REDACTED tool" in json.dumps(outputs)
-        assert any(isinstance(value, dict) and "parts" in value for value in outputs)
+        assert any(isinstance(value, dict) and "output" in value for value in outputs)
         assert "REDACTED tool" in json.dumps(outputs)
         assert "SECRET" not in json.dumps([event.to_dict() for event in events])
 
@@ -305,15 +310,17 @@ async def test_response_sanitizer_omission_is_not_repopulated(raises):
     relay.guardrails.register_llm_sanitize_response("review-omit", 1, omit)
     try:
         async with nemo_relay_scope(ReviewAgent(), "omission"):
-            response = LLMResponse(content="SECRET")
+            response = LLMResponse(
+                output=Output(parts=(Text(text="SECRET"),)), model_name="test-model"
+            )
 
             async def model(ctx):
                 ctx.response = response
                 return ctx
 
             assert (
-                await nemo_relay_llm_middleware(LLMCallContext(messages=[]), model)
-            ).response.parts == response.parts
+                await nemo_relay_llm_middleware(LLMCallContext(request=LLMRequest(turns=())), model)
+            ).response.output.parts == response.output.parts
         await relay.subscribers.flush_async()
         ends = [
             e for e in events if getattr(e, "category", None) == "llm" and e.scope_category == "end"
@@ -418,9 +425,9 @@ def test_unflushed_interpreter_exit_has_no_native_callback_crash():
         from nooa.events import ExecutionResult
         from nooa.nemo_relay_middleware import nemo_relay_scope, nemo_relay_tool_middleware
         from nooa.runtime.middleware import ExecutePythonContext
-        from nooa.unifiedllm import FakeLLMClient
+        from nooa.llm.testing import fake_llm
 
-        class TestAgent(Agent, llm=FakeLLMClient()):
+        class TestAgent(Agent, llm=fake_llm()):
             pass
 
         async def execute(ctx):
@@ -557,16 +564,19 @@ async def test_tool_error_preview_does_not_call_user_string_methods():
 
 @pytest.mark.asyncio
 async def test_large_llm_preview_preserves_usage_and_provider_call_ids():
-    from nooa.llm_types import LLMUsage, ToolCall
+    from nooa.llm import LLMUsage, ToolCall
 
     events = []
     relay.subscribers.register("review-large-model-response", events.append)
     response = LLMResponse(
-        content="x" * 1_000_000,
-        tool_calls=[
-            ToolCall(id="provider-large", name="execute_python", arguments='{"code":"42"}')
-        ],
         usage=LLMUsage(input_tokens=7, output_tokens=5),
+        output=Output(
+            parts=(
+                Text(text="x" * 1_000_000),
+                *[ToolCall(id="provider-large", name="execute_python", arguments='{"code":"42"}')],
+            )
+        ),
+        model_name="test-model",
     )
 
     async def model(ctx):
@@ -575,16 +585,18 @@ async def test_large_llm_preview_preserves_usage_and_provider_call_ids():
 
     try:
         async with nemo_relay_scope(ReviewAgent(), "large-model-response"):
-            ctx = await nemo_relay_llm_middleware(LLMCallContext(messages=[]), model)
-            assert ctx.response.parts == response.parts
+            ctx = await nemo_relay_llm_middleware(
+                LLMCallContext(request=LLMRequest(turns=())), model
+            )
+            assert ctx.response.output.parts == response.output.parts
         await relay.subscribers.flush_async()
         data = next(e.data for e in events if e.category == "llm" and e.scope_category == "end")
         assert data["usage"]["input_tokens"] == 7
         assert (
-            next(part for part in data["parts"] if part["kind"] == "tool_call")["id"]
+            next(part for part in data["output"]["parts"] if part["kind"] == "tool_call")["id"]
             == "provider-large"
         )
-        assert len(data["parts"][0]["text"]) == 1_000_000
+        assert len(data["output"]["parts"][0]["text"]) == 1_000_000
     finally:
         relay.subscribers.deregister("review-large-model-response")
 
