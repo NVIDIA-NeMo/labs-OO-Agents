@@ -84,6 +84,23 @@ def _get_agent_cls(module_name: str) -> type:
             """Standalone calls expose no agent fields or attached skills."""
             return {}
 
+        # The same model accessors as Agent: semantic checks (GroundedText) read them.
+        @property
+        def llm(self) -> Any:
+            """The call's chat LLM; RuntimeError when it has none, like ``Agent.llm``."""
+            if self._llm is None:
+                if self._decision_model is not None:
+                    raise RuntimeError(
+                        "This standalone function has a decision model but no chat LLM."
+                    )
+                raise RuntimeError("This standalone function has no LLM.")
+            return self._llm
+
+        @property
+        def decision_model(self) -> Any:
+            """The call's decision model, or None, like ``Agent.decision_model``."""
+            return self._decision_model
+
     cls = type("_StandaloneAgent", (_StandaloneAgent,), {})
     # Setting __module__ makes inspect.getmodule(cls) return the function's module,
     # so execute_code's filter_module_globals exposes the caller's types.

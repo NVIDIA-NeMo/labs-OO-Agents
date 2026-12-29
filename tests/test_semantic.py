@@ -885,3 +885,35 @@ async def test_grounded_text_removal_leaves_no_trailing_whitespace(text, probabi
         GroundedText(text=text), grounded_context(Agent(decision_model=decisions))
     )
     assert result.text == expected
+
+
+async def test_grounded_text_standalone_predict_function_judges_with_its_llm():
+    # A standalone function's agent is a stub; GroundedText reads its models.
+    chat = fake_llm(
+        '{"text": "Honest Bowl exists. Moon Cafe exists."}', '{"value": true}', '{"value": false}'
+    )
+
+    @strategy(PredictStrategy(), llm=chat)
+    async def summarize(evidence: Annotated[str, Source]) -> GroundedText:
+        """Summarize the evidence."""
+        ...
+
+    result = await summarize("Honest Bowl has a rating of 4.5.")
+    assert result.text == "Honest Bowl exists."
+    assert len(chat.requests) == 3
+
+
+def test_standalone_agent_stub_has_the_agent_model_accessors():
+    from nooa.standalone import _get_agent_cls
+
+    stub_cls = _get_agent_cls(__name__)
+    decisions = ScriptedDecisions([])
+    chat = fake_llm()
+    assert stub_cls(llm=chat, decision_model=None).decision_model is None
+    assert stub_cls(llm=chat, decision_model=None).llm is chat
+    decision_only = stub_cls(llm=None, decision_model=decisions)
+    assert decision_only.decision_model is decisions
+    with pytest.raises(RuntimeError, match="no chat LLM"):
+        _ = decision_only.llm
+    with pytest.raises(RuntimeError, match="no LLM"):
+        _ = stub_cls(llm=None, decision_model=None).llm
