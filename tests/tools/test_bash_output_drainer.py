@@ -12,6 +12,15 @@ import pytest
 from nooa.tools import _bash_process
 
 
+@pytest.fixture(params=["events", "select"], autouse=True)
+def drain_script(request, monkeypatch):
+    """Both detached readers; events only where they work."""
+    if request.param == "events" and sys.platform == "darwin":
+        pytest.skip("the platform reports no events for large writes to a FIFO")
+    script = getattr(_bash_process, f"_DRAIN_SCRIPT_{request.param.upper()}")
+    monkeypatch.setattr(_bash_process, "_DRAIN_SCRIPT", script)
+
+
 @pytest.fixture
 def many_descriptors():
     """Allow more open descriptors than select can watch (1,024)."""

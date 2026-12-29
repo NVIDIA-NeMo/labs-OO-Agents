@@ -364,6 +364,9 @@ class _PolledFifo(asyncio.ReadTransport):
     def resume_reading(self) -> None:
         self._may_read.set()
 
+    def is_reading(self) -> bool:
+        return self._may_read.is_set() and not self.is_closing()
+
     def is_closing(self) -> bool:
         return self._pipe.closed or self._task.done()
 

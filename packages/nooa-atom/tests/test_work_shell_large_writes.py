@@ -67,3 +67,16 @@ async def test_output_nobody_takes_stops_the_writer_and_is_kept(tmp_path, fifo_r
     assert sent < 4 * 2**20  # twice the StreamReader's limit of 1 MiB, and what the FIFO holds
     assert len(await asyncio.wait_for(reader.read(), timeout=10)) == sent
     transport.close()
+
+
+async def test_transport_says_whether_it_is_reading(tmp_path, fifo_reader):
+    reader, transport, write_fd = await work_shell._open_fifo(tmp_path / "fifo")
+    seen = [transport.is_reading()]
+    transport.pause_reading()
+    seen.append(transport.is_reading())
+    transport.resume_reading()
+    seen.append(transport.is_reading())
+    transport.close()
+    os.close(write_fd)
+    await asyncio.wait_for(reader.read(), timeout=5)
+    assert (seen, transport.is_reading()) == ([True, False, True], False)

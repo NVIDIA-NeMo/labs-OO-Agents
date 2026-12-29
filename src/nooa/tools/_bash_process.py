@@ -26,7 +26,7 @@ _CLOSE_GRACE = 3.0  # Seconds close() waits for bash to exit before SIGKILL
 # Reads the inherited pipe fds (argv) until every writer has exited, so
 # background jobs never write into a pipe without a reader after close().
 # Register every fd before acknowledging adoption; stdout is only the startup receipt.
-_DRAIN_SCRIPT = """\
+_DRAIN_SCRIPT_EVENTS = """\
 import os, selectors, sys
 with selectors.DefaultSelector() as selector:
     for arg in sys.argv[1:]:
@@ -42,12 +42,11 @@ with selectors.DefaultSelector() as selector:
             except BlockingIOError:
                 pass
 """
-if sys.platform == "darwin":
-    # kqueue and poll report neither a write of more than 8,192 bytes to a FIFO nor its end, which
-    # would block the job and keep this reader alive for good. select reports both, with two gaps:
-    # an end that the session has read already, and descriptors above 1023. So select only cuts
-    # the wait short, and each pass tries to read every pipe.
-    _DRAIN_SCRIPT = """\
+# On macOS, kqueue and poll report neither a write of more than 8,192 bytes to a FIFO nor its end,
+# which would block the job and keep this reader alive for good. select reports both, with two gaps:
+# an end that the session has read already, and descriptors above 1023. So select only cuts the
+# wait short, and each pass tries to read every pipe.
+_DRAIN_SCRIPT_SELECT = """\
 import os, select, sys
 fds = []
 for arg in sys.argv[1:]:
@@ -68,6 +67,7 @@ while fds:
             pass
     wait = 0.05 if any(fd >= 1024 for fd in fds) else 1
 """
+_DRAIN_SCRIPT = _DRAIN_SCRIPT_SELECT if sys.platform == "darwin" else _DRAIN_SCRIPT_EVENTS
 
 
 def _program(pid: object) -> str | None:
