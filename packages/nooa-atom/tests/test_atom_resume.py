@@ -184,8 +184,8 @@ async def test_new_atom_sessions_and_their_subagents_use_the_public_atom_agent(
 ):
     models = AtomModels()
     work = (
-        "return_result(Done(explanation='done', result=TaskResult(solution_description='s', "
-        "evidence='e', how_to_verify='v', report='CHILD-REPORT')))"
+        "return_result(TaskResult(solution_description='s', "
+        "evidence='e', how_to_verify='v', report='CHILD-REPORT'))"
     )
     models.scripts[None] = [
         cell(

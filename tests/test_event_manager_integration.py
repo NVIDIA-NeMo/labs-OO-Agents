@@ -4,8 +4,8 @@
 
 from nooa import Agent, strategy
 from nooa.events import LLMResponse, Task
+from nooa.llm.testing import fake_llm
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
 def _format_events_for_test(events: list) -> list[dict]:
@@ -28,7 +28,7 @@ def _format_events_for_test(events: list) -> list[dict]:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 def test_agent_has_event_manager_api():

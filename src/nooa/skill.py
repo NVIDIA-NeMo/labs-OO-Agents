@@ -4,16 +4,20 @@
 
 import inspect
 import re
-from collections.abc import Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import yaml
 from pydantic import BaseModel
 
+from nooa._pinned_directory import PinnedDirectory
 from nooa.agentdoc import hidden
 from nooa.context_blocks.models import Context
+
+if TYPE_CHECKING:
+    from nooa.runtime.channels import Channel, JobHandle, QueueManager
 
 # ---------------------------------------------------------------------------
 # @slash_command decorator
@@ -126,7 +130,7 @@ def _find_skill_md(skill_dir: Path) -> Path | None:
     return matches.get("SKILL.md") or matches.get("skill.md")
 
 
-def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
+def _parse_frontmatter(content: str, *, strict: bool = False) -> tuple[dict[str, Any], str]:
     """Parse SKILL.md frontmatter compatible with Claude Code's lenient behaviour.
 
     Strategy: try ``yaml.safe_load`` on the whole block first — it handles
@@ -140,8 +144,9 @@ def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     """
     if not content.startswith("---"):
         raise ValueError("SKILL.md must start with YAML frontmatter (---)")
-    parts = content.split("---", 2)
-    if len(parts) < 3:
+    # A declaration delimiter is a line, not three dashes inside a YAML scalar.
+    parts = re.split(r"(?m)^---[ \t]*$", content, maxsplit=2) if strict else content.split("---", 2)
+    if len(parts) < 3 or (strict and parts[0]):
         raise ValueError("SKILL.md frontmatter not properly closed with ---")
 
     fm_text = parts[1]
@@ -149,10 +154,17 @@ def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
 
     # --- Fast path: strict YAML ---
     try:
+        if strict:
+            # YAML aliases can expand a tiny declaration into unbounded work when a
+            # merge key is constructed. Task declarations need no alias expansion.
+            if any(isinstance(event, yaml.AliasEvent) for event in yaml.parse(fm_text)):
+                raise ValueError("YAML aliases are not supported in task skill declarations")
         meta = yaml.safe_load(fm_text) or {}
         if not isinstance(meta, dict):
             raise ValueError("SKILL.md frontmatter must be a YAML mapping")
-    except yaml.YAMLError:
+    except yaml.YAMLError as error:
+        if strict:
+            raise ValueError("invalid YAML in SKILL.md frontmatter") from error
         # --- Fallback: line-by-line regex (Claude Code-compatible) ---
         meta = {}
         for line in fm_text.splitlines():
@@ -165,6 +177,13 @@ def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
                 meta[key] = str(parsed) if isinstance(parsed, list) else parsed
             except yaml.YAMLError:
                 meta[key] = raw  # invalid scalar — keep as raw string
+
+    if strict:
+        for key in ("name", "description"):
+            if not isinstance(meta.get(key), str) or not meta[key].strip():
+                raise ValueError(f"SKILL.md requires a non-empty string {key!r}")
+
+        return meta, body  # only name and description are used for a task skill
 
     # Coerce any top-level list values to strings (e.g. argument-hint: [label])
     for key, val in meta.items():
@@ -220,8 +239,8 @@ class SkillFile:
 
     ``path`` is POSIX-style and relative to the skill root. The skill's
     ``shell`` starts in that root, so the path works there until a ``cd``
-    changes the shell's directory; ``skill.source_dir / file.path`` always
-    points at the file.
+    changes the shell's directory. If ``skill.source_dir`` is available,
+    ``skill.source_dir / file.path`` is independent of the shell's cwd.
     """
 
     path: str
@@ -240,6 +259,22 @@ def _discover_skill_files(skill_root: Path) -> list[SkillFile]:
             continue
         files.append(SkillFile(path=candidate.relative_to(root).as_posix()))
     return files
+
+
+def _replaced(owner: Any, skill: "Skill") -> bool:
+    """True if ``owner`` is a skill of the same agent that the model can no longer reach."""
+    return (
+        isinstance(owner, Skill)
+        and owner is not skill
+        and owner._agent is skill._agent
+        and owner._agent_path() is None
+    )
+
+
+def _close_producer(producer: Any) -> None:
+    """Close a rejected coroutine producer, so it is not reported as never awaited."""
+    if inspect.iscoroutine(producer):
+        producer.close()
 
 
 class Skill:
@@ -323,6 +358,142 @@ class Skill:
         """
         self._agent = None
 
+    # ---- channels ----------------------------------------------------
+
+    @hidden
+    def register_channel(
+        self,
+        name: str,
+        *,
+        producer: "Coroutine[Any, Any, Any] | AsyncGenerator[Any, None] | str | None" = None,
+        description: str | None = None,
+    ) -> "Channel[Any]":
+        """Register an inbox on the attached agent that this skill owns; return its ``Channel``.
+
+        Call from ``attach()`` (after ``super().attach(agent)``) and keep the
+        ``Channel`` private. Items reach the model in the next turn's
+        ``notification[name]``; to let it read during a turn too, expose
+        ``channel.reader`` on a public attribute::
+
+            self._inbox = self.register_channel(
+                "gitlab_ci", description="CI failures and new review threads"
+            )
+            self.events = self._inbox.reader  # optional
+
+        ``name`` is what ``Waiting(on=[...])`` names. ``description`` is one
+        line saying what arrives. Wherever the model sees this channel's
+        items (the status block, and the first cell of an Atom turn), it
+        also sees the description and a pointer to ``doc()`` of this skill,
+        so say in the skill's docstring how to handle the items and how to
+        stop a producer. ``producer`` optionally registers the first
+        producer, as ``register_producer`` does. The skill's channels are
+        removed, and their producers stopped, when it is detached.
+
+        Registering the same name again from this skill returns the same
+        channel with the new description. A name registered by
+        anything else raises ``ValueError``, unless its owner is a skill that
+        was replaced on the agent without being detached.
+        """
+        qm = self._queue_manager()
+        channel = qm.channels().get(name)
+        if channel is not None and _replaced(channel.owner, self):
+            # Its skill was replaced without a detach (a library reload swaps
+            # the attribute): the new instance takes the name over.
+            qm.remove_channel(name)
+            channel = None
+        if channel is None:
+            channel = qm.queue(name, description=description, owner=self)
+        elif channel.owner is not self:
+            _close_producer(producer)
+            raise ValueError(f"channel {name!r} is already registered by {channel.owner!r}")
+        else:
+            # Imported here: nooa.runtime imports EventsApi, a Skill subclass,
+            # so a module-level import would make ``import nooa.skill`` circular.
+            from nooa.runtime.channels import _set_metadata
+
+            _set_metadata(channel, description=description, owner=self)
+        if producer is not None:
+            self.register_producer(name, producer)
+        return channel
+
+    @hidden
+    def register_producer(
+        self,
+        channel: str,
+        producer: "Coroutine[Any, Any, Any] | AsyncGenerator[Any, None] | str",
+        *,
+        label: str = "",
+    ) -> "JobHandle":
+        """Register one more producer for a channel this skill owns; return its ``JobHandle``.
+
+        A coroutine or async generator runs in a background task (starting
+        once the agent's loop runs, if it does not yet); what it returns or
+        yields is put on the channel. A string names an outside source (a
+        callback, another thread) that calls ``channel.put()`` itself:
+        nothing starts, and the source counts as running until
+        ``handle.close()``. ``label`` names the producer in the status block
+        and in ``Waiting``; a string producer is its own label.
+
+        A label already running on the channel raises ``ValueError``, except
+        that registering the same string source again returns its handle.
+        """
+        qm = self._queue_manager()
+        found = qm.channels().get(channel)
+        if found is None or found.owner is not self:
+            _close_producer(producer)
+            raise ValueError(f"channel {channel!r} is not registered by this skill")
+        if isinstance(producer, str):
+            if label and label != producer:
+                raise ValueError("a string producer is its own label; do not pass label=")
+            label = producer
+        elif not (inspect.iscoroutine(producer) or inspect.isasyncgen(producer)):
+            raise TypeError(
+                "a producer is a coroutine, an async generator, or a string naming "
+                f"an outside source; got {type(producer).__name__}"
+            )
+        running = {h.label: h for h in qm.running_handles() if h.name == channel}
+        key = label or channel
+        if key in running:
+            existing = running[key]
+            # Only a source handle (no task, nothing waiting to start) is reused;
+            # a job deferred until the loop runs also has no task yet.
+            if isinstance(producer, str) and existing._task is None and existing._pending is None:
+                return existing
+            _close_producer(producer)
+            raise ValueError(f"a producer labelled {key!r} already feeds channel {channel!r}")
+        if isinstance(producer, str):
+            return qm.add_source(channel, label=producer)
+        return qm.spawn(producer, channel=channel, label=label)
+
+    @hidden
+    def _queue_manager(self) -> "QueueManager":
+        """The attached agent's ``QueueManager``, or a clear error."""
+        if self._agent is None:
+            raise RuntimeError(
+                f"{type(self).__name__} is not attached to an agent; register channels "
+                "in attach(), after super().attach(agent)"
+            )
+        qm = getattr(self._agent, "queue_manager", None)
+        if qm is None:
+            raise RuntimeError(
+                f"{type(self._agent).__name__} has no queue_manager: skill channels need "
+                "an InteractiveAgent"
+            )
+        return qm
+
+    @hidden
+    def _agent_path(self) -> str | None:
+        """How the model reaches this skill (``self.<attr>``), or None if not attached."""
+        agent = self._agent
+        if agent is None:
+            return None
+        try:
+            attrs = vars(agent)
+        except TypeError:
+            return None
+        attr = next((k for k, v in attrs.items() if v is self and not k.startswith("_")), None)
+        return f"self.{attr}" if attr is not None else None
+
     def __dir__(self) -> list[str]:
         # Forward dir() to wrapped object so the LLM can discover its attributes.
         base = list(super().__dir__())
@@ -357,26 +528,62 @@ class Skill:
         return source_path
 
 
+@dataclass(frozen=True, slots=True)
+class TextSkillDeclaration:
+    """Validated instructions and manifest, independent of any session or shell."""
+
+    path: Path
+    name: str
+    description: str
+    body: str
+    files: tuple[SkillFile, ...]
+    directory: PinnedDirectory | None = None
+
+
 class TextSkill(Skill):
     """Skill loaded from a SKILL.md directory.
 
     Each instance gets a generated subclass of its class whose docstring is the
     ``SKILL.md`` description and body, so ``doc()`` shows the instructions and
     ``isinstance(skill, TextSkill)`` holds. It has ``id``, ``description``, a
-    ``files`` manifest and a ``shell`` that starts in the skill root.
+    ``files`` manifest and a ``shell`` that starts in the skill root. ``strict=True``
+    uses the declared name and requires valid, alias-free YAML with a nonempty name
+    and description. Task-supplied skill trees are staged before instantiation.
     """
 
     id: str
     description: str
     files: list[SkillFile]
 
-    def __init__(self, *, path: Path | str, id: str | None = None) -> None:
+    def __init__(self, *, path: Path | str, id: str | None = None, strict: bool = False) -> None:
+        skill_path = Path(path).resolve()
+        if strict:
+            declaration = _find_skill_md(skill_path)
+            if declaration is None or not declaration.is_file():
+                raise ValueError("missing regular SKILL.md file")
+            meta, body = _parse_frontmatter(declaration.read_text(encoding="utf-8"), strict=True)
+            skill_id, description = meta["name"].strip(), meta["description"].strip()
+        else:
+            skill_id, description, body = _parse_skill_md(skill_path)
+        self._initialize(
+            TextSkillDeclaration(
+                skill_path, skill_id, description, body, tuple(_discover_skill_files(skill_path))
+            ),
+            id,
+        )
+
+    @classmethod
+    def _from_declaration(cls, declaration: TextSkillDeclaration) -> "TextSkill":
+        skill = cls.__new__(cls)
+        skill._initialize(declaration, None)
+        return skill
+
+    def _initialize(self, declaration: TextSkillDeclaration, id: str | None) -> None:
         # Import lazily: ShellTools itself subclasses Skill, so importing it at
         # module initialization time would create a circular import.
         from nooa.tools.shell_tools import ShellTools
 
-        skill_path = Path(path).resolve()
-        skill_id, description, body = _parse_skill_md(skill_path)
+        skill_id, description, body = declaration.name, declaration.description, declaration.body
         class_name = "".join(word.capitalize() for word in skill_id.split("-"))
         self.__class__ = type(  # pyright: ignore[reportAttributeAccessIssue]
             class_name,
@@ -387,11 +594,14 @@ class TextSkill(Skill):
                 "__annotations__": {"shell": ShellTools, "files": list[SkillFile]},
             },
         )
-        self._skill_path = skill_path
+        self._source_folder = declaration.path
+        self._skill_path = (
+            declaration.directory.live_path if declaration.directory else declaration.path
+        )
         self.id = id or skill_id
         self.description = description
-        self.files = _discover_skill_files(skill_path)
-        self.shell = ShellTools(cwd=str(skill_path))
+        self.files = list(declaration.files)
+        self.shell = ShellTools(cwd=str(declaration.path), _directory=declaration.directory)
         super().__init__()
 
     @property

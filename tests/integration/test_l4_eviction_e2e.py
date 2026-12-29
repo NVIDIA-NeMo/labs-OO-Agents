@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end integration tests for L4 context eviction.
 
-Inline tests use FakeLLMClient (no API calls). Tests marked @pytest.mark.integration
+Inline tests use fake_llm (no API calls). Tests marked @pytest.mark.integration
 require a real LLM and should run in nightly CI only.
 """
 
@@ -16,10 +16,11 @@ from nooa.context_blocks.formatter import OpenAIProviderFormatter, XMLBlockForma
 from nooa.context_blocks.renderer import render_context
 from nooa.context_view import Block, apply_context_budget
 from nooa.events import PythonOutput
+from nooa.llm.estimate import Calibration
+from nooa.llm.testing import FAKE_CAPABILITIES, FakeAdapter, FakeLLM
 from nooa.runtime.actor import _current_llm_var
 from nooa.runtime.harness_metrics import harness_metrics_session
 from nooa.strategies.current_call import CurrentCall
-from nooa.unifiedllm import FakeLLMClient
 
 # These tests inspect live blocks in the assembled request: the dynamic policy.
 pytestmark = pytest.mark.usefixtures("dynamic_live_context")
@@ -28,14 +29,24 @@ pytestmark = pytest.mark.usefixtures("dynamic_live_context")
 # ── Helpers ──────────────────────────────────────────────────────────────
 
 
-class _FakeLLM(FakeLLMClient):
+class _FakeLLM(FakeLLM):
     """FakeLLM with a settable context_window for tests."""
 
-    _cw = 4096
-
-    @property
-    def context_window(self):  # type: ignore[override]
-        return self._cw
+    def __init__(
+        self,
+        context_window: int = 4096,
+        *,
+        model: str = "fake-model",
+        max_output_tokens: int | None = None,
+    ) -> None:
+        capabilities = FAKE_CAPABILITIES.model_copy(update={"context_window": context_window})
+        adapter = FakeAdapter(
+            strict=False,
+            capabilities=capabilities,
+            model=model,
+            max_output_tokens=max_output_tokens,
+        )
+        super().__init__(adapter)
 
     def count_tokens(self, text: str) -> int:
         import litellm
@@ -43,14 +54,18 @@ class _FakeLLM(FakeLLMClient):
         return litellm.token_counter(model="anthropic/claude-3-5-sonnet-20240620", text=text)
 
 
-def _mk_agent(context_window: int = 4096, max_context_tokens: int | None = None) -> Agent:
-    """Create a test agent with configurable window and context budget."""
+def _mk_agent(
+    context_window: int = 4096,
+    max_context_tokens: int | None = None,
+    max_tokens: int | None = None,
+) -> Agent:
+    """Create a test agent with configurable window, context budget and reply ceiling."""
 
-    class _LLM(_FakeLLM):
-        _cw = context_window
-
-    llm = _LLM()
-    llm.model = "anthropic/claude-3-5-sonnet-20240620"  # type: ignore[attr-defined]
+    llm = _FakeLLM(
+        context_window,
+        model="anthropic/claude-3-5-sonnet-20240620",
+        max_output_tokens=max_tokens,  # the reply ceiling, fixed when loaded
+    )
 
     if max_context_tokens is not None:
         tc = TruncationConfig(max_context_tokens=max_context_tokens)
@@ -280,10 +295,10 @@ class TestPostRenderEventCollapse:
     async def test_overflow_passes_all_messages_through(self):
         """Without proactive clamping, all events pass through _build_messages.
 
-        The API will reject if context is too large, and the recovery path
-        in generate() handles archival.
+        The API will reject if context is too large; the summarizer's forced
+        compaction in generate() is the recovery.
         """
-        agent = _mk_agent(context_window=4096)
+        agent = _mk_agent(context_window=4096, max_tokens=2048)
 
         # Fill with many events (will exceed 4096 token window)
         for i in range(20):
@@ -317,7 +332,6 @@ class TestPostRenderEventCollapse:
                 method,
                 call_args=(agent, "hi"),
                 call_kwargs={},
-                max_output_tokens=2048,
             )
         finally:
             _current_llm_var.reset(token)
@@ -344,7 +358,7 @@ class TestDefaultBudgetSplit:
         Eviction sizes blocks with the chars→tokens ratio (cold-start ~1/4),
         so the block must exceed 3072 tokens ≈ 12,288 chars to be evicted.
         """
-        agent = _mk_agent(context_window=8192)
+        agent = _mk_agent(context_window=8192, max_tokens=2048)
 
         # ~40,000 chars ≈ 10,000 tokens at the cold-start ratio — well over
         # the 3072-token budget.
@@ -357,7 +371,6 @@ class TestDefaultBudgetSplit:
                 method,
                 call_args=(agent, "hi"),
                 call_kwargs={},
-                max_output_tokens=2048,
             )
         finally:
             _current_llm_var.reset(token)
@@ -370,8 +383,8 @@ class TestDefaultBudgetSplit:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("ratio, evicted", [(0.25, True), (0.08, False)])
     async def test_eviction_consults_the_calibrated_ratio(self, ratio, evicted):
-        """Eviction sizing reads the live _tokens_per_char: a block that would
-        be evicted at the cold-start ratio survives once the ratio is lower."""
+        """Eviction sizing reads the LLM's calibrated estimate: a block that would
+        be evicted at the default ratio survives once the ratio is lower."""
         # No explicit max_tokens → default 4096 output reserve applies:
         # usable = 8192 − 4096 = 4096 → budget = 2048 tokens.
         agent = _mk_agent(context_window=8192)
@@ -379,7 +392,9 @@ class TestDefaultBudgetSplit:
         # The budget covers framework blocks too. Leave room for them:
         # 12,000 chars → 3,000 tokens at 0.25 (evicted), or 960 at 0.08 (fits).
         agent.context["mid"] = "z " * 6000
-        agent.runtime._tokens_per_char = ratio
+        agent._llm._adapter._calibration = Calibration(
+            tokens=ratio, chars=1.0
+        )  # ratio = tokens / chars
 
         method = type(agent).respond
         token = _current_llm_var.set(agent._llm)
@@ -399,14 +414,14 @@ class TestDefaultBudgetSplit:
 
     @pytest.mark.asyncio
     async def test_output_reserve_shrinks_default_budget(self):
-        """The call's max_tokens is reserved out of the window before the
+        """The LLM's reply ceiling is reserved out of the window before the
         half split: a block that fits half the RAW window is still evicted
         when the completion budget leaves less usable room."""
-        agent = _mk_agent(context_window=8192)
 
         # 12,000 chars ≈ 3,000 tokens at the cold-start ratio. Under the old
         # raw half-window budget (4096) it would fit; with max_tokens=4096 the
         # usable window is 4096 → budget 2048 → evicted.
+        agent = _mk_agent(context_window=8192, max_tokens=4096)
         agent.context["mid"] = "z " * 6000
 
         method = type(agent).respond
@@ -416,7 +431,6 @@ class TestDefaultBudgetSplit:
                 method,
                 call_args=(agent, "hi"),
                 call_kwargs={},
-                max_output_tokens=4096,
             )
         finally:
             _current_llm_var.reset(token)

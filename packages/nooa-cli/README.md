@@ -1,6 +1,6 @@
 # nooa-cli
 
-CLI for [nemo-oo-agents](https://github.com/NVIDIA-NeMo/labs-OO-Agents). Ships the `nooa` command with subcommands for running evaluations, browsing traces, and managing config.
+CLI for [nooa](https://github.com/NVIDIA-NeMo/labs-OO-Agents). Ships the `nooa` command with subcommands for running evaluations, browsing traces, and managing config.
 
 ## Install
 
@@ -11,7 +11,7 @@ uv add nooa-cli
 uv add "nooa-cli[datascience]"
 ```
 
-`nooa-cli` automatically pulls in matching `nemo-oo-agents` (the core framework). The `[datascience]` extra adds libraries the LLM can use in REPL-generated code.
+`nooa-cli` automatically pulls in matching `nooa` (the core framework). The `[datascience]` extra adds libraries the LLM can use in REPL-generated code.
 
 > **Windows:** use [WSL 2](https://learn.microsoft.com/windows/wsl/install). Native Windows is not supported; see the [main README](https://github.com/NVIDIA-NeMo/labs-OO-Agents#installation).
 
@@ -29,7 +29,7 @@ run the NOOA coding agent from an ACP-compatible client:
 
 ```bash
 uv add nooa-acp
-export NOOA_MODEL=nvidia_nim/nvidia/nemotron-3-super-120b-a12b
+export NOOA_MODEL=nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b
 export NVIDIA_API_KEY=nvapi-...
 uv run nooa-acp
 ```

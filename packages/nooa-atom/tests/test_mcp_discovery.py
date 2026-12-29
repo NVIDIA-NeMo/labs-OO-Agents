@@ -16,7 +16,8 @@ from nooa_atom.skills.mcp_servers import MCPServers
 
 from nooa.context_blocks import DynamicLiveContext, RenderConfig
 from nooa.interactive import Done
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
+from nooa.runtime.request_view import request_messages
 
 PROBE = Path(__file__).parent / "acp_adapter" / "fixtures" / "mcp_probe.py"
 LINE = (
@@ -43,13 +44,13 @@ class Other:
 
 
 def test_no_line_without_a_connected_server(tmp_path):
-    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
     assert agent.skills.mcp_line() == ""
     assert agent.skills.mcp_tool_server("lookup_order") is None
 
 
 def test_the_line_names_servers_and_counts_tools_without_listing_them(tmp_path):
-    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
     agent.skills.register("mcp.hcb_resources", Resources())
     assert agent.skills.mcp_line() == LINE
     assert "lookup_order" not in agent.skills.mcp_line()
@@ -65,7 +66,7 @@ def test_the_line_names_servers_and_counts_tools_without_listing_them(tmp_path):
 
 
 def test_the_line_is_bounded(tmp_path):
-    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
     for i in range(11):
         agent.skills.register(f"mcp.s{i:02d}", Other())
     line = agent.skills.mcp_line()
@@ -74,7 +75,7 @@ def test_the_line_is_bounded(tmp_path):
 
 
 async def test_a_connected_configured_server_is_named_active_or_not(tmp_path):
-    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
     servers = MCPServers(
         mcp_file=tmp_path / ".mcp.json",
         approval_path=tmp_path / "approvals.json",
@@ -102,7 +103,7 @@ async def test_a_connected_configured_server_is_named_active_or_not(tmp_path):
 
 
 def _prompt(llm, index):
-    return str(llm.calls[index].messages)
+    return str(request_messages(llm.requests[index].turns))
 
 
 @pytest.fixture
@@ -157,12 +158,12 @@ async def test_root_and_child_name_the_server_in_the_first_request_and_hint_its_
 
 
 def _block(llm, index, key):
-    text = "\n".join(str(m.get("content", "")) for m in llm.calls[index].messages)
+    text = "\n".join(str(m.get("content", "")) for m in request_messages(llm.requests[index].turns))
     return text.split(f"<{key} expr=", 1)[1].split(">\n", 1)[1].split(f"</{key}>", 1)[0]
 
 
 def test_skills_status_names_a_connected_server_once_with_the_call_form(tmp_path):
-    agent = AtomAgentBase(llm=FakeLLMClient(), cwd=tmp_path)
+    agent = AtomAgentBase(llm=fake_llm(), cwd=tmp_path)
     tail = "self.skills.search('query') (sync); "
     before = agent.skills.status().splitlines()
     assert len(before) == 2 and before[0].startswith("Active: ") and tail in before[1]

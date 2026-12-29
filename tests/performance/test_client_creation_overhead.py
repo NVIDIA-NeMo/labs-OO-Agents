@@ -8,8 +8,9 @@ import time
 import pytest
 
 from nooa import Agent, strategy
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +26,7 @@ def _resp(content: str) -> LLMResponse:
 
 
 # Module-level test LLM (can be overridden at instantiation)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 class PerformanceAgent(Agent, llm=_TEST_LLM):
@@ -46,13 +47,13 @@ async def test_no_overhead_from_repeated_calls():
 
     # Create 100 fake responses - REPL-style
     responses = [_resp("pass") for i in range(100)]
-    fake_llm = FakeLLMClient(responses)
+    scripted_llm = fake_llm(*responses)
 
-    agent_instance = PerformanceAgent(llm=fake_llm)
+    agent_instance = PerformanceAgent(llm=scripted_llm)
 
     # Verify client is set once at init
     initial_client = agent_instance._llm
-    assert initial_client is fake_llm
+    assert initial_client is scripted_llm
 
     # Run 100 calls, asserting client identity is preserved on every call.
     # This is the deterministic check: if the client were recreated per call,
@@ -70,23 +71,23 @@ async def test_no_overhead_from_repeated_calls():
     )
 
     # Verify all calls actually happened
-    assert fake_llm.call_count == 100, "All 100 calls should have been made"
+    assert len(scripted_llm.requests) == 100, "All 100 calls should have been made"
 
 
 @pytest.mark.asyncio
 async def test_client_creation_is_one_time_cost():
     """Test that client creation happens only once (in __init__)."""
-    fake_llm = FakeLLMClient([])  # Provide empty client to avoid real client creation
+    scripted_llm = fake_llm()  # Provide empty client to avoid real client creation
 
     # Time agent creation (with injected client, so measures framework overhead only)
     start = time.time()
-    agent_instance = PerformanceAgent(llm=fake_llm)
+    agent_instance = PerformanceAgent(llm=scripted_llm)
     init_time = time.time() - start
 
     logger.debug("Agent creation time (with injected client): %.2fms", init_time * 1000)
 
     # Client should exist and be the injected one
-    assert agent_instance._llm is fake_llm
+    assert agent_instance._llm is scripted_llm
 
     # The init time should be reasonable (< 100ms typically)
     assert init_time < 1.0, "Agent creation should be fast"
@@ -125,9 +126,9 @@ async def test_concurrent_calls_share_client():
             ...
 
     # Create responses for all tasks
-    fake_llm = FakeLLMClient([_resp("pass"), _resp("pass"), _resp("pass")])
+    scripted_llm = fake_llm(_resp("pass"), _resp("pass"), _resp("pass"))
 
-    agent_instance = ConcurrentAgent(llm=fake_llm)
+    agent_instance = ConcurrentAgent(llm=scripted_llm)
     initial_client = agent_instance._llm
 
     # Launch tasks concurrently (though generation is serialized, client is shared)
@@ -142,4 +143,4 @@ async def test_concurrent_calls_share_client():
 
     # All three tasks should have completed
     assert len(results) == 3
-    assert fake_llm.call_count == 3
+    assert len(scripted_llm.requests) == 3

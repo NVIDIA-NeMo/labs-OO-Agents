@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from nooa.llm import DecisionModel
+
 
 @pytest.fixture
 def example(monkeypatch):
@@ -34,8 +36,10 @@ async def test_endpoint_configuration_and_setup_guidance(example, monkeypatch, e
         monkeypatch.setenv("DECISION_ENDPOINT", endpoint)
     if api_key is not None:
         monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
-    construct = Mock(wraps=example.DecisionClient)
-    monkeypatch.setattr(example, "DecisionClient", construct)
+    load = Mock(wraps=example.load_decision_model)
+    monkeypatch.setattr(example, "load_decision_model", load)
+    close = AsyncMock()
+    monkeypatch.setattr(example, "close_llm_connections", close)
     router = SimpleNamespace(
         department=AsyncMock(return_value=example.Department.BILLING),
         confident_department=AsyncMock(
@@ -59,36 +63,39 @@ async def test_endpoint_configuration_and_setup_guidance(example, monkeypatch, e
         assert "DECISION_ENDPOINT" in message
         assert "DECISION_MODEL" in message
         assert "System One-compatible decisions API" in message
-        construct.assert_not_called()
+        load.assert_not_called()
         router_class.assert_not_called()
         return
 
     await example.main()
 
-    construct.assert_called_once_with(
-        "typesafe/jev-1.13",
-        endpoint=endpoint or "https://openrouter.ai/api/alpha/decisions",
-        api_key=api_key,
-    )
-    client = router_class.call_args.kwargs["decision_model"]
-    assert client.api_style == "systemone"
-    assert client._client.is_closed
+    expected = {
+        "adapter": "systemone-decisions",
+        "model": "typesafe/jev-1.13",
+        "endpoint": endpoint or "https://openrouter.ai/api/alpha/decisions",
+    }
+    if api_key:
+        expected["api_key_env"] = "OPENROUTER_API_KEY"
+    load.assert_called_once_with("jev", config={"jev": expected})
+    model = router_class.call_args.kwargs["decision_model"]
+    assert isinstance(model, DecisionModel)
+    assert model.model == "typesafe/jev-1.13"
+    close.assert_awaited_once()
     for method in (router.department, router.confident_department, router.triage):
         assert method.await_count == len(example.MESSAGES)
 
 
 async def test_custom_model_is_preserved(example, monkeypatch):
-    """Pass DECISION_MODEL through unchanged and close the client after routing."""
+    """Pass DECISION_MODEL through unchanged and close the connections after routing."""
     monkeypatch.setenv("DECISION_ENDPOINT", "https://gateway.example/decisions")
     monkeypatch.setenv("DECISION_MODEL", "custom/model")
-    construct = Mock(wraps=example.DecisionClient)
-    monkeypatch.setattr(example, "DecisionClient", construct)
+    close = AsyncMock()
+    monkeypatch.setattr(example, "close_llm_connections", close)
     monkeypatch.setattr(example, "MESSAGES", [])
     monkeypatch.setattr(example, "SupportRouter", Mock())
 
     await example.main()
 
-    construct.assert_called_once_with(
-        "custom/model", endpoint="https://gateway.example/decisions", api_key=None
-    )
-    assert example.SupportRouter.call_args.kwargs["decision_model"]._client.is_closed
+    model = example.SupportRouter.call_args.kwargs["decision_model"]
+    assert model.model == "custom/model"
+    close.assert_awaited_once()

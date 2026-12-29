@@ -15,7 +15,7 @@ from pydantic import AliasPath, BaseModel, ConfigDict, Field, computed_field, mo
 from nooa import Agent, CodeActStrategy, strategy
 from nooa.config import CaptureConfig, TruncationConfig, effective, merge_config
 from nooa.config.truncation_config import DEFAULT_TRUNCATION_CONFIG
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm, tool_reply
 
 
 def _seen() -> int:
@@ -24,9 +24,7 @@ def _seen() -> int:
 
 def _agent(*, cls_stdout=None, inst_stdout=None, method_stdout=None):
     """An agent whose ``implemented()`` and generated ``generated(probe)`` report ``max_stdout``."""
-    llm = FakeLLMClient.with_tool_call(
-        "execute_python", {"code": "return_result(probe())"}, strict_exhaustion=True
-    )
+    llm = fake_llm(tool_reply("execute_python", {"code": "return_result(probe())"}))
     cls_kwargs = {}
     if cls_stdout is not None:
         cls_kwargs["truncation"] = TruncationConfig(capture=CaptureConfig(max_stdout=cls_stdout))
@@ -128,9 +126,7 @@ async def test_another_agent_inside_a_method_gets_its_own_config_not_the_callers
 async def test_another_agents_method_run_inside_a_method_reads_its_own_config():
     # child.implemented() runs inside parent.generated(): effective() with no
     # agent there is the child's, not the parent's method level.
-    llm = FakeLLMClient.with_tool_call(
-        "execute_python", {"code": "return_result(await probe())"}, strict_exhaustion=True
-    )
+    llm = fake_llm(tool_reply("execute_python", {"code": "return_result(await probe())"}))
 
     class Parent(Agent, llm=llm):
         @strategy(
@@ -156,7 +152,7 @@ async def test_another_agents_method_run_inside_a_method_reads_its_own_config():
         await child.aclose()
 
 
-class _Threads(Agent, llm=FakeLLMClient([])):
+class _Threads(Agent, llm=fake_llm()):
     async def threads(self) -> dict[str, int]:
         seen: dict[str, int] = {}
 
@@ -207,9 +203,7 @@ def _limits() -> tuple[int, int]:
 
 
 def _limits_agent(*, cls=None, inst=None, method=None):
-    llm = FakeLLMClient.with_tool_call(
-        "execute_python", {"code": "return_result(probe())"}, strict_exhaustion=True
-    )
+    llm = fake_llm(tool_reply("execute_python", {"code": "return_result(probe())"}))
     cls_kwargs: dict[str, Any] = {} if cls is None else {"configs": [cls]}
     method_kwargs: dict[str, Any] = {} if method is None else {"configs": [method]}
     inst_kwargs: dict[str, Any] = {} if inst is None else {"configs": [inst]}
@@ -567,7 +561,7 @@ async def test_the_state_block_expression_ignores_a_method_level_override():
     )
     token = _current_truncation_config_var.set(method)
     try:
-        agent = Agent(llm=FakeLLMClient([]))  # built while the method runs
+        agent = Agent(llm=fake_llm())  # built while the method runs
         assert await _state_expr(agent) == expected
     finally:
         _current_truncation_config_var.reset(token)
@@ -582,7 +576,7 @@ async def test_a_subclass_overrides_only_the_fields_it_sets():
         model_config = ConfigDict(frozen=True)
         c: int = 0
 
-    class Base(Agent, llm=FakeLLMClient([]), configs=[_Limits(a=11), Other(c=1)]):
+    class Base(Agent, llm=fake_llm(), configs=[_Limits(a=11), Other(c=1)]):
         pass
 
     class Child(Base, configs=[_Limits(b=22)]):
@@ -602,7 +596,7 @@ def test_configs_are_checked():
         _limits_agent(inst=TruncationConfig(placeholder_chars=5))
     with pytest.raises(ValueError, match="twice"):
 
-        class Twice(Agent, llm=FakeLLMClient([]), configs=[_Limits(a=1), _Limits(b=2)]):
+        class Twice(Agent, llm=fake_llm(), configs=[_Limits(a=1), _Limits(b=2)]):
             pass
 
     with pytest.raises(TypeError, match="config model instances"):
@@ -637,7 +631,7 @@ def test_core_does_not_import_package_configs():
 
 class _BaseAgent(
     Agent,
-    llm=FakeLLMClient([]),
+    llm=fake_llm(),
     truncation=TruncationConfig(placeholder_chars=10_000),
     configs=[_Limits(a=1)],
 ):

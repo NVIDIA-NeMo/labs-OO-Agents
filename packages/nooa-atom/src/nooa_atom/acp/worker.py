@@ -24,7 +24,7 @@ import signal
 import socket
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
 
@@ -67,14 +67,23 @@ def run_worker(
     make_agent: Callable[[], Any],
     observers: list[Callable[[Any], None]] | None = None,
     watchdog: bool = True,
+    on_exit: Callable[[], Awaitable[None]] | None = None,
 ) -> int:
-    """The worker process's main: serve on the inherited socket ``fd``; return the exit code."""
+    """The worker process's main: serve on the inherited socket ``fd``; return the exit code.
+
+    ``on_exit`` is awaited on the worker's event loop after serving ends
+    (the host closes its shared model connections there).
+    """
     if watchdog:
         start_parent_watchdog()
     sock = socket.socket(fileno=fd)
 
     async def main() -> None:
-        await serve_worker(sock, id_base=id_base, agent=make_agent(), observers=observers)
+        try:
+            await serve_worker(sock, id_base=id_base, agent=make_agent(), observers=observers)
+        finally:
+            if on_exit is not None:
+                await on_exit()
 
     asyncio.run(main())
     logger.info("worker %d: the router closed the connection; exiting", id_base >> 32)

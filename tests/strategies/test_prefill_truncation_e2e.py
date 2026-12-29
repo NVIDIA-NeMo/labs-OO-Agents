@@ -10,10 +10,11 @@ import pytest
 
 from nooa import Agent, CodeActStrategy, spec, strategy
 from nooa.config.truncation_config import CaptureConfig, FormatConfig, TruncationConfig
+from nooa.llm.testing import fake_llm, tool_reply
 from nooa.prompts import build_prompt_data
+from nooa.runtime.request_view import request_messages
 from nooa.strategies.prefill import PrefillTruncationWarning
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient
 
 
 @pytest.mark.asyncio
@@ -29,11 +30,9 @@ async def test_prefill_request_and_warning(strategy_type, mode):
     """Check the real REPL, developer warning, and first model request together."""
     strategy_obj = strategy_type()
     llm = (
-        FakeLLMClient.with_tool_call(
-            "execute_python", {"code": "return_result(len(data))"}, strict_exhaustion=True
-        )
+        fake_llm(tool_reply("execute_python", {"code": "return_result(len(data))"}))
         if isinstance(strategy_obj, CodeActStrategy)
-        else FakeLLMClient.with_code_responses(["return len(data)"], strict_exhaustion=True)
+        else fake_llm("return len(data)")
     )
     method_limit = 40 if mode == "format" else 90_000
     config = TruncationConfig(prefill_format=FormatConfig(max_string=method_limit))
@@ -63,7 +62,7 @@ async def test_prefill_request_and_warning(strategy_type, mode):
             assert await method(payload) == len(payload)
 
         notices = [item for item in caught if issubclass(item.category, PrefillTruncationWarning)]
-        request = str(llm.calls[0].messages)
+        request = str(request_messages(llm.requests[0].turns))
         assert "Input inspection prefill for " not in request
         if mode in {"format", "capture"}:
             assert len(notices) == 1

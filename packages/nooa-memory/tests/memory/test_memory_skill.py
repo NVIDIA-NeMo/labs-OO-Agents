@@ -10,13 +10,13 @@ from nooa_memory.manager import MemoryToolsMixin
 from nooa_memory.memory_skill import MemorySkill
 
 from nooa import Agent
-from nooa.unifiedllm import FakeLLMClient
+from nooa.llm.testing import fake_llm
 
 
 def _bare_agent() -> Agent:
     """A plain agent with NO memory tools — the skill provides them."""
 
-    class Bare(Agent, llm=FakeLLMClient()):
+    class Bare(Agent, llm=fake_llm()):
         pass
 
     return Bare()

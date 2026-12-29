@@ -12,7 +12,7 @@ Configured purely from the environment (see repo-root ``.env``)::
     MEM_EMBED_API_KEY=...
     MEM_EMBED_DIMS=1024
 
-Follows ``examples/memory_bench/llm.py``; falls back to ``FakeLLMClient`` /
+Follows ``examples/memory_bench/llm.py``; falls back to a fake LLM /
 hashing embeddings when credentials are absent so smoke tests run offline.
 """
 
@@ -20,11 +20,16 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 from nooa_memory.config import EmbeddingConfig
 
-from nooa.unifiedllm import CompletionClient, FakeLLMClient, RetryConfig
-from nooa.unifiedllm.unifiedllm import ResponsesClient
+from nooa.llm import LLM, load_llm
+from nooa.llm.testing import fake_llm
+
+# The effort names the gateway's models take; an entry lists them so a
+# reasoning level can be chosen at load time.
+REASONING_LEVELS = ("minimal", "low", "medium", "high", "xhigh")
 
 
 def _load_dotenv() -> None:
@@ -52,55 +57,62 @@ def has_embedding_creds() -> bool:
     return bool(os.environ.get("MEM_EMBED_API_KEY"))
 
 
+def uses_responses_api(model: str) -> bool:
+    """Whether ``model`` goes through the Responses API (``ARC_LLM_USE_RESPONSES`` overrides)."""
+    # gpt-5.x on this gateway must use the Responses API: chat-completions with
+    # tools + reasoning_effort gets rerouted gateway-side with a mangled model
+    # id → 403 key_model_access_denied. (Observed live when this matched only
+    # "gpt-5.5": a gpt-5.6-sol fleet 403'd on every call. gpt-5.4 / 5.5 /
+    # 5.6-sol are all verified working via Responses.)
+    default = "1" if "gpt-5" in model else "0"
+    return os.environ.get("ARC_LLM_USE_RESPONSES", default) == "1"
+
+
+def llm_entry(request_timeout: float | None = 180.0) -> dict[str, Any]:
+    """The model entry for the gateway model ``ARC_LLM_MODEL`` (an OpenAI-compatible endpoint)."""
+    model = os.environ["ARC_LLM_MODEL"]
+    entry: dict[str, Any] = {
+        "adapter": "openai-responses" if uses_responses_api(model) else "openai-chat",
+        "model": model,
+        "base_url": os.environ["ARC_LLM_BASE_URL"],
+        "api_key_env": "ARC_LLM_API_KEY",
+        "capabilities": {"tools": True, "reasoning_levels": list(REASONING_LEVELS)},
+    }
+    if request_timeout is not None:
+        # Hard per-request HTTP timeout: a gateway request that hangs would
+        # otherwise block the solving loop forever.
+        entry["timeout"] = request_timeout
+    if "anthropic" in model.lower():
+        # Anthropic Opus 4.8+ uses the *adaptive* thinking API
+        # (thinking.type=adaptive + output_config.effort); the plain
+        # reasoning_effort maps to the old thinking.type=enabled, which Opus
+        # 4.8 rejects. So each level sends the adaptive parameters raw.
+        entry["reasoning_settings"] = {
+            level: {
+                "extra_body": {
+                    "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": level},
+                }
+            }
+            for level in REASONING_LEVELS
+        }
+    return entry
+
+
 def build_llm(
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
     request_timeout: float | None = 180.0,
-):
-    """Real gateway client when ARC_LLM_* is set, else a FakeLLMClient."""
+) -> LLM:
+    """The gateway model when ARC_LLM_* is set, else a fake LLM (empty replies)."""
     if not has_llm_creds():
-        return FakeLLMClient()
-    extra: dict[str, object] = {}
-    if max_tokens is not None:
-        extra["max_tokens"] = max_tokens
-    if request_timeout is not None:
-        # Hard per-request HTTP timeout: a gateway request that hangs would otherwise
-        # block the solving loop forever (litellm calls aren't cancellation-responsive).
-        extra["timeout"] = request_timeout
-    model = "openai/" + os.environ["ARC_LLM_MODEL"]  # litellm needs the provider prefix
-    reasoning_model = "nemotron" in model.lower()
-    # Reasoning-effort routing (verified live against the gateway 2026-07-16):
-    #  * Anthropic Opus 4.8+ uses the *adaptive* thinking API — thinking.type=adaptive
-    #    + output_config.effort. litellm's reasoning_effort maps to the OLD
-    #    thinking.type=enabled, which Opus 4.8 REJECTS ("not supported for this model;
-    #    use thinking.type.adaptive and output_config.effort"), and drop_params then
-    #    silently drops it -> reasoning_tokens=0, NO thinking. So send the adaptive
-    #    params raw via extra_body (CompletionClient forwards **config to litellm).
-    #  * gpt-5.x (Responses API) and everything else keep plain reasoning_effort.
-    if reasoning_effort:
-        if "anthropic" in model.lower():
-            extra["extra_body"] = {
-                "thinking": {"type": "adaptive"},
-                "output_config": {"effort": reasoning_effort},
-            }
-        else:
-            extra["reasoning_effort"] = reasoning_effort
-    # gpt-5.x on this gateway must use the Responses API (like the reference profiles'
-    # use_responses_api profiles): chat-completions with tools + reasoning_effort
-    # gets rerouted gateway-side with a mangled model id → 403 key_model_access_denied.
-    # (Observed live when this matched only "gpt-5.5": a gpt-5.6-sol fleet 403'd on
-    # every call. gpt-5.4 / 5.5 / 5.6-sol are all verified working via Responses.)
-    use_responses = os.environ.get("ARC_LLM_USE_RESPONSES", "1" if "gpt-5" in model else "0") == "1"
-    client_cls = ResponsesClient if use_responses else CompletionClient
-    kwargs = dict(
-        model=model,
-        api_base=os.environ["ARC_LLM_BASE_URL"],
-        api_key=os.environ["ARC_LLM_API_KEY"],
-        retry_config=RetryConfig(retry_on_empty_content=not reasoning_model),
-        drop_params=True,  # the gateway rejects some params on the reasoning route
-        **extra,
+        return fake_llm(strict=False)
+    return load_llm(
+        "arc",
+        config={"arc": llm_entry(request_timeout)},
+        reasoning_level=reasoning_effort,
+        max_output_tokens=max_tokens,
     )
-    return client_cls(**kwargs)
 
 
 def llm_uri() -> str:

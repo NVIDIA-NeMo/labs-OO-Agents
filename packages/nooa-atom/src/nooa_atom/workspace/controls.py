@@ -591,10 +591,17 @@ class UsageControl(BehaviorControl):
 
 def _usage_lines(usage: Any) -> list[str]:
     width = max(len(label) for label, _ in _USAGE_ROWS)
-    lines = [f"  {label:<{width}}  {getattr(usage, field):>12,}" for label, field in _USAGE_ROWS]
-    if usage.cost_usd:
+    lines = [f"  {label:<{width}}  {_count(getattr(usage, field))}" for label, field in _USAGE_ROWS]
+    if usage.cost_usd is None:  # a call's cost was not reported
+        lines.append(f"  {'Cost (USD)':<{width}}  {'unknown':>12}")
+    elif usage.cost_usd:
         lines.append(f"  {'Cost (USD)':<{width}}  {usage.cost_usd:>12.4f}")
     return lines
+
+
+def _count(value: int | None) -> str:
+    """A token total, or ``unknown`` when a call did not report it."""
+    return f"{'unknown':>12}" if value is None else f"{value:>12,}"
 
 
 class TrustControl(BehaviorControl):

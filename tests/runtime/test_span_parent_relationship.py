@@ -13,9 +13,10 @@ import pytest
 
 from nooa import no_trace, strategy
 from nooa.agent import Agent
+from nooa.llm.testing import fake_llm
+from nooa.llm_types import LLMResponse
 from nooa.runtime.hooks import get_hooks, set_hooks
 from nooa.strategies.pure_python import PurePythonStrategy
-from nooa.unifiedllm import FakeLLMClient, LLMResponse
 
 
 def _resp(content: str) -> LLMResponse:
@@ -102,7 +103,7 @@ def span_hooks():
 
 
 # Module-level placeholder LLM (will be overridden in tests)
-_TEST_LLM = FakeLLMClient()
+_TEST_LLM = fake_llm()
 
 
 # Module-level subagent classes for parallel invocation tests
@@ -139,14 +140,12 @@ class TestMethodSpanParentRelationship:
         This is the core bug: outer_method calling inner_method should result in inner_method
         having parent_call_id pointing to outer_method's call_id.
         """
-        # Configure FakeLLMClient to return code that calls inner_method
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # outer_method generation: calls inner_method
-                _resp("result = await self.inner_method()\nreturn f'outer({result})'"),
-                # inner_method generation: returns simple result
-                _resp("return 'inner'"),
-            ]
+        # Configure fake_llm to return code that calls inner_method
+        scripted_llm = fake_llm(
+            # outer_method generation: calls inner_method
+            _resp("result = await self.inner_method()\nreturn f'outer({result})'"),
+            # inner_method generation: returns simple result
+            _resp("return 'inner'"),
         )
 
         class NestedAgent(Agent, llm=_TEST_LLM):
@@ -162,7 +161,7 @@ class TestMethodSpanParentRelationship:
                 """Child method called by outer."""
                 ...
 
-        agent = NestedAgent(llm=fake_llm)
+        agent = NestedAgent(llm=scripted_llm)
         result = await agent.outer_method()
 
         assert result == "outer(inner)"
@@ -190,15 +189,13 @@ class TestMethodSpanParentRelationship:
     @pytest.mark.asyncio
     async def test_deeply_nested_methods_chain_correctly(self, span_hooks):
         """Test three levels of nesting: A -> B -> C."""
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # level_a generation: calls level_b
-                _resp("result = await self.level_b()\nreturn f'A({result})'"),
-                # level_b generation: calls level_c
-                _resp("result = await self.level_c()\nreturn f'B({result})'"),
-                # level_c generation: returns "C"
-                _resp("return 'C'"),
-            ]
+        scripted_llm = fake_llm(
+            # level_a generation: calls level_b
+            _resp("result = await self.level_b()\nreturn f'A({result})'"),
+            # level_b generation: calls level_c
+            _resp("result = await self.level_c()\nreturn f'B({result})'"),
+            # level_c generation: returns "C"
+            _resp("return 'C'"),
         )
 
         class DeeplyNestedAgent(Agent, llm=_TEST_LLM):
@@ -217,7 +214,7 @@ class TestMethodSpanParentRelationship:
                 """Level C is the leaf."""
                 ...
 
-        agent = DeeplyNestedAgent(llm=fake_llm)
+        agent = DeeplyNestedAgent(llm=scripted_llm)
         result = await agent.level_a()
 
         assert result == "A(B(C))"
@@ -250,21 +247,19 @@ class TestMethodSpanParentRelationship:
 
         The fix requires copy-on-write semantics for the stack.
         """
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # parent_method: calls gather with both children
-                _resp("""import asyncio
+        scripted_llm = fake_llm(
+            # parent_method: calls gather with both children
+            _resp("""import asyncio
 results = await asyncio.gather(
     self.child_a(),
     self.child_b(),
 )
 return f"parent({results[0]}, {results[1]})"
 """),
-                # child_a
-                _resp('return "a"'),
-                # child_b
-                _resp('return "b"'),
-            ]
+            # child_a
+            _resp('return "a"'),
+            # child_b
+            _resp('return "b"'),
         )
 
         class ParallelAgent(Agent, llm=_TEST_LLM):
@@ -283,7 +278,7 @@ return f"parent({results[0]}, {results[1]})"
                 """Second child."""
                 ...
 
-        agent = ParallelAgent(llm=fake_llm)
+        agent = ParallelAgent(llm=scripted_llm)
         result = await agent.parent_method()
 
         assert result == "parent(a, b)"
@@ -325,10 +320,9 @@ return f"parent({results[0]}, {results[1]})"
 
         The fix requires copy-on-write semantics for the stack.
         """
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # process: creates subagent instances and calls gather
-                _resp("""import asyncio
+        scripted_llm = fake_llm(
+            # process: creates subagent instances and calls gather
+            _resp("""import asyncio
 
 # Create subagent instances (like RouterTestWrapper does)
 transformer = self._TransformAgent(llm=self._llm)
@@ -341,11 +335,10 @@ results = await asyncio.gather(
 )
 return f"processed({results[0]}, {results[1]})"
 """),
-                # transform response
-                _resp('return "transformed"'),
-                # validate response
-                _resp('return "validated"'),
-            ]
+            # transform response
+            _resp('return "transformed"'),
+            # validate response
+            _resp('return "validated"'),
         )
 
         class RouterAgent(Agent, llm=_TEST_LLM):
@@ -358,7 +351,7 @@ return f"processed({results[0]}, {results[1]})"
                 """Process data using subagents in parallel."""
                 ...
 
-        agent = RouterAgent(llm=fake_llm)
+        agent = RouterAgent(llm=scripted_llm)
         result = await agent.process("test")
 
         assert result == "processed(transformed, validated)"
@@ -402,10 +395,9 @@ return f"processed({results[0]}, {results[1]})"
         - transform() starts, reads parent_generation_id correctly, pushes its generation_id
         - validate() starts, reads from stack... but might see transform's generation_id!
         """
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # process: creates subagent instances and calls gather
-                _resp("""import asyncio
+        scripted_llm = fake_llm(
+            # process: creates subagent instances and calls gather
+            _resp("""import asyncio
 
 # Create subagent instances (like RouterTestWrapper does)
 transformer = self._TransformAgent(llm=self._llm)
@@ -418,11 +410,10 @@ results = await asyncio.gather(
 )
 return f"processed({results[0]}, {results[1]})"
 """),
-                # transform response
-                _resp('return "transformed"'),
-                # validate response
-                _resp('return "validated"'),
-            ]
+            # transform response
+            _resp('return "transformed"'),
+            # validate response
+            _resp('return "validated"'),
         )
 
         class RouterAgent(Agent, llm=_TEST_LLM):
@@ -435,7 +426,7 @@ return f"processed({results[0]}, {results[1]})"
                 """Process data using subagents in parallel."""
                 ...
 
-        agent = RouterAgent(llm=fake_llm)
+        agent = RouterAgent(llm=scripted_llm)
         result = await agent.process("test")
 
         assert result == "processed(transformed, validated)"
@@ -490,15 +481,13 @@ class TestNoTraceSpanParentRelationship:
         the stack. The fix pushes the *parent's* call_id instead so that children
         skip the invisible layer and attach to the nearest traced ancestor.
         """
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # A generates code that calls B
-                _resp("result = await self.b()\nreturn result"),
-                # B generates code that calls C
-                _resp("result = await self.c()\nreturn result"),
-                # C generates its result
-                _resp("return 'done'"),
-            ]
+        scripted_llm = fake_llm(
+            # A generates code that calls B
+            _resp("result = await self.b()\nreturn result"),
+            # B generates code that calls C
+            _resp("result = await self.c()\nreturn result"),
+            # C generates its result
+            _resp("return 'done'"),
         )
 
         class ChainAgent(Agent, llm=_TEST_LLM):
@@ -518,7 +507,7 @@ class TestNoTraceSpanParentRelationship:
                 """Traced leaf."""
                 ...
 
-        agent = ChainAgent(llm=fake_llm)
+        agent = ChainAgent(llm=scripted_llm)
         result = await agent.a()
         assert result == "done"
 
@@ -540,13 +529,11 @@ class TestNoTraceSpanParentRelationship:
     async def test_top_level_no_trace_children_are_root_spans(self, span_hooks):
         """When the outermost call is @no_trace with no traced ancestor,
         its children become root spans (parent_call_id=None)."""
-        fake_llm = FakeLLMClient(
-            scripted_responses=[
-                # B (@no_trace, top-level) generates code that calls C
-                _resp("result = await self.c()\nreturn result"),
-                # C generates its result
-                _resp("return 'leaf'"),
-            ]
+        scripted_llm = fake_llm(
+            # B (@no_trace, top-level) generates code that calls C
+            _resp("result = await self.c()\nreturn result"),
+            # C generates its result
+            _resp("return 'leaf'"),
         )
 
         class TopNoTraceAgent(Agent, llm=_TEST_LLM):
@@ -561,7 +548,7 @@ class TestNoTraceSpanParentRelationship:
                 """Traced child with no traced ancestor."""
                 ...
 
-        agent = TopNoTraceAgent(llm=fake_llm)
+        agent = TopNoTraceAgent(llm=scripted_llm)
         result = await agent.b()
         assert result == "leaf"
 

@@ -51,12 +51,15 @@ class SessionWatch:
     ``watch(client)`` adds one response event hook to the session's ``httpx2.AsyncClient``;
     ``attach`` puts on the SDK session what ``MCPTool`` reads: ``nooa_failed``, a future whose
     result is the error that ended the session. ``session_id`` is the server's ``Mcp-Session-Id``,
-    which the SDK's transport does not hand out.
+    which the SDK's transport does not hand out. ``refused`` counts the HTTP 401s to POSTs that
+    the ``httpx2.Auth`` took over (a token refresh, perhaps a person's sign-in); ``attach`` puts
+    its reader on the session as ``nooa_refusals``.
     """
 
     def __init__(self) -> None:
         self.failed: asyncio.Future[BaseException] = asyncio.get_running_loop().create_future()
         self.session_id: str | None = None
+        self.refused = 0
 
     def fail(self, exc: BaseException) -> None:
         """Report that the session ended with ``exc``; the first report counts."""
@@ -77,7 +80,9 @@ class SessionWatch:
                 self.session_id = response.headers[MCP_SESSION_ID]
             if request.method != "POST":
                 return
-            if response.status_code == httpx2.codes.UNAUTHORIZED and not authorizes:
+            if response.status_code == httpx2.codes.UNAUTHORIZED and authorizes:
+                self.refused += 1  # the auth flow's to handle: it may wait for a sign-in
+            elif response.status_code == httpx2.codes.UNAUTHORIZED:
                 self.fail(
                     httpx2.HTTPStatusError(
                         f"HTTP 401 {response.reason_phrase} from {request.url}",
@@ -98,8 +103,13 @@ class SessionWatch:
         client.event_hooks["response"].append(seen)
         return client
 
+    def refusals(self) -> int:
+        """How many 401s the client's ``httpx2.Auth`` took over so far."""
+        return self.refused
+
     def attach(self, session: Any) -> None:
         session.nooa_failed = self.failed
+        session.nooa_refusals = self.refusals
 
 
 @asynccontextmanager
@@ -209,10 +219,12 @@ class MCPSSEClient(MCPBaseClient):
         url: str,
         tool_call_timeout: timedelta = timedelta(seconds=60),
         headers: dict[str, str] | None = None,
+        auth: httpx2.Auth | None = None,
     ):
         super().__init__(tool_call_timeout=tool_call_timeout)
         self._url = url
         self._headers = headers or {}
+        self._auth = auth
 
     @property
     def transport(self) -> Literal["sse", "stdio", "streamable-http"]:
@@ -253,6 +265,7 @@ class MCPSSEClient(MCPBaseClient):
             sse_client(
                 url=self._url,
                 headers=self._headers if self._headers else None,
+                auth=self._auth,
             ) as (read, write),
             ClientSession(
                 read,
@@ -359,10 +372,12 @@ class MCPStreamableHTTPClient(MCPBaseClient):
         url: str,
         headers: dict[str, str] | None = None,
         tool_call_timeout: timedelta = timedelta(seconds=60),
+        auth: httpx2.Auth | None = None,
     ):
         super().__init__(tool_call_timeout=tool_call_timeout)
         self._url = url
         self._headers = headers or {}
+        self._auth = auth
         # The watches of the sessions open now, oldest first (a retired session may still drain
         # its calls while the next one is open): ``mcp_session_id`` reads the newest.
         self._watches: list[SessionWatch] = []
@@ -438,6 +453,7 @@ class MCPStreamableHTTPClient(MCPBaseClient):
                 lambda read, write: ClientSession(read, write, read_timeout_seconds=seconds),
                 headers=self._headers,
                 call_timeout=seconds,
+                auth=self._auth,
             ) as session:
                 yield session
         finally:
@@ -453,6 +469,8 @@ def create_mcp_client(
     env: dict[str, str] | None = None,
     headers: dict[str, str] | None = None,
     tool_call_timeout: timedelta = timedelta(seconds=60),
+    auth: httpx2.Auth | None = None,
+    signin: Any = None,
 ) -> MCPBaseClient:
     """Create an MCP client based on the transport type and configuration.
 
@@ -464,6 +482,12 @@ def create_mcp_client(
         env: Environment variables for the server process (optional, for stdio transport)
         headers: Optional custom HTTP headers to include in requests (for HTTP transports)
         tool_call_timeout: How long one tool call may take before it fails
+        auth: An ``httpx2.Auth`` for the HTTP transports' requests, such as the MCP SDK's
+            OAuth provider (``nooa.mcp.auth.oauth_provider``): it answers a 401 (refresh or
+            sign-in) within the request.
+        signin: The provider's sign-in handlers (``nooa.mcp.auth.PastedSignIn``): with
+            them the client is an ``AuthorizedHTTPClient``, whose response timeouts stop
+            while a person signs in.
 
     Returns:
         An MCPBaseClient instance configured for the specified transport
@@ -474,6 +498,25 @@ def create_mcp_client(
     """
     if url is None and command is None:
         raise ValueError("Either url or command must be provided")
+    if transport not in ("stdio", "sse", "streamable-http"):
+        raise ValueError(
+            f"Unsupported transport type: {transport}. Use 'stdio', 'sse', or 'streamable-http'"
+        )
+    if (auth is not None or signin is not None) and transport == "stdio":
+        raise ValueError("auth applies to the HTTP transports only")
+    if signin is not None:
+        if auth is None or url is None:
+            raise ValueError("signin needs auth and a url")
+        from .auth import AuthorizedHTTPClient  # it builds on this module
+
+        return AuthorizedHTTPClient(
+            url,
+            provider=auth,
+            signin=signin,
+            headers=headers,
+            transport=transport,
+            tool_call_timeout=tool_call_timeout,
+        )
 
     match transport:
         case "stdio":
@@ -485,12 +528,14 @@ def create_mcp_client(
         case "sse":
             if url is None:
                 raise ValueError("url must be provided for sse transport")
-            return MCPSSEClient(url=url, headers=headers, tool_call_timeout=tool_call_timeout)
+            return MCPSSEClient(
+                url=url, headers=headers, tool_call_timeout=tool_call_timeout, auth=auth
+            )
         case "streamable-http":
             if url is None:
                 raise ValueError("url must be provided for streamable-http transport")
             return MCPStreamableHTTPClient(
-                url=url, headers=headers, tool_call_timeout=tool_call_timeout
+                url=url, headers=headers, tool_call_timeout=tool_call_timeout, auth=auth
             )
         case _:
             raise ValueError(

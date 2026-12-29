@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # atom_test_agents
 from atom_test_agents import CellLLM, cell, reply  # noqa: E402
 from nooa_atom.acp import cli  # noqa: E402
 
-from nooa.unifiedllm import FakeLLMClient  # noqa: E402
+from nooa.llm.testing import FakeLLM  # noqa: E402
 
 os.environ.setdefault("NOOA_MODEL", "fake")  # the server command needs a default model
 
@@ -46,7 +46,7 @@ if "--fixture-noisy" in sys.argv:
     sys.meta_path.insert(0, _NoisyImport())
 
 
-def llm_factory(alias: str | None, workspace: Path) -> FakeLLMClient:
+def llm_factory(alias: str | None, workspace: Path) -> FakeLLM:
     # CellLLM runs scripted cells in whichever Python tool the agent offers
     # (python_cell on CodeActV2), so the fixture drives the real AtomAgent.
     del alias, workspace

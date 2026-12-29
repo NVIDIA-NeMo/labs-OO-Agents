@@ -243,18 +243,6 @@ async def run() -> None:
 
     import shutil
 
-    # ARC_HTTP_LOG_DIR: capture raw gateway request/response bodies (cache-awareness
-    # debugging). Must run BEFORE build_llm() so the patched httpx transport is used.
-    http_log_dir = os.environ.get("ARC_HTTP_LOG_DIR")
-    if http_log_dir:
-        from nooa.unifiedllm.http_logging import enable_http_request_logging
-
-        enable_http_request_logging(
-            output_dir=http_log_dir,
-            save_responses=True,
-            verbose=False,
-        )
-
     llm = build_llm(reasoning_effort=args.reasoning_effort)
     effort_ladder = parse_effort_ladder(args.effort_ladder, args.reasoning_effort)
     agent_cls = MemArcSolverAgent if args.variant == "memory" else MdArcSolverAgent
@@ -268,6 +256,7 @@ async def run() -> None:
         alias=_alias,
         reflect_every=args.reflect_every,
         effort_ladder=effort_ladder,
+        llm_for_effort=lambda effort: build_llm(reasoning_effort=effort),
         visual=args.visual,
         png_scale=args.png_scale,
         skill_path=_skill_path(args.skill),

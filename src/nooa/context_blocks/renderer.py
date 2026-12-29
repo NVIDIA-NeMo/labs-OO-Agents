@@ -9,8 +9,9 @@ Pipeline:
 3. Hand the ordered list of blocks to ``block_formatter`` — it produces a
    neutral ``list[RenderedMessage]`` covering system + events + any extra
    trailing messages the formatter chooses to emit.
-4. Hand the neutral list to ``provider_formatter`` to reshape into the
-   provider-specific wire format.
+4. Optionally hand the neutral list to ``provider_formatter`` to reshape it
+   into a provider-specific format (the runtime turns the neutral list into
+   ``nooa.llm`` turns itself and passes none).
 
 ``render_context()`` never mutates, reorders, or evicts its input items —
 serialization produces new :class:`ResolvedBlock` instances via ``model_copy()``.
@@ -48,6 +49,8 @@ from nooa.context_blocks.utils import camel_to_snake
 
 class RenderResult(NamedTuple):
     """Result of :func:`render_context`: provider output + utilization stats.
+
+    ``output`` is the ``provider_formatter``'s result, or None without one.
 
     ``messages`` is the neutral ``list[RenderedMessage]`` produced by the
     BlockFormatter *before* provider formatting.
@@ -143,7 +146,7 @@ def render_context(
     blocks: Sequence["ContextItem"],
     *,
     block_formatter: BlockFormatter,
-    provider_formatter: ProviderFormatter,
+    provider_formatter: ProviderFormatter | None = None,
     context_format: "FormatConfig | None" = None,
     event_format: "FormatConfig | None" = None,
     event_format_resolver: Callable[[Any], "FormatConfig | None"] | None = None,
@@ -271,7 +274,7 @@ def render_context(
         if boundary_after:
             messages.append(RenderedMessage(role=Role.METADATA, replay_message=CacheBoundary()))
     messages = _utf8_safe(messages)
-    output = provider_formatter.format(messages)
+    output = provider_formatter.format(messages) if provider_formatter is not None else None
     return RenderResult(
         output=output,
         stats=stats,

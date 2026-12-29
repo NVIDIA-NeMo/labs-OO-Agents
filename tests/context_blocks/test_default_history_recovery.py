@@ -9,6 +9,7 @@ from nooa.context_blocks import OpenAIProviderFormatter, XMLBlockFormatter, rend
 from nooa.context_blocks.events import ResultStatus, ToolCallEvent, ToolResult
 from nooa.context_blocks.exceptions import UnsupportedContextLayout
 from nooa.default_context_view import ManagedContextView, visible_events
+from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse, ToolCall
 from nooa.strategies.current_call import CurrentCall
 
@@ -49,7 +50,7 @@ async def test_default_view_omits_incomplete_turn_and_keeps_task():
         async def view_blocks(self, owner, call):
             return ()
 
-    agent = Agent(llm=object())
+    agent = Agent(llm=fake_llm())
     agent.context["task"] = Context("continue", prefix=False)
     event = response("missing")
     agent.event_manager.add(event)
@@ -69,7 +70,7 @@ async def test_default_view_omits_incomplete_turn_and_keeps_task():
 
 
 async def test_default_view_recovers_standalone_missing_result_without_mutation():
-    agent = Agent(llm=object())
+    agent = Agent(llm=fake_llm())
     event = execution("interrupted")
     agent.event_manager.add(event)
     original = event.model_dump_json()
@@ -88,7 +89,7 @@ async def test_default_view_recovers_standalone_missing_result_without_mutation(
 
 @pytest.mark.parametrize("missing", ["result", "event", "archived_event"])
 def test_canonical_batch_recovers_missing_result_atomically(missing):
-    agent = Agent(llm=object())
+    agent = Agent(llm=fake_llm())
     canonical = response("a", "b")
     first = execution("a", response=canonical, result=ToolResult(tool_call_id="a", content="done"))
     second = execution("b", response=canonical)
@@ -119,7 +120,7 @@ def test_canonical_batch_recovers_missing_result_atomically(missing):
 
 @pytest.mark.parametrize("status", [ResultStatus.COMPLETE, ResultStatus.RUNNING])
 def test_existing_results_and_inline_return_are_not_changed(status):
-    agent = Agent(llm=object())
+    agent = Agent(llm=fake_llm())
     canonical = response("a")
     completed = execution(
         "a",
@@ -144,13 +145,13 @@ def test_existing_results_and_inline_return_are_not_changed(status):
 
 
 def test_orphan_sidecar_does_not_invent_canonical_turn():
-    agent = Agent(llm=object())
+    agent = Agent(llm=fake_llm())
     agent.event_manager.add(execution("orphan", response=response("orphan")))
     assert render(replayable(visible_events(agent))) == []
 
 
 def test_duplicate_canonical_ids_remain_unreplayable():
-    agent = Agent(llm=object())
+    agent = Agent(llm=fake_llm())
     agent.event_manager.add(response("duplicate", "duplicate"))
     assert render(replayable(visible_events(agent))) == []
 
@@ -171,7 +172,7 @@ def test_rendering_rejects_gaps_instead_of_dropping_them(gap):
 
 def test_filtered_selection_is_repaired_after_filtering_without_changing_history():
     """The current-call recipe: the filter separates a result from its turn."""
-    agent = Agent(llm=object())
+    agent = Agent(llm=fake_llm())
     earlier = response("a")
     agent.event_manager.add(earlier)
     result = execution("a", response=earlier, result=ToolResult(tool_call_id="a", content="x"))

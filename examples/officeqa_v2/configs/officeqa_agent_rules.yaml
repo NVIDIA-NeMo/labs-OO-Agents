@@ -1,0 +1,16 @@
+# OfficeQAAgentWithRules, the task-specific prompt: the generic prompt plus rules for finding, reading and checking values
+# in the reports' tables. All 90 questions, with Harbor:
+#
+#   uv run --env-file .env python scripts/write_harbor_tasks.py --config configs/officeqa_agent_rules.yaml
+#   uv run --env-file .env harbor run -c jobs/harbor.yaml
+#
+# The model and its endpoint come from LLM_MODEL and LLM_BASE_URL, which .env sets.
+
+agent: OfficeQAAgentWithRules   # or OfficeQAAgent
+concurrency: 8                  # questions at a time
+model: ${LLM_MODEL}             # the endpoint's model id, such as gpt-6.1-sol
+base_url: ${LLM_BASE_URL}       # the endpoint's API base URL
+adapter: openai-responses       # the OpenAI Responses API; openai-chat for Chat Completions
+reasoning_level: xhigh          # omit for non-reasoning models
+max_output_tokens: 32768        # per model reply
+# context_window: 400000        # the endpoint's limit in tokens: set it so a too-long history is archived, not fatal

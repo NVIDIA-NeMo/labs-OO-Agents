@@ -36,7 +36,7 @@ from nooa_cli.coding.limits import CodingLimits
 from nooa_cli.tools.repo_tools import RepoTools
 
 if TYPE_CHECKING:
-    from nooa.unifiedllm import UnifiedLLM
+    from nooa.llm import LLM
 
 __all__ = ["CodingAgent"]
 
@@ -85,7 +85,7 @@ class CodingAgent(InteractiveAgent):
 
     def __init__(
         self,
-        llm: UnifiedLLM | None = None,
+        llm: LLM | str | None = None,
         *,
         cwd: str | Path = ".",
         summarization: SummarizationConfig | None = None,
@@ -265,10 +265,7 @@ class CodingAgent(InteractiveAgent):
             try:
                 await self.queue_manager.shutdown()
             finally:
-                try:
-                    await shell.close()
-                finally:
-                    await self.llm.aclose()
+                await shell.close()
 
 
 # A blocked subprocess/os.system: use the agent's shell.

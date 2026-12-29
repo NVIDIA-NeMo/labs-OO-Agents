@@ -6,6 +6,15 @@ This package provides tools for connecting to MCP servers and using their tools
 as agent capabilities.
 """
 
+from .auth import (
+    AuthorizedHTTPClient,
+    BrowserSignIn,
+    DiscoveringOAuthClientProvider,
+    FileTokenStorage,
+    PastedSignIn,
+    SignInRequired,
+    oauth_provider,
+)
 from .client import (
     MCPBaseClient,
     MCPSSEClient,
@@ -13,7 +22,6 @@ from .client import (
     MCPStreamableHTTPClient,
     create_mcp_client,
 )
-from .oauth import OAuthConfig, OAuthHandler, OAuthToken, handle_mcp_oauth
 from .tool import (
     MCPManager,
     MCPTool,
@@ -31,11 +39,14 @@ __all__ = [
     "MCPStdioClient",
     "MCPStreamableHTTPClient",
     "create_mcp_client",
-    # OAuth
-    "OAuthConfig",
-    "OAuthHandler",
-    "OAuthToken",
-    "handle_mcp_oauth",
+    # OAuth (the MCP SDK's OAuthClientProvider)
+    "AuthorizedHTTPClient",
+    "BrowserSignIn",
+    "DiscoveringOAuthClientProvider",
+    "FileTokenStorage",
+    "PastedSignIn",
+    "SignInRequired",
+    "oauth_provider",
     # Tool
     "MCPTool",
     "MCPToolError",

@@ -23,9 +23,14 @@ layer (egress allowlist to the gateway only).
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 from pathlib import Path
+
+
+class NoFreeUidError(RuntimeError):
+    """Every id in the agent uid range belongs to an account or group of this host."""
 
 
 def available() -> tuple[bool, str]:
@@ -35,6 +40,50 @@ def available() -> tuple[bool, str]:
     if shutil.which("setpriv") is None:
         return False, "setpriv not installed"
     return True, "setpriv privilege-drop available"
+
+
+def id_owner(id_: int) -> str | None:
+    """Name the host account and/or group that use ``id_`` as uid / gid, or None
+    when neither exists. Looks the id up through the host's name service (local
+    files and any directory service it is joined to)."""
+    from nooa._platform import require_posix
+
+    require_posix("--sandbox drop")
+    import grp
+    import pwd
+
+    owners = []
+    try:
+        owners.append(f"user {pwd.getpwuid(id_).pw_name!r}")
+    except KeyError:
+        pass
+    try:
+        owners.append(f"group {grp.getgrgid(id_).gr_name!r}")
+    except KeyError:
+        pass
+    return ", ".join(owners) or None
+
+
+def derive_uid(run_name: str, base: int, count: int) -> int:
+    """A per-run agent id in ``[base, base + count)`` that is free as both uid and
+    gid on this host.
+
+    The start is a hash of ``run_name``, as before, so concurrent runs usually get
+    different ids. If an account or group already uses that id, the next ids in
+    the range are tried in order (wrapping round to ``base``), so the choice stays
+    deterministic. An agent that ran with a real account's id could read and write
+    that account's files. The id is not reserved: two runs can get the same one.
+    Raises ``NoFreeUidError`` when every id in the range is taken."""
+    start = int(hashlib.sha1(run_name.encode()).hexdigest(), 16) % count
+    for step in range(count):
+        candidate = base + (start + step) % count
+        if id_owner(candidate) is None:
+            return candidate
+    raise NoFreeUidError(
+        f"no free agent uid in {base}..{base + count - 1}: every id there belongs to "
+        "an account or group of this host. Pass --agent-uid to choose the id, or a "
+        "free range with --agent-uid-base / --agent-uid-count."
+    )
 
 
 def drop_prefix(uid: int, gid: int) -> list[str]:

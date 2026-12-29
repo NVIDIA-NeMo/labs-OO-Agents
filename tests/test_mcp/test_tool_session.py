@@ -38,6 +38,7 @@ from mcp.types import (
     CONNECTION_CLOSED,
     INTERNAL_ERROR,
     INVALID_REQUEST,
+    METHOD_NOT_FOUND,
     PARSE_ERROR,
     REQUEST_TIMEOUT,
     ErrorData,
@@ -47,12 +48,13 @@ from nooa.mcp import client as client_module
 from nooa.mcp import close_tool, release_tool
 from nooa.mcp import tool as tool_module
 from nooa.mcp.client import (
+    MCPSSEClient,
     MCPStdioClient,
     MCPStreamableHTTPClient,
     SessionExpired,
     SessionWatch,
 )
-from nooa.mcp.tool import MCPCallNotSent, MCPTool
+from nooa.mcp.tool import MCPCallNotSent, MCPCallOutcomeUnknown, MCPTool
 
 # --- a fake client with the SDK's failure behaviour ---------------------------------------------
 #
@@ -455,8 +457,9 @@ async def test_a_call_not_marked_read_only_whose_session_the_server_lost_is_not_
         await asyncio.wait_for(tool._call_tool("bump"), 5)
     assert str(raised.value) == (
         "MCP server 'server': the call to 'bump' failed (SessionExpired: the MCP server no longer "
-        "knows the session); its outcome is unknown, so it was not repeated. Check whether it "
-        "took effect before calling it again."
+        "knows the session); its outcome is unknown, so it was not repeated. The server is "
+        "probably still reachable: the next call opens a new session. Check whether it took "
+        "effect before calling it again."
     )
     assert client.opened == 1
     assert await asyncio.wait_for(tool._call_tool("bump"), 5) == "bump:1"
@@ -630,7 +633,7 @@ async def test_callers_waiting_on_one_opening_refused_with_401_share_one_refresh
     refused.gate = _Gate()
     rebuilt: list[_Client] = []
     release = _Gate()
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(refused)
 
     async def refresh():
         await asyncio.sleep(0.01 * (len(rebuilt) + 1))  # network round trips
@@ -639,7 +642,7 @@ async def test_callers_waiting_on_one_opening_refused_with_401_share_one_refresh
         rebuilt.append(client)
         return client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     calls = [asyncio.create_task(tool._call_tool("bump")) for _ in range(3)]
     await asyncio.sleep(0.01)
     refused.gate.set()
@@ -670,7 +673,7 @@ async def test_a_call_that_starts_while_a_refresh_runs_waits_for_it_and_uses_the
     refused.gate.set()
     rebuilt: list[_Client] = []
     refreshing, finish = _Gate(), _Gate()
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(refused)
 
     async def refresh():
         refreshing.set()
@@ -679,7 +682,7 @@ async def test_a_call_that_starts_while_a_refresh_runs_waits_for_it_and_uses_the
         rebuilt.append(client)
         return client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     first = asyncio.create_task(tool._call_tool("bump"))
     await asyncio.wait_for(refreshing.wait(), 2)
     late = asyncio.create_task(tool._call_tool("bump"))
@@ -697,14 +700,14 @@ async def test_an_opening_refused_after_the_client_was_replaced_opens_on_the_new
     refused = _RefusedAfterGate()
     refused.gate = _Gate()
     refreshes = 0
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(refused)
 
     async def refresh():
         nonlocal refreshes
         refreshes += 1
         return None
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     call = asyncio.create_task(tool._call_tool("bump"))
     await _until(lambda: refused.opened == 1)
     new = _Client()
@@ -763,7 +766,7 @@ async def test_a_call_that_waited_for_a_refresh_that_failed_fails_at_once_as_the
     refused.gate.set()
     refreshes = 0
     refreshing, finish = _Gate(), _Gate()
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(refused)
 
     async def refresh():
         nonlocal refreshes
@@ -772,7 +775,7 @@ async def test_a_call_that_waited_for_a_refresh_that_failed_fails_at_once_as_the
         await finish.wait()
         return None
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     first = asyncio.create_task(tool._call_tool("bump"))
     await asyncio.wait_for(refreshing.wait(), 2)
     late = asyncio.create_task(tool._call_tool("bump"))
@@ -860,8 +863,8 @@ async def test_a_sent_call_whose_session_died_is_not_resent_and_the_next_call_op
         await tool._call_tool("bump")
     assert str(raised.value) == (
         "MCP server 'server': the call to 'bump' failed (MCPError: Connection closed); its "
-        "outcome is unknown, so it was not repeated. Check whether it took effect before calling "
-        "it again."
+        "outcome is unknown, so it was not repeated. The server is probably still reachable: the "
+        "next call opens a new session. Check whether it took effect before calling it again."
     )
     assert client.opened == 1
     assert await tool._call_tool("bump") == "bump:1"
@@ -890,14 +893,14 @@ async def test_a_transport_failure_fails_the_call_in_flight_at_once_with_its_cau
 @pytest.mark.asyncio
 async def test_a_401_under_a_held_session_fails_the_call_and_does_not_send_it_again():
     client = _Client()
-    tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(client)
     refreshed = []
 
     async def refresh() -> bool:
         refreshed.append(True)
         return tool._client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     assert await tool._call_tool("bump") == "bump:1"
     client.script.append("hang")
     call = asyncio.create_task(tool._call_tool("bump"))
@@ -917,14 +920,14 @@ async def test_a_401_with_several_calls_in_flight_sends_none_of_them_again():
     # server. Which is which cannot be told, so no call is repeated, none refreshes the token, and
     # none is "refused": each may have run.
     client = _Client()
-    tool = _tool(client, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(client)
     refreshed = []
 
     async def refresh() -> bool:
         refreshed.append(True)
         return tool._client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     assert await tool._call_tool("bump") == "bump:1"
     client.script.extend(["hang", "hang"])
     first = asyncio.create_task(tool._call_tool("bump"))
@@ -1468,7 +1471,7 @@ async def test_a_call_to_an_http_server_that_restarted_fails_and_the_next_reconn
 async def test_an_http_401_in_the_middle_of_a_session_fails_and_the_next_opening_refreshes(
     http_server,
 ):
-    tool = _http_tool(http_server["url"], refresh_ctx={"server_url": http_server["url"]})
+    tool = _http_tool(http_server["url"])
     refreshed = []
 
     async def refresh() -> bool:
@@ -1476,7 +1479,7 @@ async def test_an_http_401_in_the_middle_of_a_session_fails_and_the_next_opening
         http_server["flag"].unlink()  # the new token is accepted
         return tool._client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     try:
         assert _number(await tool._call_tool("bump")) == 1
         http_server["flag"].write_text("")  # the token has expired
@@ -1851,6 +1854,7 @@ async def test_the_watch_sees_only_the_answer_after_the_auth_flow():
     ) as client:
         response = await client.post("https://example/mcp", content=_CALL)
     assert response.status_code == 200 and not watch.failed.done()
+    assert watch.refused == 1  # the 401 the auth flow took over, which a ping's deadline reads
 
 
 _CALL = b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"bump"}}'
@@ -1933,7 +1937,7 @@ def test_a_refresh_outlives_the_caller_that_started_it_and_serves_the_next(ends)
     # closes, or shuts down as ``asyncio.run`` does) neither strands nor cuts it off. The next
     # caller waits for the same refresh: one refresh, not two.
     good = _Client()
-    tool = _tool(_Refused401(), refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(_Refused401())
     started, finish = _Gate(), _Gate()
     refreshes = []
 
@@ -1943,7 +1947,7 @@ def test_a_refresh_outlives_the_caller_that_started_it_and_serves_the_next(ends)
         await finish.wait()
         return good
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
 
     async def gives_up() -> None:
         with pytest.raises(TimeoutError):
@@ -2173,12 +2177,13 @@ def test_event_loops_refused_together_share_one_token_refresh():
     class _Tool(MCPTool):
         refreshes = 0
 
-        async def _refresh_access_token(self):
-            type(self).refreshes += 1
-            await asyncio.sleep(0.5)
-            return good
+    async def refresh():
+        _Tool.refreshes += 1
+        await asyncio.sleep(0.5)
+        return good
 
-    tool = _Tool(_Refused(), "server", refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _Tool(_Refused(), "server")
+    tool._session_owner._refresh = refresh  # the owner's refresh hook
     start = threading.Barrier(2)
     # Close once both loops have their answers, or a slow loop's calls fail "closed while it
     # waited" (the close fails the calls still queued for the opening).
@@ -2393,7 +2398,7 @@ async def test_closing_the_tool_fails_the_calls_waiting_on_an_openings_refresh()
     refused.gate.set()
     rebuilt: list[_Client] = []
     refreshing, finish = _Gate(), _Gate()
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _tool(refused)
 
     async def refresh():
         refreshing.set()
@@ -2402,7 +2407,7 @@ async def test_closing_the_tool_fails_the_calls_waiting_on_an_openings_refresh()
         rebuilt.append(client)
         return client
 
-    tool._refresh_access_token = refresh
+    tool._session_owner._refresh = refresh
     first = asyncio.create_task(tool._call_tool("bump"))  # its opening got the 401
     await asyncio.wait_for(refreshing.wait(), 2)
     late = asyncio.create_task(tool._call_tool("bump"))  # waits for that refresh
@@ -2536,29 +2541,6 @@ async def test_a_close_waits_for_the_cleanup_of_a_cancelled_call():
         await calling
 
 
-@pytest.mark.asyncio
-async def test_a_shallow_copy_that_outlived_the_original_still_refreshes_the_token():
-    # The owner refreshed through the original alone: once it was collected, the copy's opening
-    # refused with 401 got the refusal instead of a refresh.
-    refused = _RefusedAfterGate()
-    refused.gate = _Gate()
-    refused.gate.set()
-    tool = _tool(refused, refresh_ctx={"server_url": "https://example/mcp"})
-    shallow = copy.copy(tool)
-    rebuilt: list[_Client] = []
-
-    async def refresh():
-        rebuilt.append(_Client())
-        return rebuilt[-1]
-
-    shallow._refresh_access_token = refresh
-    del tool
-    gc.collect()
-    assert await asyncio.wait_for(shallow._call_tool("bump"), 5) == "bump:1"
-    assert len(rebuilt) == 1
-    await close_tool(shallow)
-
-
 def test_a_read_only_call_answered_by_a_close_is_not_queued_again():
     # Its attempt ended with the session lost just before the close answered it: the retry was
     # queued for a call already answered, and the record kept the owner's thread alive.
@@ -2582,22 +2564,13 @@ async def test_a_tool_subclass_without_a_hash_is_tracked_by_identity():
             return isinstance(other, _Equal)
 
     assert _Equal.__hash__ is None
-    refused = _RefusedAfterGate()
-    refused.gate = _Gate()
-    refused.gate.set()
-    tool = _Equal(refused, "server", refresh_ctx={"server_url": "https://example/mcp"})
+    tool = _Equal(_Client(), "server")
     shallow = copy.copy(tool)
     assert len(_owner(tool)._tools) == 2  # equal, still two users
-    rebuilt: list[_Client] = []
-
-    async def refresh():
-        rebuilt.append(_Client())
-        return rebuilt[-1]
-
-    shallow._refresh_access_token = refresh
-    tool._refresh_access_token = refresh
     assert await asyncio.wait_for(shallow._call_tool("bump"), 5) == "bump:1"
-    assert len(rebuilt) == 1
+    del tool
+    gc.collect()
+    assert len(_owner(shallow)._tools) == 1  # the collected one by identity, not by equality
     await close_tool(shallow)
 
 
@@ -2672,3 +2645,476 @@ async def test_a_stdio_call_that_times_out_fails_alone_and_the_process_goes_on(t
         assert await tool._call_tool("pid") == first  # the same process, so the same session
     finally:
         await close_tool(tool)
+
+
+# --- an idle session: pinged before a call, and a stream that dropped -------------------------
+
+_COUNTER_SSE = """
+import os
+import sys
+
+from mcp.server.mcpserver import MCPServer
+
+app = MCPServer("counter")
+count = 0
+
+
+@app.tool()
+def bump() -> int:
+    global count
+    count += 1
+    return count
+
+
+app.run(transport="sse", host="127.0.0.1", port=int(sys.argv[1]))
+"""
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_sse_stream_dropped_while_idle_is_replaced_before_the_next_call(
+    tmp_path, monkeypatch
+):
+    # The SDK's SSE transport notices a dropped stream (its reader ends) but tells nobody: the
+    # next call failed at once with "Connection closed", its outcome unknown. The session is idle,
+    # so the next call pings it first, finds it dropped, and goes to a new session.
+    monkeypatch.setattr(tool_module, "_IDLE_PING_SECONDS", 0.2)
+    monkeypatch.setattr(tool_module, "_PING_SECONDS", 5.0)
+    script = tmp_path / "counter_sse.py"
+    script.write_text(_COUNTER_SSE)
+    port = _free_port()
+    process = _start_http(script, port, "-")
+    tool = MCPTool(MCPSSEClient(f"http://127.0.0.1:{port}/sse"), "counter")
+    try:
+        assert _number(await tool._call_tool("bump")) == 1
+        process.kill()  # the stream drops; the server is back at once on the same address
+        process.wait()
+        process = _start_http(script, port, "-")
+        await asyncio.sleep(0.3)  # idle
+        assert _number(await asyncio.wait_for(tool._call_tool("bump"), 10)) == 1  # a new session
+    finally:
+        await close_tool(tool)
+        process.kill()
+        process.wait()
+
+
+class _Pinged(_Session):
+    """Answers pings; ``client.pings`` says what the next pings do, as ``script`` for calls."""
+
+    pinged = 0
+
+    async def send_ping(self):
+        type(self).pinged += 1
+        step = self.client.pings.pop(0) if self.client.pings else None
+        if step == "hang":
+            await asyncio.Event().wait()
+        if isinstance(step, dict):  # {"refused": 401s the auth flow took over, "cleanup": gate}
+            self.refused = getattr(self, "refused", 0) + step.get("refused", 0)
+            try:
+                # No answer, or one once the gate opens (a person signed in).
+                await (step["answer"].wait() if "answer" in step else asyncio.Event().wait())
+                return
+            except asyncio.CancelledError:
+                self.client.pings_cancelled += 1
+                if step.get("cleanup") is not None:
+                    await step["cleanup"].wait()  # the adapter's cleanup, slow to end
+                self.client.pings_cleaned += 1
+                raise
+        if isinstance(step, tuple):  # (gate, error or None): answer once the gate opens
+            gate, step = step
+            await gate.wait()
+        if isinstance(step, BaseException):
+            raise step
+
+
+class _PingedClient(_Client):
+    """Sessions that answer pings (``pings``); a session's teardown waits for ``teardown``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.session_class = type("_Counted", (_Pinged,), {"pinged": 0})
+        self.pings: list[object] = []
+        self.teardown: _Gate | None = None
+        self.pings_cancelled = 0
+        self.pings_cleaned = 0
+
+    @asynccontextmanager
+    async def connect_to_server(self):
+        async with super().connect_to_server() as session:
+            # What ``SessionWatch.attach`` puts on a session: the 401s its auth flow took over.
+            session.nooa_refusals = lambda: getattr(session, "refused", 0)
+            try:
+                yield session
+            finally:
+                if self.teardown is not None:
+                    await self.teardown.wait()  # the SDK's teardown, slow to end
+
+
+def _pinged(client: _PingedClient) -> int:
+    return client.session_class.pinged
+
+
+async def _idle(monkeypatch, seconds: float = 0.05) -> None:
+    """Make the sessions open now idle: the next call pings its session first."""
+    monkeypatch.setattr(tool_module, "_IDLE_PING_SECONDS", seconds)
+    await asyncio.sleep(2 * seconds)
+
+
+@pytest.mark.asyncio
+async def test_a_session_in_use_is_not_pinged(monkeypatch):
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    assert await tool._call_tool("bump") == "bump:2"  # used just now: not idle
+    gate = _Gate()
+    client.script.append(gate)
+    first = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.sessions[0].calls == 3)
+    await _idle(monkeypatch)  # long enough, but a call is in flight
+    assert _pinged(client) == 0  # no ping of its own: only a call to an idle session pings it
+    gate.set()
+    assert await first == "bump:3"
+    assert _pinged(client) == 0
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_call_to_an_idle_session_pings_it_first_and_goes_to_it_when_it_answers(
+    monkeypatch,
+):
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    assert await tool._call_tool("bump") == "bump:2"  # the same session
+    assert _pinged(client) == 1
+    # A call while another is in flight: the session is not idle, so it is not pinged.
+    gate = _Gate()
+    await _idle(monkeypatch)
+    client.script.append(gate)
+    first = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.sessions[0].calls == 3)
+    monkeypatch.setattr(tool_module, "_IDLE_PING_SECONDS", -1.0)  # idle at once, but for calls
+    assert await tool._call_tool("bump") == "bump:4"
+    assert _pinged(client) == 2
+    gate.set()
+    assert await first == "bump:3"
+    assert (client.opened, client.open_now) == (1, 1)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [MCPError(CONNECTION_CLOSED, "Connection closed"), anyio.BrokenResourceError()],
+    ids=["connection-closed", "broken-stream"],
+)
+async def test_a_failed_ping_ends_the_idle_session_and_the_call_goes_to_a_new_one(
+    monkeypatch, caplog, failure
+):
+    # The call was not sent on the old session: it goes once, to the new one (no resend, #740).
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    client.pings.append(failure)
+    with caplog.at_level("WARNING", logger="nooa.mcp.tool"):
+        assert await tool._call_tool("bump") == "bump:1"  # sent on a new session only
+    assert client.opened == 2 and client.sessions[0].calls == 1
+    assert any(
+        r.levelname == "WARNING"
+        and "'server'" in r.getMessage()
+        and "replaces it" in r.getMessage()
+        for r in caplog.records
+    )
+    await _until(lambda: client.open_now == 1)  # the old session was let go
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "silence",
+    ["hang", MCPError(REQUEST_TIMEOUT, "Timed out while waiting for response to ClientRequest")],
+    ids=["owner-deadline", "sdk-timeout"],
+)
+async def test_a_ping_without_an_answer_keeps_the_session_and_the_calls_go_out_on_it(
+    monkeypatch, caplog, silence
+):
+    # A busy server is alive: the calls go out on the same session, under their own timeout.
+    monkeypatch.setattr(tool_module, "_PING_SECONDS", 0.05)
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    client.pings.append(silence)
+    with caplog.at_level("WARNING", logger="nooa.mcp.tool"):
+        calls = [tool._call_tool("bump") for _ in range(2)]
+        assert sorted(await asyncio.wait_for(asyncio.gather(*calls), 2)) == ["bump:2", "bump:3"]
+    assert (client.opened, client.open_now) == (1, 1)
+    assert any(
+        r.levelname == "WARNING" and "'server'" in r.getMessage() and "kept" in r.getMessage()
+        for r in caplog.records
+    )
+    await close_tool(tool)
+    assert client.open_now == 0
+
+
+class _StdioPinged(_PingedClient):
+    transport = "stdio"
+
+
+@pytest.mark.asyncio
+async def test_a_stdio_session_is_never_pinged(monkeypatch):
+    # A dead process shows as end of stream ("Connection closed"): no ping is needed to see it.
+    client = _StdioPinged()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    assert await tool._call_tool("bump") == "bump:2"
+    assert _pinged(client) == 0
+    await close_tool(tool)
+
+
+class _SSEPinged(_PingedClient):
+    transport = "sse"
+
+
+@pytest.mark.asyncio
+async def test_an_idle_sse_session_is_pinged_in_the_background_until_it_is_closed(monkeypatch):
+    monkeypatch.setattr(tool_module, "_KEEPALIVE_SECONDS", 0.05)
+    client = _SSEPinged()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _until(lambda: _pinged(client) >= 3)  # with no call: in the background, repeatedly
+    client.pings.append("hang")  # a ping without an answer keeps the session
+    monkeypatch.setattr(tool_module, "_PING_SECONDS", 0.05)
+    count = _pinged(client)
+    await _until(lambda: _pinged(client) >= count + 2)
+    assert (client.opened, client.open_now) == (1, 1)
+    owner = _owner(tool)
+    await close_tool(tool)
+    assert client.open_now == 0 and not owner._pings and owner.thread is None
+    count = _pinged(client)
+    await asyncio.sleep(0.2)
+    assert _pinged(client) == count  # no ping after the close
+
+
+@pytest.mark.asyncio
+async def test_a_background_ping_that_finds_the_sse_session_gone_replaces_it(monkeypatch, caplog):
+    monkeypatch.setattr(tool_module, "_KEEPALIVE_SECONDS", 0.05)
+    client = _SSEPinged()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.pings.append(MCPError(CONNECTION_CLOSED, "Connection closed"))
+    with caplog.at_level("WARNING", logger="nooa.mcp.tool"):
+        await _until(lambda: client.open_now == 0)  # drained with no call waiting
+    assert any(
+        "'server'" in r.getMessage() and "replaces it" in r.getMessage() for r in caplog.records
+    )
+    assert await tool._call_tool("bump") == "bump:1"  # a new session
+    assert client.opened == 2
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True], ids=["answered", "failed"])
+async def test_calls_that_arrive_during_an_idle_ping_wait_for_it(monkeypatch, fails):
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    ping = _Gate()
+    client.pings.append((ping, MCPError(CONNECTION_CLOSED, "Connection closed") if fails else None))
+    calls = [asyncio.create_task(tool._call_tool("bump")) for _ in range(3)]
+    await _until(lambda: _pinged(client) == 1)
+    await asyncio.sleep(0.05)
+    assert client.sessions[0].calls == 1  # none was sent while the ping was pending
+    ping.set()
+    results = sorted(await asyncio.gather(*calls))
+    assert _pinged(client) == 1  # one ping for all of them
+    if fails:
+        assert results == ["bump:1", "bump:2", "bump:3"]  # all on the new session
+        assert client.opened == 2 and client.sessions[0].calls == 1
+    else:
+        assert results == ["bump:2", "bump:3", "bump:4"]
+        assert client.opened == 1
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_calls_after_a_failed_ping_go_to_a_new_session_while_the_old_one_tears_down(
+    monkeypatch,
+):
+    # The owner stops routing calls to a session whose ping failed at once, before its teardown
+    # (held here) has ended and reported it left: no call goes to it, none fails outcome unknown.
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    client.teardown = _Gate()
+    client.pings.append(anyio.BrokenResourceError())
+    first = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.opened == 2)
+    monkeypatch.setattr(tool_module, "_IDLE_PING_SECONDS", 60.0)
+    results = await asyncio.gather(first, *(tool._call_tool("bump") for _ in range(3)))
+    assert sorted(results) == ["bump:1", "bump:2", "bump:3", "bump:4"]
+    assert client.sessions[0].calls == 1 and client.sessions[1].calls == 4
+    assert client.open_now == 2  # the old session's teardown still runs
+    client.teardown.set()
+    await _until(lambda: client.open_now == 1)
+    assert await tool._call_tool("bump") == "bump:5"
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_answers_ping_with_an_error_keeps_its_session(monkeypatch):
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    for number in (2, 3):
+        await _idle(monkeypatch)
+        client.pings.append(_answer(METHOD_NOT_FOUND, "Method not found"))
+        assert await tool._call_tool("bump") == f"bump:{number}"  # the same session
+    assert _pinged(client) == 2
+    assert (client.opened, client.open_now) == (1, 1)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_closing_the_tool_during_an_idle_ping_fails_the_waiting_call_as_not_sent(
+    monkeypatch,
+):
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    client.pings.append("hang")
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: _pinged(client) == 1)
+    await close_tool(tool)
+    with pytest.raises(MCPCallNotSent, match="closed while it was pinged"):
+        await call
+    assert client.open_now == 0 and client.sessions[0].calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_ping_past_its_deadline_moves_the_calls_on_and_a_close_waits_for_its_cleanup(
+    monkeypatch,
+):
+    # The owner gives up on the ping at its deadline: the call goes out on the same session at
+    # once, though the ping's cancellation cleanup (held here) has not ended; the close waits.
+    monkeypatch.setattr(tool_module, "_PING_SECONDS", 0.05)
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    cleanup = _Gate()
+    client.pings.append({"cleanup": cleanup})
+    assert await asyncio.wait_for(tool._call_tool("bump"), 2) == "bump:2"  # the same session
+    assert client.opened == 1
+    assert client.pings_cancelled == 1 and client.pings_cleaned == 0  # still cleaning up
+    close = asyncio.create_task(close_tool(tool))
+    await asyncio.sleep(0.1)
+    assert not close.done()  # nothing of the tool may run once its close returns
+    cleanup.set()
+    await asyncio.wait_for(close, 2)
+    assert client.pings_cleaned == 1 and client.open_now == 0
+
+
+@pytest.mark.asyncio
+async def test_a_close_during_an_idle_ping_waits_for_the_pings_cleanup(monkeypatch):
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    cleanup = _Gate()
+    client.pings.append({"cleanup": cleanup})
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: _pinged(client) == 1)
+    close = asyncio.create_task(close_tool(tool))
+    with pytest.raises(MCPCallNotSent, match="closed while it was pinged"):
+        await call
+    await _until(lambda: client.pings_cancelled == 1)
+    await asyncio.sleep(0.1)
+    assert not close.done()
+    cleanup.set()
+    await asyncio.wait_for(close, 2)
+    assert client.pings_cleaned == 1 and client.sessions[0].calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_ping_whose_401_the_auth_flow_took_over_has_no_deadline(monkeypatch):
+    # The client's auth flow handles a 401 to the ping (a refresh, perhaps a person signing in):
+    # the ping's deadline does not cut it, and the call waits for its answer.
+    monkeypatch.setattr(tool_module, "_PING_SECONDS", 0.05)
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    signed_in = _Gate()
+    client.pings.append({"refused": 1, "answer": signed_in})
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await asyncio.sleep(0.3)  # well past the ping's deadline
+    assert not call.done() and client.opened == 1 and client.pings_cancelled == 0
+    signed_in.set()
+    assert await asyncio.wait_for(call, 2) == "bump:2"  # the same session
+    assert (client.opened, client.open_now) == (1, 1)
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_a_ping_nobody_waits_for_stops_and_the_session_stays(monkeypatch):
+    # Its only caller gave up: the ping stops (it may wait for a sign-in), the session is kept,
+    # and the next call pings it again.
+    client = _PingedClient()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    await _idle(monkeypatch)
+    client.pings.append({"refused": 1})
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: _pinged(client) == 1)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    await _until(lambda: client.pings_cleaned == 1)
+    await asyncio.sleep(2 * tool_module._IDLE_PING_SECONDS)
+    assert await tool._call_tool("bump") == "bump:2"  # the same session, pinged once more
+    assert _pinged(client) == 2
+    assert (client.opened, client.open_now) == (1, 1)
+    await close_tool(tool)
+
+
+# --- what an unknown outcome says: "probably still reachable" only when the session broke --------
+
+_REACHABLE = "The server is probably still reachable"
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_outcome_says_the_server_is_probably_reachable_when_the_session_broke():
+    client = _Client()
+    tool = _tool(client)
+    assert await tool._call_tool("bump") == "bump:1"
+    client.script.append("connection-closed")
+    with pytest.raises(MCPCallOutcomeUnknown, match=_REACHABLE):
+        await tool._call_tool("bump")
+    await close_tool(tool)
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_outcome_whose_session_did_not_end_does_not_say_it_is_reachable():
+    client = _Client()
+    tool = _tool(client)
+    client.script += ["timed-out", "hang"]
+    with pytest.raises(MCPCallOutcomeUnknown, match="timed out") as timed_out:
+        await tool._call_tool("bump")  # the session goes on
+    call = asyncio.create_task(tool._call_tool("bump"))
+    await _until(lambda: client.sessions[0].calls == 2)
+    await close_tool(tool)
+    with pytest.raises(MCPCallOutcomeUnknown, match="closed during the call") as closed:
+        await call
+    cancelled = MCPCallOutcomeUnknown("server", "bump", "it was cancelled")
+    for error in (timed_out.value, closed.value, cancelled):
+        assert _REACHABLE not in str(error)
+        assert str(error).endswith(
+            "its outcome is unknown, so it was not repeated. Check whether it took effect "
+            "before calling it again."
+        )
