@@ -50,8 +50,9 @@ def test_find_lists_the_adapters_the_endpoint_speaks():
         "openai-chat",
         "openai-responses",
         "anthropic-messages",
+        "google-genai",
     ]
-    assert [len(b) for b in bodies.values()] == [1, 1, 1]
+    assert [len(b) for b in bodies.values()] == [1, 1, 1, 1]
 
 
 def test_find_with_nothing_working_is_not_ok_and_a_refused_key_fails_that_adapter():

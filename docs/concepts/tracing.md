@@ -115,9 +115,9 @@ debugging latency, retries, tool calls, generated code, and control flow.
 
 ## Diagnose compaction and archived-event reads
 
-Ordinary traces show executed code and model calls. To follow successful
-compactions and the original events returned by the public EventsApi, opt in
-around a finite unit of work:
+Ordinary traces show executed code, model calls, and when history was compacted.
+To follow which events each compaction archived and which of them the public
+EventsApi returned later, opt in around a finite unit of work:
 
 ```python
 from nooa.tracing import context_diagnostics, enable_tracing, exporters, flush_traces

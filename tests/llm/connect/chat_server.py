@@ -5,7 +5,7 @@
 ``chat_endpoint`` serves an OpenAI-compatible Chat Completions server
 through the adapters' own HTTP clients (the native adapters' rows get mock
 transports; see ``tests/llm/connect/plugin_http.py``). The Responses and
-Anthropic adapters get 404, as from a server that only speaks Chat. No
+Anthropic and Gemini adapters get 404, as from a server that only speaks Chat. No
 socket is opened.
 """
 
@@ -82,6 +82,7 @@ def chat_endpoint(handler=None) -> Iterator[dict[str, list]]:
         "openai-chat": (handler or chat_handler(), httpx),
         "openai-responses": (missing(), httpx),
         "anthropic-messages": (missing(httpx2), httpx2),
+        "google-genai": (missing(httpx2), httpx2),
     }
     with contextlib.ExitStack() as stack:
         yield {

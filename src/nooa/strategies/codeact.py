@@ -2235,122 +2235,41 @@ Standard Python builtins and agent instance (`self`) are available."""
             ),
         )
 
-        # Check if return_result() was called inline (signals task completion)
+        # A cell finishes the call in one of two forms: it calls return_result(...)
+        # inline, or it ends with an explicit `return x` whose value fits the
+        # return type (a bare expression or a mismatching value stays an
+        # ordinary cell value). Both forms are the same finish attempt: one
+        # handler validates the value and runs the postconditions.
+        finish: tuple[dict[str, Any], str] | None = None
         if result.signal and isinstance(result.signal, _ReturnResultSignal):
             logger.debug("[CODEACT] Detected inline return_result() call")
-
-            # Validate the return_result (called inline within execute_python, not as separate tool)
-            try:
-                validated, validation_error = self._handle_return_result(
-                    runtime,
-                    result.signal.result,  # Extract the result dict from the signal
-                    return_type,
-                    session,
-                    call,
-                )
-            except GenerationError:
-                # _handle_return_result raises GenerationError when validation
-                # fails AND session is exhausted. Ensure the ToolCallEvent has
-                # an error result before re-raising so the event is never left
-                # with result=None in the DB.
-                runtime.event_manager.update(
-                    tool_call_event_id,
-                    result=ToolResult(
-                        tool_call_id=tool_call.id,
-                        content="return_result validation failed (session exhausted).",
-                        result_status=ResultStatus.ERROR,
-                    ),
-                )
-                raise
-
-            if validation_error:
-                # Update result to reflect validation failure
-                runtime.event_manager.update(
-                    tool_call_event_id,
-                    result=ToolResult(
-                        tool_call_id=tool_call.id,
-                        content="status: error",
-                        result_status=ResultStatus.ERROR,
-                    ),
-                )
-
-            error_text = self._format_execution_error(runtime, result, code)
-            stderr = result.stderr
-            if validation_error:
-                stderr = (
-                    f"{stderr}\nreturn_result validation error: {validation_error}"
-                    if stderr
-                    else f"return_result validation error: {validation_error}"
-                )
-
-            runtime.event_manager.add(
-                PythonOutput(
-                    tool_call_id=tool_call.id,
-                    execution_count=execution_count,
-                    stdout=result.stdout,
-                    stderr=stderr,
-                    error=error_text,
-                    # The trace-only completion marker is not replayed. Keep the
-                    # accepted value on this real execution output for later turns.
-                    value=validated if validation_error is None else None,
-                    explicit_return=result.explicit_return,
-                    execution_status=ResultStatus.ERROR if validation_error else final_status,
-                    images=result.images,
-                )
+            finish = (result.signal.result, "return_result")
+        elif (
+            result.explicit_return
+            and result.has_return
+            and not result.error
+            and (fit := self._fitting_return_value(result.returned_value, return_type, method_name))
+        ):
+            logger.debug("[CODEACT] Detected explicit return statement - finishing the call")
+            # Hand over the value as validated, not the cell's object: validating
+            # consumes single-use values (iterators, generators), so the cell's
+            # object may be empty by now. The handler must not validate it
+            # again: a validator that changes the value would apply twice.
+            finish = ({"result": fit[0]}, "return")
+        if finish is not None:
+            return self._finish_cell(
+                runtime,
+                result,
+                code,
+                finish,
+                return_type=return_type,
+                session=session,
+                call=call,
+                tool_call=tool_call,
+                tool_call_event_id=tool_call_event_id,
+                execution_count=execution_count,
+                final_status=final_status,
             )
-
-            if validation_error is None:
-                # Success! Return special tuple to signal completion.
-                # Emit a synthetic return_result ToolCallEvent so the final
-                # answer appears in the trajectory (otherwise the inline
-                # path leaves no trace of the value).  Mirrors PredictStrategy's
-                # append-only synthetic tool-call pattern.
-                self._emit_synthetic_inline_return(runtime, validated)
-                logger.info("[CODEACT] Task completed successfully via inline return_result()")
-                return ("TASK_COMPLETE", validated)
-
-            # Validation failed - error included in PythonOutput
-            return None
-
-        # Check if code used an explicit Python `return` statement with a value that matches
-        # expected type. This handles the case where the LLM uses `return {...}` instead of
-        # `return_result(...)`. We only auto-complete for EXPLICIT returns, not bare expressions.
-        if result.explicit_return and result.has_return and not result.error:
-            logger.debug(
-                "[CODEACT] Detected explicit return statement - attempting auto-completion"
-            )
-            try:
-                success, validated = self._try_validate_return_value(
-                    result.returned_value,
-                    return_type,
-                    method_name,
-                )
-                if success:
-                    # Add execution output event
-                    runtime.event_manager.add(
-                        PythonOutput(
-                            tool_call_id=tool_call.id,
-                            execution_count=execution_count,
-                            stdout=result.stdout,
-                            stderr=result.stderr,
-                            value=result.returned_value,
-                            explicit_return=result.explicit_return,
-                            execution_status=ResultStatus.COMPLETE,
-                            images=result.images,
-                        )
-                    )
-                    get_harness_metrics().explicit_return_completed()
-                    # Record a trace-only completion marker. Both CodeAct variants
-                    # omit this marker from provider replay: it was not an LLM call.
-                    self._emit_synthetic_inline_return(runtime, validated)
-                    logger.info("[CODEACT] Auto-completed task from explicit return statement")
-                    return ("TASK_COMPLETE", validated)
-                # Validation failed - continue with normal flow
-                logger.debug(
-                    "[CODEACT] Auto-completion validation failed (type mismatch), continuing loop"
-                )
-            except Exception as e:
-                logger.debug(f"[CODEACT] Auto-completion validation error: {e}, continuing loop")
 
         # Note: Bare expressions (IPython-style) are shown as "Out[n]:" but do NOT auto-complete.
         # Only explicit `return x` statements can auto-complete the task.
@@ -2386,6 +2305,128 @@ Standard Python builtins and agent instance (`self`) are available."""
         )
 
         return result
+
+    def _fitting_return_value(
+        self, value: Any, return_type: Any, method_name: str
+    ) -> tuple[Any] | None:
+        """The validated value of a cell's `return x`, in a 1-tuple, if it fits the return type.
+
+        None when it does not fit: the cell's value is then an ordinary cell value.
+        """
+        try:
+            fits, validated = self._try_validate_return_value(value, return_type, method_name)
+        except Exception as e:
+            logger.debug(f"[CODEACT] Explicit return validation error: {e}, continuing loop")
+            return None
+        return (validated,) if fits else None
+
+    def _finish_cell(
+        self,
+        runtime: RuntimeServices,
+        result: Any,
+        code: str,
+        finish: tuple[dict[str, Any], str],
+        *,
+        return_type: Any,
+        session: CodeActSession,
+        call: Any,
+        tool_call: Any,
+        tool_call_event_id: Any,
+        execution_count: int,
+        final_status: ResultStatus,
+    ) -> tuple[str, Any] | None:
+        """Handle a cell that tries to finish the call; the one completion path of a cell.
+
+        ``finish`` is the return_result arguments and the form's label
+        (``return_result`` inline, or ``return`` for an explicit `return x`).
+        Returns ``("TASK_COMPLETE", value)`` when the value is accepted, None when
+        it is rejected (the model can retry); raises once the retries are used up.
+
+        The cell's receipt keeps its text (nested agent calls may have seen it):
+        a rejection changes only its status. The cell's PythonOutput is always
+        recorded, also before the exhaustion error is raised. Its value is the
+        accepted value as validated (a coerced value replaces the one the cell
+        gave) and nothing when the value is rejected: the error says why.
+        """
+        args, label = finish
+        exhausted: GenerationError | None = None
+        try:
+            validated, validation_error = self._handle_return_result(
+                runtime, args, return_type, session, call, prevalidated=label == "return"
+            )
+        except GenerationError as error:  # record the cell's output, then raise
+            validated, validation_error, exhausted = None, str(error), error
+        except asyncio.CancelledError:
+            # A cancel while the value is checked (a postcondition) ends the
+            # call: the cell ran, so its output is kept, as for a cell cancelled
+            # while it runs (``_record_cancelled_cell``). The cell ran to its
+            # end, so its output is the whole result; the receipt is not
+            # rewritten. ``_execute_code`` has returned, so it records nothing.
+            try:
+                runtime.event_manager.add(
+                    PythonOutput(
+                        tool_call_id=tool_call.id,
+                        execution_count=execution_count,
+                        stdout=result.stdout,
+                        stderr=result.stderr,
+                        execution_status=ResultStatus.CANCELLED,
+                        images=result.images,
+                    )
+                )
+            except Exception:
+                logger.exception(
+                    "Could not record cancelled cell %s; re-raising the cancel", tool_call.id
+                )
+            raise
+
+        if validation_error is not None:
+            runtime.event_manager.update(
+                tool_call_event_id,
+                result=ToolResult(
+                    tool_call_id=tool_call.id,
+                    content=_EXECUTE_PYTHON_RECEIPT,
+                    result_status=ResultStatus.ERROR,
+                ),
+            )
+
+        stderr = result.stderr
+        if validation_error is not None:
+            note = f"{label} validation error: {validation_error}"
+            stderr = f"{stderr}\n{note}" if stderr else note
+
+        runtime.event_manager.add(
+            PythonOutput(
+                tool_call_id=tool_call.id,
+                execution_count=execution_count,
+                stdout=result.stdout,
+                stderr=stderr,
+                error=self._format_execution_error(runtime, result, code),
+                # The trace-only completion marker is not replayed. Keep the
+                # accepted value on this real execution output for later turns.
+                value=validated if validation_error is None else None,
+                explicit_return=result.explicit_return,
+                execution_status=ResultStatus.ERROR if validation_error else final_status,
+                images=result.images,
+            )
+        )
+
+        if exhausted is not None:
+            raise exhausted
+        if validation_error is not None:
+            return None
+
+        if label == "return":
+            get_harness_metrics().explicit_return_completed()
+        # Record a trace-only completion marker so the final answer appears in
+        # the trajectory. Both CodeAct variants omit it from provider replay:
+        # it was not an LLM call. The value is already accepted: a marker that
+        # cannot be recorded must not fail the call.
+        try:
+            self._emit_synthetic_inline_return(runtime, validated)
+        except Exception:
+            logger.warning("[CODEACT] Could not record the completion marker", exc_info=True)
+        logger.info(f"[CODEACT] Task completed via {label} in a cell")
+        return ("TASK_COMPLETE", validated)
 
     @staticmethod
     def _record_cancelled_cell(
@@ -2438,12 +2479,18 @@ Standard Python builtins and agent instance (`self`) are available."""
         call: Any,
         *,
         form: ReturnForm = "cell",
+        prevalidated: bool = False,
     ) -> tuple[Any, str | None]:
         """Validate return_result arguments and return the result.
 
         ``form``: how the call was made (``return_call_hint``): ``cell``, a
         direct ``return_result`` ``tool`` call (JSON arguments), or an ``alias``
         provider call taken as the cell builtin (there is no such tool).
+
+        ``prevalidated``: ``args["result"]`` was already validated against the
+        return type (a cell's `return x`); it is taken as is, without
+        normalization or a second validation. Hooks, the None return type and
+        the postconditions run as for any other call.
 
         Pure validation - does NOT update ToolCallEvent.result. Caller is responsible
         for updating the ToolCallEvent with the result when return_result is called
@@ -2492,88 +2539,101 @@ Standard Python builtins and agent instance (`self`) are available."""
                 run_postconditions(runtime.agent, None, call, self.config.postconditions)
                 return (None, None)  # Success - return None
 
-            # Normalize args to always have "result" key
-            # ── Return result normalization ──────────────────────────
-            # Intercept point: normalizes return_result args before
-            # Pydantic validation. Handles args wrapping, GPT-4o
-            # double-quote fix, variable ref resolution, JSON parsing.
-            # Consider making extensible in the future.
-
-            # Be flexible: accept both return_result(result=...) and return_result(field1=..., field2=...)
-            if "result" not in args and len(args) > 0:
-                # LLM passed direct fields (e.g., sum=100, mean=20)
-                # Wrap them as the result value
-                get_harness_metrics().args_normalized()
-                normalized_args = {"result": args}
-            else:
-                # Already has "result" key, use as-is
+            if prevalidated:
+                # A cell's `return x`: the value was validated to decide that
+                # it finishes the call. Validating it again would apply
+                # non-idempotent validators twice.
                 normalized_args = args
+                validated = args.get("result")
+            else:
+                # Normalize args to always have "result" key
+                # ── Return result normalization ──────────────────────────
+                # Intercept point: normalizes return_result args before
+                # Pydantic validation. Handles args wrapping, GPT-4o
+                # double-quote fix, variable ref resolution, JSON parsing.
+                # Consider making extensible in the future.
 
-            # Fix GPT-4o-mini double-quoting bug: LLM sometimes wraps string in extra quotes
-            # with escaped newlines. Detect and unwrap: "\"code\\n\"" -> "code\n"
-            # Safe because legitimate code never starts/ends with " AND contains \\n
-            if "result" in normalized_args and isinstance(normalized_args["result"], str):
-                result_val = normalized_args["result"]
-                if result_val.startswith('"') and result_val.endswith('"') and "\\n" in result_val:
-                    # Unwrap the extra quotes and decode escaped characters
-                    get_harness_metrics().gpt4o_double_quote_fix(result_val)
-                    normalized_args["result"] = result_val[1:-1].encode().decode("unicode_escape")
-
-            # Create wrapper model: class ReturnResultModel(BaseModel): result: T
-            # For non-Pydantic types (e.g. pd.DataFrame), falls back to Any in the model
-            ReturnResultModel, is_pydantic_validated = self._create_return_model(
-                return_type, method_name
-            )
-
-            # Handle case where LLM passes a string instead of actual object.
-            # Don't transform if the expected return type IS str — the string should stay as-is.
-            if (
-                "result" in normalized_args
-                and isinstance(normalized_args["result"], str)
-                and return_type is not str
-            ):
-                result_str = normalized_args["result"]
-                # Variable reference resolution: the LLM sometimes calls return_result
-                # as a tool with a variable name (e.g. {"result": "results"}) instead of
-                # calling return_result(results) from within execute_python code.
-                # Resolve the variable from the session namespace if it exists.
-                if result_str.isidentifier() and result_str in session.session_locals:
-                    get_harness_metrics().variable_ref_resolved(result_str)
-                    logger.debug(
-                        "[CODEACT] Resolved variable reference %r from session locals "
-                        "in return_result tool call",
-                        result_str,
-                    )
-                    normalized_args["result"] = session.session_locals[result_str]
+                # Be flexible: accept both return_result(result=...) and return_result(field1=..., field2=...)
+                if "result" not in args and len(args) > 0:
+                    # LLM passed direct fields (e.g., sum=100, mean=20)
+                    # Wrap them as the result value
+                    get_harness_metrics().args_normalized()
+                    normalized_args = {"result": args}
                 else:
-                    parsed = self._maybe_parse_json_string(result_str)
-                    if parsed is not result_str:
-                        normalized_args["result"] = parsed
-                    else:
-                        # Constructor-call coercion: if the string looks like a Python
-                        # constructor call (e.g. "Answer(answer=1, reason='...')"), eval it
-                        # in the session namespace where the type is available.
-                        coerced = self._maybe_eval_constructor_string(
-                            result_str, return_type, session
+                    # Already has "result" key, use as-is
+                    normalized_args = args
+
+                # Fix GPT-4o-mini double-quoting bug: LLM sometimes wraps string in extra quotes
+                # with escaped newlines. Detect and unwrap: "\"code\\n\"" -> "code\n"
+                # Safe because legitimate code never starts/ends with " AND contains \\n
+                if "result" in normalized_args and isinstance(normalized_args["result"], str):
+                    result_val = normalized_args["result"]
+                    if (
+                        result_val.startswith('"')
+                        and result_val.endswith('"')
+                        and "\\n" in result_val
+                    ):
+                        # Unwrap the extra quotes and decode escaped characters
+                        get_harness_metrics().gpt4o_double_quote_fix(result_val)
+                        normalized_args["result"] = (
+                            result_val[1:-1].encode().decode("unicode_escape")
                         )
-                        normalized_args["result"] = coerced
 
-            # Validate using Pydantic
-            validated_model = ReturnResultModel(**normalized_args)
-            validated = getattr(validated_model, "result")  # noqa: B009
+                # Create wrapper model: class ReturnResultModel(BaseModel): result: T
+                # For non-Pydantic types (e.g. pd.DataFrame), falls back to Any in the model
+                ReturnResultModel, is_pydantic_validated = self._create_return_model(
+                    return_type, method_name
+                )
 
-            # For non-Pydantic types, Pydantic accepted Any — do isinstance check.
-            # Unwrap Annotated[T, ...] first; isinstance() can't take Annotated as 2nd arg.
-            if not is_pydantic_validated and validated is not None:
-                base_type, _ = self._extract_annotated_description(return_type)
-                if not isinstance(validated, base_type):
-                    type_name = getattr(base_type, "__name__", str(base_type))
-                    raise TypeError(
-                        f"Expected an instance of {type_name}, "
-                        f"but got {type(validated).__name__}.\n"
-                        f"Hint: Use {self._python_tool_name()}() to construct the {type_name} object, "
-                        f"then call return_result(variable) from within the code."
-                    )
+                # Handle case where LLM passes a string instead of actual object.
+                # Don't transform if the expected return type IS str — the string should stay as-is.
+                if (
+                    "result" in normalized_args
+                    and isinstance(normalized_args["result"], str)
+                    and return_type is not str
+                ):
+                    result_str = normalized_args["result"]
+                    # Variable reference resolution: the LLM sometimes calls return_result
+                    # as a tool with a variable name (e.g. {"result": "results"}) instead of
+                    # calling return_result(results) from within execute_python code.
+                    # Resolve the variable from the session namespace if it exists.
+                    if result_str.isidentifier() and result_str in session.session_locals:
+                        get_harness_metrics().variable_ref_resolved(result_str)
+                        logger.debug(
+                            "[CODEACT] Resolved variable reference %r from session locals "
+                            "in return_result tool call",
+                            result_str,
+                        )
+                        normalized_args["result"] = session.session_locals[result_str]
+                    else:
+                        parsed = self._maybe_parse_json_string(result_str)
+                        if parsed is not result_str:
+                            normalized_args["result"] = parsed
+                        else:
+                            # Constructor-call coercion: if the string looks like a Python
+                            # constructor call (e.g. "Answer(answer=1, reason='...')"), eval it
+                            # in the session namespace where the type is available.
+                            coerced = self._maybe_eval_constructor_string(
+                                result_str, return_type, session
+                            )
+                            normalized_args["result"] = coerced
+
+                # Validate using Pydantic
+                validated_model = ReturnResultModel(**normalized_args)
+                validated = getattr(validated_model, "result")  # noqa: B009
+
+                # For non-Pydantic types, Pydantic accepted Any — do isinstance check.
+                # Unwrap Annotated[T, ...] first; isinstance() can't take Annotated as 2nd arg.
+                if not is_pydantic_validated and validated is not None:
+                    base_type, _ = self._extract_annotated_description(return_type)
+                    if not isinstance(validated, base_type):
+                        type_name = getattr(base_type, "__name__", str(base_type))
+                        raise TypeError(
+                            f"Expected an instance of {type_name}, "
+                            f"but got {type(validated).__name__}.\n"
+                            f"Hint: Use {self._python_tool_name()}() to construct the {type_name} object, "
+                            f"then call return_result(variable) from within the code."
+                        )
 
             # Method-local postconditions: deterministic invariants declared on
             # the strategy config that Pydantic return-type validation can't
@@ -2592,44 +2652,12 @@ Standard Python builtins and agent instance (`self`) are available."""
             json.JSONDecodeError,
         ) as e:
             exception = e
-            metrics = get_harness_metrics()
-            metrics.validation_error(type(e).__name__, str(e)[:500])
             # Pass actual value for better "Got: {...}" error messages
             actual_value = normalized_args.get("result") if normalized_args else None
-            error_msg = format_validation_error(
-                e, return_type, actual_value, runtime.truncation_config
+            error_msg = self._reject_result(
+                e, actual_value, return_type, runtime, session, form=form
             )
-            if not isinstance(e, InvariantError):
-                call_hint = return_call_hint(return_type, form, self._python_tool_name())
-                doc_hint = return_doc_hint(return_type, session.session_locals)
-                if call_hint and doc_hint:
-                    call_hint = f"{call_hint}\n{doc_hint}"
-                if call_hint:
-                    error_msg = f"{error_msg}\n{call_hint}"
-            logger.debug(f"[CODEACT] return_result validation failed: {e}")
-
-            # Invalid results have their own budget; they are retryable cell
-            # errors, so they do not count toward the session's error_count.
-            # The budget counts retries after the first invalid value: 0 ends
-            # the run on the first one, N allows N more tries.
-            session.result_error_count += 1
-            attempts = session.result_error_count
-            budget = self.config.max_result_retries
-            if budget is None:
-                # max_retries counts errors (N of them end the run): N-1 retries.
-                budget = max(session.max_retries - 1, 0)
-            if attempts > budget:
-                raise ResultValidationLimitExceeded(
-                    f"return_result validation failed after {attempts} attempts "
-                    f"({budget} retries allowed).\n"
-                    f"Last error:\n{error_msg}"
-                ) from e
-
-            # Offered back to the model as a cell error it can retry on.
-            metrics.return_result_invalid(type(e).__name__)
-            # The alias form's hint already says how to finish (in the cell).
-            fix = "" if form == "alias" else ": fix the value and call return_result again"
-            return (None, f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget}).")
+            return (None, error_msg)
 
         except BaseException as error:
             exception = error
@@ -2647,6 +2675,55 @@ Standard Python builtins and agent instance (`self`) are available."""
                 exception=exception,
                 execution_id=execution_id,
             )
+
+    def _reject_result(
+        self,
+        e: Exception,
+        actual_value: Any,
+        return_type: Any,
+        runtime: RuntimeServices,
+        session: CodeActSession,
+        *,
+        form: ReturnForm = "cell",
+    ) -> str:
+        """Count an invalid result and return the message that lets the model retry.
+
+        Raises ``ResultValidationLimitExceeded`` once the retries are used up.
+        """
+        metrics = get_harness_metrics()
+        metrics.validation_error(type(e).__name__, str(e)[:500])
+        error_msg = format_validation_error(e, return_type, actual_value, runtime.truncation_config)
+        if not isinstance(e, InvariantError):
+            call_hint = return_call_hint(return_type, form, self._python_tool_name())
+            doc_hint = return_doc_hint(return_type, session.session_locals)
+            if call_hint and doc_hint:
+                call_hint = f"{call_hint}\n{doc_hint}"
+            if call_hint:
+                error_msg = f"{error_msg}\n{call_hint}"
+        logger.debug(f"[CODEACT] return_result validation failed: {e}")
+
+        # Invalid results have their own budget; they are retryable cell
+        # errors, so they do not count toward the session's error_count.
+        # The budget counts retries after the first invalid value: 0 ends
+        # the run on the first one, N allows N more tries.
+        session.result_error_count += 1
+        attempts = session.result_error_count
+        budget = self.config.max_result_retries
+        if budget is None:
+            # max_retries counts errors (N of them end the run): N-1 retries.
+            budget = max(session.max_retries - 1, 0)
+        if attempts > budget:
+            raise ResultValidationLimitExceeded(
+                f"return_result validation failed after {attempts} attempts "
+                f"({budget} retries allowed).\n"
+                f"Last error:\n{error_msg}"
+            ) from e
+
+        # Offered back to the model as a cell error it can retry on.
+        metrics.return_result_invalid(type(e).__name__)
+        # The alias form's hint already says how to finish (in the cell).
+        fix = "" if form == "alias" else ": fix the value and call return_result again"
+        return f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget})."
 
     def _emit_synthetic_inline_return(self, runtime: RuntimeServices, value: Any) -> None:
         """Emit a synthetic ``return_result`` :class:`ToolCallEvent` for the
@@ -2690,7 +2767,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 "[CODEACT] Failed to JSON-coerce inline return value; falling back to str() repr",
                 exc_info=True,
             )
-            serialized_value = str(value)
+            serialized_value = self._marker_text(value)
         runtime.event_manager.add(
             ToolCallEvent(
                 tool_call_id=tool_call_id,
@@ -2707,6 +2784,14 @@ Standard Python builtins and agent instance (`self`) are available."""
                 },
             )
         )
+
+    @staticmethod
+    def _marker_text(value: Any) -> str:
+        """``str(value)``, or ``<unserializable TypeName>`` when ``str()`` raises."""
+        try:
+            return str(value)
+        except Exception:  # noqa: BLE001
+            return f"<unserializable {type(value).__name__}>"
 
     def _jsonable(self, value: Any) -> Any:
         """JSON-coerce a Python value for the synthetic-return ``arguments``.

@@ -2493,6 +2493,134 @@ def test_arguments_that_are_not_json_or_not_python_never_break_the_link():
     assert [c.helper_response_id for c in hooks.compactions] == ["resp_text"]
 
 
+def test_applied_and_failed_compactions_carry_the_helper_calls_id_and_usage():
+    from nooa.events import SummaryFailed
+
+    applied = _summary_reply("the summary", response_id="resp_ok")
+    applied.response["usage"] = {"input_tokens": 900, "output_tokens": 120}
+    first = _summary_reply("cut", response_id="resp_cut")
+    retry = _summary_reply("also cut", response_id="resp_retry")
+    retry.response["usage"] = {"input_tokens": 950, "output_tokens": 4096}
+    calls = [applied]
+    agent, hooks = _watched_agent(calls)
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], "the summary")
+    calls.extend([first, retry])  # a later attempt, then its retry, both unusable
+    agent.event_manager.add(SummaryFailed(reason="length", retried=True, output_tokens=4096))
+    ok, failed = hooks.compactions
+    assert (ok.outcome, ok.helper_response_id) == ("applied", "resp_ok")
+    assert ok.helper_usage == {"input_tokens": 900, "output_tokens": 120}
+    # The failed record names the attempt's last answered call, not one already linked.
+    assert (failed.outcome, failed.helper_response_id) == ("failed", "resp_retry")
+    assert failed.helper_usage == {"input_tokens": 950, "output_tokens": 4096}
+    assert failed.failure["output_tokens"] == 4096
+    hooks.close()
+
+
+def test_a_failed_compaction_without_an_answered_call_has_no_helper():
+    from nooa.events import SummaryFailed
+
+    agent, hooks = _watched_agent([])
+    agent.event_manager.add(SummaryFailed(reason="exception"))
+    [failed] = hooks.compactions
+    assert (failed.helper_response_id, failed.helper_usage) == (None, None)
+    hooks.close()
+
+
+def test_a_failed_retry_followed_by_an_attempt_with_no_response_does_not_leak_earlier_calls():
+    from nooa.events import SummaryFailed
+
+    old_first = _summary_reply("first unusable", response_id="old_first")
+    old_first.response["usage"] = {"input_tokens": 500, "output_tokens": 50}
+    old_retry = _summary_reply("retry unusable", response_id="old_retry")
+    old_retry.response["usage"] = {"input_tokens": 510, "output_tokens": 60}
+    calls = [old_first, old_retry]
+    agent, hooks = _watched_agent(calls)
+    # Attempt A fails after retrying: links old_retry and retires old_first too.
+    agent.event_manager.add(SummaryFailed(reason="length", retried=True, output_tokens=60))
+    # Attempt B raises before sending a call: must not inherit old_first.
+    agent.event_manager.add(SummaryFailed(reason="exception"))
+    # Attempt C sends a call that never receives a response: also has no helper.
+    calls.append(
+        ModelCallRecord(
+            invocation_id="root",
+            request={"input": []},
+            response=None,
+            status_code=None,
+            purpose="compaction",
+        )
+    )
+    agent.event_manager.add(SummaryFailed(reason="exception"))
+    first_fail, second_fail, third_fail = hooks.compactions
+    assert (first_fail.helper_response_id, first_fail.helper_usage) == (
+        "old_retry",
+        {"input_tokens": 510, "output_tokens": 60},
+    )
+    assert (second_fail.helper_response_id, second_fail.helper_usage) == (None, None)
+    assert (third_fail.helper_response_id, third_fail.helper_usage) == (None, None)
+    hooks.close()
+
+
+def test_a_failed_attempt_after_an_applied_retry_does_not_link_the_refused_first_call():
+    from nooa.events import SummaryFailed
+
+    refused = _summary_reply("refused", response_id="old_refused")
+    refused.response["usage"] = {"input_tokens": 300, "output_tokens": 20}
+    applied = _summary_reply("good summary", response_id="old_applied")
+    applied.response["usage"] = {"input_tokens": 310, "output_tokens": 40}
+    agent, hooks = _watched_agent([refused, applied])
+    tags = agent.event_manager.keys()
+    agent.event_manager.collapse(tags[0], tags[0], "good summary")
+    agent.event_manager.add(SummaryFailed(reason="exception"))
+    ok, failed = hooks.compactions
+    assert ok.helper_response_id == "old_applied"
+    assert (failed.helper_response_id, failed.helper_usage) == (None, None)
+    hooks.close()
+
+
+def test_a_summary_served_by_a_reply_without_an_id_retires_the_earlier_calls():
+    from nooa.events import SummaryFailed
+
+    refused = _summary_reply("refused first try", response_id="old_refused")
+    refused.response["usage"] = {"input_tokens": 300, "output_tokens": 20}
+    agent, hooks = _watched_agent([refused])
+    tags = agent.event_manager.keys()
+    # The retry that served this summary had no response id, so no call matches it.
+    agent.event_manager.collapse(tags[0], tags[0], "summary from a reply without an id")
+    # A later attempt fails before sending a call: it must not inherit the refused try.
+    agent.event_manager.add(SummaryFailed(reason="exception"))
+    ok, failed = hooks.compactions
+    assert ok.helper_response_id is None
+    assert (failed.helper_response_id, failed.helper_usage) == (None, None)
+    hooks.close()
+
+
+def test_a_failed_state_summary_links_the_call_made_under_the_summarizers_own_call():
+    """A state summary's model call runs under the nested ``summarize`` call, while the
+    SummaryFailed event is recorded under the caller's invocation."""
+    from nooa_bench.gym import _current_invocation
+
+    from nooa.events import SummaryFailed
+
+    reply = _summary_reply("", response_id="resp_state")
+    reply.invocation_id = "summarize-call"
+    reply.response["usage"] = {"input_tokens": 700, "output_tokens": 0}
+    agent, hooks = _watched_agent([reply])
+    caller = hooks.before_agent_call(call_id="caller")
+    nested = hooks.before_agent_call(call_id="summarize-call", parent_call_id="caller")
+    _current_invocation.reset(nested)  # summarize() returned; the caller records the failure
+    try:
+        agent.event_manager.add(SummaryFailed(reason="empty"))
+    finally:
+        _current_invocation.reset(caller)
+    [failed] = hooks.compactions
+    assert (failed.helper_response_id, failed.helper_usage) == (
+        "resp_state",
+        {"input_tokens": 700, "output_tokens": 0},
+    )
+    hooks.close()
+
+
 def test_an_agent_is_watched_once_and_released_on_close():
     agent, hooks = _watched_agent()
     hooks._watch(agent)  # a second call from before_agent_call must not double-subscribe
