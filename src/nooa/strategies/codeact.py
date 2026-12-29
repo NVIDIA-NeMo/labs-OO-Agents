@@ -2235,157 +2235,36 @@ Standard Python builtins and agent instance (`self`) are available."""
             ),
         )
 
-        # Check if return_result() was called inline (signals task completion)
+        # A cell finishes the call in one of two forms: it calls return_result(...)
+        # inline, or it ends with an explicit `return x` whose value fits the
+        # return type (a bare expression or a mismatching value stays an
+        # ordinary cell value). Both forms are the same finish attempt: one
+        # handler validates the value and runs the postconditions.
+        finish: tuple[dict[str, Any], str] | None = None
         if result.signal and isinstance(result.signal, _ReturnResultSignal):
             logger.debug("[CODEACT] Detected inline return_result() call")
-
-            # Validate the return_result (called inline within execute_python, not as separate tool)
-            try:
-                validated, validation_error = self._handle_return_result(
-                    runtime,
-                    result.signal.result,  # Extract the result dict from the signal
-                    return_type,
-                    session,
-                    call,
-                )
-            except GenerationError:
-                # _handle_return_result raises GenerationError when validation
-                # fails AND session is exhausted. Ensure the ToolCallEvent has
-                # an error result before re-raising so the event is never left
-                # with result=None in the DB.
-                runtime.event_manager.update(
-                    tool_call_event_id,
-                    result=ToolResult(
-                        tool_call_id=tool_call.id,
-                        content="return_result validation failed (session exhausted).",
-                        result_status=ResultStatus.ERROR,
-                    ),
-                )
-                raise
-
-            if validation_error:
-                # Update result to reflect validation failure
-                runtime.event_manager.update(
-                    tool_call_event_id,
-                    result=ToolResult(
-                        tool_call_id=tool_call.id,
-                        content="status: error",
-                        result_status=ResultStatus.ERROR,
-                    ),
-                )
-
-            error_text = self._format_execution_error(runtime, result, code)
-            stderr = result.stderr
-            if validation_error:
-                stderr = (
-                    f"{stderr}\nreturn_result validation error: {validation_error}"
-                    if stderr
-                    else f"return_result validation error: {validation_error}"
-                )
-
-            runtime.event_manager.add(
-                PythonOutput(
-                    tool_call_id=tool_call.id,
-                    execution_count=execution_count,
-                    stdout=result.stdout,
-                    stderr=stderr,
-                    error=error_text,
-                    # The trace-only completion marker is not replayed. Keep the
-                    # accepted value on this real execution output for later turns.
-                    value=validated if validation_error is None else None,
-                    explicit_return=result.explicit_return,
-                    execution_status=ResultStatus.ERROR if validation_error else final_status,
-                    images=result.images,
-                )
-            )
-
-            if validation_error is None:
-                # Success! Return special tuple to signal completion.
-                # Emit a synthetic return_result ToolCallEvent so the final
-                # answer appears in the trajectory (otherwise the inline
-                # path leaves no trace of the value).  Mirrors PredictStrategy's
-                # append-only synthetic tool-call pattern.
-                self._emit_synthetic_inline_return(runtime, validated)
-                logger.info("[CODEACT] Task completed successfully via inline return_result()")
-                return ("TASK_COMPLETE", validated)
-
-            # Validation failed - error included in PythonOutput
-            return None
-
-        # Check if code used an explicit Python `return` statement with a value that matches
-        # expected type. This handles the case where the LLM uses `return {...}` instead of
-        # `return_result(...)`. We only auto-complete for EXPLICIT returns, not bare expressions.
-        if result.explicit_return and result.has_return and not result.error:
-            logger.debug(
-                "[CODEACT] Detected explicit return statement - attempting auto-completion"
-            )
-            success, validated = False, None
-            try:
-                success, validated = self._try_validate_return_value(
-                    result.returned_value,
-                    return_type,
-                    method_name,
-                )
-            except Exception as e:
-                logger.debug(f"[CODEACT] Auto-completion validation error: {e}, continuing loop")
-            if success:
-                # The value fits the type, so this ends the call exactly as
-                # return_result(value) would: its postconditions run too.
-                try:
-                    run_postconditions(runtime.agent, validated, call, self.config.postconditions)
-                except InvariantError as e:
-                    # Nested agent calls may have seen the receipt: keep its text, change
-                    # only its status. The output below says why the value was rejected.
-                    runtime.event_manager.update(
-                        tool_call_event_id,
-                        result=ToolResult(
-                            tool_call_id=tool_call.id,
-                            content=_EXECUTE_PYTHON_RECEIPT,
-                            result_status=ResultStatus.ERROR,
-                        ),
-                    )
-                    exhausted: GenerationError | None = None
-                    try:
-                        rejection = self._reject_result(e, validated, return_type, runtime, session)
-                    except GenerationError as error:  # record the cell's output, then raise
-                        rejection, exhausted = str(error), error
-                    note = f"return validation error: {rejection}"
-                    runtime.event_manager.add(
-                        PythonOutput(
-                            tool_call_id=tool_call.id,
-                            execution_count=execution_count,
-                            stdout=result.stdout,
-                            stderr=f"{result.stderr}\n{note}" if result.stderr else note,
-                            explicit_return=result.explicit_return,
-                            execution_status=ResultStatus.ERROR,
-                            images=result.images,
-                        )
-                    )
-                    if exhausted is not None:
-                        raise exhausted from e
-                    return None
-                # Add execution output event
-                runtime.event_manager.add(
-                    PythonOutput(
-                        tool_call_id=tool_call.id,
-                        execution_count=execution_count,
-                        stdout=result.stdout,
-                        stderr=result.stderr,
-                        value=result.returned_value,
-                        explicit_return=result.explicit_return,
-                        execution_status=ResultStatus.COMPLETE,
-                        images=result.images,
-                    )
-                )
-                get_harness_metrics().explicit_return_completed()
-                # Record a trace-only completion marker. Both CodeAct variants
-                # omit this marker from provider replay: it was not an LLM call.
-                self._emit_synthetic_inline_return(runtime, validated)
-                logger.info("[CODEACT] Auto-completed task from explicit return statement")
-                return ("TASK_COMPLETE", validated)
-            # Validation failed - continue with normal flow
-            logger.debug(
-                "[CODEACT] Auto-completion validation failed (type mismatch), continuing loop"
+            finish = (result.signal.result, "return_result")
+        elif (
+            result.explicit_return
+            and result.has_return
+            and not result.error
+            and self._return_value_fits(result.returned_value, return_type, method_name)
+        ):
+            logger.debug("[CODEACT] Detected explicit return statement - finishing the call")
+            finish = ({"result": result.returned_value}, "return")
+        if finish is not None:
+            return self._finish_cell(
+                runtime,
+                result,
+                code,
+                finish,
+                return_type=return_type,
+                session=session,
+                call=call,
+                tool_call=tool_call,
+                tool_call_event_id=tool_call_event_id,
+                execution_count=execution_count,
+                final_status=final_status,
             )
 
         # Note: Bare expressions (IPython-style) are shown as "Out[n]:" but do NOT auto-complete.
@@ -2422,6 +2301,96 @@ Standard Python builtins and agent instance (`self`) are available."""
         )
 
         return result
+
+    def _return_value_fits(self, value: Any, return_type: Any, method_name: str) -> bool:
+        """Whether a cell's `return x` value fits the return type (a finish attempt)."""
+        try:
+            return self._try_validate_return_value(value, return_type, method_name)[0]
+        except Exception as e:
+            logger.debug(f"[CODEACT] Explicit return validation error: {e}, continuing loop")
+            return False
+
+    def _finish_cell(
+        self,
+        runtime: RuntimeServices,
+        result: Any,
+        code: str,
+        finish: tuple[dict[str, Any], str],
+        *,
+        return_type: Any,
+        session: CodeActSession,
+        call: Any,
+        tool_call: Any,
+        tool_call_event_id: Any,
+        execution_count: int,
+        final_status: ResultStatus,
+    ) -> tuple[str, Any] | None:
+        """Handle a cell that tries to finish the call; the one completion path of a cell.
+
+        ``finish`` is the return_result arguments and the form's label
+        (``return_result`` inline, or ``return`` for an explicit `return x`).
+        Returns ``("TASK_COMPLETE", value)`` when the value is accepted, None when
+        it is rejected (the model can retry); raises once the retries are used up.
+
+        The cell's receipt keeps its text (nested agent calls may have seen it):
+        a rejection changes only its status. The cell's PythonOutput is always
+        recorded, also before the exhaustion error is raised. Its value is the
+        accepted value as validated (a coerced value replaces the one the cell
+        gave) and nothing when the value is rejected: the error says why.
+        """
+        args, label = finish
+        exhausted: GenerationError | None = None
+        try:
+            validated, validation_error = self._handle_return_result(
+                runtime, args, return_type, session, call
+            )
+        except GenerationError as error:  # record the cell's output, then raise
+            validated, validation_error, exhausted = None, str(error), error
+
+        if validation_error is not None:
+            runtime.event_manager.update(
+                tool_call_event_id,
+                result=ToolResult(
+                    tool_call_id=tool_call.id,
+                    content=_EXECUTE_PYTHON_RECEIPT,
+                    result_status=ResultStatus.ERROR,
+                ),
+            )
+
+        stderr = result.stderr
+        if validation_error is not None:
+            note = f"{label} validation error: {validation_error}"
+            stderr = f"{stderr}\n{note}" if stderr else note
+
+        runtime.event_manager.add(
+            PythonOutput(
+                tool_call_id=tool_call.id,
+                execution_count=execution_count,
+                stdout=result.stdout,
+                stderr=stderr,
+                error=self._format_execution_error(runtime, result, code),
+                # The trace-only completion marker is not replayed. Keep the
+                # accepted value on this real execution output for later turns.
+                value=validated if validation_error is None else None,
+                explicit_return=result.explicit_return,
+                execution_status=ResultStatus.ERROR if validation_error else final_status,
+                images=result.images,
+            )
+        )
+
+        if exhausted is not None:
+            raise exhausted
+        if validation_error is not None:
+            return None
+
+        if label == "return":
+            get_harness_metrics().explicit_return_completed()
+        # Record a trace-only completion marker so the final answer appears in
+        # the trajectory. Both CodeAct variants omit it from provider replay:
+        # it was not an LLM call.
+        self._emit_synthetic_inline_return(runtime, validated)
+        logger.info(f"[CODEACT] Task completed via {label} in a cell")
+        return ("TASK_COMPLETE", validated)
 
     @staticmethod
     def _record_cancelled_cell(
