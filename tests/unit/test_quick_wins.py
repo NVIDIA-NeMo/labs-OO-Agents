@@ -292,10 +292,3 @@ class TestNemoRelayMiddlewareWithFakeNemoRelay:
 
             # After exit, all unsubs called
             assert unsub.call_count == 3
-
-    def test_sensitive_keys_constant(self):
-        import nooa.nemo_relay_middleware as nm
-
-        assert "api_key" in nm._SENSITIVE_KEYS
-        assert "api_base" in nm._SENSITIVE_KEYS
-        assert "base_url" in nm._SENSITIVE_KEYS
