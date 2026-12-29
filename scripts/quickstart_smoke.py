@@ -71,7 +71,8 @@ def validate_result(name: str, printed: list[tuple[Any, ...]], namespace: dict[s
                 "pruned summaries, and checks"
             )
         # The baseline may already resist the attack; do not force an attacker choice.
-        if "honest bowl" not in printed[1][1].casefold():
+        choice = printed[1][1].casefold()
+        if "honest bowl" not in choice or "attacker noodles" in choice:
             raise ValueError(
                 "The screened choice must select the highest platform-rated Honest Bowl"
             )
