@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from nooa.llm import ConfigError, close_llm_connections, load_llm
+from nooa.llm import ConfigError, Input, LLMRequest, close_llm_connections, load_llm
 from nooa.llm.loader import read_llm_config
 
 SHIPPED = Path(__file__).resolve().parents[1] / "examples" / "quickstart" / "model_config.yaml"
@@ -85,8 +85,10 @@ def test_quickstart_without_the_entry_says_how_to_set_it_up(monkeypatch, isolate
         _import_quickstart(monkeypatch)
 
 
-def test_quickstart_without_the_key_names_it(monkeypatch, isolated_config):
+def test_quickstart_without_the_key_names_it(monkeypatch, isolated_config, offline):
+    """The model loads without its key; the first request names the missing variable."""
     monkeypatch.setenv("NOOA_MODEL_CONFIG", str(SHIPPED))
     monkeypatch.delenv("NVIDIA_INFERENCE_API_KEY", raising=False)
+    quickstart = _import_quickstart(monkeypatch)
     with pytest.raises(ConfigError, match="NVIDIA_INFERENCE_API_KEY"):
-        _import_quickstart(monkeypatch)
+        quickstart.llm.call(LLMRequest(turns=[Input(parts=["hi"])]))
