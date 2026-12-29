@@ -170,6 +170,15 @@ from nooa.llm.types import (
 )
 from nooa.media import Audio, Image, Media, Video
 
+try:  # without supplied clients the SDK's async calls use aiohttp when it is installed
+    import aiohttp
+
+    _AIOHTTP_CONNECTION: tuple[type[BaseException], ...] = (aiohttp.ClientConnectionError,)
+    _AIOHTTP_TIMEOUT: tuple[type[BaseException], ...] = (aiohttp.ServerTimeoutError,)
+except ImportError:  # pragma: no cover - aiohttp is optional
+    _AIOHTTP_CONNECTION = ()
+    _AIOHTTP_TIMEOUT = ()
+
 __all__ = [
     "GoogleGenAIAdapter",
     "GoogleGenAIRequestFields",
@@ -428,7 +437,7 @@ class GoogleGenAIAdapter(LLMAdapterBase):
         except ValueError as exc:  # a reply body the SDK could not decode
             raise _invalid_reply(exc) from exc
         except Exception as exc:  # anything else the SDK or its transport raised
-            raise _unexpected(exc) from exc
+            raise _transport_failure(exc) or _unexpected(exc) from exc
         return self._response(request, reply)
 
     async def _asend_once(self, request: LLMRequest) -> LLMResponse:
@@ -443,7 +452,7 @@ class GoogleGenAIAdapter(LLMAdapterBase):
         except ValueError as exc:  # a reply body the SDK could not decode
             raise _invalid_reply(exc) from exc
         except Exception as exc:  # anything else the SDK or its transport raised
-            raise _unexpected(exc) from exc
+            raise _transport_failure(exc) or _unexpected(exc) from exc
         return self._response(request, reply)
 
     # ---- request ----
@@ -862,6 +871,20 @@ _REJECT_WORDS = ("invalid", "not valid", "could not", "unable to", "unsupported"
 def _invalid_reply(exc: ValueError) -> BadRequest:
     """The failure for a reply body the SDK could not decode, such as one that is not JSON."""
     return BadRequest(f"{ADAPTER_NAME}: invalid reply: {type(exc).__name__}: {exc}")
+
+
+def _transport_failure(exc: Exception) -> ModelError | None:
+    """The retryable failure for an aiohttp connection error or timeout, else ``None``.
+
+    The loader always supplies ``httpx2`` clients; an adapter built without them
+    lets the SDK make its async calls through aiohttp, whose errors are not
+    ``httpx2`` ones.
+    """
+    if isinstance(exc, _AIOHTTP_TIMEOUT) or isinstance(exc, TimeoutError):
+        return CallTimeout(f"{ADAPTER_NAME}: the request timed out")
+    if isinstance(exc, _AIOHTTP_CONNECTION):
+        return Transient(f"{ADAPTER_NAME}: connection failed: {type(exc).__name__}: {exc}")
+    return None
 
 
 def _unexpected(exc: Exception) -> BadRequest:

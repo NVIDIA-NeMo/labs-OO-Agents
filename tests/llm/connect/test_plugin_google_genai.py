@@ -11,6 +11,8 @@ from typing import Any
 import httpx2
 import pytest
 
+pytest.importorskip("google.genai", reason="needs the gemini extra")
+
 from nooa.llm import load_llm
 from nooa.llm.adapters.google_genai import GoogleGenAISettings
 from nooa.llm.capabilities import Capabilities

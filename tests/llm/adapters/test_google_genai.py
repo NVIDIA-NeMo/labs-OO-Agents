@@ -11,11 +11,14 @@ from typing import Any
 
 import pytest
 
+pytest.importorskip("google.genai", reason="needs the gemini extra")
+
 from nooa.llm import (
     LLM,
     AuthError,
     BadRequest,
     CacheBoundary,
+    CallTimeout,
     Capabilities,
     ConfigError,
     Input,
@@ -703,6 +706,37 @@ async def test_borrowed_http_clients_are_not_closed() -> None:
     finally:
         await async_client.aclose()
         sync_client.close()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ("server_disconnected", Transient),
+        ("connector", Transient),
+        ("server_timeout", CallTimeout),
+        ("timeout", CallTimeout),
+    ],
+)
+async def test_aiohttp_transport_failures_are_retryable(
+    monkeypatch: pytest.MonkeyPatch, error: str, expected: type[ModelError]
+) -> None:
+    """Built without clients, the SDK's async calls go through aiohttp; its connection errors are retried."""
+    aiohttp = pytest.importorskip("aiohttp")
+    errors = {
+        "server_disconnected": lambda: aiohttp.ServerDisconnectedError(),
+        "connector": lambda: aiohttp.ClientConnectionError("connection reset"),
+        "server_timeout": lambda: aiohttp.ServerTimeoutError("read timed out"),
+        "timeout": lambda: TimeoutError(),
+    }
+    adapter = GoogleGenAIAdapter(GoogleGenAISettings(model=MODEL, api_key_env=KEY_ENV), CAPS)
+
+    async def fail(**_: Any) -> Any:
+        raise errors[error]()
+
+    monkeypatch.setattr(adapter._client.aio.models, "generate_content", fail)
+    with pytest.raises(expected) as caught:
+        await adapter.asend(LLMRequest(turns=[ask("x")]))
+    assert type(caught.value) is expected
 
 
 async def test_connection_options_are_httpx2_clients() -> None:
