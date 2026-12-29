@@ -384,11 +384,35 @@ def test_library_manager_runs_an_async_detach_without_a_loop(
 ):
     lib_name = "lm_arun_" + next(iter(detach))
     agent, mgr, lib_dir = _install_versioned(tmp_path, lib_name, **detach)
+    old = getattr(agent, lib_name)
 
     (lib_dir / f"{lib_name}.py").write_text(_skill_source(2, **detach))
     mgr.reload()
 
     assert agent.events == [("attach", 1), ("detach", 1), ("attach", 2)]
+    assert agent.queue_manager.removed == [old]
+    assert old._agent is None
+
+
+def test_library_manager_a_failing_async_detach_still_retires_without_a_loop(tmp_path: Path):
+    """An async detach() that raises is logged, as a sync one is; the reload goes on."""
+    failing = _skill_source(1, async_detach=True).replace(
+        "    async def detach(self):\n",
+        "    async def detach(self):\n        raise RuntimeError('broken detach')\n",
+    )
+    lib_dir = _make_lib_dir(tmp_path, "lm_afail", failing)
+    agent = _make_agent()
+    agent.events = []
+    agent.queue_manager = _FakeQueueManager()
+    mgr = LibraryManager.install(agent, libs_dir=tmp_path)
+    old = agent.lm_afail
+
+    (lib_dir / "lm_afail.py").write_text(_skill_source(2))
+    mgr._reload("lm_afail")
+
+    assert agent.lm_afail is not old
+    assert agent.events == [("attach", 1), ("attach", 2)]
+    assert agent.queue_manager.removed == [old]
 
 
 @pytest.mark.asyncio

@@ -129,7 +129,14 @@ class LibraryManager:
                         f"Library {lib_name!r} was not reloaded: its detach() is async and "
                         "cannot finish inside a running event loop"
                     )
-                _finish_detach(result)  # no loop runs: this runs it to completion
+                try:
+                    _finish_detach(result)  # no loop runs: this runs it to completion
+                except Exception:
+                    logger.warning(
+                        "Library %s: detaching the previous instance failed",
+                        lib_name,
+                        exc_info=True,
+                    )
             _release_channels(self._agent, previous)
         return self._install(lib_name, attached, previous)
 
