@@ -30,6 +30,7 @@ Attach to an agent::
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import difflib
 import json
 import math
@@ -1058,6 +1059,7 @@ class ShellTools(Skill):
         stdout, stderr = render_output(out_text).strip(), render_output(err_text).strip()
         if note := self._ended_shell_note(session):
             stderr = f"{stderr}\n{note}" if stderr else note
+            err_text = self._noted(err_text, note)
         # Track cwd changes for read/replace/write_file path resolution
         pwd_out, _, _, _ = await session.run_with_timeout_flag("pwd", timeout=5.0)
         if pwd_out.strip():
@@ -1073,6 +1075,7 @@ class ShellTools(Skill):
             except MatchPinLimitError as error:
                 diagnostic = f"No edit anchors: {error}, or narrow the search to fewer files."
                 stderr = f"{stderr}\n{diagnostic}" if stderr else diagnostic
+                err_text = self._noted(err_text, diagnostic)
 
         if matches:
             print(
@@ -1151,6 +1154,21 @@ class ShellTools(Skill):
         if note := self._ended_shell_note(session):
             yield StreamEvent(kind="stderr", text=f"{note}\n")
         yield StreamDone(kind="done", returncode=exit_code, timed_out=timed_out)
+
+    @staticmethod
+    def _noted(text: Text, note: str) -> Text:
+        """``text`` followed by a ShellTools ``note``, as ``ShellResult.stderr`` shows it.
+
+        The note is not command output: ``length`` grows by exactly the note, so
+        ``omitted`` stays the command's own count, and a cut ``Text`` keeps the
+        note in its tail, where a terminal card still shows it.
+        """
+        if text.length:
+            note = "\n" + note
+        grown = text.length + len(note)
+        if text.complete:
+            return dataclasses.replace(text, head=text.head + note, length=grown)
+        return dataclasses.replace(text, tail=text.tail + note, length=grown)
 
     @staticmethod
     def _ended_shell_note(session: BashSession) -> str | None:

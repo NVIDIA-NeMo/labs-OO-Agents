@@ -134,6 +134,24 @@ async def test_card_stays_bounded_without_a_text(tmp_path):
     assert card.stdout.count("A") == CARD_LIMIT
 
 
+async def test_card_keeps_the_shell_note_after_cut_stderr(tmp_path):
+    printed = "BEGIN" + "X" * 50_000 + "END"
+    script = f"import sys; sys.stderr.write({printed!r})"
+    shell, events = _observed(ShellTools(cwd=str(tmp_path)))
+    try:
+        # ``exit`` ends the persistent shell, so ShellTools adds its note to stderr.
+        result = await shell.run(f"python3 -c {script!r}; exit 3")
+    finally:
+        await shell.close()
+
+    note = result.stderr.rsplit("\n", 1)[1]
+    assert "shell" in note.lower()
+    card = _card(events)
+    assert card.stderr.endswith("END\n" + note)
+    # Every omitted character is the command's: the note is shown whole.
+    assert _marker(len(printed) + len("\n" + note) - CARD_LIMIT) in card.stderr
+
+
 class _OlderCoreShell(ShellTools):
     """A shell from a core release whose ``ShellResult`` has no ``Text`` attributes."""
 
