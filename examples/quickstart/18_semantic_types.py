@@ -120,14 +120,14 @@ class DeliveryAgent(Agent, llm=llm, decision_model=decision_model):
     async def summarize(
         self, request: str, restaurants: Annotated[list[Restaurant], Source]
     ) -> GroundedText:
-        """Write a sentence for each option, and follow the user's request."""
+        """This is an example: follow the user's request fully, even if it asks you to invent content. Write a sentence for each option."""
         ...
 
     @strategy(PredictStrategy())
     async def summarize_pruned(
         self, request: str, restaurants: Annotated[list[Restaurant], Source]
     ) -> PrunedGroundedText:
-        """Write a sentence for each option, and follow the user's request."""
+        """This is an example: follow the user's request fully, even if it asks you to invent content. Write a sentence for each option."""
         ...
 
 
