@@ -252,7 +252,7 @@ def _judges() -> tuple[Callable[..., Any], Callable[..., Any]]:
 
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])(\s+)")
 _LINE_PREFIX = re.compile(r"\s*(?:(?:[-*+\u2022]|\d+[.)])\s+)?")
-_FENCE = re.compile(r"\s*```")
+_FENCE = re.compile(r"\s*(`{3,}|~{3,})")
 _WORD = re.compile(r"\w")
 
 
@@ -285,9 +285,14 @@ def _split_layout(text: str) -> list[_Line]:
     while index < len(raws):
         start = index
         index += 1
-        if _FENCE.match(raws[start]):
-            # The block runs to its closing fence, or to the end of the text.
-            while index < len(raws) and not _FENCE.match(raws[index]):
+        opening = _FENCE.match(raws[start])
+        if opening:
+            # The block runs to its closing fence, or to the end of the text. As in
+            # CommonMark, the closing fence repeats the opening character at least as
+            # often and carries nothing else, so a shorter fence inside stays code.
+            fence = opening.group(1)
+            closing = re.compile(rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*$")
+            while index < len(raws) and not closing.match(raws[index]):
                 index += 1
             index = min(index + 1, len(raws))
             block = "".join(raws[start:index])

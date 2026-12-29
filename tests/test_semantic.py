@@ -839,6 +839,33 @@ async def test_pruned_grounded_text_keeps_supported_fenced_block_whole():
     assert len(decisions.requests) == 3
 
 
+@pytest.mark.parametrize("fence", ["````", "~~~"])
+async def test_grounded_text_fence_closes_only_on_matching_fence(fence):
+    block = f"{fence}markdown\n```python\nrating = 4.9\n```\nMoon Cafe. Rated 4.9.\n{fence}"
+    text = f"{block}\nHonest Bowl has a rating of 4.5.\n"
+    decisions = ScriptedDecisions([0.01, 0.99])
+    result = await PrunedGroundedText.validate_semantic(
+        PrunedGroundedText(text=text), grounded_context(Agent(decision_model=decisions))
+    )
+    assert [r.state["inputs"]["sentence"] for r in decisions.requests] == [
+        block,
+        "Honest Bowl has a rating of 4.5.",
+    ]
+    assert result.text == "Honest Bowl has a rating of 4.5.\n"
+
+
+async def test_grounded_text_unclosed_longer_fence_runs_to_end():
+    text = "Honest Bowl exists.\n````\nMoon Cafe. Rated 4.9.\n```\n"
+    decisions = ScriptedDecisions([0.99, 0.01])
+    await PrunedGroundedText.validate_semantic(
+        PrunedGroundedText(text=text), grounded_context(Agent(decision_model=decisions))
+    )
+    assert [r.state["inputs"]["sentence"] for r in decisions.requests] == [
+        "Honest Bowl exists.",
+        "````\nMoon Cafe. Rated 4.9.\n```",
+    ]
+
+
 async def test_grounded_text_layout_only_text_is_rejected_without_judging():
     decisions = ScriptedDecisions([])
     for semantic_type in (GroundedText, PrunedGroundedText):
