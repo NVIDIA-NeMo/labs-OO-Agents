@@ -467,7 +467,7 @@ class _HeldStream:
         self._held, self._name = held, name
 
     def write(self, data: str) -> int:
-        self._held.chunks.append((self._name, data))
+        self._held.hold(self._name, data)
         return len(data)
 
     def writelines(self, lines: Any) -> None:
@@ -486,19 +486,32 @@ class _HeldOutput:
     them to where they would have gone (a CodeAct cell's capture, or the
     terminal); ``drop`` discards them. Uses the runtime's context-variable
     streams, so concurrent calls and cells stay separate.
+
+    The hold is bounded like a cell's capture (``TruncationConfig.capture``
+    ``max_stdout``/``max_stderr`` and ``tail``, in force when entered): per
+    stream it keeps the head in order with the other stream's writes, and a
+    rolling tail of the rest, which ``release`` emits after the held writes
+    behind ``render_output``'s cut line. No overflow file is written.
     """
 
     def __init__(self) -> None:
         self.chunks: list[tuple[str, str]] = []
         self._tokens: list[tuple[Any, Any]] = []
+        self._room: dict[str, int] = {}  # head chars each stream may still hold in order
+        self._rest: dict[str, Any] = {}  # a stream's writes past its head: a TextStream
 
     def __enter__(self) -> _HeldOutput:
         # Lazy: the runtime imports this module.
         import sys
 
+        from nooa.config import TruncationConfig, effective
         from nooa.runtime.actor import _stderr_buffer_var, _stdout_buffer_var
         from nooa.runtime.stream_wrappers import ContextVarStream
 
+        capture = effective(TruncationConfig).capture
+        self._limits = {"stdout": capture.max_stdout, "stderr": capture.max_stderr}
+        self._tail = capture.tail
+        self._room = {name: limit - self._tail_of(limit) for name, limit in self._limits.items()}
         if not isinstance(sys.stdout, ContextVarStream):
             sys.stdout = ContextVarStream(sys.stdout, _stdout_buffer_var, "stdout")
         if not isinstance(sys.stderr, ContextVarStream):
@@ -516,17 +529,49 @@ class _HeldOutput:
             # does its output.
             self.release()
 
+    def _tail_of(self, limit: int) -> int:
+        """The tail chars of a stream with ``limit`` chars, split as the cell capture does."""
+        return min(limit, self._tail if self._tail is not None else limit // 2)
+
+    def hold(self, name: str, data: str) -> None:
+        """Hold one write: in order while its stream's head has room, else in its tail."""
+        room = self._room.get(name, 0)
+        if room and name not in self._rest:
+            self.chunks.append((name, data[:room]))
+            self._room[name] = room - len(data[:room])
+            data = data[room:]
+        if not data:
+            return
+        rest = self._rest.get(name)
+        if rest is None:
+            from nooa.snapshot import TextStream
+
+            rest = self._rest[name] = TextStream(
+                unit="chars", head=0, tail=self._tail_of(self._limits.get(name, 0))
+            )
+        rest.write(data)
+
     def release(self) -> None:
-        """Forward the held output, in order, to the streams in force now."""
+        """Forward the held output, in order, to the streams in force now; cut streams last."""
         import sys
 
+        from nooa.snapshot import render_output
+
         chunks, self.chunks = self.chunks, []
+        rests, self._rest = self._rest, {}
+        ends: dict[str, str] = {}
         for name, data in chunks:
             (sys.stdout if name == "stdout" else sys.stderr).write(data)
+            ends[name] = data
+        for name, rest in rests.items():
+            separator = "" if ends.get(name, "\n").endswith("\n") else "\n"
+            text = render_output(rest.close())
+            (sys.stdout if name == "stdout" else sys.stderr).write(separator + text)
 
     def drop(self) -> None:
         """Discard the held output."""
         self.chunks = []
+        self._rest = {}
 
 
 @dataclass

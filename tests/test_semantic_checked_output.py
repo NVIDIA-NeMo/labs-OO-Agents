@@ -22,7 +22,7 @@ from nooa import (
     checked,
     strategy,
 )
-from nooa.config import CodeActConfig
+from nooa.config import CaptureConfig, CodeActConfig, TruncationConfig
 from nooa.events import PythonOutput, ResultStatus, SemanticCheckRecord
 from nooa.llm import ToolCall
 from nooa.llm.testing import fake_llm
@@ -203,3 +203,37 @@ async def test_cell_cancelled_in_a_checked_calls_check(strategy_type):
         assert CANARY not in output.stdout + output.stderr
     finally:
         await agent.aclose()
+
+
+SMALL = TruncationConfig(capture=CaptureConfig(max_stdout=40, max_stderr=20, tail=10))
+
+
+class Chatty(Agent, llm=fake_llm(), truncation=SMALL):
+    @checked
+    async def fetch(self, text: str) -> Screened:
+        for index in range(1000):
+            print(f"line {index}")
+        print("stderr " + "e" * 500, file=sys.stderr)
+        return Screened(text=text)
+
+
+async def test_held_output_is_bounded_by_the_capture_limits(capsys):
+    """The hold keeps at most the cell capture's chars per stream; the rest is a cut line."""
+    agent = Chatty()
+    await agent.fetch("accept")
+    out, err = capsys.readouterr()
+    whole = "".join(f"line {index}\n" for index in range(1000))
+    assert out.startswith(whole[:30])
+    assert out.endswith(whole[-10:])
+    assert f"[... {len(whole) - 40:,} chars omitted; full output not kept]" in out
+    assert len(out) < 200
+    assert err.startswith("stderr ") and err.endswith("e" * 9 + "\n")
+    assert "chars omitted" in err
+    assert len(err) < 100
+
+
+async def test_bounded_hold_still_drops_everything_on_rejection(capsys):
+    with pytest.raises(SemanticRejection):
+        await Chatty().fetch("reject")
+    out, err = capsys.readouterr()
+    assert out + err == ""
