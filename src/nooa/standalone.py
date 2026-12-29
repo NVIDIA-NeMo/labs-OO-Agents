@@ -84,22 +84,40 @@ def _get_agent_cls(module_name: str) -> type:
             """Standalone calls expose no agent fields or attached skills."""
             return {}
 
+        def _resolved(self, variable: Any, fallback: Any) -> Any:
+            """The model the runtime resolved for this stub's call, else ``fallback``.
+
+            The runtime resolves a call-site ``llm=`` itself (call site, then
+            decorator, then the calling agent) and sets it for the call's
+            duration; read it only while that call is this stub's.
+            """
+            from nooa.runtime.actor import _current_config_owner_var
+
+            if _current_config_owner_var.get() is self:
+                return variable.get()
+            return fallback
+
         # The same model accessors as Agent: semantic checks (GroundedText) read them.
         @property
         def llm(self) -> Any:
             """The call's chat LLM; RuntimeError when it has none, like ``Agent.llm``."""
-            if self._llm is None:
-                if self._decision_model is not None:
+            from nooa.runtime.actor import _current_llm_var
+
+            llm = self._resolved(_current_llm_var, self._llm)
+            if llm is None:
+                if self.decision_model is not None:
                     raise RuntimeError(
                         "This standalone function has a decision model but no chat LLM."
                     )
                 raise RuntimeError("This standalone function has no LLM.")
-            return self._llm
+            return llm
 
         @property
         def decision_model(self) -> Any:
             """The call's decision model, or None, like ``Agent.decision_model``."""
-            return self._decision_model
+            from nooa.runtime.actor import _current_decision_model_var
+
+            return self._resolved(_current_decision_model_var, self._decision_model)
 
     cls = type("_StandaloneAgent", (_StandaloneAgent,), {})
     # Setting __module__ makes inspect.getmodule(cls) return the function's module,
