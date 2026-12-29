@@ -42,7 +42,9 @@ entry loads with the variable unset, a request then fails with a
 `ConfigError` that names the variable, and a key set after the load works
 from the next request on, without loading again. The SDK adapters
 (`openai_chat`, `openai_responses`, `anthropic_messages`, `google_genai`)
-build their SDK client at the first request that finds the key.
+build their SDK client at the first request that finds the key, before that
+request is sent, and keep it. A later change to the variable does not reach
+that client: load the model again to use a changed key.
 
 ## Adapters
 
