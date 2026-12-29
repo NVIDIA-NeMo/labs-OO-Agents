@@ -104,15 +104,25 @@ class LibraryManager:
         previous instance is detached first and its channels are removed, as
         ``SkillRegistry`` does; if the new instance's ``attach()`` fails, the
         previous one is attached again. An async ``detach()`` runs to completion
-        when no event loop is running; inside a running loop it cannot finish
-        before the swap, so the reload is refused and the previous instance
-        stays attached (a plain ``detach()`` has already run the part before
-        it returned its awaitable).
+        when no event loop is running. Inside a running loop it cannot finish
+        before the swap: an ``async def detach()`` makes the reload refuse
+        before anything runs, and the previous instance stays attached; a plain
+        ``detach()`` that returns an awaitable has already started, so the swap
+        goes on, the awaitable finishes in the background, and a failed new
+        ``attach()`` does not put the previous instance back.
         """
         from nooa.skill_registry import _finish_detach, _release_channels
 
         attached, previous = self._load(lib_dir, lib_name)
+        restore = previous
         if previous is not None:
+            loop_running = _loop_running()
+            if loop_running and inspect.iscoroutinefunction(previous.detach):
+                # Nothing of it has run yet: refuse, and the previous instance stays intact.
+                raise _AsyncDetachRefused(
+                    f"Library {lib_name!r} was not reloaded: its detach() is async and "
+                    "cannot finish inside a running event loop"
+                )
             try:
                 result = previous.detach()
             except Exception:
@@ -121,24 +131,23 @@ class LibraryManager:
                 )
                 result = None
             if inspect.isawaitable(result):
-                if _loop_running():
-                    # Scheduling it would let it finish after the swap, and undo a restore.
-                    if inspect.iscoroutine(result):
-                        result.close()
-                    raise _AsyncDetachRefused(
-                        f"Library {lib_name!r} was not reloaded: its detach() is async and "
-                        "cannot finish inside a running event loop"
-                    )
-                try:
-                    _finish_detach(result)  # no loop runs: this runs it to completion
-                except Exception:
-                    logger.warning(
-                        "Library %s: detaching the previous instance failed",
-                        lib_name,
-                        exc_info=True,
-                    )
+                if loop_running:
+                    # A plain detach() returned work it has already started (or prepared):
+                    # it can be neither undone nor awaited here. Let it finish, and do not
+                    # put the previous instance back on failure, where it would undo that.
+                    _finish_detach(result)
+                    restore = None
+                else:
+                    try:
+                        _finish_detach(result)  # no loop runs: this runs it to completion
+                    except Exception:
+                        logger.warning(
+                            "Library %s: detaching the previous instance failed",
+                            lib_name,
+                            exc_info=True,
+                        )
             _release_channels(self._agent, previous)
-        return self._install(lib_name, attached, previous)
+        return self._install(lib_name, attached, restore)
 
     def _load(self, lib_dir: Path, lib_name: str) -> "tuple[Skill, Skill | None]":
         """Import the library; return its new Skill and the instance it would replace."""

@@ -269,17 +269,29 @@ def test_library_manager_reload_all(tmp_path: Path):
 
 
 def _skill_source(
-    version: int, *, fail: bool = False, async_detach: bool = False, returns_coroutine: bool = False
+    version: int,
+    *,
+    fail: bool = False,
+    async_detach: bool = False,
+    returns_coroutine: bool = False,
+    returns_task: bool = False,
 ) -> str:
     """A library whose Skill records attach/detach on the agent's ``events`` list.
 
     ``async_detach`` makes ``detach()`` an ``async def``; ``returns_coroutine``
-    makes it a plain ``def`` that returns a coroutine doing the work.
+    makes it a plain ``def`` that returns a coroutine doing the work;
+    ``returns_task`` makes it return that work already scheduled as a task.
     """
     raise_line = "        raise RuntimeError('broken attach')\n" if fail else ""
     detach = "    async def detach(self):\n" if async_detach else "    def detach(self):\n"
     if returns_coroutine:
         detach += "        return self._finish_detach()\n\n    async def _finish_detach(self):\n"
+    if returns_task:
+        detach += (
+            "        import asyncio\n"
+            "        return asyncio.get_running_loop().create_task(self._finish_detach())\n\n"
+            "    async def _finish_detach(self):\n"
+        )
     return (
         # Vary the size too: a same-size rewrite within a second reuses the stale .pyc.
         f"# {'v' * version}\n"
@@ -349,31 +361,49 @@ def test_library_manager_failed_reload_restores_the_previous_instance(tmp_path: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "detach", [{"async_detach": True}, {"returns_coroutine": True}], ids=["async-def", "returns"]
-)
-async def test_library_manager_refuses_an_async_detach_in_a_running_loop(
-    tmp_path: Path, detach: dict[str, bool]
-):
-    """The detach cannot finish before the swap here, so the reload is refused and changes nothing."""
+async def test_library_manager_refuses_an_async_detach_in_a_running_loop(tmp_path: Path):
+    """An async def detach() cannot finish before the swap here: refuse before it runs."""
     import asyncio
-    import warnings
 
-    lib_name = "lm_refuse_" + next(iter(detach))
-    agent, mgr, lib_dir = _install_versioned(tmp_path, lib_name, **detach)
-    old = getattr(agent, lib_name)
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_refuse", async_detach=True)
+    old = agent.lm_refuse
 
-    (lib_dir / f"{lib_name}.py").write_text(_skill_source(2, **detach))
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")  # the refused coroutine is closed, not left unawaited
-        with pytest.raises(RuntimeError, match="detach\\(\\) is async"):
-            mgr.reload()
-    await asyncio.sleep(0)  # a scheduled detach would run here
+    (lib_dir / "lm_refuse.py").write_text(_skill_source(2, async_detach=True))
+    with pytest.raises(RuntimeError, match="detach\\(\\) is async"):
+        mgr.reload()
+    await asyncio.sleep(0)
 
-    assert getattr(agent, lib_name) is old
+    assert agent.lm_refuse is old
     assert old._agent is agent
     assert agent.events == [("attach", 1)]
     assert agent.queue_manager.removed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "detach", [{"returns_coroutine": True}, {"returns_task": True}], ids=["coroutine", "task"]
+)
+async def test_library_manager_started_detach_is_never_undone_by_a_restore(
+    tmp_path: Path, detach: dict[str, bool]
+):
+    """A plain detach() returned started work: the swap goes on, and a failed attach
+    does not put the previous instance back for that work to undo."""
+    import asyncio
+
+    lib_name = "lm_started_" + next(iter(detach))
+    agent, mgr, lib_dir = _install_versioned(tmp_path, lib_name, **detach)
+    old = getattr(agent, lib_name)
+
+    (lib_dir / f"{lib_name}.py").write_text(_skill_source(2, fail=True, **detach))
+    with pytest.raises(RuntimeError, match="broken attach"):
+        mgr._reload(lib_name)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # the scheduled detach runs
+
+    assert getattr(agent, lib_name) is not old
+    assert old._agent is None
+    assert agent.events == [("attach", 1), ("attach", 2), ("detach", 1)]
+    assert agent.queue_manager.removed[0] is old
 
 
 @pytest.mark.parametrize(
