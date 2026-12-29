@@ -11,8 +11,9 @@ When the agent has an event manager, every check that runs is stored as a
 
 A rejection reason may quote untrusted content, so no model sees it: a
 generated method's retry feedback and its exhaustion error carry only the
-generic "<method>: result rejected by <Type>", and a ``checked`` tool raises
-only that and drops what the call printed. The full reason is in the record,
+generic "<method>: result rejected by <Type>", followed by the type's fixed
+``rejection_hint`` when it sets one, and a ``checked`` tool raises only that
+and drops what the call printed. The full reason is in the record,
 and also reaches telemetry (CodeAct's ``metrics.validation_error``, Predict's
 failed-attempt spans). The check runs in strategies that run postconditions
 (CodeAct, Predict), always after them; other strategies raise
@@ -28,7 +29,7 @@ import types
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from functools import cache, partial, wraps
-from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, ClassVar, Literal, Union, get_args, get_origin, get_type_hints
 
 from pydantic import BaseModel
 
@@ -73,7 +74,14 @@ class SemanticType(BaseModel):
     The rejection reason is never shown to a model: retry feedback, errors
     and ``checked`` tools carry only a generic text naming the method and the
     type. The full reason is kept in the ``SemanticCheckRecord``.
+
+    ``rejection_hint`` is an optional fixed sentence appended to that text,
+    "<method>: result rejected by <Type>. <hint>". It is read from the class,
+    never from an instance or the reason, so state what is wrong in terms of
+    the type and never quote content. Subclasses inherit and may override it.
     """
+
+    rejection_hint: ClassVar[str | None] = None
 
     @classmethod
     def validate_semantic(cls, value: Any, ctx: SemanticContext) -> Any:
@@ -112,6 +120,8 @@ class GroundedText(SemanticType):
     original numbers, so a repaired list may skip numbers. A text with no
     supported unit is rejected.
     """
+
+    rejection_hint: ClassVar[str | None] = "Not every sentence is grounded in the Source inputs."
 
     text: str
 
@@ -390,6 +400,16 @@ def _prepare(
     return semantic_type, ctx
 
 
+def rejection_text(method_name: str, semantic_type: type[SemanticType]) -> str:
+    """Return the model-visible text of a rejection: method, type and the type's fixed hint."""
+    text = f"{method_name}: result rejected by {semantic_type.__name__}"
+    # Read from the class only: an instance attribute or the reason never reaches a model.
+    hint = inspect.getattr_static(semantic_type, "rejection_hint", None)
+    if isinstance(hint, str) and hint.strip():
+        text = f"{text}. {hint.strip()}"
+    return text
+
+
 async def _run_check(
     agent: Any, result: Any, call: Any, semantic_type: type[SemanticType], ctx: SemanticContext
 ) -> Any:
@@ -404,9 +424,7 @@ async def _run_check(
             agent, call.method_name, semantic_type, "rejected" if rejected else "error", str(exc)
         )
         if rejected:
-            mark_semantic_rejection(
-                exc, f"{call.method_name}: result rejected by {semantic_type.__name__}"
-            )
+            mark_semantic_rejection(exc, rejection_text(call.method_name, semantic_type))
         raise
     _record(
         agent, call.method_name, semantic_type, "accepted" if replacement is None else "repaired"
@@ -526,8 +544,9 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
     The semantic return type is resolved before the body runs, so a bad
     annotation such as ``list[T]`` raises ``TypeError`` without side effects.
     A rejection raises ``SemanticRejection`` and any other check failure raises
-    ``SemanticCheckError``; both carry only the method and type names, because
-    the reason may quote untrusted content. The full reason is stored in the
+    ``SemanticCheckError``; both carry only the method and type names (a
+    rejection also the type's fixed ``rejection_hint``), because the reason
+    may quote untrusted content. The full reason is stored in the
     ``SemanticCheckRecord`` event. What the call prints to stdout/stderr is held
     until the check decides: forwarded unchanged when the result is accepted or
     repaired (or the body raises), dropped when the result is rejected or the
@@ -585,9 +604,7 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
             held.release()
             raise
         except InvariantError:
-            failure = SemanticRejection(
-                f"{call.method_name}: result rejected by {semantic_type.__name__}"
-            )
+            failure = SemanticRejection(rejection_text(call.method_name, semantic_type))
         except Exception:
             failure = SemanticCheckError(
                 f"{call.method_name}: semantic check failed in {semantic_type.__name__}"

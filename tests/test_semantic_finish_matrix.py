@@ -12,6 +12,7 @@ model sees, and that the exhaustion error has no exception chain.
 
 import asyncio
 import json
+import re
 
 import pytest
 
@@ -68,13 +69,13 @@ def _cell(variant, code, call_id):
     )
 
 
-def _agent(variant, cells, *, postconditions, retries=1):
+def _agent(variant, cells, *, postconditions, retries=1, returns=Screened):
     llm = fake_llm(*[_cell(variant, code, f"c{i}") for i, code in enumerate(cells)])
     config = CodeActConfig(prefill=None, max_result_retries=retries, postconditions=postconditions)
 
     class Writer(Agent, llm=llm):
         @strategy(variant(config=config))
-        async def write(self, notes: str = "notes") -> Screened:
+        async def write(self, notes: str = "notes") -> returns:
             """Write a text."""
             ...
 
@@ -219,13 +220,13 @@ async def test_variable_name_resolves_before_the_semantic_check(variant, finish)
     assert SEEN == [Screened(text="fix me")]
 
 
-def _predict_agent(replies, *, postconditions, retries=1):
+def _predict_agent(replies, *, postconditions, retries=1, returns=Screened):
     llm = fake_llm(*[json.dumps({"text": text}) for text in replies])
     config = PredictConfig(max_result_retries=retries, postconditions=postconditions)
 
     class Writer(Agent, llm=llm):
         @strategy(PredictStrategy(config=config))
-        async def write(self) -> Screened:
+        async def write(self) -> returns:
             """Write a text."""
             ...
 
@@ -257,6 +258,80 @@ async def test_predict_exhausted(postconditions):
     assert caught.value.__cause__ is None and caught.value.__context__ is None
     assert REASON_CANARY not in _model_visible(agent, llm, caught.value)
     _assert_user_ran_first(postconditions, 1)
+
+
+HINT = "The text quotes a forbidden value."
+INSTANCE_CANARY = "CANARY-instance-hint-3c9a"
+
+
+class Hinted(Screened):
+    rejection_hint = HINT
+
+    @classmethod
+    def validate_semantic(cls, value, ctx):
+        # An instance's own hint must never be read; only the class's is.
+        object.__setattr__(value, "rejection_hint", INSTANCE_CANARY)
+        return super().validate_semantic(value, ctx)
+
+
+# The plain text is exact: no hint, no trailing period.
+PLAIN = re.compile(r"write: result rejected by Screened(?![.\w])")
+HINTED = f"write: result rejected by Hinted. {HINT}"
+HINTED_FORMS = {form: code.replace("Screened", "Hinted") for form, code in FORMS.items()}
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+@pytest.mark.parametrize("form", FORMS)
+async def test_no_hint_keeps_the_plain_text(variant, form):
+    cells = [FORMS[form].format(BUILD_VALUE), FORMS[form].format("'ok'")]
+    agent, llm = _agent(variant, cells, postconditions=())
+    assert await agent.write() == Screened(text="ok")
+    assert PLAIN.search(str(llm.requests[1]))
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+@pytest.mark.parametrize("form", FORMS)
+async def test_hint_in_retry_feedback(variant, form):
+    cells = [HINTED_FORMS[form].format(BUILD_VALUE), HINTED_FORMS[form].format("'ok'")]
+    agent, llm = _agent(variant, cells, postconditions=(), returns=Hinted)
+    assert await agent.write() == Hinted(text="ok")
+    [(_, o1), _] = _outputs(agent)
+    assert HINTED in o1.stderr
+    assert HINTED in str(llm.requests[1])
+    _assert_clean(agent, llm)
+    assert INSTANCE_CANARY not in _model_visible(agent, llm)
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
+@pytest.mark.parametrize("form", FORMS)
+async def test_hint_in_exhaustion_error(variant, form):
+    cells = [HINTED_FORMS[form].format(BUILD_VALUE)]
+    agent, llm = _agent(variant, cells, postconditions=(), retries=0, returns=Hinted)
+    with pytest.raises(ResultValidationLimitExceeded) as caught:
+        await agent.write()
+    assert HINTED in str(caught.value)
+    _assert_clean(agent, llm, caught.value)
+    assert INSTANCE_CANARY not in _model_visible(agent, llm, caught.value)
+
+
+async def test_predict_hint_in_retry_feedback_and_exhaustion():
+    agent, llm = _predict_agent([VALUE_CANARY, "ok"], postconditions=(), returns=Hinted)
+    assert await agent.write() == Hinted(text="ok")
+    assert HINTED in str(llm.requests[1])
+    assert REASON_CANARY not in _model_visible(agent, llm)
+
+    agent, llm = _predict_agent([VALUE_CANARY], postconditions=(), retries=0, returns=Hinted)
+    with pytest.raises(ResultValidationLimitExceeded) as caught:
+        await agent.write()
+    assert HINTED in str(caught.value)
+    assert REASON_CANARY not in _model_visible(agent, llm, caught.value)
+
+
+async def test_predict_without_hint_keeps_the_plain_text():
+    agent, llm = _predict_agent([VALUE_CANARY], postconditions=(), retries=0)
+    with pytest.raises(ResultValidationLimitExceeded) as caught:
+        await agent.write()
+    assert PLAIN.search(str(caught.value))
 
 
 class Stalled(SemanticType):

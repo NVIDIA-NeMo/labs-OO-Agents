@@ -31,7 +31,7 @@ from nooa.events import PythonOutput
 from nooa.llm import ToolCall
 from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse
-from nooa.semantic import check_return_type
+from nooa.semantic import check_return_type, rejection_text
 from nooa.strategies import CodeActStrategy, CodeActV2, PredictStrategy
 from nooa.strategies.current_call import CurrentCall
 
@@ -55,7 +55,22 @@ class AsyncGrounded(Grounded):
         return super().validate_semantic(value, ctx)
 
 
+class HintedGrounded(Grounded):
+    rejection_hint = "The text is not the source."
+
+    @classmethod
+    def validate_semantic(cls, value, ctx):
+        # An instance's own hint must never be read; only the class's is.
+        object.__setattr__(value, "rejection_hint", "CANARY-instance-hint-9e41")
+        return super().validate_semantic(value, ctx)
+
+
 class Tools(Agent, llm=fake_llm()):
+    @checked
+    async def hinted(self, text: str, source: Annotated[str, Source] = "good") -> HintedGrounded:
+        print("printed by the call")
+        return HintedGrounded(text=text)
+
     @checked
     async def tool(self, text: str, source: Annotated[str, Source] = "good") -> Grounded:
         return Grounded(text=text)
@@ -71,6 +86,46 @@ class Tools(Agent, llm=fake_llm()):
     @checked
     async def nested(self) -> list[Grounded]:
         return [Grounded(text="good")]
+
+
+async def test_checked_rejection_carries_the_type_hint(capsys):
+    with pytest.raises(SemanticRejection) as rejected:
+        await Tools().hinted("bad")
+    assert (
+        str(rejected.value)
+        == "hinted: result rejected by HintedGrounded. The text is not the source."
+    )
+    assert rejected.value.__cause__ is None and rejected.value.__context__ is None
+    captured = capsys.readouterr()
+    assert "printed by the call" not in captured.out + captured.err
+    assert "CANARY" not in str(rejected.value)
+
+
+def test_rejection_hint_is_inherited_and_overridable():
+    class Plain(SemanticType):
+        pass
+
+    class Inherits(GroundedText):
+        pass
+
+    class Overrides(GroundedText):
+        rejection_hint = "Some sentence is not in the sources."
+
+    class Clears(GroundedText):
+        rejection_hint = None
+
+    assert SemanticType.rejection_hint is None
+    assert rejection_text("m", Plain) == "m: result rejected by Plain"
+    assert rejection_text("m", GroundedText) == (
+        "m: result rejected by GroundedText. Not every sentence is grounded in the Source inputs."
+    )
+    assert rejection_text("m", Inherits) == (
+        "m: result rejected by Inherits. Not every sentence is grounded in the Source inputs."
+    )
+    assert rejection_text("m", Overrides) == (
+        "m: result rejected by Overrides. Some sentence is not in the sources."
+    )
+    assert rejection_text("m", Clears) == "m: result rejected by Clears"
 
 
 async def test_checked_accept_replace_reject_and_plain_method():
@@ -345,7 +400,10 @@ async def test_grounded_text_generated_rejection_retries(strategy_cls):
     assert result.text == "Honest Bowl exists."
     assert len(chat.requests) == 2
     assert len(decisions.requests) == 2
-    assert "summarize: result rejected by GroundedText" in str(chat.requests[1])
+    assert (
+        "summarize: result rejected by GroundedText. "
+        "Not every sentence is grounded in the Source inputs."
+    ) in str(chat.requests[1])
 
 
 @pytest.mark.parametrize("strategy_cls", [CodeActStrategy, PredictStrategy])
