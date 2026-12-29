@@ -443,6 +443,75 @@ def _record(
     )
 
 
+class _HeldStream:
+    """A stdout or stderr stand-in that appends to its ``_HeldOutput``."""
+
+    def __init__(self, held: _HeldOutput, name: str):
+        self._held, self._name = held, name
+
+    def write(self, data: str) -> int:
+        self._held.chunks.append((self._name, data))
+        return len(data)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        pass
+
+
+class _HeldOutput:
+    """The stdout/stderr one ``checked`` call writes, held until its check decides.
+
+    While entered, writes through ``sys.stdout``/``sys.stderr`` in this context
+    (and tasks or threads that copy it) are held in order. ``release`` forwards
+    them to where they would have gone (a CodeAct cell's capture, or the
+    terminal); ``drop`` discards them. Uses the runtime's context-variable
+    streams, so concurrent calls and cells stay separate.
+    """
+
+    def __init__(self) -> None:
+        self.chunks: list[tuple[str, str]] = []
+        self._tokens: list[tuple[Any, Any]] = []
+
+    def __enter__(self) -> _HeldOutput:
+        # Lazy: the runtime imports this module.
+        import sys
+
+        from nooa.runtime.actor import _stderr_buffer_var, _stdout_buffer_var
+        from nooa.runtime.stream_wrappers import ContextVarStream
+
+        if not isinstance(sys.stdout, ContextVarStream):
+            sys.stdout = ContextVarStream(sys.stdout, _stdout_buffer_var, "stdout")
+        if not isinstance(sys.stderr, ContextVarStream):
+            sys.stderr = ContextVarStream(sys.stderr, _stderr_buffer_var, "stderr")
+        for variable, name in ((_stdout_buffer_var, "stdout"), (_stderr_buffer_var, "stderr")):
+            self._tokens.append((variable, variable.set(_HeldStream(self, name))))
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        for variable, token in reversed(self._tokens):
+            variable.reset(token)
+        self._tokens.clear()
+        if exc_type is not None:
+            # The body raised: its exception passes through unchanged, and so
+            # does its output.
+            self.release()
+
+    def release(self) -> None:
+        """Forward the held output, in order, to the streams in force now."""
+        import sys
+
+        chunks, self.chunks = self.chunks, []
+        for name, data in chunks:
+            (sys.stdout if name == "stdout" else sys.stderr).write(data)
+
+    def drop(self) -> None:
+        """Discard the held output."""
+        self.chunks = []
+
+
 @dataclass
 class _CheckedCall:
     method: Any
@@ -462,7 +531,10 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
     A rejection raises ``SemanticRejection`` and any other check failure raises
     ``SemanticCheckError``; both carry only the method and type names, because
     the reason may quote untrusted content. The full reason is stored in the
-    ``SemanticCheckRecord`` event. ``SemanticCheckConfigError`` messages and
+    ``SemanticCheckRecord`` event. What the call prints to stdout/stderr is held
+    until the check decides: forwarded unchanged when the result is accepted or
+    repaired (or the body raises), dropped when the result is rejected or the
+    check fails, since it may show the rejected content. ``SemanticCheckConfigError`` messages and
     exceptions from the tool body pass through unchanged and reach the model,
     so never interpolate tool content into them. A ``Source`` tool parameter is
     trusted only if the model does not write it; in CodeAct the model writes
@@ -489,7 +561,11 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
         # without side effects. Cached per function.
         return_type = _annotations(func).get("return")
         _semantic_type_of(func, return_type)
-        result = await func(self, *args, **kwargs)
+        # Hold what the call prints until its result is checked: a rejected
+        # result's call may have printed the rejected content.
+        held = _HeldOutput()
+        with held:
+            result = await func(self, *args, **kwargs)
         bound = signature.bind(self, *args, **kwargs)
         bound.apply_defaults()
         call = _CheckedCall(
@@ -500,6 +576,7 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
         )
         prepared = _prepare(self, result, call)
         if prepared is None:
+            held.release()
             return result
         semantic_type, ctx = prepared
         # Raise outside the except block so neither __cause__ nor __context__
@@ -508,6 +585,7 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
         try:
             replacement = await _run_check(self, result, call, semantic_type, ctx)
         except SemanticCheckConfigError:
+            held.release()
             raise
         except InvariantError:
             failure = SemanticRejection(
@@ -518,7 +596,10 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
                 f"{call.method_name}: semantic check failed in {semantic_type.__name__}"
             )
         else:
+            held.release()
             return result if replacement is None else replacement
+        # Rejected (or the check failed): the call's output is dropped unread.
+        held.drop()
         raise failure
 
     return wrapper  # type: ignore[return-value]
