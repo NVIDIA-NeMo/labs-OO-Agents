@@ -9,14 +9,14 @@ meaning afterwards. Plain tools are checked only when decorated with ``checked``
 When the agent has an event manager, every check that runs is stored as a
 ``SemanticCheckRecord`` event, which is never rendered into model context.
 
-A generated method's rejection reason is retry feedback: it becomes part of
-this agent's history, and every model that reads that history sees it,
-including the model writing the calling code. Never quote untrusted content in
-a reason. A caller in another agent gets only a generic error once the retries
-are used up, and a ``checked`` tool hides the reason from its caller entirely.
-The full reason is in the record, and also reaches telemetry (CodeAct's
-``metrics.validation_error``, Predict's failed-attempt spans), but not model
-context beyond this agent's own retry feedback.
+A rejection reason may quote untrusted content, so no model sees it: a
+generated method's retry feedback and its exhaustion error carry only the
+generic "<method>: result rejected by <Type>", and a ``checked`` tool raises
+only that and drops what the call printed. The full reason is in the record,
+and also reaches telemetry (CodeAct's ``metrics.validation_error``, Predict's
+failed-attempt spans). The check runs in strategies that run postconditions
+(CodeAct, Predict), always after them; other strategies raise
+``SemanticCheckConfigError`` for a semantic return type.
 """
 
 from __future__ import annotations
@@ -70,12 +70,9 @@ class SemanticType(BaseModel):
     to accept, a value to repair, or raise ``InvariantError`` to reject. There
     is no implicit assessor on this base class; ``GroundedText`` supplies one.
 
-    A generated method's rejection reason is retry feedback: it becomes part of
-    this agent's history, and every model that reads that history sees it,
-    including the calling code's model. Never quote untrusted content in it.
-    Callers in other agents get only a generic error when the retries are used
-    up; ``checked`` tools hide the reason entirely. The full reason is kept in
-    the ``SemanticCheckRecord``.
+    The rejection reason is never shown to a model: retry feedback, errors
+    and ``checked`` tools carry only a generic text naming the method and the
+    type. The full reason is kept in the ``SemanticCheckRecord``.
     """
 
     @classmethod
