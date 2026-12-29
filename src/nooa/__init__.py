@@ -102,6 +102,7 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
     from nooa.runtime.events import EventsApi
     from nooa.semantic import (
         GroundedText,
+        PrunedGroundedText,
         SemanticCheckConfigError,
         SemanticCheckError,
         SemanticContext,
@@ -137,6 +138,7 @@ if _typing.TYPE_CHECKING:  # the same names, for type checkers and IDEs
     from nooa.token_counter import char_approximate_token_counter
 
 _LAZY = {
+    "PrunedGroundedText": "nooa.semantic",
     "GroundedText": "nooa.semantic",
     "SemanticCheckConfigError": "nooa.semantic",
     "SemanticCheckError": "nooa.semantic",
@@ -309,6 +311,7 @@ __all__ = [
     "get_default_strategy",
     "set_default_strategy",
     # Semantic types
+    "PrunedGroundedText",
     "GroundedText",
     "SemanticCheckConfigError",
     "SemanticCheckError",

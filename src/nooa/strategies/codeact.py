@@ -98,7 +98,6 @@ from nooa.strategy_validation import (
     InvariantError,
     finish_result,
     run_preconditions,
-    semantic_rejection_message,
 )
 
 if TYPE_CHECKING:
@@ -2526,8 +2525,6 @@ Standard Python builtins and agent instance (`self`) are available."""
         exception: BaseException | None = None
         error_msg = None
         normalized_args: dict[str, Any] = {}
-        # Raised after the handler so no __cause__/__context__ links to the reason.
-        exhausted: ResultValidationLimitExceeded | None = None
 
         try:
             # Special case: None return type
@@ -2665,12 +2662,10 @@ Standard Python builtins and agent instance (`self`) are available."""
             exception = e
             # Pass actual value for better "Got: {...}" error messages
             actual_value = normalized_args.get("result") if normalized_args else None
-            error_msg, exhausted = self._reject_result(
+            error_msg = self._reject_result(
                 e, actual_value, return_type, runtime, session, form=form
             )
-            if exhausted is None:
-                return (None, error_msg)
-            exception = exhausted
+            return (None, error_msg)
 
         except BaseException as error:
             exception = error
@@ -2688,10 +2683,6 @@ Standard Python builtins and agent instance (`self`) are available."""
                 exception=exception,
                 execution_id=execution_id,
             )
-        # Only the semantic exhaustion path gets here.
-        if exhausted is None:
-            raise RuntimeError("return_result ended without a result or an exhaustion error")
-        raise exhausted
 
     def _reject_result(
         self,
@@ -2702,27 +2693,14 @@ Standard Python builtins and agent instance (`self`) are available."""
         session: CodeActSession,
         *,
         form: ReturnForm = "cell",
-    ) -> tuple[str, ResultValidationLimitExceeded | None]:
-        """Count an invalid result; return the retry message, or the exhaustion error.
+    ) -> str:
+        """Count an invalid result and return the message that lets the model retry.
 
-        Raises ``ResultValidationLimitExceeded`` once the retries are used up. A
-        semantic rejection's reason may quote untrusted content, so its
-        exhaustion error carries only generic text and is returned instead: the
-        caller raises it outside the ``except`` block, with no
-        ``__cause__``/``__context__`` that links to the reason.
+        Raises ``ResultValidationLimitExceeded`` once the retries are used up.
         """
         metrics = get_harness_metrics()
         metrics.validation_error(type(e).__name__, str(e)[:500])
-        generic = semantic_rejection_message(e)
-        if generic is not None:
-            # A semantic rejection's reason may quote the rejected value or
-            # untrusted sources: the model gets only the generic reason (the
-            # full one is in the SemanticCheckRecord).
-            error_msg = format_validation_error(InvariantError(generic), return_type)
-        else:
-            error_msg = format_validation_error(
-                e, return_type, actual_value, runtime.truncation_config
-            )
+        error_msg = format_validation_error(e, return_type, actual_value, runtime.truncation_config)
         if not isinstance(e, InvariantError):
             call_hint = return_call_hint(return_type, form, self._python_tool_name())
             doc_hint = return_doc_hint(return_type, session.session_locals)
@@ -2743,24 +2721,17 @@ Standard Python builtins and agent instance (`self`) are available."""
             # max_retries counts errors (N of them end the run): N-1 retries.
             budget = max(session.max_retries - 1, 0)
         if attempts > budget:
-            if generic is None:
-                raise ResultValidationLimitExceeded(
-                    f"return_result validation failed after {attempts} attempts "
-                    f"({budget} retries allowed).\n"
-                    f"Last error:\n{error_msg}"
-                ) from e
-            exhausted = ResultValidationLimitExceeded(
+            raise ResultValidationLimitExceeded(
                 f"return_result validation failed after {attempts} attempts "
                 f"({budget} retries allowed).\n"
-                f"Last error:\n{generic}"
-            )
-            return generic, exhausted
+                f"Last error:\n{error_msg}"
+            ) from e
 
         # Offered back to the model as a cell error it can retry on.
         metrics.return_result_invalid(type(e).__name__)
         # The alias form's hint already says how to finish (in the cell).
         fix = "" if form == "alias" else ": fix the value and call return_result again"
-        return f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget}).", None
+        return f"{error_msg}\nThe turn goes on{fix} (retry {attempts} of {budget})."
 
     def _emit_synthetic_inline_return(self, runtime: RuntimeServices, value: Any) -> None:
         """Emit a synthetic ``return_result`` :class:`ToolCallEvent` for the

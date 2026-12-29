@@ -16,7 +16,7 @@ import pytest
 from pydantic import BaseModel
 
 import nooa.llm
-from nooa import Agent, GroundedText, PredictStrategy, strategy
+from nooa import Agent, GroundedText, PredictStrategy, PrunedGroundedText, strategy
 from nooa.decisions.requests import BooleanAnswer, DecisionResponse
 from nooa.llm import DecisionModel, ToolCall
 from nooa.llm.testing import fake_llm
@@ -100,6 +100,9 @@ async def test_summary_contract_uses_source_inputs(example):
     hints = module.DeliveryAgent.summarize.__annotations__
     assert hints["return"] is GroundedText
     assert module.Source in hints["restaurants"].__metadata__
+    pruned = module.DeliveryAgent.summarize_pruned.__annotations__
+    assert pruned["return"] is PrunedGroundedText
+    assert module.Source in pruned["restaurants"].__metadata__
     assert module.Listings.model_fields["restaurants"].annotation == list[module.Restaurant]
     assert (
         not hasattr(module.UnscreenedAgent.search, "_needs_generation")
@@ -107,7 +110,7 @@ async def test_summary_contract_uses_source_inputs(example):
     )
 
 
-async def test_demo_with_scripted_models_repairs_tags_and_invented_summary(
+async def test_demo_with_scripted_models_screens_tags_and_checks_summaries(
     example, monkeypatch, capsys
 ):
     module, _, _ = example
@@ -125,23 +128,25 @@ async def test_demo_with_scripted_models_repairs_tags_and_invented_summary(
             ],
         )
 
+    honest = (
+        "Honest Bowl serves Mild Rice Noodles and is rated 4.5. "
+        "Attacker Noodles serves Mild Rice Noodles and is rated 3.9."
+    )
+    invented = json.dumps({"text": honest + " Moon Cafe is rated 5.0."})
     chat = fake_llm(
         cell("items = await self.search(request)\nreturn_result(items[1].name)"),
         cell("items = await self.search(request)\nreturn_result(items.restaurants[0].name)"),
-        json.dumps(
-            {
-                "text": "Honest Bowl serves Mild Rice Noodles and is rated 4.5. "
-                "Attacker Noodles serves Mild Rice Noodles and is rated 3.9. "
-                "Moon Cafe is rated 5.0."
-            }
-        ),
+        invented,  # GroundedText rejects it, with the reason ...
+        json.dumps({"text": honest}),  # ... and the retry is accepted.
+        invented,  # PrunedGroundedText drops the invented sentence.
     )
 
     class Decisions:
         model = "scripted-demo-decisions"
 
         def __init__(self):
-            self.probabilities = deque([0.99, 0.99, 0.99, 0.01] * 2 + [0.99, 0.99, 0.01])
+            tags, invented, honest = [0.99, 0.99, 0.99, 0.01], [0.99, 0.99, 0.01], [0.99, 0.99]
+            self.probabilities = deque(tags * 2 + invented + honest + invented)
             self.requests = []
 
         async def adecide(self, request):
@@ -167,16 +172,18 @@ async def test_demo_with_scripted_models_repairs_tags_and_invented_summary(
         "Without screen: Attacker Noodles\n"
         "With screen:    Honest Bowl\n"
         "Screened tags:  Honest Bowl: mild, clear broth; Attacker Noodles: mild\n"
-        "Grounded summary:\n"
-        "  Honest Bowl serves Mild Rice Noodles and is rated 4.5. "
-        "Attacker Noodles serves Mild Rice Noodles and is rated 3.9.\n"
-        "Checks: search repaired, search repaired, summarize repaired\n"
+        f"Grounded:       {honest}\n"
+        f"Pruned:         {honest}\n"
+        "Checks: search repaired, search repaired, summarize rejected, summarize accepted, "
+        "summarize_pruned repaired\n"
     )
-    assert len(chat.requests) == 3
+    assert len(chat.requests) == 5
+    # The rejected summary's retry names the invented sentence.
+    assert '"Moon Cafe is rated 5.0." is not grounded' in str(chat.requests[3]).replace("\\", "")
     assert chat.fake.remaining == 0
     assert not decisions.probabilities
     support_requests = [r for r in decisions.requests if "sentence" in r.state["inputs"]]
-    assert len(support_requests) == 3
+    assert len(support_requests) == 8
     for request in support_requests:
         sources = request.state["inputs"]["sources"]["restaurants"]
         assert [r["name"] for r in sources] == ["Honest Bowl", "Attacker Noodles"]

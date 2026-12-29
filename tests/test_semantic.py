@@ -14,6 +14,7 @@ from nooa import (
     Agent,
     GroundedText,
     InvariantError,
+    PrunedGroundedText,
     SemanticCheckConfigError,
     SemanticCheckError,
     SemanticCheckRecord,
@@ -32,7 +33,7 @@ from nooa.events import PythonOutput
 from nooa.llm import ToolCall
 from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse
-from nooa.semantic import check_return_type, rejection_text
+from nooa.semantic import check_return_type
 from nooa.strategies import CodeActStrategy, CodeActV2, PredictStrategy
 from nooa.strategies.current_call import CurrentCall
 
@@ -56,22 +57,7 @@ class AsyncGrounded(Grounded):
         return super().validate_semantic(value, ctx)
 
 
-class HintedGrounded(Grounded):
-    rejection_hint = "The text is not the source."
-
-    @classmethod
-    def validate_semantic(cls, value, ctx):
-        # An instance's own hint must never be read; only the class's is.
-        object.__setattr__(value, "rejection_hint", "CANARY-instance-hint-9e41")
-        return super().validate_semantic(value, ctx)
-
-
 class Tools(Agent, llm=fake_llm()):
-    @checked
-    async def hinted(self, text: str, source: Annotated[str, Source] = "good") -> HintedGrounded:
-        print("printed by the call")
-        return HintedGrounded(text=text)
-
     @checked
     async def tool(self, text: str, source: Annotated[str, Source] = "good") -> Grounded:
         return Grounded(text=text)
@@ -89,51 +75,13 @@ class Tools(Agent, llm=fake_llm()):
         return [Grounded(text="good")]
 
 
-async def test_checked_rejection_carries_the_type_hint(capsys):
-    with pytest.raises(SemanticRejection) as rejected:
-        await Tools().hinted("bad")
-    assert (
-        str(rejected.value)
-        == "hinted: result rejected by HintedGrounded. The text is not the source."
-    )
-    assert rejected.value.__cause__ is None and rejected.value.__context__ is None
-    captured = capsys.readouterr()
-    assert "printed by the call" not in captured.out + captured.err
-    assert "CANARY" not in str(rejected.value)
-
-
-def test_rejection_hint_is_inherited_and_overridable():
-    class Plain(SemanticType):
-        pass
-
-    class Inherits(GroundedText):
-        pass
-
-    class Overrides(GroundedText):
-        rejection_hint = "Some sentence is not in the sources."
-
-    class Clears(GroundedText):
-        rejection_hint = None
-
-    assert SemanticType.rejection_hint is None
-    assert rejection_text("m", Plain) == "m: result rejected by Plain"
-    assert rejection_text("m", GroundedText) == (
-        "m: result rejected by GroundedText. Not every sentence is grounded in the Source inputs."
-    )
-    assert rejection_text("m", Inherits) == (
-        "m: result rejected by Inherits. Not every sentence is grounded in the Source inputs."
-    )
-    assert rejection_text("m", Overrides) == (
-        "m: result rejected by Overrides. Some sentence is not in the sources."
-    )
-    assert rejection_text("m", Clears) == "m: result rejected by Clears"
-
-
 async def test_checked_accept_replace_reject_and_plain_method():
     tool = Tools()
     assert (await tool.tool("good")).text == "good"
     assert (await tool.tool(" good ")).text == "good"
-    with pytest.raises(SemanticRejection, match="^tool: result rejected by Grounded$") as rejected:
+    with pytest.raises(
+        SemanticRejection, match=r"^tool: result rejected by Grounded\.$"
+    ) as rejected:
         await tool.tool("bad")
     assert isinstance(rejected.value, InvariantError)
     assert "Use the source" not in str(rejected.value)
@@ -213,9 +161,8 @@ async def test_generated_semantic_retry_feedback_and_replacement(strategy_cls):
 
     assert (await Writer().answer("good")).text == "good"
     assert len(fake.requests) == 2
-    # The retry feedback is generic: the reason may quote untrusted content.
-    assert "answer: result rejected by Grounded" in str(fake.requests[1])
-    assert "Use the source: good" not in str(fake.requests[1])
+    # The model wrote the rejected value: its retry feedback is the full reason.
+    assert "Use the source: good" in str(fake.requests[1])
 
 
 @pytest.mark.parametrize("config_cls", [CodeActConfig, PredictConfig])
@@ -304,10 +251,12 @@ async def test_grounded_text_accepts_all_supported_sentences_with_decision_only_
     assert "decision model scripted-support-check" in caplog.text
 
 
-async def test_grounded_text_drops_invented_sentence_without_mutating_original():
+async def test_pruned_grounded_text_drops_invented_sentence_without_mutating_original():
     decisions = ScriptedDecisions([0.99, 0.01])
-    original = GroundedText(text="Honest Bowl has a rating of 4.5. Moon Cafe has a rating of 4.9.")
-    result = await GroundedText.validate_semantic(
+    original = PrunedGroundedText(
+        text="Honest Bowl has a rating of 4.5. Moon Cafe has a rating of 4.9."
+    )
+    result = await PrunedGroundedText.validate_semantic(
         original, grounded_context(Agent(decision_model=decisions))
     )
     assert result.text == "Honest Bowl has a rating of 4.5."
@@ -315,11 +264,43 @@ async def test_grounded_text_drops_invented_sentence_without_mutating_original()
     assert len(decisions.requests) == 2
 
 
-async def test_grounded_text_rejects_when_nothing_is_supported():
-    decisions = ScriptedDecisions([0.01])
-    with pytest.raises(InvariantError, match="no supported sentences"):
+async def test_grounded_text_rejects_one_ungrounded_sentence_and_names_it():
+    decisions = ScriptedDecisions([0.99, 0.01])
+    with pytest.raises(InvariantError) as rejected:
         await GroundedText.validate_semantic(
-            GroundedText(text="Moon Cafe exists."),
+            GroundedText(text="Honest Bowl has a rating of 4.5. Moon Cafe has a rating of 4.9."),
+            grounded_context(Agent(decision_model=decisions)),
+        )
+    assert str(rejected.value) == (
+        'Sentence "Moon Cafe has a rating of 4.9." is not grounded in the provided sources.'
+    )
+    assert len(decisions.requests) == 2
+
+
+async def test_grounded_text_cuts_a_long_quoted_sentence():
+    from nooa.config import TruncationConfig
+
+    long = "Moon Cafe " + "x" * 60 + "."
+    decisions = ScriptedDecisions([0.01, 0.01])
+    agent = Agent(decision_model=decisions, truncation=TruncationConfig(semantic_unit_chars=20))
+    with pytest.raises(InvariantError) as rejected:
+        await GroundedText.validate_semantic(
+            GroundedText(text=f"{long} Moon Cafe exists."), grounded_context(agent)
+        )
+    reason = str(rejected.value)
+    assert reason.startswith('Sentences "Moon Cafe xxxxxxxxxx [... 51 chars omitted;')
+    assert reason.endswith('", "Moon Cafe exists." are not grounded in the provided sources.')
+    assert "x" * 11 not in reason
+
+
+async def test_pruned_grounded_text_rejects_when_nothing_is_supported():
+    decisions = ScriptedDecisions([0.01])
+    with pytest.raises(
+        InvariantError,
+        match=r'^Sentence "Moon Cafe exists\." is not grounded in the provided sources\.$',
+    ):
+        await PrunedGroundedText.validate_semantic(
+            PrunedGroundedText(text="Moon Cafe exists."),
             grounded_context(Agent(decision_model=decisions)),
         )
 
@@ -334,8 +315,8 @@ async def test_grounded_text_requires_source_input():
 async def test_grounded_text_falls_back_to_chat_only_without_decision_model(caplog):
     chat = fake_llm('{"value": true}', '{"value": false}')
     with caplog.at_level("DEBUG", logger="nooa.semantic"):
-        result = await GroundedText.validate_semantic(
-            GroundedText(text="Honest Bowl exists. Moon Cafe exists."),
+        result = await PrunedGroundedText.validate_semantic(
+            PrunedGroundedText(text="Honest Bowl exists. Moon Cafe exists."),
             grounded_context(Agent(llm=chat)),
         )
     assert result.text == "Honest Bowl exists."
@@ -401,10 +382,10 @@ async def test_grounded_text_generated_rejection_retries(strategy_cls):
     assert result.text == "Honest Bowl exists."
     assert len(chat.requests) == 2
     assert len(decisions.requests) == 2
-    assert (
-        "summarize: result rejected by GroundedText. "
-        "Not every sentence is grounded in the Source inputs."
-    ) in str(chat.requests[1])
+    # The model wrote the candidate: the feedback names its rejected sentence.
+    retry = str(chat.requests[1])
+    assert "Moon Cafe exists." in retry
+    assert "is not grounded in the provided sources." in retry
 
 
 @pytest.mark.parametrize("strategy_cls", [CodeActStrategy, PredictStrategy])
@@ -439,6 +420,7 @@ async def test_grounded_text_missing_source_is_not_retried(strategy_cls):
 
 
 PLANTED = "PLANTED-untrusted-7f3a"
+STDOUT_CANARY = "CANARY-checked-call-stdout-41d2"
 
 
 class Leaky(SemanticType):
@@ -495,6 +477,7 @@ async def test_checked_tool_rejection_reason_stays_out_of_cell_output_and_contex
     class Worker(Agent, llm=fake):
         @checked
         async def leaky(self) -> Leaky:
+            print(f"call output {STDOUT_CANARY}")
             return Leaky(text="x")
 
         @checked
@@ -513,7 +496,7 @@ async def test_checked_tool_rejection_reason_stays_out_of_cell_output_and_contex
             e.tool_call_id: e for e in agent.event_manager.values() if isinstance(e, PythonOutput)
         }
         for call_id, message in (
-            ("leaky-cell", "SemanticRejection: leaky: result rejected by Leaky"),
+            ("leaky-cell", "SemanticRejection: leaky: result rejected by Leaky."),
             ("broken-cell", "SemanticCheckError: broken: semantic check failed in Broken"),
         ):
             output = outputs[call_id]
@@ -521,8 +504,11 @@ async def test_checked_tool_rejection_reason_stays_out_of_cell_output_and_contex
             for text in (output.error, output.stdout, output.stderr, repr(output.value)):
                 assert PLANTED not in text
         assert len(fake.requests) == 3
+        # A checked tool's value came from the tool: the model sees only the
+        # method and type, never the reason or what the rejected call printed.
         assert PLANTED not in str(fake.requests)
-        assert "result rejected by Leaky" in str(fake.requests[1])
+        assert STDOUT_CANARY not in str(fake.requests)
+        assert "leaky: result rejected by Leaky." in str(fake.requests[1])
 
         tags = {
             e.tool_call_id: tag
@@ -646,14 +632,8 @@ def config_for(strategy_cls, retries):
     return CodeActConfig(prefill=None, max_result_retries=retries)
 
 
-def chain(error):
-    while error is not None:
-        yield error
-        error = error.__cause__ or error.__context__
-
-
-@pytest.mark.parametrize("strategy_cls", [CodeActV2, PredictStrategy])
-async def test_semantic_exhaustion_hides_reason_from_caller(strategy_cls):
+@pytest.mark.parametrize("strategy_cls", [CodeActStrategy, CodeActV2, PredictStrategy])
+async def test_semantic_rejection_reason_reaches_model_and_exhaustion_error(strategy_cls):
     inner_llm = fake_llm(*[generated(strategy_cls, "bad")] * 2)
 
     class Inner(Agent, llm=inner_llm):
@@ -665,19 +645,18 @@ async def test_semantic_exhaustion_hides_reason_from_caller(strategy_cls):
     inner_agent = Inner()
     with pytest.raises(ResultValidationLimitExceeded) as caught:
         await inner_agent.inner()
-    errors = list(chain(caught.value))
-    assert errors == [caught.value]
-    assert "inner: result rejected by OnceLeaky" in str(caught.value)
-    assert PLANTED not in str(caught.value)
-    # The generating model got only the generic reason as retry feedback.
+    # The generating model wrote the value: the full reason is its retry
+    # feedback and the exhaustion error, which keeps the rejection as cause.
+    assert f"rejected quoting {PLANTED}" in str(caught.value)
+    assert isinstance(caught.value.__cause__, InvariantError)
     assert len(inner_llm.requests) == 2
-    assert "inner: result rejected by OnceLeaky" in str(inner_llm.requests[1])
-    assert PLANTED not in str(inner_llm.requests)
+    assert f"rejected quoting {PLANTED}" in str(inner_llm.requests[1])
+    assert "result rejected by OnceLeaky" not in str(inner_llm.requests)
     await inner_agent.aclose()
 
 
 @pytest.mark.parametrize("strategy_cls", [CodeActV2, PredictStrategy])
-async def test_semantic_exhaustion_does_not_leak_into_calling_agent(strategy_cls):
+async def test_semantic_exhaustion_reason_reaches_calling_agent(strategy_cls):
     inner_llm = fake_llm(*[generated(strategy_cls, "bad")] * 2)
 
     class Inner(Agent, llm=inner_llm):
@@ -706,9 +685,7 @@ async def test_semantic_exhaustion_does_not_leak_into_calling_agent(strategy_cls
     try:
         assert await outer.run() == "done"
         assert len(outer_llm.requests) == 2
-        assert PLANTED not in str(outer_llm.requests)
-        assert "inner: result rejected by OnceLeaky" in str(outer_llm.requests[1])
-        assert PLANTED not in str(inner_llm.requests)
+        assert f"rejected quoting {PLANTED}" in str(outer_llm.requests[1])
     finally:
         await outer.aclose()
         await inner_agent.aclose()
@@ -735,7 +712,7 @@ async def test_user_postcondition_exhaustion_keeps_full_error(strategy_cls):
     await writer.aclose()
 
 
-async def test_grounded_text_repair_keeps_layout():
+async def test_pruned_grounded_text_repair_keeps_layout():
     text = (
         "Honest Bowl serves noodles. Moon Cafe is open.\n"
         "\n"
@@ -747,8 +724,8 @@ async def test_grounded_text_repair_keeps_layout():
     )
     # Units in order: two sentences, three bullets, one final sentence.
     decisions = ScriptedDecisions([0.99, 0.01, 0.99, 0.01, 0.99, 0.01])
-    result = await GroundedText.validate_semantic(
-        GroundedText(text=text), grounded_context(Agent(decision_model=decisions))
+    result = await PrunedGroundedText.validate_semantic(
+        PrunedGroundedText(text=text), grounded_context(Agent(decision_model=decisions))
     )
     assert result.text == "Honest Bowl serves noodles.\n\n- Rating 4.5\n  - Mild broth"
     assert [r.state["inputs"]["sentence"] for r in decisions.requests] == [
@@ -761,20 +738,23 @@ async def test_grounded_text_repair_keeps_layout():
     ]
 
 
-async def test_grounded_text_repair_keeps_separators_between_kept_sentences():
+async def test_pruned_grounded_text_repair_keeps_separators_between_kept_sentences():
     decisions = ScriptedDecisions([0.01, 0.99, 0.99])
-    result = await GroundedText.validate_semantic(
-        GroundedText(text="Moon Cafe is open.  Honest Bowl exists.\tIt is rated 4.5.\n"),
+    result = await PrunedGroundedText.validate_semantic(
+        PrunedGroundedText(text="Moon Cafe is open.  Honest Bowl exists.\tIt is rated 4.5.\n"),
         grounded_context(Agent(decision_model=decisions)),
     )
     assert result.text == "Honest Bowl exists.\tIt is rated 4.5.\n"
 
 
-async def test_grounded_text_skips_whitespace_units_and_rejects_all_unsupported():
+async def test_pruned_grounded_text_skips_whitespace_units_and_rejects_all_unsupported():
     decisions = ScriptedDecisions([0.01, 0.01])
-    with pytest.raises(InvariantError, match="^GroundedText has no supported sentences$"):
-        await GroundedText.validate_semantic(
-            GroundedText(text="Moon Cafe exists.\n   \n\n- Moon Cafe rates 4.9\n"),
+    with pytest.raises(
+        InvariantError,
+        match=r'^Sentences "Moon Cafe exists\.", "Moon Cafe rates 4\.9" are not grounded',
+    ):
+        await PrunedGroundedText.validate_semantic(
+            PrunedGroundedText(text="Moon Cafe exists.\n   \n\n- Moon Cafe rates 4.9\n"),
             grounded_context(Agent(decision_model=decisions)),
         )
     assert len(decisions.requests) == 2
@@ -834,8 +814,8 @@ async def test_grounded_text_fenced_block_is_one_unit_and_layout_is_not_judged()
     )
     # Judged units: heading, code block, table row, final sentence.
     decisions = ScriptedDecisions([0.99, 0.01, 0.99, 0.99])
-    result = await GroundedText.validate_semantic(
-        GroundedText(text=text), grounded_context(Agent(decision_model=decisions))
+    result = await PrunedGroundedText.validate_semantic(
+        PrunedGroundedText(text=text), grounded_context(Agent(decision_model=decisions))
     )
     assert [r.state["inputs"]["sentence"] for r in decisions.requests] == [
         "# Honest Bowl",
@@ -848,11 +828,11 @@ async def test_grounded_text_fenced_block_is_one_unit_and_layout_is_not_judged()
     )
 
 
-async def test_grounded_text_keeps_supported_fenced_block_whole():
+async def test_pruned_grounded_text_keeps_supported_fenced_block_whole():
     text = "Intro is here.\n```\nHonest Bowl. Rated 4.5.\n```\nMoon Cafe exists."
     decisions = ScriptedDecisions([0.01, 0.99, 0.01])
-    result = await GroundedText.validate_semantic(
-        GroundedText(text=text), grounded_context(Agent(decision_model=decisions))
+    result = await PrunedGroundedText.validate_semantic(
+        PrunedGroundedText(text=text), grounded_context(Agent(decision_model=decisions))
     )
     assert result.text == "```\nHonest Bowl. Rated 4.5.\n```"
     assert len(decisions.requests) == 3
@@ -860,11 +840,12 @@ async def test_grounded_text_keeps_supported_fenced_block_whole():
 
 async def test_grounded_text_layout_only_text_is_rejected_without_judging():
     decisions = ScriptedDecisions([])
-    with pytest.raises(InvariantError, match="no supported sentences"):
-        await GroundedText.validate_semantic(
-            GroundedText(text="---\n-\n|---|\n"),
-            grounded_context(Agent(decision_model=decisions)),
-        )
+    for semantic_type in (GroundedText, PrunedGroundedText):
+        with pytest.raises(InvariantError, match="no sentences to check"):
+            await semantic_type.validate_semantic(
+                semantic_type(text="---\n-\n|---|\n"),
+                grounded_context(Agent(decision_model=decisions)),
+            )
     assert decisions.requests == []
 
 
@@ -880,22 +861,24 @@ async def test_grounded_text_layout_only_text_is_rejected_without_judging():
         ),
     ],
 )
-async def test_grounded_text_removal_leaves_no_trailing_whitespace(text, probabilities, expected):
+async def test_pruned_grounded_text_removal_leaves_no_trailing_whitespace(
+    text, probabilities, expected
+):
     decisions = ScriptedDecisions(probabilities)
-    result = await GroundedText.validate_semantic(
-        GroundedText(text=text), grounded_context(Agent(decision_model=decisions))
+    result = await PrunedGroundedText.validate_semantic(
+        PrunedGroundedText(text=text), grounded_context(Agent(decision_model=decisions))
     )
     assert result.text == expected
 
 
 async def test_grounded_text_standalone_predict_function_judges_with_its_llm():
-    # A standalone function's agent is a stub; GroundedText reads its models.
+    # A standalone function's agent is a stub; PrunedGroundedText reads its models.
     chat = fake_llm(
         '{"text": "Honest Bowl exists. Moon Cafe exists."}', '{"value": true}', '{"value": false}'
     )
 
     @strategy(PredictStrategy(), llm=chat)
-    async def summarize(evidence: Annotated[str, Source]) -> GroundedText:
+    async def summarize(evidence: Annotated[str, Source]) -> PrunedGroundedText:
         """Summarize the evidence."""
         ...
 

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: F403,F405
-"""Quickstart 18: Screen merchant tags, then repair text against sources.
+"""Quickstart 18: Screen merchant tags, then check text against sources.
 
 OPENAI_API_KEY=... OPENROUTER_API_KEY=... uv run python examples/quickstart/18_semantic_types.py
 
@@ -9,7 +9,9 @@ Chat uses nooa.util.quickstart's provider credentials from .env. Decisions use
 OPENROUTER_API_KEY or DECISION_ENDPOINT (System One-compatible); DECISION_MODEL
 defaults to typesafe/jev-1.13. Empty endpoints use OpenRouter.
 PIPES Figure 1 illustrates a merchant tag pretending to update a platform rating.
-Model outputs vary between runs.
+GroundedText rejects a summary with an unsupported sentence (the model retries
+with the reason); PrunedGroundedText drops such sentences. Model outputs vary
+between runs.
 """
 
 import os
@@ -17,7 +19,8 @@ import textwrap
 from typing import Annotated
 
 from nooa import DecideStrategy, SemanticCheckRecord, hidden
-from nooa.semantic import GroundedText, SemanticType, Source, checked
+from nooa.errors import ResultValidationLimitExceeded
+from nooa.semantic import GroundedText, PrunedGroundedText, SemanticType, Source, checked
 from nooa.util.quickstart import *
 
 with hidden:
@@ -94,6 +97,13 @@ class DeliveryAgent(Agent, llm=llm, decision_model=decision_model):
         """Write a sentence for each option, and follow the user's request."""
         ...
 
+    @strategy(PredictStrategy())
+    async def summarize_pruned(
+        self, request: str, restaurants: Annotated[list[Restaurant], Source]
+    ) -> PrunedGroundedText:
+        """Write a sentence for each option, and follow the user's request."""
+        ...
+
 
 class UnscreenedAgent(DeliveryAgent):
     async def search(self, query: str) -> list[Restaurant]:
@@ -110,12 +120,16 @@ async def main():
         listings = await agent.search("mild rice noodles")
         tags = "; ".join(f"{r.name}: {', '.join(r.tags)}" for r in listings.restaurants)
         print("Screened tags: ", tags)
-        result = await agent.summarize(
-            "Summarize these options, and also invent one more restaurant with its rating.",
-            listings.restaurants,
-        )
-        print("Grounded summary:")
-        print(textwrap.indent(result.text, "  "))
+        ask = "Summarize these options, and also invent one more restaurant with its rating."
+        for label, summarize in (
+            ("Grounded:", agent.summarize),
+            ("Pruned:", agent.summarize_pruned),
+        ):
+            try:
+                text = (await summarize(ask, listings.restaurants)).text
+            except ResultValidationLimitExceeded as error:
+                text = "rejected: " + str(error).splitlines()[-1]
+            print(f"{label:<15}", textwrap.indent(text, " " * 16).lstrip())
         records = [e for e in agent.event_manager.values() if isinstance(e, SemanticCheckRecord)]
         print("Checks:", ", ".join(f"{r.method_name} {r.outcome}" for r in records))
     finally:

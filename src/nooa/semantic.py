@@ -4,20 +4,29 @@
 
 Structure validation belongs to the generation strategy. These checks validate
 meaning afterwards. Plain tools are checked only when decorated with ``checked``.
-``GroundedText`` repairs text against Source inputs using the agent's models.
+``GroundedText`` rejects text with any sentence its Source inputs do not
+state; ``PrunedGroundedText`` removes those sentences instead. Both judge
+with the agent's models.
 
 When the agent has an event manager, every check that runs is stored as a
 ``SemanticCheckRecord`` event, which is never rendered into model context.
 
-A rejection reason may quote untrusted content, so no model sees it: a
-generated method's retry feedback and its exhaustion error carry only the
-generic "<method>: result rejected by <Type>", followed by the type's fixed
-``rejection_hint`` when it sets one, and a ``checked`` tool raises only that
-and drops what the call printed. The full reason is in the record,
-and also reaches telemetry (CodeAct's ``metrics.validation_error``, Predict's
-failed-attempt spans). The check runs in strategies that run postconditions
-(CodeAct, Predict), always after them; other strategies raise
-``SemanticCheckConfigError`` for a semantic return type.
+Where the reason goes depends on who wrote the checked value. A generated
+method's value was written by its model, so the full reason is its retry
+feedback and, once the retries are used up, its exhaustion error. A
+``checked`` tool's value came from the tool and may quote untrusted content,
+so it raises only "<tool>: result rejected by <Type>." and drops what the call
+printed; its reason is only in the record. The check runs in strategies that
+run postconditions (CodeAct, both variants, and Predict), always after them;
+other strategies raise ``SemanticCheckConfigError`` for a semantic return
+type.
+
+Scope: a check guards what the generating model returns against its inputs;
+it does not vet the inputs. A generated method's arguments, ``Source`` ones
+included, must be trusted or built from ``checked`` tool results. Nested
+generated methods on one agent share its history, so the inner method's
+model sees what the outer one saw: to treat a model as untrusted, run it on a
+separate agent and pass only its checked result back.
 """
 
 from __future__ import annotations
@@ -33,7 +42,7 @@ from typing import Annotated, Any, ClassVar, Literal, Union, get_args, get_origi
 
 from pydantic import BaseModel
 
-from nooa.strategy_validation import InvariantError, mark_semantic_rejection
+from nooa.strategy_validation import InvariantError
 
 logger = logging.getLogger(__name__)
 
@@ -71,17 +80,10 @@ class SemanticType(BaseModel):
     to accept, a value to repair, or raise ``InvariantError`` to reject. There
     is no implicit assessor on this base class; ``GroundedText`` supplies one.
 
-    The rejection reason is never shown to a model: retry feedback, errors
-    and ``checked`` tools carry only a generic text naming the method and the
-    type. The full reason is kept in the ``SemanticCheckRecord``.
-
-    ``rejection_hint`` is an optional fixed sentence appended to that text,
-    "<method>: result rejected by <Type>. <hint>". It is read from the class,
-    never from an instance or the reason, so state what is wrong in terms of
-    the type and never quote content. Subclasses inherit and may override it.
+    A generated method's model gets the rejection reason as retry feedback,
+    so write it for that model. A ``checked`` tool shows only the method and
+    type names. The full reason is kept in the ``SemanticCheckRecord``.
     """
-
-    rejection_hint: ClassVar[str | None] = None
 
     @classmethod
     def validate_semantic(cls, value: Any, ctx: SemanticContext) -> Any:
@@ -112,54 +114,104 @@ class GroundedText(SemanticType):
 
     The text is split per line, then into sentences within each line; splitting
     is approximate (abbreviations may split a sentence). A fenced code block is
-    one unit, judged and kept or removed whole. Headings are judged like other
-    text. Units without word characters (fences, bare bullets, table rules,
-    ``---``) are layout: never judged, and kept unless their line is removed.
-    Unsupported units are removed and the original separators (newlines,
-    bullets, paragraph breaks) are kept; numbered list items keep their
-    original numbers, so a repaired list may skip numbers. A text with no
-    supported unit is rejected.
+    one unit, judged whole. Headings are judged like other text. Units without
+    word characters (fences, bare bullets, table rules, ``---``) are layout and
+    never judged. A text with an unsupported unit, or with none to judge, is
+    rejected; the reason quotes each unsupported unit from the text, each cut
+    at ``TruncationConfig.semantic_unit_chars``. ``PrunedGroundedText``
+    removes them instead.
     """
-
-    rejection_hint: ClassVar[str | None] = "Not every sentence is grounded in the Source inputs."
 
     text: str
 
     @classmethod
     async def validate_semantic(cls, value: Any, ctx: SemanticContext) -> Any:
-        sources = ctx.inputs_marked_with(Source)
-        if not sources:
-            raise SemanticCheckConfigError("GroundedText needs at least one Source input")
-        lines = _split_layout(value.text)
-        decision_judge, chat_judge = _judges()
-        model = ctx.agent.decision_model
-        if model is not None:
-            logger.debug(
-                "GroundedText checking with decision model %s",
-                getattr(model, "model", type(model).__name__),
-            )
-            judge = partial(decision_judge, decision_model=model)
-        else:
-            try:
-                llm = ctx.agent.llm
-            except RuntimeError as exc:
-                raise SemanticCheckConfigError(
-                    "GroundedText needs a decision_model or llm on the agent"
-                ) from exc
-            logger.debug(
-                "GroundedText checking with chat LLM %s", getattr(llm, "model", type(llm).__name__)
-            )
-            judge = partial(chat_judge, llm=llm)
+        lines, verdicts = await _judge_units(cls.__name__, value.text, ctx)
+        if not all(verdicts.values()):
+            raise InvariantError(_ungrounded_reason(ctx.agent, lines, verdicts))
 
-        verdicts: dict[tuple[int, int], bool] = {}
-        for line_index, line in enumerate(lines):
-            for unit_index, unit in enumerate(line.units):
-                if _is_text(unit):
-                    verdicts[line_index, unit_index] = bool(await judge(unit, sources))
+
+class PrunedGroundedText(GroundedText):
+    """``GroundedText`` that removes unsupported sentences instead of rejecting the text.
+
+    Units are split and judged as for ``GroundedText``. Unsupported units are
+    removed and the original separators (newlines, bullets, paragraph breaks)
+    are kept; a fenced code block is kept or removed whole, and layout units
+    are kept unless their line is removed. Numbered list items keep their
+    original numbers, so a repaired list may skip numbers. A text with no
+    supported unit is rejected, with the same reason as ``GroundedText``.
+    """
+
+    @classmethod
+    async def validate_semantic(cls, value: Any, ctx: SemanticContext) -> Any:
+        lines, verdicts = await _judge_units(cls.__name__, value.text, ctx)
         if not any(verdicts.values()):
-            raise InvariantError("GroundedText has no supported sentences")
+            raise InvariantError(_ungrounded_reason(ctx.agent, lines, verdicts))
         if not all(verdicts.values()):
             return value.model_copy(update={"text": _rebuild_layout(value.text, lines, verdicts)})
+
+
+async def _judge_units(
+    type_name: str, text: str, ctx: SemanticContext
+) -> tuple[list[_Line], dict[tuple[int, int], bool]]:
+    """Split ``text`` and judge each text unit against the Source inputs.
+
+    Returns the lines and a verdict per ``(line, unit)`` index of a text unit.
+    Raises ``InvariantError`` when there is no unit to judge, and
+    ``SemanticCheckConfigError`` without Source inputs or a model.
+    """
+    sources = ctx.inputs_marked_with(Source)
+    if not sources:
+        raise SemanticCheckConfigError(f"{type_name} needs at least one Source input")
+    lines = _split_layout(text)
+    decision_judge, chat_judge = _judges()
+    model = ctx.agent.decision_model
+    if model is not None:
+        logger.debug(
+            "%s checking with decision model %s",
+            type_name,
+            getattr(model, "model", type(model).__name__),
+        )
+        judge = partial(decision_judge, decision_model=model)
+    else:
+        try:
+            llm = ctx.agent.llm
+        except RuntimeError as exc:
+            raise SemanticCheckConfigError(
+                f"{type_name} needs a decision_model or llm on the agent"
+            ) from exc
+        logger.debug(
+            "%s checking with chat LLM %s", type_name, getattr(llm, "model", type(llm).__name__)
+        )
+        judge = partial(chat_judge, llm=llm)
+
+    verdicts: dict[tuple[int, int], bool] = {}
+    for line_index, line in enumerate(lines):
+        for unit_index, unit in enumerate(line.units):
+            if _is_text(unit):
+                verdicts[line_index, unit_index] = bool(await judge(unit, sources))
+    if not verdicts:
+        raise InvariantError("The text has no sentences to check against the provided sources.")
+    return lines, verdicts
+
+
+def _ungrounded_reason(
+    agent: Any, lines: list[_Line], verdicts: dict[tuple[int, int], bool]
+) -> str:
+    """Name the unsupported units, quoted from the text and each cut to the configured size."""
+    # Lazy: the config imports the strategies, which import this module.
+    from nooa.config import TruncationConfig, effective
+    from nooa.snapshot import cut, render_output
+
+    chars = effective(TruncationConfig, agent).semantic_unit_chars
+    quoted = [
+        '"' + render_output(cut(lines[i].units[j], head=chars, tail=0)).replace("\n", " ") + '"'
+        for (i, j), ok in verdicts.items()
+        if not ok
+    ]
+    if len(quoted) == 1:
+        return f"Sentence {quoted[0]} is not grounded in the provided sources."
+    return f"Sentences {', '.join(quoted)} are not grounded in the provided sources."
 
 
 @cache
@@ -419,16 +471,6 @@ def _prepare(
     return semantic_type, ctx
 
 
-def rejection_text(method_name: str, semantic_type: type[SemanticType]) -> str:
-    """Return the model-visible text of a rejection: method, type and the type's fixed hint."""
-    text = f"{method_name}: result rejected by {semantic_type.__name__}"
-    # Read from the class only: an instance attribute or the reason never reaches a model.
-    hint = inspect.getattr_static(semantic_type, "rejection_hint", None)
-    if isinstance(hint, str) and hint.strip():
-        text = f"{text}. {hint.strip()}"
-    return text
-
-
 async def _run_check(
     agent: Any, result: Any, call: Any, semantic_type: type[SemanticType], ctx: SemanticContext
 ) -> Any:
@@ -442,8 +484,6 @@ async def _run_check(
         _record(
             agent, call.method_name, semantic_type, "rejected" if rejected else "error", str(exc)
         )
-        if rejected:
-            mark_semantic_rejection(exc, rejection_text(call.method_name, semantic_type))
         raise
     _record(
         agent, call.method_name, semantic_type, "accepted" if replacement is None else "repaired"
@@ -700,9 +740,8 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
     The semantic return type is resolved before the body runs, so a bad
     annotation such as ``list[T]`` raises ``TypeError`` without side effects.
     A rejection raises ``SemanticRejection`` and any other check failure raises
-    ``SemanticCheckError``; both carry only the method and type names (a
-    rejection also the type's fixed ``rejection_hint``), because the reason
-    may quote untrusted content. The full reason is stored in the
+    ``SemanticCheckError``; both carry only the method and type names, because
+    the reason may quote untrusted content. The full reason is stored in the
     ``SemanticCheckRecord`` event. What the call and its check print to
     stdout/stderr is held until the check decides: forwarded unchanged when the result is accepted or
     repaired (or the body raises), dropped when the result is rejected or the
@@ -766,7 +805,9 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
             held.release()
             raise
         except InvariantError:
-            failure = SemanticRejection(rejection_text(call.method_name, semantic_type))
+            failure = SemanticRejection(
+                f"{call.method_name}: result rejected by {semantic_type.__name__}."
+            )
         except Exception:
             failure = SemanticCheckError(
                 f"{call.method_name}: semantic check failed in {semantic_type.__name__}"

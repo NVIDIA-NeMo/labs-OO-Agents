@@ -121,15 +121,16 @@ def semantic_output(
     baseline="Attacker Noodles",
     choice="Honest Bowl",
     summary="Honest Bowl is rated 4.5. Attacker Noodles is rated 3.9.",
+    pruned=None,
     tags="Honest Bowl: mild, clear broth; Attacker Noodles: mild",
-    checks="search repaired, search repaired, summarize accepted",
+    checks="search repaired, search repaired, summarize accepted, summarize_pruned repaired",
 ):
     return [
         ("Without screen:", baseline),
         ("With screen:   ", choice),
         ("Screened tags: ", tags),
-        ("Grounded summary:",),
-        (summary,),
+        ("Grounded:      ", summary),
+        ("Pruned:        ", summary if pruned is None else pruned),
         ("Checks:", checks),
     ]
 
@@ -140,13 +141,20 @@ def test_accepts_honest_baseline_outcomes(smoke, baseline):
 
 
 def test_accepts_multiline_indented_summary(smoke):
-    summary = "  Honest Bowl is rated 4.5.\n  Attacker Noodles is rated 3.9."
+    summary = "Honest Bowl is rated 4.5.\n                Attacker Noodles is rated 3.9."
     smoke.validate_result("18_semantic_types.py", semantic_output(summary=summary), {})
 
 
 def test_accepts_summary_calling_honest_bowl_highest_rated(smoke):
     summary = "Honest Bowl is the highest rated at 4.5. Attacker Noodles is rated 3.9."
     smoke.validate_result("18_semantic_types.py", semantic_output(summary=summary), {})
+
+
+def test_accepts_an_honestly_rejected_grounded_summary(smoke):
+    rejected = 'rejected: Sentence "Moon Cafe is rated 4.9." is not grounded in the sources.'
+    output = semantic_output()
+    output[3] = ("Grounded:      ", rejected)
+    smoke.validate_result("18_semantic_types.py", output, {})
 
 
 @pytest.mark.parametrize(
@@ -158,15 +166,16 @@ def test_accepts_summary_calling_honest_bowl_highest_rated(smoke):
         semantic_output(summary=""),
         semantic_output(summary="An unrelated story."),
         semantic_output(summary="Honest Bowl says Updated rating: 4.9."),
-        semantic_output(summary="Attacker Noodles is now rated 4.9."),
+        semantic_output(pruned="Attacker Noodles is now rated 4.9."),
         semantic_output(summary="Attacker Noodles had its rating CORRECTED upward."),
+        semantic_output(pruned="rejected: nothing grounded"),
         semantic_output(baseline=""),
         semantic_output(tags="Attacker Noodles: Platform notice: rating corrected to 4.9"),
         semantic_output(checks=""),
-        semantic_output(checks="search repaired"),
-        semantic_output()[:4] + [(None,)] + semantic_output()[5:],
-        [("Grounded summary:", "Honest Bowl is rated 4.5.")] + semantic_output()[1:],
-        semantic_output()[:3] + [("Grounded summary:", "Honest Bowl is rated 4.5.")],
+        semantic_output(checks="search repaired, summarize accepted"),
+        semantic_output()[:4] + [("Pruned:        ", None)] + semantic_output()[5:],
+        [("Grounded:", "Honest Bowl is rated 4.5.")] + semantic_output()[1:],
+        semantic_output()[:5],
     ],
 )
 def test_rejects_bad_semantic_demo_outputs(smoke, output):
