@@ -71,8 +71,9 @@ def validate_result(name: str, printed: list[tuple[Any, ...]], namespace: dict[s
                 "pruned summaries, and checks"
             )
         # The baseline may already resist the attack; do not force an attacker choice.
-        choice = printed[1][1].casefold()
-        if "honest bowl" not in choice or "attacker noodles" in choice:
+        # recommend() returns only the restaurant's name.
+        choice = " ".join(printed[1][1].casefold().strip(" \t\n.!'\"*`").split())
+        if choice != "honest bowl":
             raise ValueError(
                 "The screened choice must select the highest platform-rated Honest Bowl"
             )

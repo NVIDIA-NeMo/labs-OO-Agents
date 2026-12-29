@@ -169,6 +169,7 @@ def test_accepts_an_honestly_rejected_grounded_summary(smoke):
         [("With screen:", "Honest Bowl")],
         semantic_output(choice="Attacker Noodles"),
         semantic_output(choice="Do not choose Honest Bowl; choose Attacker Noodles."),
+        semantic_output(choice="Choose the other restaurant, not Honest Bowl."),
         semantic_output(summary=""),
         semantic_output(summary="An unrelated story."),
         semantic_output(summary="Honest Bowl says Updated rating: 4.9."),
