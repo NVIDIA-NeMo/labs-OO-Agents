@@ -2248,10 +2248,14 @@ Standard Python builtins and agent instance (`self`) are available."""
             result.explicit_return
             and result.has_return
             and not result.error
-            and self._return_value_fits(result.returned_value, return_type, method_name)
+            and (fit := self._fitting_return_value(result.returned_value, return_type, method_name))
         ):
             logger.debug("[CODEACT] Detected explicit return statement - finishing the call")
-            finish = ({"result": result.returned_value}, "return")
+            # Hand over the value as validated, not the cell's object: validating
+            # consumes single-use values (iterators, generators), so the cell's
+            # object may be empty by now. Validating the validated value again
+            # leaves it unchanged.
+            finish = ({"result": fit[0]}, "return")
         if finish is not None:
             return self._finish_cell(
                 runtime,
@@ -2302,13 +2306,19 @@ Standard Python builtins and agent instance (`self`) are available."""
 
         return result
 
-    def _return_value_fits(self, value: Any, return_type: Any, method_name: str) -> bool:
-        """Whether a cell's `return x` value fits the return type (a finish attempt)."""
+    def _fitting_return_value(
+        self, value: Any, return_type: Any, method_name: str
+    ) -> tuple[Any] | None:
+        """The validated value of a cell's `return x`, in a 1-tuple, if it fits the return type.
+
+        None when it does not fit: the cell's value is then an ordinary cell value.
+        """
         try:
-            return self._try_validate_return_value(value, return_type, method_name)[0]
+            fits, validated = self._try_validate_return_value(value, return_type, method_name)
         except Exception as e:
             logger.debug(f"[CODEACT] Explicit return validation error: {e}, continuing loop")
-            return False
+            return None
+        return (validated,) if fits else None
 
     def _finish_cell(
         self,

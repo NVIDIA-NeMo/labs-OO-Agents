@@ -20,7 +20,7 @@ from nooa.llm.testing import fake_llm, tool_reply
 from nooa.strategies import codeact, codeact_v2
 from nooa.strategy_validation import InvariantError
 
-STRATEGIES = [codeact.CodeActStrategy, codeact_v2.CodeActStrategy]
+STRATEGIES = [codeact.CodeActStrategy, codeact_v2.CodeActV2]
 FORMS = ["return {}", "return_result({})"]
 
 
@@ -29,7 +29,14 @@ class Pick(BaseModel):
 
 
 def _cell(code, n=0):
-    return tool_reply("execute_python", {"code": code}, call_id=f"c{n}")
+    """A scripted cell; ``_agent`` sends it through the strategy's python tool."""
+    return code, f"c{n}"
+
+
+def _replies(strategy_type, cells):
+    """The fake LLM's replies: each cell called with the strategy's python tool."""
+    name = strategy_type()._python_tool_name()
+    return [tool_reply(name, {"code": code}, call_id=call_id) for code, call_id in cells]
 
 
 def _must_be_even(agent, result, call):
@@ -44,7 +51,7 @@ def _agent(strategy_type, replies, **config):
             """Pick an even number."""
             ...
 
-    return Picker(llm=fake_llm(*replies))
+    return Picker(llm=fake_llm(*_replies(strategy_type, replies)))
 
 
 def _cells(agent):

@@ -14,12 +14,19 @@ from nooa.llm.testing import fake_llm, tool_reply
 from nooa.strategies import codeact, codeact_v2
 from nooa.strategy_validation import InvariantError
 
-STRATEGIES = [codeact.CodeActStrategy, codeact_v2.CodeActStrategy]
+STRATEGIES = [codeact.CodeActStrategy, codeact_v2.CodeActV2]
 FORMS = ["return {}", "return_result({})"]
 
 
 def _cell(code, n=0):
-    return tool_reply("execute_python", {"code": code}, call_id=f"c{n}")
+    """A scripted cell; ``_agent`` sends it through the strategy's python tool."""
+    return code, f"c{n}"
+
+
+def _replies(strategy_type, cells):
+    """The fake LLM's replies: each cell called with the strategy's python tool."""
+    name = strategy_type()._python_tool_name()
+    return [tool_reply(name, {"code": code}, call_id=call_id) for code, call_id in cells]
 
 
 def _agent(strategy_type, condition, replies, return_type=int, **config):
@@ -29,7 +36,7 @@ def _agent(strategy_type, condition, replies, return_type=int, **config):
             """Pick an even number."""
             ...
 
-    llm = fake_llm(*replies)
+    llm = fake_llm(*_replies(strategy_type, replies))
     return Picker(llm=llm), llm
 
 
@@ -117,10 +124,11 @@ async def test_child_session_cannot_finish_without_a_report():
     report = (
         "TaskResult(solution_description='did it', evidence='tests pass', how_to_verify='run it')"
     )
-    llm = fake_llm(
+    cells = [
         _cell(code + "return Done(explanation='finished')"),
         _cell(code + f"return Done(explanation='finished', result={report})", 1),
-    )
+    ]
+    llm = fake_llm(*_replies(codeact.CodeActStrategy, cells))
     done = await InteractiveAgent(llm=llm).handle_work({"task": ["write the report"]})
     assert isinstance(done, Done)
     assert done.result is not None
