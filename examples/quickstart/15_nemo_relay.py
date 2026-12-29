@@ -36,6 +36,7 @@ except ModuleNotFoundError:
 from pydantic import BaseModel
 
 from nooa import hidden
+from nooa.config import TruncationConfig, effective
 from nooa.nemo_relay_middleware import export_nemo_relay_atif, nemo_relay_scope
 from nooa.snapshot import Limits, capture, render_json, render_python
 from nooa.util.quickstart import *
@@ -211,7 +212,8 @@ def _log_event(event: nemo_relay.Event) -> None:
         parts.append(f"scope_category={scope_category}")
     data = getattr(event, "data", None)
     if data is not None:
-        preview = render_json(capture(data, Limits(max_chars=120)), max_chars=120)
+        budget = effective(TruncationConfig).relay_demo_preview_chars
+        preview = render_json(capture(data, Limits(max_chars=budget)), max_chars=budget)
         parts.append(f"data={preview}")
     print("  NEMO_RELAY " + " | ".join(parts))
 
@@ -315,10 +317,13 @@ async def run_demo():
         tool_outputs = [o for o in _captured_tool_outputs if o["tool"] == "execute_python"]
         relay_output = tool_outputs[-1]["output"] if tool_outputs else None
 
-        value_preview = render_python(capture(value, Limits(max_chars=120)))
+        budget = effective(TruncationConfig).relay_demo_preview_chars
+        value_preview = render_python(capture(value, Limits(max_chars=budget)))
         print(f"\n  {method_name}() → Python value: {value_preview}")
         if relay_output is not None:
-            relay_view = render_json(capture(relay_output, Limits(max_chars=120)), max_chars=120)
+            relay_view = render_json(
+                capture(relay_output, Limits(max_chars=budget)), max_chars=budget
+            )
             print(f"  Relay preview: {relay_view}")
         else:
             print("  NeMo Relay sees: (no tool output captured)")

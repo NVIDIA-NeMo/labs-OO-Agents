@@ -224,17 +224,23 @@ async def nemo_relay_llm_middleware(ctx: LLMCallContext, nxt: LLMCallNext) -> LL
 
         async def execute(request):
             content = request.content
-            ctx.messages = [decode_message(message) for message in content["messages"]]
-            ctx.event_ids = frozenset(content["event_ids"])
-            ctx.params = {
-                **credentials,
-                **{key: values.decode(value) for key, value in content["params"].items()},
-                "model": content["model"],
-                "extra_headers": request.headers,
-            }
-            completed = await nxt(ctx)
+            invocation = ctx.model_copy(
+                update={
+                    "messages": [decode_message(message) for message in content["messages"]],
+                    "event_ids": frozenset(content["event_ids"]),
+                    "params": {
+                        **credentials,
+                        **{key: values.decode(value) for key, value in content["params"].items()},
+                        "model": content["model"],
+                        "extra_headers": request.headers,
+                    },
+                    "response": None,
+                }
+            )
+            completed = await nxt(invocation)
             response = encode_response(completed.response, values)
             response["model_name"] = response["model_name"] or content["model"]
+            response["_nooa_context"] = values.reference(completed)
             return response
 
         result = await execute_callback(
@@ -247,8 +253,9 @@ async def nemo_relay_llm_middleware(ctx: LLMCallContext, nxt: LLMCallNext) -> LL
             ),
             execute,
         )
-        ctx.response = decode_response(result, values)
-        return ctx
+        selected = values.decode(result["_nooa_context"]) if "_nooa_context" in result else ctx
+        selected.response = decode_response(result, values)
+        return selected
 
 
 async def nemo_relay_tool_middleware(
@@ -261,10 +268,24 @@ async def nemo_relay_tool_middleware(
     with LocalValues() as values:
 
         async def execute(request):
-            ctx.code = request["code"]
-            ctx.params = {key: values.decode(value) for key, value in request["params"].items()}
-            completed = await nxt(ctx)
-            return relay.ToolExecutionResult(tool_payload(completed.result, values))
+            invocation = ctx.model_copy(
+                update={
+                    "code": request["code"],
+                    "params": {
+                        key: values.decode(value) for key, value in request["params"].items()
+                    },
+                    "result": None,
+                }
+            )
+            completed = await nxt(invocation)
+            payload = tool_payload(completed.result, values)
+            payload["_nooa_context"] = values.reference(completed)
+            annotation = {
+                key: value
+                for key, value in payload.items()
+                if key.startswith("nooa.output.preview.") or key == "is_error"
+            }
+            return relay.ToolExecutionResult(payload, annotation=annotation)
 
         call_id = ctx.params.get("tool_call_id") or None
         if isinstance(call_id, str) and call_id.startswith("prefill_"):
@@ -281,8 +302,10 @@ async def nemo_relay_tool_middleware(
             ),
             execute,
         )
-        ctx.result = decode_execution(result.result["result"], values)
-        return ctx
+        payload = result.result
+        selected = values.decode(payload["_nooa_context"]) if "_nooa_context" in payload else ctx
+        selected.result = decode_execution(payload["result"], values)
+        return selected
 
 
 def _ambient_handle() -> Any:

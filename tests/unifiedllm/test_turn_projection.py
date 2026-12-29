@@ -621,9 +621,12 @@ def test_relay_deletion_preserves_remaining_message_parts():
     from nooa._relay_codec import decode_message, encode_message
 
     original = turn()
-    restored = decode_message(encode_message(original))
-    assert restored.parts == original.parts
-    assert restored.replay_scope == original.replay_scope
+    messages = [encode_message({"role": "user", "content": "remove me"}), encode_message(original)]
+    del messages[0]
+    restored = [decode_message(message) for message in messages]
+    assert len(restored) == 1
+    assert restored[0].parts == original.parts
+    assert restored[0].replay_scope == original.replay_scope
 
 
 def test_native_mapping_is_intentionally_unhashable():

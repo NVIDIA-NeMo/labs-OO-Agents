@@ -40,7 +40,9 @@ Their opacity is not a reason to remove them or prevent middleware edits.
 
 Keep one authoritative representation. Do not store independently editable
 copies of the same answer in both `content` and `parts`. Middleware editing the
-canonical representation must understand its format.
+canonical representation must understand its format. When editing response
+`parts`, remove `parsed` or replace its envelope with the matching new parsed
+value; NOOA does not infer whether a preserved parsed object is now stale.
 
 Request intercepts edit canonical JSON directly. A small NOOA response codec
 derives normalized text, calls and usage for Relay observability and ATIF.
@@ -50,8 +52,12 @@ second execution result.
 
 The complete event archive, agent and runtime objects need not be sent to Relay.
 Only the conversation and operation inputs being used by the intercepted call
-belong at this boundary. Executable tools and output-model classes remain local;
-their schemas are exposed as inspection data. Model routing and HTTP-header
+belong at this boundary. The optional `_nooa_context` field on an LLM response or
+tool wrapper holds an opaque operation-local reference to its completed context,
+without an inspection preview. Selecting that result selects its context; a
+synthetic result can omit the field to use the input context. The adapter does
+not serialize the entire history or runtime. Executable tools and output-model
+classes remain local; their schemas are exposed as inspection data. Model routing and HTTP-header
 edits are forwarded to the effective client; that client and context view remain
 the objects selected by NOOA.
 
@@ -68,8 +74,33 @@ An LLM request exposes these authoritative fields:
 | `request.content.event_ids` | History IDs represented by the messages, used by compaction |
 | `request.content.schemas` | Descriptive tool/output schemas; edits here do not change execution |
 
-Original credentials stay local. Middleware removing history content also
-updates `event_ids`; NOOA does not infer compaction coverage from edited text.
+Typed cache boundaries use the reserved message envelope
+`{"kind": "nooa.cache_boundary", "value": {...}}`. An ordinary dictionary that
+resembles a cache marker remains an ordinary message; only a transported typed
+boundary is restored as `CacheBoundary`.
+
+Named client credentials stay local, but arbitrary headers (including custom
+credential names) are visible to Relay. Register an observability sanitizer for
+your application's names before exporting events:
+
+```python
+import nemo_relay
+
+
+def sanitize_headers(request, context):
+    private = {"authorization", "x-service-token"}
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in private}
+    return nemo_relay.LLMRequest(headers, request.content)
+
+
+nemo_relay.guardrails.register_llm_sanitize_request("private-headers", 10, sanitize_headers)
+```
+
+This supported request sanitizer edits emitted start-event data; the provider
+still receives the execution request. Routing edits can reuse credentials held
+by the effective client. Middleware authors must choose destinations accordingly.
+
+Middleware removing history content also updates `event_ids`; NOOA does not infer compaction coverage from edited text.
 Parameter edits and deletions replace the explicit per-call parameters. Client
 defaults still apply through normal NOOA client behavior. Executable `tools` and
 `output_model` values use local references; retaining, omitting or selecting
@@ -77,7 +108,7 @@ those values controls execution. A schema alone cannot recreate Python code or
 a model class.
 
 The returned LLM object carries `parts`, `replay_scope`, `finish_reason`,
-`model_name`, normalized `usage`, generation metadata and envelopes for live
+`provider_finish_reason`, `model_name`, normalized `usage`, generation metadata and envelopes for live
 `parsed` and `raw_response` values. A synthetic response can omit optional
 fields. For example, a Predict method expecting `{"answer": 42}` can consume:
 
@@ -86,8 +117,10 @@ fields. For example, a Predict method expecting `{"answer": 42}` can consume:
 ```
 
 Python requests expose `code` and `params`, with an envelope for each parameter.
-They represent a complete cell, not each helper called inside that cell. The
-returned native `nemo.relay.tool_result@1` wrapper contains:
+They represent a complete cell, not each helper called inside that cell.
+Execution parameters, including validation/restriction controls, are intentionally
+mutable: execution middleware owns those edits. They are not a security boundary
+against that middleware. The returned native `nemo.relay.tool_result@1` wrapper contains:
 
 - `content`: bounded readable presentation.
 - `is_error`: whether the cell failed or was cancelled.
@@ -175,8 +208,11 @@ omits its observability payload without changing the actual operation result.
 The accepted scope behavior is documented separately in the current
 `nemo_relay_scope()` API: isolated task boundaries preserve trace parentage but
 do not transfer every scope-local registration. Shared policies should use the
-supported shared registration mechanism. The adapter does not promise stronger
-inheritance than Relay provides.
+supported shared registration mechanism. A native Relay scope B opened inside a
+NOOA method is visible to calls awaited in that same task. A child scheduled
+while B is active inherits the saved NOOA propagation context instead: its parent
+can be the NOOA method rather than B, and B's scope-local registrations need not
+follow it. The adapter does not promise stronger inheritance than Relay provides.
 
 ## Validation
 
@@ -186,3 +222,12 @@ registration and scope restoration. Run `uv run --extra nemo-relay pytest`.
 The opt-in live test in `tests/integration/test_nemo_relay_live.py` covers actual
 CodeAct/Predict calls, a cyclic live object, replacement results and cache bypass.
 Its artifacts are also checked for ATIF schema and model/tool ownership.
+
+## Preview configuration
+
+Relay reader-facing budgets are `TruncationConfig.relay_tool_preview_chars`
+(tool presentation, default 4096), `relay_atif_preview_chars` (exported
+observations, 4096), and `relay_demo_preview_chars` (quickstart console, 120).
+`relay_inspection_format` is a `nooa.snapshot.Limits` value with the standard
+inspection defaults. Consumers read the active config with
+`effective(TruncationConfig)`; normal method and agent overrides apply.

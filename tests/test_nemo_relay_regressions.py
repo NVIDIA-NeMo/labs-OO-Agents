@@ -260,7 +260,7 @@ async def test_method_exception_text_is_not_copied_to_scope_metadata():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [None, "x" * 20000, object()])
+@pytest.mark.parametrize("value", [None, "readable-prefix-" + "x" * 20000, object()])
 async def test_tool_display_is_bounded_and_does_not_print_pickle(value):
     events = []
     relay.subscribers.register("review-display", events.append)
@@ -283,6 +283,7 @@ async def test_tool_display_is_bounded_and_does_not_print_pickle(value):
         assert len(display) < 4200
         assert "__nv_pickle__" not in json.dumps(data)
         if isinstance(value, str):
+            assert "readable-prefix-" in display
             assert len(display) < len(value)
         if value is None:
             assert data["result"]["returned_value"] == {"kind": "json", "value": None}

@@ -220,23 +220,41 @@ async def test_json_replacement_releases_discarded_python_result(tables):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["callback", "relay", "decode"])
 async def test_tables_close_on_errors(phase, tables):
+    callback_error = FileNotFoundError("callback")
+    interceptor_error = ValueError("relay")
+    phases = []
+
     async def downstream(ctx):
+        phases.append("callback")
         if phase == "callback":
-            raise FileNotFoundError("callback")
+            raise callback_error
         ctx.response = LLMResponse(content="original", parsed=Box(1))
         return ctx
 
     async def fail(name, request, context, nxt):
         await nxt(request)
+        phases.append("relay")
         if phase == "relay":
-            raise ValueError("relay")
+            raise interceptor_error
+        phases.append("decode")
         return {"parts": [{"kind": "not-a-part"}]}
 
     name = uuid4().hex
     relay.intercepts.register_llm_execution(name, 1, fail)
     try:
-        with pytest.raises((FileNotFoundError, ValueError)):
+        with pytest.raises((FileNotFoundError, ValueError)) as caught:
             await llm_middleware(LLMCallContext(messages=[], params={"local": Box(0)}), downstream)
+        if phase == "callback":
+            assert caught.value is callback_error
+            assert phases == ["callback"]
+        elif phase == "relay":
+            assert caught.value is interceptor_error
+            assert phases == ["callback", "relay"]
+        else:
+            from pydantic import ValidationError
+
+            assert isinstance(caught.value, ValidationError)
+            assert phases == ["callback", "relay", "decode"]
         assert tables[0]._closed and not tables[0]._objects
     finally:
         relay.intercepts.deregister_llm_execution(name)

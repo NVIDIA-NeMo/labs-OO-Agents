@@ -8,6 +8,7 @@ import json
 import math
 from typing import Any
 
+from nooa.config import TruncationConfig, effective
 from nooa.snapshot import Limits, Text, capture, render_output, render_trace
 
 
@@ -16,7 +17,7 @@ def _objects(value: Any) -> list[dict[str, Any]]:
 
 
 def _tool_preview(value: Any) -> tuple[str, dict[str, Any]]:
-    limits = Limits(max_chars=4096)
+    limits = Limits(max_chars=effective(TruncationConfig).relay_atif_preview_chars)
     snapshot = capture(value, limits)
     text, attributes = render_trace(snapshot, direction="output", max_chars=limits.max_chars)
     if value is None:
@@ -158,7 +159,10 @@ def _normalize_atif(trajectory: dict[str, Any]) -> dict[str, Any]:
                 for name in ("version", "incomplete", "paths", "reasons", "full_output")
             )
             report = (
-                annotation
+                payload
+                if isinstance(payload, dict)
+                and payload.get("nooa.output.preview.incomplete") is True
+                else annotation
                 if isinstance(annotation, dict)
                 and annotation.get("nooa.output.preview.incomplete") is True
                 else extra

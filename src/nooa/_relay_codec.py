@@ -9,9 +9,10 @@ from typing import Any
 from uuid import uuid4
 
 from nooa._relay_telemetry import _bridge_json, inspection_snapshot
+from nooa.config import TruncationConfig, effective
 from nooa.events import _NO_RETURN, ExecutionResult
 from nooa.llm_types import CacheBoundary, LLMResponse, LLMUsage
-from nooa.snapshot import Limits, Text, capture, render_output, render_python
+from nooa.snapshot import Limits, Text, capture, render_output, render_python, render_trace
 from nooa.strategies.codeact import _ReturnResultSignal
 
 
@@ -57,10 +58,17 @@ class LocalValues:
                 scalar = False
         if scalar:
             return self.json(value)
+        reference = self.reference(value)
+        preview, _ = inspection_snapshot(value)
+        return {**reference, "preview": preview}
+
+    def reference(self, value):
+        """Retain local adapter state without inspecting or exporting its contents."""
+        if self._closed:
+            raise RuntimeError("Relay value table has closed")
         token = uuid4().hex
         self._objects[token] = value
-        preview, _ = inspection_snapshot(value)
-        return {"kind": "python_ref", "id": token, "preview": preview}
+        return {"kind": "python_ref", "id": token}
 
     def decode(self, value):
         if value["kind"] == "python_ref":
@@ -77,17 +85,18 @@ def encode_message(message):
             "parts": message.model_dump(mode="json", include={"parts"})["parts"],
             "replay_scope": message.replay_scope,
             "finish_reason": message.finish_reason,
+            "provider_finish_reason": message.provider_finish_reason,
         }
     if isinstance(message, CacheBoundary):
-        return message.model_dump(mode="json")
+        return {"kind": "nooa.cache_boundary", "value": message.model_dump(mode="json")}
     return message
 
 
 def decode_message(message):
     if message.get("role") == "assistant" and "parts" in message:
         return LLMResponse.model_validate(message)
-    if message.get("nooa_cache_boundary") is True:
-        return CacheBoundary.model_validate(message)
+    if message.get("kind") == "nooa.cache_boundary":
+        return CacheBoundary.model_validate(message["value"])
     return message
 
 
@@ -99,6 +108,7 @@ def encode_response(response, values):
             "replay_scope",
             "usage",
             "finish_reason",
+            "provider_finish_reason",
             "model_name",
             "generation_id",
             "dynamic_context",
@@ -154,6 +164,8 @@ class NooaCodec:
                 "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens},
                 "cache_creation_input_tokens": usage.cache_write_input_tokens,
             }
+            if usage.cost_usd:
+                completion["usage"]["cost_usd"] = usage.cost_usd
         import nemo_relay as relay  # type: ignore[import]
 
         return relay.codecs.OpenAIChatCodec().decode_response(completion)
@@ -213,8 +225,15 @@ def tool_payload(result, values):
         visible = getattr(result.signal, "result", result.signal)
     elif result.has_return:
         visible = result.returned_value
-    snapshot = capture(visible, Limits(max_chars=4096))
+    limits = Limits(max_chars=effective(TruncationConfig).relay_tool_preview_chars)
+    snapshot = capture(visible, limits)
+    _, attributes = render_trace(snapshot, direction="output", max_chars=limits.max_chars)
+    # A later sanitizer may replace the value without seeing the annotation.
+    # Paths must not retain private mapping keys from the original value.
+    if attributes.get("nooa.output.preview.incomplete"):
+        attributes["nooa.output.preview.paths"] = [""]
     return {
+        **_bridge_json(attributes),
         "schema": "nemo.relay.tool_result@1",
         "content": _bridge_json(
             render_output(snapshot) if isinstance(snapshot, Text) else render_python(snapshot)

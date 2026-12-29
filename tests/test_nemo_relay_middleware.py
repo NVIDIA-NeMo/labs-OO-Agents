@@ -730,7 +730,7 @@ class TestATIFExport:
                 c.response = response
                 return c
 
-            await nemo_relay_llm_middleware(ctx, model)
+            completed = await nemo_relay_llm_middleware(ctx, model)
             exec_ctx = _make_exec_ctx(code="42")
             exec_ctx.params["tool_call_id"] = "call-exact-id"
             execution = ExecutionResult(returned_value=value, error=error)
@@ -742,7 +742,7 @@ class TestATIFExport:
             assert (
                 await nemo_relay_tool_middleware(exec_ctx, execute)
             ).result.error is execution.error
-            assert ctx.response.parts == response.parts
+            assert completed.response.parts == response.parts
             await nemo_relay.subscribers.flush_async()
             trajectory = await export_nemo_relay_atif(exporter)
             assert trajectory["schema_version"] == "ATIF-v1.7"
@@ -996,7 +996,7 @@ class TestToolMiddlewareEdgeCases:
             # NeMo Relay subscriber should see the extracted value (99)
             await nemo_relay.subscribers.flush_async()  # event dispatch is async in nemo_relay
             assert len(subscriber_saw) > 0
-            assert "99" in str(subscriber_saw)
+            assert any("99" in event["content"] for event in subscriber_saw)
         finally:
             nemo_relay.subscribers.deregister("signal-spy")
 
@@ -1035,7 +1035,7 @@ class TestToolMiddlewareEdgeCases:
             # NeMo Relay should see the stdout value
             await nemo_relay.subscribers.flush_async()  # event dispatch is async in nemo_relay
             assert len(subscriber_saw) > 0
-            assert any("hello" in str(o) for o in subscriber_saw)
+            assert any("hello" in event["content"] for event in subscriber_saw)
         finally:
             nemo_relay.subscribers.deregister("stdout-spy")
 

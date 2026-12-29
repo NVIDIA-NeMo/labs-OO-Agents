@@ -7,7 +7,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from nooa.snapshot import Limits, Unavailable, capture, render_trace
+from nooa.config import TruncationConfig, effective
+from nooa.snapshot import Unavailable, capture, render_trace
 
 
 def _bridge_json(value: Any) -> Any:
@@ -39,7 +40,7 @@ def inspection_snapshot(value: Any) -> tuple[Any, dict[str, Any]]:
     object. Small JSON values retain their shape; structured Python values use
     snapshot's visible fields and opaque fallback. The original is untouched.
     """
-    limits = Limits()
+    limits = effective(TruncationConfig).relay_inspection_format
     try:
         snapshot = capture(value, limits)
         text, attributes = render_trace(snapshot, direction="output", max_chars=limits.max_chars)
