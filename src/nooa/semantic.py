@@ -38,7 +38,18 @@ import types
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from functools import cache, partial, wraps
-from typing import Annotated, Any, ClassVar, Literal, Union, get_args, get_origin, get_type_hints
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Literal,
+    TypeAliasType,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 from pydantic import BaseModel
 
@@ -337,47 +348,114 @@ def _rebuild_layout(text: str, lines: list[_Line], verdicts: dict[tuple[int, int
     return result
 
 
-def _contains_semantic(annotation: Any) -> bool:
-    if isinstance(annotation, type) and issubclass(annotation, SemanticType):
-        return True
-    return any(_contains_semantic(arg) for arg in get_args(annotation))
+_NESTED_SEMANTIC = (
+    "SemanticType return annotations must be T or Optional[T], not containers "
+    "or other unions. Use a SemanticType with container fields instead."
+)
 
 
 def _return_semantic_type(annotation: Any) -> type[SemanticType] | None:
-    if get_origin(annotation) is Annotated:
-        annotation = get_args(annotation)[0]
-    if get_origin(annotation) in (Union, types.UnionType):
-        args = get_args(annotation)
-        if len(args) == 2 and type(None) in args:
-            annotation = next(arg for arg in args if arg is not type(None))
+    """Return the SemanticType a return annotation is, or None if it contains none.
+
+    Unwraps ``type`` aliases (generic ones too), ``Annotated`` and ``Optional``
+    in any order and nesting. A semantic type anywhere else (in a container or
+    another union, also through an alias) raises ``TypeError``.
+    """
+    return _find_semantic(annotation, {}, frozenset(), top=True)
+
+
+def _find_semantic(
+    annotation: Any, env: dict[Any, tuple[Any, Any]], seen: frozenset[Any], *, top: bool
+) -> type[SemanticType] | None:
+    """Walk ``annotation``; ``env`` binds the type parameters of the aliases entered.
+
+    ``top`` says whether the annotation is still in return position (only
+    aliases, ``Annotated`` and ``Optional`` above it); ``seen`` stops
+    recursive aliases.
+    """
+    if isinstance(annotation, TypeVar) and annotation in env:
+        bound, outer = env[annotation]
+        return _find_semantic(bound, outer, seen, top=top)
+    if isinstance(annotation, (list, tuple)):  # Callable's parameter list
+        for item in annotation:
+            _find_semantic(item, env, seen, top=False)
+        return None
+    if isinstance(annotation, TypeAliasType):
+        if annotation in seen:
+            return None
+        return _find_semantic(annotation.__value__, {}, seen | {annotation}, top=top)
+    origin, args = get_origin(annotation), get_args(annotation)
+    if isinstance(origin, TypeAliasType):
+        if origin in seen:
+            return None
+        params = origin.__type_params__
+        if len(params) == len(args) and all(isinstance(p, TypeVar) for p in params):
+            bound = {param: (arg, env) for param, arg in zip(params, args, strict=True)}
+            return _find_semantic(origin.__value__, bound, seen | {origin}, top=top)
+        # Variadic parameters: bind nothing, but still reject a semantic argument.
+        _find_semantic(list(args), env, seen, top=False)
+        return _find_semantic(origin.__value__, {}, seen | {origin}, top=top)
+    if origin is Annotated:
+        return _find_semantic(args[0], env, seen, top=top)
+    if top and origin in (Union, types.UnionType):
+        rest = [arg for arg in args if arg is not type(None)]
+        if len(args) == 2 and len(rest) == 1:
+            return _find_semantic(rest[0], env, seen, top=True)
     if isinstance(annotation, type) and issubclass(annotation, SemanticType):
-        return annotation
-    if _contains_semantic(annotation):
-        raise TypeError(
-            "SemanticType return annotations must be T or Optional[T], not containers "
-            "or other unions. Use a SemanticType with container fields instead."
-        )
+        if top:
+            return annotation
+        raise TypeError(_NESTED_SEMANTIC)
+    for arg in args:
+        if _find_semantic(arg, env, seen, top=False) is not None:
+            raise TypeError(_NESTED_SEMANTIC)
     return None
 
 
-def require_semantic_support(strategy: Any, method: Any) -> None:
+def _return_annotation(func: Any) -> Any:
+    """Resolve only ``func``'s return annotation; NameError etc. if it cannot be resolved.
+
+    Other annotations are not evaluated, so an unresolvable parameter type
+    cannot hide the return type.
+    """
+    annotations = getattr(func, "__annotations__", None) or {}
+    if "return" not in annotations:
+        return None
+
+    def stub() -> None: ...
+
+    stub.__annotations__ = {"return": annotations["return"]}
+    stub.__type_params__ = getattr(func, "__type_params__", ())
+    return get_type_hints(stub, globalns=getattr(func, "__globals__", {}), include_extras=True).get(
+        "return"
+    )
+
+
+def require_semantic_support(strategy: Any, method: Any, *, at_call: bool = False) -> None:
     """Raise ``SemanticCheckConfigError`` if ``strategy`` would skip ``method``'s semantic check.
 
     The semantic check runs only in strategies that finish results through the
     postconditions (``GenerationStrategy.runs_postconditions``: CodeAct, both
     variants, and Predict). Called where a method meets its strategy: when it
     is decorated, and again when a call resolves its strategy (a default or a
-    call-site strategy). An annotation that cannot be resolved yet (a forward
-    reference) is left to the call-time check; a malformed semantic annotation
-    such as ``list[T]`` raises ``TypeError``.
+    call-site strategy; ``at_call=True``). Only the return annotation is
+    resolved. One that cannot be resolved yet (a forward reference) is left to
+    the call-time check, which fails closed: it raises
+    ``SemanticCheckConfigError``, since the type might be semantic. A malformed
+    semantic annotation such as ``list[T]`` raises ``TypeError``.
     """
     if strategy is None or getattr(strategy, "runs_postconditions", False):
         return
     func = inspect.unwrap(getattr(method, "__func__", method))
     try:
-        return_type = get_type_hints(func, include_extras=True).get("return")
-    except Exception:
-        return
+        return_type = _return_annotation(func)
+    except Exception as exc:
+        if not at_call:
+            return
+        raise SemanticCheckConfigError(
+            f"'{getattr(func, '__qualname__', func)}': the return annotation cannot be "
+            f"resolved, so {type(strategy).__name__}, which never runs postconditions, "
+            "cannot tell whether it skips a semantic check."
+        ) from exc
     # A malformed semantic annotation (``list[T]``) raises TypeError here,
     # before any call could skip its check.
     semantic_type = _return_semantic_type(return_type)
@@ -777,15 +855,20 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
         held = _HeldOutput()
         with held:
             result = await func(self, *args, **kwargs)
-        bound = signature.bind(self, *args, **kwargs)
-        bound.apply_defaults()
-        call = _CheckedCall(
-            method=func,
-            method_name=func.__name__,
-            return_type=return_type,
-            inputs={name: value for name, value in bound.arguments.items() if name != "self"},
-        )
-        prepared = _prepare(self, result, call)
+        try:
+            bound = signature.bind(self, *args, **kwargs)
+            bound.apply_defaults()
+            call = _CheckedCall(
+                method=func,
+                method_name=func.__name__,
+                return_type=return_type,
+                inputs={name: value for name, value in bound.arguments.items() if name != "self"},
+            )
+            prepared = _prepare(self, result, call)
+        except BaseException:
+            # The result is unchecked: drop its output (and the overflow file).
+            held.drop()
+            raise
         if prepared is None:
             held.release()
             return result
@@ -812,6 +895,10 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
             failure = SemanticCheckError(
                 f"{call.method_name}: semantic check failed in {semantic_type.__name__}"
             )
+        except BaseException:
+            # Cancelled (or interrupted) mid-check: nothing decided, so drop.
+            held.drop()
+            raise
         else:
             held.release()
             return result if replacement is None else replacement

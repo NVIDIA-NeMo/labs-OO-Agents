@@ -5,8 +5,9 @@
 import json
 import sys
 from collections import deque
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Annotated
+from typing import Annotated, Optional
 
 import pytest
 
@@ -959,3 +960,160 @@ async def test_generated_method_check_output_is_dropped_on_rejection(strategy_cl
     finally:
         await outer.aclose()
         await inner_agent.aclose()
+
+
+# Regression: review findings on semantic annotation lookup and held output.
+
+type AliasGrounded = Grounded
+type OptionalAlias = AliasGrounded | None
+type Boxed[T] = Annotated[T, "boxed"]
+type ListOf[T] = list[T]
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        AliasGrounded,
+        OptionalAlias,
+        Boxed[Grounded],
+        Boxed[AliasGrounded] | None,
+        # Optional[...] is ``Annotated[...] | None`` at runtime; pyright rejects ``|`` here.
+        Optional[Annotated[Grounded, "d"]],  # noqa: UP045
+        Annotated[Grounded | None, "d"],
+        Optional[Annotated[AliasGrounded | None, "d"]],  # noqa: UP045
+    ],
+)
+def test_semantic_type_found_through_aliases_annotated_and_optional(annotation):
+    from nooa.semantic import _return_semantic_type
+
+    assert _return_semantic_type(annotation) is Grounded
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [list[AliasGrounded], ListOf[Grounded], Boxed[list[Grounded]], AliasGrounded | str],
+)
+def test_semantic_type_nested_through_alias_raises(annotation):
+    from nooa.semantic import _return_semantic_type
+
+    with pytest.raises(TypeError, match="T or Optional"):
+        _return_semantic_type(annotation)
+
+
+async def test_checked_alias_and_annotated_optional_return_are_checked():
+    class AliasTools(Agent, llm=fake_llm()):
+        @checked
+        async def alias(self, source: Annotated[str, Source] = "good") -> AliasGrounded:
+            return Grounded(text="bad")
+
+        @checked
+        async def optional(
+            self, source: Annotated[str, Source] = "good"
+        ) -> Optional[Annotated[Grounded, "d"]]:  # noqa: UP045
+            return Grounded(text="bad")
+
+        @checked
+        async def listed(self) -> list[AliasGrounded]:
+            return []
+
+    tools = AliasTools()
+    with pytest.raises(SemanticRejection):
+        await tools.alias()
+    with pytest.raises(SemanticRejection):
+        await tools.optional()
+    with pytest.raises(TypeError, match="T or Optional"):
+        await tools.listed()
+
+
+@pytest.mark.parametrize("strategy_cls", [CodeActStrategy, PredictStrategy])
+async def test_generated_alias_return_is_checked(strategy_cls):
+    def response(text):
+        if strategy_cls is PredictStrategy:
+            # Predict wraps a non-model return type (the alias) in "value".
+            return json.dumps({"value": {"text": text}})
+        return generated(strategy_cls, text)
+
+    fake = fake_llm(response("bad"), response("good"))  # pyright: ignore[reportArgumentType]
+
+    class Writer(Agent, llm=fake):
+        @strategy(strategy_cls(config=config_for(strategy_cls, 1)))
+        async def answer(self, source: Annotated[str, Source]) -> AliasGrounded:
+            """Answer using the source."""
+            ...
+
+    assert (await Writer().answer("good")).text == "good"
+    assert "Use the source: good" in str(fake.requests[1])
+
+
+def test_unresolvable_parameter_does_not_hide_semantic_return_at_decoration():
+    from nooa.strategies.pure_python import PurePythonStrategy
+
+    with pytest.raises(SemanticCheckConfigError, match="never runs postconditions"):
+
+        class Pure(Agent, llm=fake_llm()):
+            @strategy(PurePythonStrategy())
+            async def write(self, x: "Undefined") -> Grounded:  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
+                """Write."""
+                ...
+
+
+async def test_unresolvable_return_fails_closed_at_call_for_call_site_strategy():
+    from nooa.strategies.pure_python import PurePythonStrategy
+
+    fake = fake_llm('```python\nreturn Grounded(text="bad")\n```')
+
+    class Later(Agent, llm=fake):
+        async def write(self) -> "NotYetDefined":  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
+            """Write."""
+            ...
+
+    with pytest.raises(SemanticCheckConfigError, match="cannot be resolved"):
+        await Later().write(_strategy=PurePythonStrategy())  # pyright: ignore[reportCallIssue]
+    assert fake.requests == []
+
+
+async def test_cancelled_check_drops_held_output_and_its_overflow_file(monkeypatch, tmp_path):
+    import asyncio
+
+    import nooa.semantic as semantic
+    from nooa.overflow import OverflowDir
+
+    folder = OverflowDir()
+    holds = []
+
+    class SmallHold(semantic._HeldOutput):
+        def __enter__(self):
+            first = not self._limits
+            super().__enter__()
+            if first:
+                self._limits = {"stdout": 100, "stderr": 100}
+                self._tail = 10
+                self._room = {"stdout": 90, "stderr": 90}
+                self._folders = {"stdout": folder}
+                holds.append(self)
+            return self
+
+    class Cancelling(SemanticType):
+        text: str
+
+        @classmethod
+        def validate_semantic(cls, value, ctx):
+            print("x" * 5000)
+            holds[-1].paths = [rest.snapshot().full.path for rest in holds[-1]._rest.values()]
+            raise asyncio.CancelledError
+
+    class Cancel(Agent, llm=fake_llm()):
+        @checked
+        async def tool(self) -> Cancelling:
+            return Cancelling(text="x")
+
+    monkeypatch.setattr(semantic, "_HeldOutput", SmallHold)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await Cancel().tool()
+        [hold] = holds
+        assert hold.paths and all(isinstance(path, str) for path in hold.paths)
+        assert not any(Path(path).exists() for path in hold.paths)
+        assert hold.chunks == [] and hold._rest == {}
+    finally:
+        folder.close()
