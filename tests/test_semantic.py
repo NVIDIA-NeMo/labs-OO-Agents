@@ -3,6 +3,7 @@
 """Semantic contracts on generated results and deterministic async tools."""
 
 import json
+import sys
 from collections import deque
 from types import SimpleNamespace
 from typing import Annotated
@@ -917,3 +918,61 @@ def test_standalone_agent_stub_has_the_agent_model_accessors():
         _ = decision_only.llm
     with pytest.raises(RuntimeError, match="no LLM"):
         _ = stub_cls(llm=None, decision_model=None).llm
+
+
+NOISY = "CANARY-generated-validator-3b9a"
+
+
+class NoisyGenerated(SemanticType):
+    text: str
+
+    @classmethod
+    def validate_semantic(cls, value, ctx):
+        print(f"validator saw {NOISY} {value.text}")
+        print(f"validator err {NOISY} {value.text}", file=sys.stderr)
+        if value.text == "bad":
+            raise InvariantError("rejected")
+
+
+@pytest.mark.parametrize("strategy_cls", [CodeActV2, CodeActStrategy, PredictStrategy])
+async def test_generated_method_check_output_is_dropped_on_rejection(strategy_cls):
+    """A generated method called from a cell: its check's output reaches that cell only if accepted."""
+    inner_llm = fake_llm(generated(strategy_cls, "bad"), generated(strategy_cls, "good"))
+
+    class Inner(Agent, llm=inner_llm):
+        @strategy(strategy_cls(config=config_for(strategy_cls, 1)))
+        async def inner(self) -> NoisyGenerated:
+            """Write a text."""
+            ...
+
+    inner_agent = Inner()
+    outer_llm = fake_llm(
+        cell("x = await self.ask_other()\nprint(x.text)", "outer-1"),
+        cell('return_result("done")', "outer-2"),
+    )
+
+    class Outer(Agent, llm=outer_llm):
+        async def ask_other(self) -> NoisyGenerated:
+            """Ask the other agent for a text."""
+            return await inner_agent.inner()
+
+        @strategy(CodeActV2(config=CodeActConfig(prefill=None)))
+        async def run(self) -> str:
+            """Ask the other agent, then return done."""
+            ...
+
+    outer = Outer()
+    try:
+        assert await outer.run() == "done"
+        [output] = [
+            e
+            for e in outer.event_manager.values()
+            if isinstance(e, PythonOutput) and e.tool_call_id == "outer-1"
+        ]
+        assert output.stdout == f"validator saw {NOISY} good\ngood\n"
+        assert output.stderr == f"validator err {NOISY} good\n"
+        assert f"{NOISY} bad" not in str(outer_llm.requests)
+        assert NOISY not in str(inner_llm.requests)
+    finally:
+        await outer.aclose()
+        await inner_agent.aclose()

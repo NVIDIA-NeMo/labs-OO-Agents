@@ -370,12 +370,29 @@ async def check_return_type(agent: Any, result: Any, call: Any) -> Any:
     A missing semantic type or None result accepts immediately. Nested semantic
     annotations are configuration errors and raise TypeError on the first call.
     A check that runs is stored as one ``SemanticCheckRecord``; its exception
-    is re-raised unchanged.
+    is re-raised unchanged. What the check prints is held until it decides:
+    forwarded on accept, repair or a ``SemanticCheckConfigError``, else dropped.
     """
     prepared = _prepare(agent, result, call)
     if prepared is None:
         return None
-    return await _run_check(agent, result, call, *prepared)
+    # What the check prints may show the rejected content: hold it, release
+    # it on accept or repair (and for a config error), drop it otherwise.
+    held = _HeldOutput()
+    try:
+        held.__enter__()
+        try:
+            replacement = await _run_check(agent, result, call, *prepared)
+        finally:
+            held.__exit__(None, None, None)
+    except SemanticCheckConfigError:
+        held.release()
+        raise
+    except BaseException:
+        held.drop()
+        raise
+    held.release()
+    return replacement
 
 
 def _prepare(
