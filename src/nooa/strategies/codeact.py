@@ -2253,8 +2253,8 @@ Standard Python builtins and agent instance (`self`) are available."""
             logger.debug("[CODEACT] Detected explicit return statement - finishing the call")
             # Hand over the value as validated, not the cell's object: validating
             # consumes single-use values (iterators, generators), so the cell's
-            # object may be empty by now. Validating the validated value again
-            # leaves it unchanged.
+            # object may be empty by now. The handler must not validate it
+            # again: a validator that changes the value would apply twice.
             finish = ({"result": fit[0]}, "return")
         if finish is not None:
             return self._finish_cell(
@@ -2352,7 +2352,7 @@ Standard Python builtins and agent instance (`self`) are available."""
         exhausted: GenerationError | None = None
         try:
             validated, validation_error = self._handle_return_result(
-                runtime, args, return_type, session, call
+                runtime, args, return_type, session, call, prevalidated=label == "return"
             )
         except GenerationError as error:  # record the cell's output, then raise
             validated, validation_error, exhausted = None, str(error), error
@@ -2453,12 +2453,18 @@ Standard Python builtins and agent instance (`self`) are available."""
         call: Any,
         *,
         form: ReturnForm = "cell",
+        prevalidated: bool = False,
     ) -> tuple[Any, str | None]:
         """Validate return_result arguments and return the result.
 
         ``form``: how the call was made (``return_call_hint``): ``cell``, a
         direct ``return_result`` ``tool`` call (JSON arguments), or an ``alias``
         provider call taken as the cell builtin (there is no such tool).
+
+        ``prevalidated``: ``args["result"]`` was already validated against the
+        return type (a cell's `return x`); it is taken as is, without
+        normalization or a second validation. Hooks, the None return type and
+        the postconditions run as for any other call.
 
         Pure validation - does NOT update ToolCallEvent.result. Caller is responsible
         for updating the ToolCallEvent with the result when return_result is called
@@ -2507,88 +2513,101 @@ Standard Python builtins and agent instance (`self`) are available."""
                 run_postconditions(runtime.agent, None, call, self.config.postconditions)
                 return (None, None)  # Success - return None
 
-            # Normalize args to always have "result" key
-            # ── Return result normalization ──────────────────────────
-            # Intercept point: normalizes return_result args before
-            # Pydantic validation. Handles args wrapping, GPT-4o
-            # double-quote fix, variable ref resolution, JSON parsing.
-            # Consider making extensible in the future.
-
-            # Be flexible: accept both return_result(result=...) and return_result(field1=..., field2=...)
-            if "result" not in args and len(args) > 0:
-                # LLM passed direct fields (e.g., sum=100, mean=20)
-                # Wrap them as the result value
-                get_harness_metrics().args_normalized()
-                normalized_args = {"result": args}
-            else:
-                # Already has "result" key, use as-is
+            if prevalidated:
+                # A cell's `return x`: the value was validated to decide that
+                # it finishes the call. Validating it again would apply
+                # non-idempotent validators twice.
                 normalized_args = args
+                validated = args.get("result")
+            else:
+                # Normalize args to always have "result" key
+                # ── Return result normalization ──────────────────────────
+                # Intercept point: normalizes return_result args before
+                # Pydantic validation. Handles args wrapping, GPT-4o
+                # double-quote fix, variable ref resolution, JSON parsing.
+                # Consider making extensible in the future.
 
-            # Fix GPT-4o-mini double-quoting bug: LLM sometimes wraps string in extra quotes
-            # with escaped newlines. Detect and unwrap: "\"code\\n\"" -> "code\n"
-            # Safe because legitimate code never starts/ends with " AND contains \\n
-            if "result" in normalized_args and isinstance(normalized_args["result"], str):
-                result_val = normalized_args["result"]
-                if result_val.startswith('"') and result_val.endswith('"') and "\\n" in result_val:
-                    # Unwrap the extra quotes and decode escaped characters
-                    get_harness_metrics().gpt4o_double_quote_fix(result_val)
-                    normalized_args["result"] = result_val[1:-1].encode().decode("unicode_escape")
-
-            # Create wrapper model: class ReturnResultModel(BaseModel): result: T
-            # For non-Pydantic types (e.g. pd.DataFrame), falls back to Any in the model
-            ReturnResultModel, is_pydantic_validated = self._create_return_model(
-                return_type, method_name
-            )
-
-            # Handle case where LLM passes a string instead of actual object.
-            # Don't transform if the expected return type IS str — the string should stay as-is.
-            if (
-                "result" in normalized_args
-                and isinstance(normalized_args["result"], str)
-                and return_type is not str
-            ):
-                result_str = normalized_args["result"]
-                # Variable reference resolution: the LLM sometimes calls return_result
-                # as a tool with a variable name (e.g. {"result": "results"}) instead of
-                # calling return_result(results) from within execute_python code.
-                # Resolve the variable from the session namespace if it exists.
-                if result_str.isidentifier() and result_str in session.session_locals:
-                    get_harness_metrics().variable_ref_resolved(result_str)
-                    logger.debug(
-                        "[CODEACT] Resolved variable reference %r from session locals "
-                        "in return_result tool call",
-                        result_str,
-                    )
-                    normalized_args["result"] = session.session_locals[result_str]
+                # Be flexible: accept both return_result(result=...) and return_result(field1=..., field2=...)
+                if "result" not in args and len(args) > 0:
+                    # LLM passed direct fields (e.g., sum=100, mean=20)
+                    # Wrap them as the result value
+                    get_harness_metrics().args_normalized()
+                    normalized_args = {"result": args}
                 else:
-                    parsed = self._maybe_parse_json_string(result_str)
-                    if parsed is not result_str:
-                        normalized_args["result"] = parsed
-                    else:
-                        # Constructor-call coercion: if the string looks like a Python
-                        # constructor call (e.g. "Answer(answer=1, reason='...')"), eval it
-                        # in the session namespace where the type is available.
-                        coerced = self._maybe_eval_constructor_string(
-                            result_str, return_type, session
+                    # Already has "result" key, use as-is
+                    normalized_args = args
+
+                # Fix GPT-4o-mini double-quoting bug: LLM sometimes wraps string in extra quotes
+                # with escaped newlines. Detect and unwrap: "\"code\\n\"" -> "code\n"
+                # Safe because legitimate code never starts/ends with " AND contains \\n
+                if "result" in normalized_args and isinstance(normalized_args["result"], str):
+                    result_val = normalized_args["result"]
+                    if (
+                        result_val.startswith('"')
+                        and result_val.endswith('"')
+                        and "\\n" in result_val
+                    ):
+                        # Unwrap the extra quotes and decode escaped characters
+                        get_harness_metrics().gpt4o_double_quote_fix(result_val)
+                        normalized_args["result"] = (
+                            result_val[1:-1].encode().decode("unicode_escape")
                         )
-                        normalized_args["result"] = coerced
 
-            # Validate using Pydantic
-            validated_model = ReturnResultModel(**normalized_args)
-            validated = getattr(validated_model, "result")  # noqa: B009
+                # Create wrapper model: class ReturnResultModel(BaseModel): result: T
+                # For non-Pydantic types (e.g. pd.DataFrame), falls back to Any in the model
+                ReturnResultModel, is_pydantic_validated = self._create_return_model(
+                    return_type, method_name
+                )
 
-            # For non-Pydantic types, Pydantic accepted Any — do isinstance check.
-            # Unwrap Annotated[T, ...] first; isinstance() can't take Annotated as 2nd arg.
-            if not is_pydantic_validated and validated is not None:
-                base_type, _ = self._extract_annotated_description(return_type)
-                if not isinstance(validated, base_type):
-                    type_name = getattr(base_type, "__name__", str(base_type))
-                    raise TypeError(
-                        f"Expected an instance of {type_name}, "
-                        f"but got {type(validated).__name__}.\n"
-                        f"Hint: Use {self._python_tool_name()}() to construct the {type_name} object, "
-                        f"then call return_result(variable) from within the code."
-                    )
+                # Handle case where LLM passes a string instead of actual object.
+                # Don't transform if the expected return type IS str — the string should stay as-is.
+                if (
+                    "result" in normalized_args
+                    and isinstance(normalized_args["result"], str)
+                    and return_type is not str
+                ):
+                    result_str = normalized_args["result"]
+                    # Variable reference resolution: the LLM sometimes calls return_result
+                    # as a tool with a variable name (e.g. {"result": "results"}) instead of
+                    # calling return_result(results) from within execute_python code.
+                    # Resolve the variable from the session namespace if it exists.
+                    if result_str.isidentifier() and result_str in session.session_locals:
+                        get_harness_metrics().variable_ref_resolved(result_str)
+                        logger.debug(
+                            "[CODEACT] Resolved variable reference %r from session locals "
+                            "in return_result tool call",
+                            result_str,
+                        )
+                        normalized_args["result"] = session.session_locals[result_str]
+                    else:
+                        parsed = self._maybe_parse_json_string(result_str)
+                        if parsed is not result_str:
+                            normalized_args["result"] = parsed
+                        else:
+                            # Constructor-call coercion: if the string looks like a Python
+                            # constructor call (e.g. "Answer(answer=1, reason='...')"), eval it
+                            # in the session namespace where the type is available.
+                            coerced = self._maybe_eval_constructor_string(
+                                result_str, return_type, session
+                            )
+                            normalized_args["result"] = coerced
+
+                # Validate using Pydantic
+                validated_model = ReturnResultModel(**normalized_args)
+                validated = getattr(validated_model, "result")  # noqa: B009
+
+                # For non-Pydantic types, Pydantic accepted Any — do isinstance check.
+                # Unwrap Annotated[T, ...] first; isinstance() can't take Annotated as 2nd arg.
+                if not is_pydantic_validated and validated is not None:
+                    base_type, _ = self._extract_annotated_description(return_type)
+                    if not isinstance(validated, base_type):
+                        type_name = getattr(base_type, "__name__", str(base_type))
+                        raise TypeError(
+                            f"Expected an instance of {type_name}, "
+                            f"but got {type(validated).__name__}.\n"
+                            f"Hint: Use {self._python_tool_name()}() to construct the {type_name} object, "
+                            f"then call return_result(variable) from within the code."
+                        )
 
             # Method-local postconditions: deterministic invariants declared on
             # the strategy config that Pydantic return-type validation can't

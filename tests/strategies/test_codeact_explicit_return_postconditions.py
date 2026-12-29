@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """``return value`` in a cell runs the method's postconditions, as ``return_result(value)`` does."""
 
+from typing import Annotated
+
 import pytest
+from pydantic import AfterValidator
 
 from nooa import Agent, strategy
 from nooa.config import CodeActConfig
@@ -106,6 +109,26 @@ async def test_broken_postcondition_is_not_hidden(strategy_type, form):
     agent, _ = _agent(strategy_type, broken, [_cell(form.format(4))])
     with pytest.raises(RuntimeError, match="postcondition 'broken' failed"):
         await agent.pick()
+
+
+def _doubled(n):
+    return n * 2
+
+
+@pytest.mark.parametrize("strategy_type", STRATEGIES)
+@pytest.mark.parametrize("form", FORMS)
+async def test_value_is_validated_once(strategy_type, form):
+    # A validator that changes the value shows how often it ran: both forms
+    # validate once, so `return 2` and `return_result(2)` both finish with 4.
+    seen = []
+    replies = [_cell(form.format(2))]
+    return_type = Annotated[int, AfterValidator(_doubled)]
+    agent, _ = _agent(strategy_type, _even(seen), replies, return_type=return_type)
+
+    assert await agent.pick() == 4
+    assert seen == [4]
+    output = next(e for e in agent.event_manager.values() if isinstance(e, PythonOutput))
+    assert output.value == 4
 
 
 async def test_none_method_checks_state_on_return():
