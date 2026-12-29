@@ -585,8 +585,13 @@ class _HeldOutput:
             (sys.stdout if name == "stdout" else sys.stderr).write(data)
             ends[name] = data
         for name, rest in rests.items():
+            kept = rest.close()
+            if kept.complete:
+                # Past the head room but within the tail: nothing was cut.
+                (sys.stdout if name == "stdout" else sys.stderr).write(kept.head + kept.tail)  # type: ignore[operator]
+                continue
             separator = "" if ends.get(name, "\n").endswith("\n") else "\n"
-            text = render_output(rest.close())
+            text = render_output(kept)
             (sys.stdout if name == "stdout" else sys.stderr).write(separator + text)
 
     def drop(self) -> None:

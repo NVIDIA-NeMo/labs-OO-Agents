@@ -282,3 +282,18 @@ async def test_validator_output_is_released_after_the_body_when_accepted(text, c
     out, err = capsys.readouterr()
     assert out == f"body {text}\nvalidator saw {VALIDATOR} {text}\n"
     assert err == f"validator err {VALIDATOR}\n"
+
+
+class Unbroken(Agent, llm=fake_llm(), truncation=SMALL):
+    @checked
+    async def fetch(self, text: str) -> Screened:
+        sys.stdout.write("x" * 31)
+        sys.stdout.write("y" * 5)
+        return Screened(text=text)
+
+
+async def test_held_output_past_the_head_room_but_not_cut_is_released_as_written(capsys):
+    """Past the head room but within the limit: no cut, so no separator is inserted."""
+    await Unbroken().fetch("accept")
+    out, _ = capsys.readouterr()
+    assert out == "x" * 31 + "y" * 5
