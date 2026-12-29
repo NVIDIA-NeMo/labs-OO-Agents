@@ -11,11 +11,10 @@ import pytest
 from pydantic import BaseModel
 
 from nooa import Agent, PredictStrategy, strategy
-from nooa.llm import InvalidOutput, LLMUsage
+from nooa.llm import InvalidOutput, LLMUsage, counting_usage
 from nooa.llm.testing import fake_llm
 from nooa.llm_types import LLMResponse
 from nooa.runtime.actor import _current_llm_var, _current_method_var
-from nooa.runtime.token_usage import get_task_tokens, start_task_tokens
 
 
 class _Label(BaseModel):
@@ -49,13 +48,12 @@ async def test_predict_repairs_an_answer_that_does_not_fit():
 
 @pytest.mark.asyncio
 async def test_generate_keeps_the_invalid_reply_and_counts_its_usage():
-    start_task_tokens()
     llm = fake_llm('{"wrong": "x"}', usage=LLMUsage(input_tokens=40, output_tokens=6))
     agent = _A(llm=llm)
     llm_token = _current_llm_var.set(llm)
     method_token = _current_method_var.set(_A.respond)
     try:
-        with pytest.raises(InvalidOutput) as caught:
+        with counting_usage() as usage, pytest.raises(InvalidOutput) as caught:
             await agent.runtime.generate(output_model=_Label)
     finally:
         _current_llm_var.reset(llm_token)
@@ -64,4 +62,4 @@ async def test_generate_keeps_the_invalid_reply_and_counts_its_usage():
     stored = [e for e in agent.event_manager.values() if isinstance(e, LLMResponse)]
     assert [e.content for e in stored] == ['{"wrong": "x"}']
     assert stored[0].usage is not None and stored[0].usage.output_tokens == 6
-    assert get_task_tokens() == {"n_input_tokens": 40, "n_output_tokens": 6}
+    assert usage.as_dict() == {"input_tokens": 40, "output_tokens": 6}
