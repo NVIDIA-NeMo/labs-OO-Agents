@@ -54,9 +54,9 @@ def entry(adapter: str, model: str, **extra: Any) -> dict[str, Any]:
 
 
 def sdk_clients(llm: LLM) -> tuple[Any, Any]:
-    """The HTTP clients under the SDK clients of an SDK adapter."""
+    """The HTTP clients an SDK adapter builds its SDK clients on."""
     adapter = llm._adapter  # noqa: SLF001 - the test looks under the LLM
-    return adapter._client._client, adapter._sync_client._client  # noqa: SLF001
+    return adapter._http_client, adapter._sync_http_client  # noqa: SLF001
 
 
 def ask() -> LLMRequest:

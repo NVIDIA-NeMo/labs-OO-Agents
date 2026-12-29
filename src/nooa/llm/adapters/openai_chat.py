@@ -86,7 +86,6 @@ from nooa.llm.adapters._shared import (
     invalid_output,
     json_instruction,
     keep_last_breakpoints,
-    key_or_placeholder,
     merge_fields,
     new_call_id,
     plain_call_id,
@@ -325,8 +324,8 @@ def connection_options() -> dict[str, Any]:
 class OpenAIChatAdapter(LLMAdapterBase):
     """Adapter for the OpenAI Chat Completions API; see the module docstring.
 
-    Building it checks the capabilities (a missing API key fails the first
-    request, not the build): what this
+    Building it checks the capabilities (the API key is read at each request,
+    and the SDK clients are built at the first one): what this
     adapter can't serve (media other than images, audio, video and PDFs, audio
     other than WAV and MP3, audio or PDF links, media output other than images
     and the audio the settings turn on) is a ``ConfigError``. ``http_client`` and
@@ -359,23 +358,25 @@ class OpenAIChatAdapter(LLMAdapterBase):
         _check_capabilities(capabilities, settings)
         for fields in (settings, *settings.reasoning_settings.values()):
             check_extra_fields(ADAPTER_NAME, "extra_body", fields.extra_body or {}, _OWNED_FIELDS)
-        # without a key variable the SDK still needs some key: a fixed placeholder
-        options: dict[str, Any] = {
-            "api_key": key_or_placeholder(settings.api_key_env) or "no-key",
+        # the SDK client options but the key, which is read at each request
+        self._options: dict[str, Any] = {
             "organization": settings.organization,
             "project": settings.project,
             "base_url": settings.base_url,
             "max_retries": 0,  # the LLM class is the only retry owner
             "default_headers": settings.default_headers or None,
+            "timeout": settings.timeout,
         }
-        options["timeout"] = settings.timeout
         self.settings = settings
         self.capabilities = capabilities
         self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens = settings.max_output_tokens
         self._prompt_cache_key = settings.prompt_cache_key or uuid.uuid4().hex
-        self._client = openai.AsyncOpenAI(**options, http_client=http_client)
-        self._sync_client = openai.OpenAI(**options, http_client=sync_http_client)
+        self._http_client = http_client
+        self._sync_http_client = sync_http_client
+        # the SDK clients: each built at its first request, with the key read then
+        self._client: openai.AsyncOpenAI | None = None
+        self._sync_client: openai.OpenAI | None = None
 
     def _cache_key(self, request: LLMRequest) -> str:
         """The prompt cache key: the request's conversation, else the setting or a random key."""
@@ -383,16 +384,26 @@ class OpenAIChatAdapter(LLMAdapterBase):
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
-        read_api_key(ADAPTER_NAME, self.settings.api_key_env)  # a missing key fails here
+        # a missing key fails here; without a key variable the SDK gets a placeholder
+        key = read_api_key(ADAPTER_NAME, self.settings.api_key_env) or "no-key"
+        if self._sync_client is None:
+            self._sync_client = openai.OpenAI(
+                api_key=key, **self._options, http_client=self._sync_http_client
+            )
         return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
-        read_api_key(ADAPTER_NAME, self.settings.api_key_env)  # a missing key fails here
+        key = read_api_key(ADAPTER_NAME, self.settings.api_key_env) or "no-key"
+        if self._client is None:
+            self._client = openai.AsyncOpenAI(
+                api_key=key, **self._options, http_client=self._http_client
+            )
         return await self._rejected.asend(request, self._acalibrating(self._asend_once))
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one Chat Completions call."""
+        assert self._sync_client is not None  # built by send
         body, wrapped = self._body(request)
         try:
             completion = self._sync_client.chat.completions.create(**body)
@@ -404,6 +415,7 @@ class OpenAIChatAdapter(LLMAdapterBase):
 
     async def _asend_once(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``_send_once``."""
+        assert self._client is not None  # built by asend
         body, wrapped = self._body(request)
         try:
             completion = await self._client.chat.completions.create(**body)

@@ -1105,10 +1105,11 @@ def test_a_bug_in_the_mapping_propagates(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_other_exceptions_are_not_mapped(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter, _ = make()
 
-    def broken(**_: Any) -> Any:
+    def broken(*_: Any, **__: Any) -> Any:
         raise RuntimeError("a bug")
 
-    monkeypatch.setattr(adapter._sync_client.messages, "create", broken)
+    # the SDK client is built at the first request: patch its class
+    monkeypatch.setattr(anthropic.resources.messages.Messages, "create", broken)
     with pytest.raises(RuntimeError, match="a bug"):
         adapter.send(ask("Q"))
 

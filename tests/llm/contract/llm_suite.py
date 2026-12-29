@@ -89,7 +89,8 @@ API that puts that choice elsewhere also overrides ``wire_tool_choices``.
 An adapter that reads an API key sets ``api_key_env`` to the variable its
 ``make_adapter`` settings name: the adapter must build with it unset, fail
 the first request with ``ConfigError`` naming it (through ``LLM``, which
-neither retries nor changes that failure), and send nothing.
+neither retries nor changes that failure), and send nothing; once the
+variable is set, the next request goes out without loading again.
 
 Every case runs once through ``asend`` and once through ``send``. The
 replay-scope cases run the adapter inside ``LLM``, because tagging outputs
@@ -605,6 +606,10 @@ class LLMAdapterContract:
         assert type(caught.value) is ConfigError, "the LLM class changed the failure"
         assert self.api_key_env in caught.value.message
         assert self.wire_requests() == [], "a request went out without the key"
+        monkeypatch.setenv(self.api_key_env, "sk-set-after-load")  # no reload
+        call = llm.acall(request) if mode == "async" else _sync(llm.call, request)
+        await call
+        assert len(self.wire_requests()) == 1, "the key set after the load was not used"
 
     # ---- answers ----
 

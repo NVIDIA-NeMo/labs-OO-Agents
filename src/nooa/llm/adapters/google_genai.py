@@ -130,7 +130,6 @@ from nooa.llm.adapters._shared import (
     effective_settings,
     has_media,
     json_instruction,
-    key_or_placeholder,
     read_api_key,
     request_fields,
     retry_after,
@@ -339,9 +338,10 @@ def connection_options() -> dict[str, Any]:
 class GoogleGenAIAdapter(LLMAdapterBase):
     """Adapter for Gemini ``generateContent`` through ``google-genai``; see the module docstring.
 
-    A missing key (or access token) fails each request with ``ConfigError``,
-    not the build. Building raises it for capabilities it can't send or produce
-    (any ``media_output``) and a reasoning level or ceiling the capabilities
+    The key (or access token) is read at each request, and the SDK client is
+    built at the first one; a missing one fails the request with
+    ``ConfigError``, not the build. Building raises it for capabilities it
+    can't send or produce (any ``media_output``) and a reasoning level or ceiling the capabilities
     don't allow. ``http_client`` and ``sync_http_client`` replace the SDK's
     own ``httpx2`` clients (shared pools, tests); the adapter never closes them.
     """
@@ -376,13 +376,15 @@ class GoogleGenAIAdapter(LLMAdapterBase):
                 f"{ADAPTER_NAME}: set api_key_env or access_token_env, not both "
                 "(api_key_env: null to use an access token)"
             )
-        api_key = key_or_placeholder(settings.api_key_env)
-        token = key_or_placeholder(settings.access_token_env)
-        if settings.vertexai and api_key is None and not (settings.project and settings.location):
+        if (
+            settings.vertexai
+            and settings.api_key_env is None
+            and not (settings.project and settings.location)
+        ):
             raise ConfigError(
                 f"{ADAPTER_NAME}: vertexai without an API key needs project and location"
             )
-        if not settings.vertexai and api_key is None:
+        if not settings.vertexai and settings.api_key_env is None:
             raise ConfigError(f"{ADAPTER_NAME}: the Gemini API needs an API key (api_key_env)")
         http_options = genai_types.HttpOptions(
             base_url=settings.base_url,
@@ -398,43 +400,51 @@ class GoogleGenAIAdapter(LLMAdapterBase):
         )
         # vertexai is always passed: an explicit False keeps the SDK from reading
         # GOOGLE_GENAI_USE_VERTEXAI for a Gemini API entry
-        client_options: dict[str, Any] = {
+        # the client options but the key or token, which are read at each request
+        self._options: dict[str, Any] = {
             "http_options": http_options,
             "vertexai": settings.vertexai,
         }
-        if settings.vertexai:
-            if api_key is None:
-                client_options["project"] = settings.project
-                client_options["location"] = settings.location
-        if api_key is not None:
-            client_options["api_key"] = api_key
-        if token is not None:
-            from google.oauth2.credentials import Credentials
-
-            client_options["credentials"] = Credentials(token=token)
+        if settings.vertexai and settings.api_key_env is None:
+            self._options["project"] = settings.project
+            self._options["location"] = settings.location
         self.settings = settings
         self.capabilities = capabilities
         self.max_output_tokens: int | None = settings.max_output_tokens
         self._rejected = RejectedMedia()  # the attachments this model refused
-        self._client = genai.Client(**client_options)
+        self._client: genai.Client | None = None  # built at the first request
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one ``generateContent`` call."""
-        self._check_credentials()
+        self._build_client()
         return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
-        self._check_credentials()
+        self._build_client()
         return await self._rejected.asend(request, self._acalibrating(self._asend_once))
 
-    def _check_credentials(self) -> None:
-        """``ConfigError`` when the key or token variable is unset: it fails the request, not the load."""
-        read_api_key(ADAPTER_NAME, self.settings.api_key_env)
-        read_api_key(ADAPTER_NAME, self.settings.access_token_env)
+    def _build_client(self) -> None:
+        """Read the key or token, and build the SDK client at the first request.
+
+        An unset variable raises ``ConfigError``: it fails the request, not the load.
+        """
+        api_key = read_api_key(ADAPTER_NAME, self.settings.api_key_env)
+        token = read_api_key(ADAPTER_NAME, self.settings.access_token_env)
+        if self._client is not None:
+            return
+        options = dict(self._options)
+        if api_key is not None:
+            options["api_key"] = api_key
+        if token is not None:
+            from google.oauth2.credentials import Credentials
+
+            options["credentials"] = Credentials(token=token)
+        self._client = genai.Client(**options)
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
         """One ``generateContent`` call for ``request``."""
+        assert self._client is not None  # built by send
         contents, config = self._call(request)
         try:
             reply = self._client.models.generate_content(
@@ -450,6 +460,7 @@ class GoogleGenAIAdapter(LLMAdapterBase):
 
     async def _asend_once(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``_send_once``."""
+        assert self._client is not None  # built by asend
         contents, config = self._call(request)
         try:
             reply = await self._client.aio.models.generate_content(

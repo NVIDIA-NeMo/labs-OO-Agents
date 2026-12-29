@@ -95,7 +95,6 @@ from nooa.llm.adapters._shared import (
     invalid_output,
     json_instruction,
     keep_last_breakpoints,
-    key_or_placeholder,
     merge_fields,
     plain_call_id,
     read_api_key,
@@ -340,8 +339,8 @@ name them."""
 class OpenAIResponsesAdapter(LLMAdapterBase):
     """Adapter for the OpenAI Responses API; see the module docstring.
 
-    Building it checks the capabilities (a missing API key fails the first
-    request, not the build): what this
+    Building it checks the capabilities (the API key is read at each request,
+    and the SDK clients are built at the first one): what this
     adapter can't serve (audio or video input, media output other than the
     images ``image_generation`` makes) is a ``ConfigError``. ``http_client``
     and ``sync_http_client`` are borrowed, for shared connection pools and tests.
@@ -374,7 +373,12 @@ class OpenAIResponsesAdapter(LLMAdapterBase):
         self.capabilities = capabilities
         self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens = settings.max_output_tokens  # the ceiling sent, as it is
-        self._client, self._sync_client = _sdk_clients(settings, http_client, sync_http_client)
+        self._options = _sdk_options(settings)
+        self._http_client = http_client
+        self._sync_http_client = sync_http_client
+        # the SDK clients: each built at its first request, with the key read then
+        self._client: openai.AsyncOpenAI | None = None
+        self._sync_client: openai.OpenAI | None = None
         self._prompt_cache_key = settings.prompt_cache_key or uuid.uuid4().hex
 
     def _cache_key(self, request: LLMRequest) -> str:
@@ -383,16 +387,26 @@ class OpenAIResponsesAdapter(LLMAdapterBase):
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
-        read_api_key(ADAPTER_NAME, self.settings.api_key_env)  # a missing key fails here
+        # a missing key fails here; without a key variable the SDK gets a placeholder
+        key = read_api_key(ADAPTER_NAME, self.settings.api_key_env) or "no-key"
+        if self._sync_client is None:
+            self._sync_client = openai.OpenAI(
+                api_key=key, **self._options, http_client=self._sync_http_client
+            )
         return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
-        read_api_key(ADAPTER_NAME, self.settings.api_key_env)  # a missing key fails here
+        key = read_api_key(ADAPTER_NAME, self.settings.api_key_env) or "no-key"
+        if self._client is None:
+            self._client = openai.AsyncOpenAI(
+                api_key=key, **self._options, http_client=self._http_client
+            )
         return await self._rejected.asend(request, self._acalibrating(self._asend_once))
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one Responses API call."""
+        assert self._sync_client is not None  # built by send
         body, wrapped = self._body(request)
         with _sdk_errors(request):
             response = self._sync_client.responses.create(**body)
@@ -400,6 +414,7 @@ class OpenAIResponsesAdapter(LLMAdapterBase):
 
     async def _asend_once(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``_send_once``."""
+        assert self._client is not None  # built by asend
         body, wrapped = self._body(request)
         with _sdk_errors(request):
             response = await self._client.responses.create(**body)
@@ -568,31 +583,22 @@ class OpenAIResponsesAdapter(LLMAdapterBase):
 # ---- client ----
 
 
-def _sdk_clients(
-    settings: OpenAIResponsesSettings,
-    http_client: httpx.AsyncClient | None,
-    sync_http_client: httpx.Client | None,
-) -> tuple[openai.AsyncOpenAI, openai.OpenAI]:
-    """The async and sync SDK clients for ``settings``, without SDK retries.
+def _sdk_options(settings: OpenAIResponsesSettings) -> dict[str, Any]:
+    """The SDK client options for ``settings`` but the API key, without SDK retries.
 
-    SDK retries are off: the ``LLM`` class is the only retry owner. The API
-    key is read here; while its variable is unset, and without a key
-    variable, the SDK gets a fixed placeholder key. Clients passed in are
-    borrowed and never closed; else the SDK builds its own.
+    SDK retries are off: the ``LLM`` class is the only retry owner. The key
+    is read at each request; the SDK clients are built at the first one, with
+    the HTTP clients passed in, which are borrowed and never closed (else the
+    SDK builds its own).
     """
-    options: dict[str, Any] = {
-        "api_key": key_or_placeholder(settings.api_key_env) or "no-key",
+    return {
         "organization": settings.organization,
         "project": settings.project,
         "base_url": settings.base_url,
         "max_retries": 0,
         "default_headers": settings.default_headers or None,
+        "timeout": settings.timeout,
     }
-    options["timeout"] = settings.timeout
-    return (
-        openai.AsyncOpenAI(**options, http_client=http_client),
-        openai.OpenAI(**options, http_client=sync_http_client),
-    )
 
 
 def connection_options() -> dict[str, Any]:

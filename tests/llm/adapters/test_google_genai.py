@@ -13,6 +13,8 @@ import pytest
 
 pytest.importorskip("google.genai", reason="needs the gemini extra")
 
+from google.genai import models as genai_models
+
 from nooa.llm import (
     LLM,
     AuthError,
@@ -746,10 +748,11 @@ async def test_aiohttp_transport_failures_are_retryable(
     }
     adapter = GoogleGenAIAdapter(GoogleGenAISettings(model=MODEL, api_key_env=KEY_ENV), CAPS)
 
-    async def fail(**_: Any) -> Any:
+    async def fail(*_: Any, **__: Any) -> Any:
         raise errors[error]()
 
-    monkeypatch.setattr(adapter._client.aio.models, "generate_content", fail)
+    # the SDK client is built at the first request: patch its class
+    monkeypatch.setattr(genai_models.AsyncModels, "generate_content", fail)
     with pytest.raises(expected) as caught:
         await adapter.asend(LLMRequest(turns=[ask("x")]))
     assert type(caught.value) is expected

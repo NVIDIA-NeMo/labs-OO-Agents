@@ -61,8 +61,10 @@ models:
 - Commented lines are optional preferences; each loads as written once its
   `#` is removed.
 - Keys stay in environment variables: `api_key_env` names the variable;
-  `api_key_env: null` for a server without a key. An entry loads with
-  the variable unset; a request then fails with a `ConfigError` naming it.
+  `api_key_env: null` for a server without a key. The key is read when a
+  request is sent: an entry loads with the variable unset, a request then
+  fails with a `ConfigError` naming it, and a key set later works without
+  loading again.
 
 ## Reasoning levels
 

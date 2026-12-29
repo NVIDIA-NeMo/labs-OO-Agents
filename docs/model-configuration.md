@@ -37,11 +37,12 @@ An entry has three parts:
 
 Never put an API key in this file. `api_key_env` names the environment
 variable that holds it; use `api_key_env: null` for a local server that takes
-no key. An entry loads with the variable unset; a request then fails with a
-`ConfigError` that names the variable. The SDK adapters (`openai_chat`,
-`openai_responses`, `anthropic_messages`, `google_genai`) make their client
-when the model loads, so they use a key set later only once the model is
-loaded again.
+no key. The key is read when a request is sent, not when the entry loads: an
+entry loads with the variable unset, a request then fails with a
+`ConfigError` that names the variable, and a key set after the load works
+from the next request on, without loading again. The SDK adapters
+(`openai_chat`, `openai_responses`, `anthropic_messages`, `google_genai`)
+build their SDK client at the first request that finds the key.
 
 ## Adapters
 
