@@ -1645,6 +1645,22 @@ Standard Python builtins and agent instance (`self`) are available."""
         return _ToolCallsResult()
 
     @staticmethod
+    def _record_cancelled_tool_call(runtime: RuntimeServices, event_id: str) -> None:
+        """Give a cancelled tool call that has no result yet a CANCELLED result."""
+        manager = runtime.event_manager
+        event = manager.get(event_id)
+        if not isinstance(event, ToolCallEvent) or event.result is not None:
+            return  # History was cleared, or the call already has its receipt.
+        manager.update(
+            event_id,
+            result=ToolResult(
+                tool_call_id=event.tool_call_id,
+                content="Tool call cancelled.",
+                result_status=ResultStatus.CANCELLED,
+            ),
+        )
+
+    @staticmethod
     def _record_tool_call_failure(runtime: RuntimeServices, event_id: str, exc: Exception) -> None:
         """Record an escaping error without rewriting a visible cell receipt."""
         manager = runtime.event_manager
@@ -1956,6 +1972,15 @@ Standard Python builtins and agent instance (`self`) are available."""
             raise
         except GenerationError:
             raise  # The exhausted call already recorded its result.
+        except asyncio.CancelledError:
+            # A cancel before the call wrote any result (e.g. while a provider
+            # return_result awaits a postcondition) must not leave result=None,
+            # which breaks the next render. A cell's RUNNING receipt is kept.
+            try:
+                self._record_cancelled_tool_call(runtime, event.id)
+            except Exception:
+                logger.exception("Could not record cancelled tool call %s", tool_call.id)
+            raise
         except Exception as exc:
             try:
                 self._record_tool_call_failure(runtime, event.id, exc)

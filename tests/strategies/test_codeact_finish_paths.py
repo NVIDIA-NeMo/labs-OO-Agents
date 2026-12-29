@@ -202,3 +202,31 @@ async def test_cancel_in_postcondition_keeps_the_cell_output(strategy_type, form
     assert outputs == [output]
     assert output.execution_status == ResultStatus.CANCELLED
     assert "working on it" in output.stdout
+
+
+async def _cancel_while_awaited(agent, result, call):
+    await asyncio.sleep(0)
+    raise asyncio.CancelledError
+
+
+@pytest.mark.parametrize("strategy_type", STRATEGIES)
+async def test_cancel_in_postcondition_of_return_result_tool_records_a_result(strategy_type):
+    """A provider return_result call cancelled in its postcondition never keeps result=None."""
+
+    class Picker(Agent):
+        @strategy(strategy_type(config=CodeActConfig(postconditions=[_cancel_while_awaited])))
+        async def pick(self) -> Pick:
+            """Pick an even number."""
+            ...
+
+    reply = tool_reply("return_result", {"result": {"n": 4}}, call_id="rr")
+    agent = Picker(llm=fake_llm(reply))
+    with pytest.raises(asyncio.CancelledError):
+        await agent.pick()
+    [event] = [
+        e
+        for e in agent.event_manager.values()
+        if isinstance(e, ToolCallEvent) and e.tool_call_id == "rr"
+    ]
+    assert event.result is not None
+    assert event.result.result_status == ResultStatus.CANCELLED
