@@ -14,7 +14,7 @@ from nooa.config.summarizer_config import TokenBudgetConfig
 from nooa.context_view import is_model_visible
 from nooa.errors import GenerationError
 from nooa.events import Message, SummaryFailed
-from nooa.llm import BadRequest, Input, LLMRequest, Output, Text, Tool, ToolCall
+from nooa.llm import BadRequest, Input, InvalidOutput, LLMRequest, Output, Text, Tool, ToolCall
 from nooa.llm import LLMResponse as CallResponse
 from nooa.llm import LLMUsage as CallUsage
 from nooa.llm.testing import fake_llm
@@ -357,6 +357,33 @@ async def test_empty_state_summary_keeps_response_usage():
         assert (failure.path, failure.reason, failure.finish_reason) == ("state", "empty", None)
         assert (failure.input_tokens, failure.output_tokens) == (420, 15)
         assert failure.content_chars == len(raw)
+    finally:
+        await agent.aclose()
+
+
+async def test_invalid_state_summary_keeps_last_partial_response_details():
+    agent, summarizer = install()
+    raw = '{"unexpected": true}'
+    invalid = InvalidOutput(
+        "Invalid summary output",
+        partial=CallResponse(
+            output=Output(parts=(Text(text=raw), cell("print(1)"))),
+            usage=CallUsage(input_tokens=420, output_tokens=15),
+            model_name="fake",
+        ),
+    )
+    try:
+        # Predict consumes InvalidOutput and asks for a repair, which fails before a reply.
+        llm = fake_llm(invalid, BadRequest("Repair request failed"))
+        ctx = parent_ctx(agent, llm, tools=False, cached=False)
+        await agent.event_manager.run_middleware("llm_call", ctx, dispatch)
+        summarizer._apply_pending_summary()
+        [failure] = failures(agent)
+        assert len(llm.requests) == 2
+        assert (failure.path, failure.reason, failure.finish_reason) == ("state", "exception", None)
+        assert (failure.input_tokens, failure.output_tokens) == (420, 15)
+        assert failure.content_chars == len(raw)
+        assert failure.tool_calls == [{"name": "python_cell", "arguments": "print(1)"}]
     finally:
         await agent.aclose()
 
