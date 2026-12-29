@@ -53,13 +53,6 @@ def _reject_sampling_keys(config: str, value: Any) -> Any:
     return value
 
 
-def _default_postconditions() -> tuple[MethodPostcondition, ...]:
-    """Load semantic checking lazily to keep config imports independent of runtime."""
-    from nooa.semantic import check_return_type
-
-    return (check_return_type,)
-
-
 class LoopGuardConfig(BaseModel):
     """Deterministic detection of a CodeAct loop that repeats one tool call.
 
@@ -167,13 +160,15 @@ class CodeActConfig(BaseModel):
     restrictions: RestrictionsConfig = RestrictionsConfig()
 
     # Method-local conditions (see nooa.strategy_validation). ``preconditions``
-    # run before generation (fail-fast). ``postconditions`` (default: the
-    # semantic return check) run after return-type validation; they may be
-    # async or LLM-backed, may return a replacement value, and raise
-    # ``InvariantError`` for a model-correctable retry. Attach per-method via the strategy config, e.g.
+    # run before generation (fail-fast). ``postconditions`` run after
+    # return-type validation; they may be async or LLM-backed, may return a
+    # replacement value, and raise ``InvariantError`` for a model-correctable
+    # retry. The semantic return check (``nooa.semantic.check_return_type``)
+    # always runs after them and cannot be configured away. Attach per-method
+    # via the strategy config, e.g.
     # ``@strategy(CodeActStrategy(config=CodeActConfig(postconditions=[fn])))``.
     preconditions: Sequence[MethodPrecondition] = ()
-    postconditions: Sequence[MethodPostcondition] = Field(default_factory=_default_postconditions)
+    postconditions: Sequence[MethodPostcondition] = ()
 
     @field_validator("preconditions", "postconditions", mode="before")
     @classmethod
@@ -232,10 +227,11 @@ class PredictConfig(BaseModel):
     def _reject_sampling(cls, value: Any) -> Any:
         return _reject_sampling_keys("PredictConfig", value)
 
-    # Postconditions run after response validation, inside the Predict retry loop.
+    # Postconditions run after response validation, inside the Predict retry
+    # loop, followed by the semantic return check, which always runs.
     # Preconditions are reserved here and are not consumed by Predict.
     preconditions: Sequence[MethodPrecondition] = ()
-    postconditions: Sequence[MethodPostcondition] = Field(default_factory=_default_postconditions)
+    postconditions: Sequence[MethodPostcondition] = ()
 
     @field_validator("preconditions", "postconditions", mode="before")
     @classmethod

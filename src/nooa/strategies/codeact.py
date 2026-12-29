@@ -95,7 +95,7 @@ from nooa.strategies.loop_guard import LoopGuard, action_fingerprint, mentions_r
 from nooa.strategies.template import TemplateStrategy
 from nooa.strategy_validation import (
     InvariantError,
-    run_postconditions,
+    finish_result,
     run_preconditions,
     semantic_rejection_message,
 )
@@ -2539,7 +2539,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         f"Call return_result() with no arguments."
                     )
                     return (None, error_msg)
-                validated = await run_postconditions(
+                validated = await finish_result(
                     runtime.agent, None, call, self.config.postconditions
                 )
                 return (validated, None)
@@ -2640,12 +2640,13 @@ Standard Python builtins and agent instance (`self`) are available."""
                             f"then call return_result(variable) from within the code."
                         )
 
-            # Method postconditions (the semantic return check by default):
-            # sync or async, possibly LLM-backed checks Pydantic can't express.
-            # One may return a replacement value. An ``InvariantError`` is caught
-            # by the handler below and routed as model-correctable retry
-            # feedback; any other exception surfaces as an infrastructure error.
-            validated = await run_postconditions(
+            # Method postconditions, then the semantic return check (always,
+            # last): sync or async, possibly LLM-backed checks Pydantic can't
+            # express. One may return a replacement value, which is then the
+            # value. An ``InvariantError`` is caught by the handler below and
+            # routed as model-correctable retry feedback; any other exception
+            # surfaces as an infrastructure error.
+            validated = await finish_result(
                 runtime.agent, validated, call, self.config.postconditions
             )
 

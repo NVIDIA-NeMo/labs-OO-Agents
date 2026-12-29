@@ -97,3 +97,23 @@ async def run_postconditions(
         except Exception as e:
             raise RuntimeError(f"method postcondition {postcondition.__name__!r} failed") from e
     return result
+
+
+async def finish_result(agent: Any, result: Any, call: Any, postconditions: Iterable[Any]) -> Any:
+    """Run the method's postconditions, then the semantic return check; return the final value.
+
+    The semantic return check (``nooa.semantic.check_return_type``) always runs,
+    last, on the value the postconditions leave: configuring postconditions adds
+    checks and never removes it. Listing it among the postconditions as well
+    runs it once, last. Every strategy that runs postconditions finishes a
+    result through here.
+    """
+    # Lazy: nooa.semantic imports this module.
+    from nooa.semantic import check_return_type
+
+    conditions = tuple(
+        c
+        for c in normalize_conditions("postconditions", postconditions)
+        if c is not check_return_type
+    )
+    return await run_postconditions(agent, result, call, (*conditions, check_return_type))

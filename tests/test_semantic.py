@@ -161,9 +161,10 @@ async def test_generated_semantic_retry_feedback_and_replacement(strategy_cls):
 
 
 @pytest.mark.parametrize("config_cls", [CodeActConfig, PredictConfig])
-def test_default_and_override(config_cls):
-    assert config_cls().postconditions == (check_return_type,)
-    assert config_cls(postconditions=[]).postconditions == ()
+def test_default_postconditions_are_empty(config_cls):
+    # The semantic return check is not a configurable postcondition: it always runs.
+    assert config_cls().postconditions == ()
+    assert config_cls(postconditions=[check_return_type]).postconditions == (check_return_type,)
 
 
 async def test_unhashable_annotation_is_noop():

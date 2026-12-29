@@ -39,7 +39,7 @@ from nooa.strategies.base import (
     RuntimeServices,
 )
 from nooa.strategies.template import TemplateStrategy
-from nooa.strategy_validation import run_postconditions, semantic_rejection_message
+from nooa.strategy_validation import finish_result, semantic_rejection_message
 
 if TYPE_CHECKING:
     from nooa.config.strategy_config import PredictConfig
@@ -311,7 +311,9 @@ class PredictStrategy(GenerationStrategy):
                     parsed_response, response_model, return_type
                 )
 
-                validated_data = await run_postconditions(
+                # Postconditions, then the semantic return check (always, last);
+                # a replacement value becomes the result.
+                validated_data = await finish_result(
                     runtime.agent, validated_data, call, self.config.postconditions
                 )
 
