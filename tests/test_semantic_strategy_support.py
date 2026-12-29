@@ -114,3 +114,49 @@ async def test_call_site_strategy_is_checked():
     with pytest.raises(SemanticCheckConfigError, match="PurePythonStrategy"):
         await Writer().write(_strategy=PurePythonStrategy())
     assert llm.requests == []
+
+
+@pytest.mark.parametrize("strategy_type", SKIPPING)
+def test_malformed_semantic_annotation_raises_at_decoration(strategy_type):
+    with pytest.raises(TypeError, match="not containers"):
+
+        class Writer(Agent):
+            @strategy(strategy_type())
+            async def write(self) -> list[Checked]:
+                """Write."""
+                ...
+
+
+def test_malformed_semantic_annotation_raises_for_a_standalone_function():
+    with pytest.raises(TypeError, match="not containers"):
+
+        @strategy(PurePythonStrategy())
+        async def write() -> list[Checked]:
+            """Write."""
+            ...
+
+
+async def test_malformed_semantic_annotation_raises_when_the_call_resolves_the_strategy():
+    llm = fake_llm("unused")
+
+    class Writer(Agent, llm=llm):
+        async def write(self) -> dict[str, Checked]:
+            """Write."""
+            ...
+
+    previous = get_default_strategy()
+    set_default_strategy(PurePythonStrategy())
+    try:
+        with pytest.raises(TypeError, match="not containers"):
+            await Writer().write()
+    finally:
+        set_default_strategy(previous)
+    assert llm.requests == []
+
+
+def test_unresolvable_forward_reference_is_left_to_the_call():
+    class Writer(Agent):
+        @strategy(PurePythonStrategy())
+        async def write(self) -> "NotDefinedYet":  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
+            """Write."""
+            ...

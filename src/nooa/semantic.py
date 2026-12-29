@@ -317,16 +317,18 @@ def require_semantic_support(strategy: Any, method: Any) -> None:
     is decorated, and again when a call resolves its strategy (a default or a
     call-site strategy). An annotation that cannot be resolved yet (a forward
     reference) is left to the call-time check; a malformed semantic annotation
-    is reported by the check itself.
+    such as ``list[T]`` raises ``TypeError``.
     """
     if strategy is None or getattr(strategy, "runs_postconditions", False):
         return
     func = inspect.unwrap(getattr(method, "__func__", method))
     try:
         return_type = get_type_hints(func, include_extras=True).get("return")
-        semantic_type = _return_semantic_type(return_type)
     except Exception:
         return
+    # A malformed semantic annotation (``list[T]``) raises TypeError here,
+    # before any call could skip its check.
+    semantic_type = _return_semantic_type(return_type)
     if semantic_type is None:
         return
     raise SemanticCheckConfigError(
