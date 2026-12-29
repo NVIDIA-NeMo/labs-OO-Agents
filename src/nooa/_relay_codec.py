@@ -72,8 +72,10 @@ class LocalValues:
         if scalar:
             return self.json(value)
         reference = self.reference(value)
-        preview, _ = inspection_snapshot(value)
-        return {**reference, "preview": preview}
+        preview, metadata = inspection_snapshot(value)
+        if metadata.get("nooa.output.preview.incomplete"):
+            metadata["nooa.output.preview.paths"] = [""]
+        return {**reference, "preview": preview, "preview_metadata": metadata}
 
     def reference(self, value):
         """Retain local adapter state without inspecting or exporting its contents."""

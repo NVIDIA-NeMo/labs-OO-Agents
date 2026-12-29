@@ -280,3 +280,42 @@ def test_full_path_is_the_file_of_a_cut_text_only():
     )
     assert Text(head="a", length=9, unit="chars", reason="max_length").full_path is None
     assert Text(head="abc", length=3, unit="chars", full=Overflow("/tmp/o", 3, 3)).full_path is None
+
+
+@pytest.mark.parametrize("unit", ["chars", "bytes"])
+@pytest.mark.parametrize("full", [None, Overflow("/tmp/whole-output", 20000, 20000)])
+def test_render_output_optional_budget_preserves_original_omission(unit, full):
+    raw = "αβγδε" * 2000
+    from nooa.snapshot import cut
+
+    original = cut(raw, head=120, tail=80, unit=unit)
+    from dataclasses import replace
+
+    original = replace(original, full=full)
+    display = render_output(original, max_chars=160)
+    assert len(display) <= 160
+    assert "omitted;" in display
+    assert "full output not kept" in display if full is None else full.path in display
+    assert display.startswith("α") and display.endswith("ε")
+    import re
+
+    omitted = int(re.search(r"([\d,]+) (?:chars|bytes) omitted", display).group(1).replace(",", ""))
+    head, _, tail = display.split("\n")
+    shown_units = len(head + tail) if unit == "chars" else len((head + tail).encode())
+    assert omitted + shown_units == original.length
+    assert original.omitted == original.length - len(original.head) - len(original.tail)
+
+
+def test_render_output_budget_keeps_note_and_handles_tiny_budgets():
+    from nooa.snapshot import cut
+
+    snapshot = cut("x" * 10000, head=200, tail=0)
+    assert len(render_output(snapshot, max_chars=100, note="Print less.")) <= 100
+    assert render_output(snapshot, max_chars=100, note="Print less.").endswith("Print less.")
+    assert render_output(snapshot, max_chars=4) == "…"
+    assert render_output(snapshot, max_chars=1) == "…"
+    assert render_output(cut("ok", head=2, tail=0), max_chars=2) == "ok"
+    with pytest.raises(ValueError):
+        render_output(snapshot, max_chars=0)
+    with pytest.raises(TypeError):
+        render_output(Scalar(1), max_chars=10)

@@ -68,3 +68,35 @@ def test_export_preserves_sanitized_root_snapshot_report():
     extra = step["observation"]["results"][0]["extra"]
     assert all(extra[key] == value for key, value in report.items())
     assert extra["nooa.output.preview.paths"] == [""]
+
+
+def test_reference_preview_retains_cut_metadata_without_changing_live_value():
+    from nooa._relay_codec import LocalValues
+
+    original = {"PRIVATE_MAPPING_KEY": "readable-" * 10000}
+    with LocalValues() as values:
+        wire = values.encode(original)
+        metadata = wire["preview_metadata"]
+        assert metadata["nooa.output.preview.incomplete"] is True
+        assert metadata["nooa.output.preview.reasons"]
+        assert metadata["nooa.output.preview.paths"] == [""]
+        assert "PRIVATE_MAPPING_KEY" not in json.dumps(metadata)
+        assert "readable-" in json.dumps(wire["preview"])
+        assert values.decode(wire) is original
+
+
+@pytest.mark.parametrize("budget", [4, 80, 160, 4096])
+def test_atif_string_preview_includes_omission_within_budget(budget):
+    token = _current_truncation_config_var.set(TruncationConfig(relay_atif_preview_chars=budget))
+    try:
+        text, metadata = _tool_preview("readable-" * 2000)
+        assert len(text) <= budget
+        assert metadata["nooa.output.preview.incomplete"] is True
+        assert metadata["nooa.output.preview.reasons"]
+        if budget >= 80:
+            assert "readable-" in text
+            assert "chars omitted; full output not kept" in text
+        else:
+            assert text == "…"
+    finally:
+        _current_truncation_config_var.reset(token)

@@ -45,7 +45,7 @@ Everything is importable from `nooa.snapshot`; see each docstring for arguments,
 | `SharedTextStream` | a `TextStream` for several writing threads: every write, snapshot and close (and the lazy file open) under one lock, a new lock in a forked child; also the text file methods a `sys.stdout` replacement needs (`write` returns the length, `writelines`, `flush`, `isatty`/`readable` False, `writable` True; writes after `close()` are dropped, counted in `dropped_after_close` and logged once per stream) |
 | `cut` | a string or bytes already whole, as a `Text` keeping its first `head` and last `tail` units (what a one-write `TextStream` gives) |
 | `merge` | join two `Text`s of the same unit (progress batches) |
-| `render_output` | command output: `HEAD`, `[... N bytes omitted; full output: PATH]`, `TAIL`; `note=` adds a sentence after `full output not kept]` |
+| `render_output` | command output: `HEAD`, `[... N bytes omitted; full output: PATH]`, `TAIL`; `note=` adds a sentence after `full output not kept]`; `max_chars=` bounds a top-level `Text` including the notice (tiny budgets show `…` and require accompanying trace metadata) |
 | `render_python`, `PythonRenderer` | agentdoc's prefill notation, its per-kind hooks, and the `r` a hook gets |
 | `render_json` | plain JSON within `max_chars` (trace previews) |
 | `render_trace` | `render_json` text plus the trace span attributes, from one walk |

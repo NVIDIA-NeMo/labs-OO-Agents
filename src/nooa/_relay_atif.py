@@ -22,7 +22,9 @@ def _tool_preview(value: Any) -> tuple[str, dict[str, Any]]:
     text, attributes = render_trace(snapshot, direction="output", max_chars=limits.max_chars)
     if value is None:
         return "", attributes
-    return (render_output(snapshot) if isinstance(snapshot, Text) else text), attributes
+    return (
+        render_output(snapshot, max_chars=limits.max_chars) if isinstance(snapshot, Text) else text
+    ), attributes
 
 
 def _reject_json_constant(value: str) -> Any:

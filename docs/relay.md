@@ -78,8 +78,8 @@ one Relay operation. Envelopes distinguish preservation from replacement:
 {"kind": "json", "value": {"replacement": 42}}
 ```
 
-Bounded previews use `nooa.snapshot`; editing a preview does not mutate its
-object. There is no pickle decoding or object reconstruction from previews.
+Bounded previews use `nooa.snapshot`; `preview_metadata` records whether they
+were cut and why. Editing a preview does not mutate its object. There is no pickle decoding or object reconstruction from previews.
 References from every callback remain valid until Relay selects and decodes its
 outcome and callback cleanup ends. Unknown, foreign or expired tokens fail lookup.
 The optional `_nooa_context` field on a response or tool wrapper references its
