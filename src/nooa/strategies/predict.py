@@ -17,7 +17,7 @@ basic types (str, int, bool, dict, list), Optional[T], and nested models.
 import json
 import logging
 import types
-from typing import TYPE_CHECKING, Any, Union, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Union, cast, get_args, get_origin
 from uuid import uuid4
 
 from pydantic import BaseModel, RootModel, create_model
@@ -77,6 +77,8 @@ class PredictStrategy(GenerationStrategy):
         def analyze(self, data: str) -> AnalysisResult:
             '''Analyze data and return structured results.'''
     """
+
+    runs_postconditions: ClassVar[bool] = True
 
     def __init__(self, config: "PredictConfig | None" = None):
         """Initialize PREDICT strategy.

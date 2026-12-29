@@ -301,6 +301,35 @@ def _return_semantic_type(annotation: Any) -> type[SemanticType] | None:
     return None
 
 
+def require_semantic_support(strategy: Any, method: Any) -> None:
+    """Raise ``SemanticCheckConfigError`` if ``strategy`` would skip ``method``'s semantic check.
+
+    The semantic check runs only in strategies that finish results through the
+    postconditions (``GenerationStrategy.runs_postconditions``: CodeAct, both
+    variants, and Predict). Called where a method meets its strategy: when it
+    is decorated, and again when a call resolves its strategy (a default or a
+    call-site strategy). An annotation that cannot be resolved yet (a forward
+    reference) is left to the call-time check; a malformed semantic annotation
+    is reported by the check itself.
+    """
+    if strategy is None or getattr(strategy, "runs_postconditions", False):
+        return
+    func = inspect.unwrap(getattr(method, "__func__", method))
+    try:
+        return_type = get_type_hints(func, include_extras=True).get("return")
+        semantic_type = _return_semantic_type(return_type)
+    except Exception:
+        return
+    if semantic_type is None:
+        return
+    raise SemanticCheckConfigError(
+        f"'{getattr(func, '__qualname__', func)}' returns the semantic type "
+        f"{semantic_type.__name__}, but {type(strategy).__name__} never runs postconditions, "
+        "so its semantic check would never run. Use CodeActStrategy, CodeActV2 or "
+        "PredictStrategy, or a return type that is not a SemanticType."
+    )
+
+
 @cache
 def _annotations(method: Any) -> dict[str, Any]:
     return get_type_hints(inspect.unwrap(method), include_extras=True)

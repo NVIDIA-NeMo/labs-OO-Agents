@@ -32,6 +32,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    ClassVar,
     Literal,
     get_args,
     get_origin,
@@ -678,6 +679,8 @@ class CodeActStrategy(CompositeStrategy):
             '''Summarize the text.'''
             ...
     """
+
+    runs_postconditions: ClassVar[bool] = True
 
     def __init__(
         self,

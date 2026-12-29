@@ -187,6 +187,11 @@ def create_standalone_wrapper(
     _alias_cache: dict[str, Any] = {}
     _decision_alias_cache: dict[str, Any] = {}
 
+    # A semantic return type needs a strategy that runs its check.
+    from nooa.semantic import require_semantic_support
+
+    require_semantic_support(strategy, func)
+
     # Only decision strategies consume a decision model. Other strategies must
     # keep their chat LLM even when called from an agent that has one.
     _uses_decision_model = bool(getattr(strategy, "uses_decision_model", False))
