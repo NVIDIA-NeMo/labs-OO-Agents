@@ -237,3 +237,48 @@ async def test_bounded_hold_still_drops_everything_on_rejection(capsys):
         await Chatty().fetch("reject")
     out, err = capsys.readouterr()
     assert out + err == ""
+
+
+VALIDATOR = "CANARY-validator-print-5d7e"
+
+
+class Noisy(SemanticType):
+    text: str
+
+    @classmethod
+    def validate_semantic(cls, value, ctx):
+        print(f"validator saw {VALIDATOR} {value.text}")
+        print(f"validator err {VALIDATOR}", file=sys.stderr)
+        if value.text == "reject":
+            raise InvariantError("rejected")
+        if value.text == "crash":
+            raise RuntimeError("crashed")
+        if value.text == "repair":
+            return cls(text="repaired")
+        return None
+
+
+class NoisyFetcher(Agent, llm=fake_llm()):
+    @checked
+    async def fetch(self, text: str) -> Noisy:
+        print(f"body {text}")
+        return Noisy(text=text)
+
+
+@pytest.mark.parametrize(
+    ("text", "error"), [("reject", SemanticRejection), ("crash", SemanticCheckError)]
+)
+async def test_validator_output_is_dropped_when_rejected(text, error, capsys):
+    with pytest.raises(error):
+        await NoisyFetcher().fetch(text)
+    out, err = capsys.readouterr()
+    assert VALIDATOR not in out + err
+    assert out + err == ""
+
+
+@pytest.mark.parametrize("text", ["accept", "repair"])
+async def test_validator_output_is_released_after_the_body_when_accepted(text, capsys):
+    await NoisyFetcher().fetch(text)
+    out, err = capsys.readouterr()
+    assert out == f"body {text}\nvalidator saw {VALIDATOR} {text}\n"
+    assert err == f"validator err {VALIDATOR}\n"

@@ -497,6 +497,7 @@ class _HeldOutput:
     def __init__(self) -> None:
         self.chunks: list[tuple[str, str]] = []
         self._tokens: list[tuple[Any, Any]] = []
+        self._limits: dict[str, int] = {}  # set on the first enter; re-entering keeps them
         self._room: dict[str, int] = {}  # head chars each stream may still hold in order
         self._rest: dict[str, Any] = {}  # a stream's writes past its head: a TextStream
 
@@ -508,10 +509,13 @@ class _HeldOutput:
         from nooa.runtime.actor import _stderr_buffer_var, _stdout_buffer_var
         from nooa.runtime.stream_wrappers import ContextVarStream
 
-        capture = effective(TruncationConfig).capture
-        self._limits = {"stdout": capture.max_stdout, "stderr": capture.max_stderr}
-        self._tail = capture.tail
-        self._room = {name: limit - self._tail_of(limit) for name, limit in self._limits.items()}
+        if not self._limits:
+            capture = effective(TruncationConfig).capture
+            self._limits = {"stdout": capture.max_stdout, "stderr": capture.max_stderr}
+            self._tail = capture.tail
+            self._room = {
+                name: limit - self._tail_of(limit) for name, limit in self._limits.items()
+            }
         if not isinstance(sys.stdout, ContextVarStream):
             sys.stdout = ContextVarStream(sys.stdout, _stdout_buffer_var, "stdout")
         if not isinstance(sys.stderr, ContextVarStream):
@@ -594,8 +598,8 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
     ``SemanticCheckError``; both carry only the method and type names (a
     rejection also the type's fixed ``rejection_hint``), because the reason
     may quote untrusted content. The full reason is stored in the
-    ``SemanticCheckRecord`` event. What the call prints to stdout/stderr is held
-    until the check decides: forwarded unchanged when the result is accepted or
+    ``SemanticCheckRecord`` event. What the call and its check print to
+    stdout/stderr is held until the check decides: forwarded unchanged when the result is accepted or
     repaired (or the body raises), dropped when the result is rejected or the
     check fails, since it may show the rejected content. ``SemanticCheckConfigError`` messages and
     exceptions from the tool body pass through unchanged and reach the model,
@@ -646,7 +650,13 @@ def checked[F: Callable[..., Coroutine[Any, Any, Any]]](func: F) -> F:
         # carries the reason: some error renderers follow __context__ anyway.
         failure: Exception
         try:
-            replacement = await _run_check(self, result, call, semantic_type, ctx)
+            # The check's own output is held too (it may print the rejected
+            # content), without the release on error of ``with held``.
+            held.__enter__()
+            try:
+                replacement = await _run_check(self, result, call, semantic_type, ctx)
+            finally:
+                held.__exit__(None, None, None)
         except SemanticCheckConfigError:
             held.release()
             raise
