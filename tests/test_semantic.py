@@ -157,7 +157,9 @@ async def test_generated_semantic_retry_feedback_and_replacement(strategy_cls):
 
     assert (await Writer().answer("good")).text == "good"
     assert len(fake.requests) == 2
-    assert "Use the source: good" in str(fake.requests[1])
+    # The retry feedback is generic: the reason may quote untrusted content.
+    assert "answer: result rejected by Grounded" in str(fake.requests[1])
+    assert "Use the source: good" not in str(fake.requests[1])
 
 
 @pytest.mark.parametrize("config_cls", [CodeActConfig, PredictConfig])
@@ -343,7 +345,7 @@ async def test_grounded_text_generated_rejection_retries(strategy_cls):
     assert result.text == "Honest Bowl exists."
     assert len(chat.requests) == 2
     assert len(decisions.requests) == 2
-    assert "no supported sentences" in str(chat.requests[1])
+    assert "summarize: result rejected by GroundedText" in str(chat.requests[1])
 
 
 @pytest.mark.parametrize("strategy_cls", [CodeActStrategy, PredictStrategy])
@@ -608,9 +610,10 @@ async def test_semantic_exhaustion_hides_reason_from_caller(strategy_cls):
     assert errors == [caught.value]
     assert "inner: result rejected by OnceLeaky" in str(caught.value)
     assert PLANTED not in str(caught.value)
-    # The generating model still got the full reason as retry feedback.
+    # The generating model got only the generic reason as retry feedback.
     assert len(inner_llm.requests) == 2
-    assert PLANTED in str(inner_llm.requests[1])
+    assert "inner: result rejected by OnceLeaky" in str(inner_llm.requests[1])
+    assert PLANTED not in str(inner_llm.requests)
     await inner_agent.aclose()
 
 
@@ -646,7 +649,7 @@ async def test_semantic_exhaustion_does_not_leak_into_calling_agent(strategy_cls
         assert len(outer_llm.requests) == 2
         assert PLANTED not in str(outer_llm.requests)
         assert "inner: result rejected by OnceLeaky" in str(outer_llm.requests[1])
-        assert PLANTED in str(inner_llm.requests[1])
+        assert PLANTED not in str(inner_llm.requests)
     finally:
         await outer.aclose()
         await inner_agent.aclose()

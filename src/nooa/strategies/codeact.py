@@ -2710,7 +2710,16 @@ Standard Python builtins and agent instance (`self`) are available."""
         """
         metrics = get_harness_metrics()
         metrics.validation_error(type(e).__name__, str(e)[:500])
-        error_msg = format_validation_error(e, return_type, actual_value, runtime.truncation_config)
+        generic = semantic_rejection_message(e)
+        if generic is not None:
+            # A semantic rejection's reason may quote the rejected value or
+            # untrusted sources: the model gets only the generic reason (the
+            # full one is in the SemanticCheckRecord).
+            error_msg = format_validation_error(InvariantError(generic), return_type)
+        else:
+            error_msg = format_validation_error(
+                e, return_type, actual_value, runtime.truncation_config
+            )
         if not isinstance(e, InvariantError):
             call_hint = return_call_hint(return_type, form, self._python_tool_name())
             doc_hint = return_doc_hint(return_type, session.session_locals)
@@ -2731,7 +2740,6 @@ Standard Python builtins and agent instance (`self`) are available."""
             # max_retries counts errors (N of them end the run): N-1 retries.
             budget = max(session.max_retries - 1, 0)
         if attempts > budget:
-            generic = semantic_rejection_message(e)
             if generic is None:
                 raise ResultValidationLimitExceeded(
                     f"return_result validation failed after {attempts} attempts "
