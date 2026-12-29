@@ -130,6 +130,7 @@ from nooa.llm.adapters._shared import (
     effective_settings,
     has_media,
     json_instruction,
+    key_or_placeholder,
     read_api_key,
     request_fields,
     retry_after,
@@ -338,8 +339,8 @@ def connection_options() -> dict[str, Any]:
 class GoogleGenAIAdapter(LLMAdapterBase):
     """Adapter for Gemini ``generateContent`` through ``google-genai``; see the module docstring.
 
-    The key (or access token) is read here, once; a missing one raises
-    ``ConfigError``, as do capabilities this adapter can't send or produce
+    A missing key (or access token) fails each request with ``ConfigError``,
+    not the build. Building raises it for capabilities it can't send or produce
     (any ``media_output``) and a reasoning level or ceiling the capabilities
     don't allow. ``http_client`` and ``sync_http_client`` replace the SDK's
     own ``httpx2`` clients (shared pools, tests); the adapter never closes them.
@@ -375,8 +376,8 @@ class GoogleGenAIAdapter(LLMAdapterBase):
                 f"{ADAPTER_NAME}: set api_key_env or access_token_env, not both "
                 "(api_key_env: null to use an access token)"
             )
-        api_key = read_api_key(ADAPTER_NAME, settings.api_key_env)
-        token = read_api_key(ADAPTER_NAME, settings.access_token_env)
+        api_key = key_or_placeholder(settings.api_key_env)
+        token = key_or_placeholder(settings.access_token_env)
         if settings.vertexai and api_key is None and not (settings.project and settings.location):
             raise ConfigError(
                 f"{ADAPTER_NAME}: vertexai without an API key needs project and location"
@@ -419,11 +420,18 @@ class GoogleGenAIAdapter(LLMAdapterBase):
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one ``generateContent`` call."""
+        self._check_credentials()
         return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
+        self._check_credentials()
         return await self._rejected.asend(request, self._acalibrating(self._asend_once))
+
+    def _check_credentials(self) -> None:
+        """``ConfigError`` when the key or token variable is unset: it fails the request, not the load."""
+        read_api_key(ADAPTER_NAME, self.settings.api_key_env)
+        read_api_key(ADAPTER_NAME, self.settings.access_token_env)
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
         """One ``generateContent`` call for ``request``."""

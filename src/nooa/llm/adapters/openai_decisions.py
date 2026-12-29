@@ -120,7 +120,6 @@ class OpenAIDecisionsAdapter:
         self.settings = settings
         self.capabilities = capabilities
         self.url = settings.base_url.rstrip("/") + "/decisions"
-        self._api_key = read_api_key(_NAME, settings.api_key_env)
         self._http_client = http_client
         self._sync_http_client = sync_http_client
 
@@ -148,9 +147,11 @@ class OpenAIDecisionsAdapter:
 
     def _build(self, request: DecisionRequest) -> dict[str, Any]:
         """The keyword arguments of the ``post`` call for ``request``."""
+        # the key is read for each request: a model loads without it
+        key = read_api_key(_NAME, self.settings.api_key_env)
         return {
             "json": _payload(self.settings.model, request),
-            "headers": {"Authorization": f"Bearer {self._api_key or 'no-key'}"},
+            "headers": {"Authorization": f"Bearer {key or 'no-key'}"},
             "timeout": self.settings.timeout,
         }
 

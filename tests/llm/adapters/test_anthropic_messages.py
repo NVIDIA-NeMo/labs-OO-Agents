@@ -156,13 +156,14 @@ def test_thinking_settings_that_the_api_rejects_fail_at_load(settings: dict[str,
         AnthropicMessagesSettings(model=MODEL, **settings)
 
 
-def test_missing_api_key_is_a_config_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_api_key_fails_the_first_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NOOA_TEST_UNSET_KEY", raising=False)
+    adapter = AnthropicMessagesAdapter(
+        AnthropicMessagesSettings(model=MODEL, api_key_env="NOOA_TEST_UNSET_KEY"),
+        CAPS,
+    )
     with pytest.raises(ModelError) as caught:
-        AnthropicMessagesAdapter(
-            AnthropicMessagesSettings(model=MODEL, api_key_env="NOOA_TEST_UNSET_KEY"),
-            CAPS,
-        )
+        adapter.send(ask("Hi."))
     assert type(caught.value) is ConfigError
     assert "NOOA_TEST_UNSET_KEY" in str(caught.value)
 

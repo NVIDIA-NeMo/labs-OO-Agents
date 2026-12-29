@@ -10,7 +10,8 @@ from. What they cover: the standard settings every adapter has
 (``check_standard_settings``) and the settings with the chosen reasoning
 level applied (``effective_settings``); the request fields an entry sets
 (``request_fields``, ``merge_fields``); the API key read from its variable
-(``read_api_key``); tool names (``check_tool_name``, OpenAI's function-name
+(``read_api_key``, and ``key_or_placeholder`` to build a client before it is
+set); tool names (``check_tool_name``, OpenAI's function-name
 rule); tool parameter schemas without Pydantic's titles (``tool_schema``);
 the instruction that asks for a JSON answer (``json_instruction``) and
 user text put at the end of Chat Completions messages (``add_user_text``) and
@@ -98,6 +99,7 @@ __all__ = [
     "json_body",
     "json_instruction",
     "keep_last_breakpoints",
+    "key_or_placeholder",
     "merge_fields",
     "raise_for_http_status",
     "read_api_key",
@@ -233,6 +235,18 @@ def read_api_key(adapter: str, api_key_env: str | None) -> str | None:
     if not key:
         raise ConfigError(f"{adapter}: the API key variable {api_key_env} is not set")
     return key
+
+
+def key_or_placeholder(api_key_env: str | None) -> str | None:
+    """The key in ``api_key_env``, a placeholder while it is unset, ``None`` without a variable.
+
+    For SDK clients built when the adapter is built, so a model loads without
+    its key; the adapter calls ``read_api_key`` at each request, so a missing
+    key fails the request with ``ConfigError`` before anything is sent.
+    """
+    if api_key_env is None:
+        return None
+    return os.environ.get(api_key_env) or "unset-key"
 
 
 def check_extra_fields(

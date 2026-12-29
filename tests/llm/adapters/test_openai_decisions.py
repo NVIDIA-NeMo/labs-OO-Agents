@@ -310,10 +310,16 @@ def test_bearer_key_from_its_variable(monkeypatch):
     assert seen[0].headers["authorization"] == "Bearer sk-test"
 
 
-def test_unset_key_variable_is_a_config_error(monkeypatch):
+def test_unset_key_variable_fails_the_first_request(monkeypatch):
     monkeypatch.delenv("OPENAI_DECISIONS_TEST_KEY", raising=False)
+    seen = []
+    one = adapter(recorder(triage_answers(), seen), api_key_env="OPENAI_DECISIONS_TEST_KEY")
     with pytest.raises(ConfigError, match="OPENAI_DECISIONS_TEST_KEY"):
-        adapter(recorder(), api_key_env="OPENAI_DECISIONS_TEST_KEY")
+        one.send(triage_request())
+    assert seen == []
+    monkeypatch.setenv("OPENAI_DECISIONS_TEST_KEY", "sk-later")
+    one.send(triage_request())
+    assert seen[0].headers["authorization"] == "Bearer sk-later"
 
 
 def test_image_capabilities_take_the_four_types_and_urls():

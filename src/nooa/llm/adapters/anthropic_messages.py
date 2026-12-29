@@ -61,6 +61,7 @@ from nooa.llm.adapters._shared import (
     has_media,
     invalid_output,
     json_instruction,
+    key_or_placeholder,
     merge_fields,
     read_api_key,
     request_fields,
@@ -276,8 +277,9 @@ def connection_options() -> dict[str, Any]:
 class AnthropicMessagesAdapter(LLMAdapterBase):
     """Adapter for the Anthropic Messages API; see the module docstring.
 
-    The API key is read from ``settings.api_key_env`` here, once; a missing
-    key raises ``ConfigError``. So do capabilities this adapter can't send
+    The API key is read from ``settings.api_key_env``; a missing key fails
+    each request with ``ConfigError``, not the build. Building raises it for
+    capabilities this adapter can't send
     (audio, video, image types the API does not take) or produce (any
     ``media_output``: the API returns text only), a reasoning level or
     ceiling the capabilities don't allow, and no ceiling at all (neither
@@ -309,7 +311,7 @@ class AnthropicMessagesAdapter(LLMAdapterBase):
             raise ConfigError(f"{ADAPTER_NAME}: set max_output_tokens (the API needs a ceiling)")
         options: dict[str, Any] = {
             # without a key variable: a placeholder, so the SDK looks for no credentials
-            "api_key": read_api_key(ADAPTER_NAME, settings.api_key_env) or "no-key",
+            "api_key": key_or_placeholder(settings.api_key_env) or "no-key",
             "base_url": settings.base_url,
             "max_retries": 0,  # the LLM class is the only retry owner
             "default_headers": settings.default_headers or None,
@@ -325,10 +327,12 @@ class AnthropicMessagesAdapter(LLMAdapterBase):
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
+        read_api_key(ADAPTER_NAME, self.settings.api_key_env)  # a missing key fails here
         return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
+        read_api_key(ADAPTER_NAME, self.settings.api_key_env)  # a missing key fails here
         return await self._rejected.asend(request, self._acalibrating(self._asend_once))
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:

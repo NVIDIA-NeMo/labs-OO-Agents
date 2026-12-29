@@ -374,8 +374,9 @@ class LiteLLMResponsesAdapter(LLMAdapterBase):
     """Adapter for models LiteLLM routes, in the Responses API format.
 
     See the module docstring. The API key is read from
-    ``settings.api_key_env`` here, once, when it is set; a missing key raises
-    ``ConfigError``. So do capabilities this adapter can't
+    ``settings.api_key_env`` for each request, when it is set; a missing key
+    fails the request with ``ConfigError``. Building it raises
+    ``ConfigError`` for capabilities this adapter can't
     serve (media types other than images and PDFs, media output).
     """
 
@@ -386,7 +387,6 @@ class LiteLLMResponsesAdapter(LLMAdapterBase):
         _check_capabilities(capabilities)
         check_standard_settings(ADAPTER_NAME, settings, capabilities)
         settings = effective_settings(ADAPTER_NAME, settings)
-        self._api_key = read_api_key(ADAPTER_NAME, settings.api_key_env)
         self.settings = settings
         self.capabilities = capabilities
         self._rejected = RejectedMedia()  # the attachments this model refused
@@ -491,7 +491,8 @@ class LiteLLMResponsesAdapter(LLMAdapterBase):
                 "max_output_tokens": settings.max_output_tokens,
                 "include": [_ENCRYPTED_REASONING] if encrypted else None,
                 "prompt_cache_key": self._cache_key(request),
-                "api_key": self._api_key,
+                # read for each request: a model loads without its key
+                "api_key": read_api_key(ADAPTER_NAME, settings.api_key_env),
                 "api_base": settings.api_base,
                 "api_version": settings.api_version,
                 "extra_headers": settings.extra_headers,

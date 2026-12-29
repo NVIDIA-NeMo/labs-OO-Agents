@@ -34,9 +34,8 @@ uncommenting its lines gives valid YAML.
 
 Before anything is written, the entry must load with ``load_llm`` (or
 ``load_decision_model`` for a decision adapter), and so must the entry with
-any one preference line uncommented. Loading never contacts the endpoint;
-when the entry's API key variable is not set, the check loads with a
-placeholder key in a temporary variable of this process instead.
+any one preference line uncommented. Loading never contacts the endpoint
+and does not need the API key variable set (a request checks it).
 
 Only the text of this alias is replaced: other entries and comments stay as
 they are, an existing entry of the alias is replaced whole (with the
@@ -50,7 +49,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import secrets
 import stat
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
@@ -90,7 +88,6 @@ PREFERENCES_HEADER = "# Optional preferences (defaults shown):"
 ALIAS_MISSING: Any = object()
 """``alias_target``'s value for an alias the file doesn't have: the save must add it."""
 
-_KEY_PREFIX = "NOOA_CONNECT_CHECK_"
 _LAST_KEYS = (*RESERVED_KEYS, "reasoning_settings")
 """The keys written after the settings (``adapter`` first, the others last)."""
 
@@ -234,34 +231,6 @@ def _uncommented(text: str, preferences: Sequence[Preference], index: int) -> st
 # ---- checks ----
 
 
-def _api_key_env(adapter: str, entry: Mapping[str, Any]) -> str | None:
-    _, settings = load_adapter_classes(adapter)
-    field = settings.model_fields.get("api_key_env")
-    if field is None:
-        return None
-    value = entry.get("api_key_env", field.get_default(call_default_factory=True))
-    return value if isinstance(value, str) else None
-
-
-@contextmanager
-def _placeholder_key(adapter: str, entry: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
-    """Load settings that stand in for an unset API key variable; ``{}`` if it is set.
-
-    The placeholder lives in a new variable of this process while the check
-    loads, and is removed after; the user's variables are never changed.
-    """
-    name = _api_key_env(adapter, entry)
-    if name is None or os.environ.get(name):
-        yield {}
-        return
-    variable = _KEY_PREFIX + secrets.token_hex(8).upper()
-    os.environ[variable] = "connect-write-check"
-    try:
-        yield {"api_key_env": variable}
-    finally:
-        os.environ.pop(variable, None)
-
-
 def _load(alias: str, entry: Mapping[str, Any]) -> None:
     """Load ``entry`` as the runtime would (no network); ``ConfigError`` if it doesn't load."""
     name = entry.get("adapter")
@@ -269,11 +238,10 @@ def _load(alias: str, entry: Mapping[str, Any]) -> None:
         load_llm(alias, config={alias: entry})  # raises the loader's message
         raise ConfigError(f"model {alias!r}: the entry has no adapter: name")
     kind = adapter_spec(name).kind
-    with _placeholder_key(name, entry) as settings:
-        if kind == "decision":
-            load_decision_model(alias, config={alias: entry}, **settings)
-        else:
-            load_llm(alias, config={alias: entry}, **settings)
+    if kind == "decision":
+        load_decision_model(alias, config={alias: entry})
+    else:
+        load_llm(alias, config={alias: entry})
 
 
 def _check_preferences(

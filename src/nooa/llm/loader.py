@@ -50,7 +50,8 @@ would be, the error says to set the models up again with ``nooa connect``
 (the formats differ). The old ``NEMO_OO_LLM_CONFIG`` variable is not read
 either; when it is set and ``NOOA_MODEL_CONFIG`` is not, reading the
 standard files logs a warning once. API keys are read by the adapter from the environment variable
-its settings name (``api_key_env``); hosts load ``secrets.yaml`` into the
+its settings name (``api_key_env``): a model loads with the variable unset
+and a request then fails with ``ConfigError``; hosts load ``secrets.yaml`` into the
 environment at startup, as before.
 
 Workspace trust: the project file is read only when ``trust_project_config``

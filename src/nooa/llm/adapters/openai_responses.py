@@ -95,6 +95,7 @@ from nooa.llm.adapters._shared import (
     invalid_output,
     json_instruction,
     keep_last_breakpoints,
+    key_or_placeholder,
     merge_fields,
     plain_call_id,
     read_api_key,
@@ -339,7 +340,8 @@ name them."""
 class OpenAIResponsesAdapter(LLMAdapterBase):
     """Adapter for the OpenAI Responses API; see the module docstring.
 
-    Building it reads the API key and checks the capabilities: what this
+    Building it checks the capabilities (a missing API key fails the first
+    request, not the build): what this
     adapter can't serve (audio or video input, media output other than the
     images ``image_generation`` makes) is a ``ConfigError``. ``http_client``
     and ``sync_http_client`` are borrowed, for shared connection pools and tests.
@@ -381,10 +383,12 @@ class OpenAIResponsesAdapter(LLMAdapterBase):
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
+        read_api_key(ADAPTER_NAME, self.settings.api_key_env)  # a missing key fails here
         return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
+        read_api_key(ADAPTER_NAME, self.settings.api_key_env)  # a missing key fails here
         return await self._rejected.asend(request, self._acalibrating(self._asend_once))
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
@@ -572,12 +576,12 @@ def _sdk_clients(
     """The async and sync SDK clients for ``settings``, without SDK retries.
 
     SDK retries are off: the ``LLM`` class is the only retry owner. The API
-    key is read here; a missing key raises ``ConfigError``. Without a key
-    variable the SDK gets a fixed placeholder key. Clients passed in are
+    key is read here; while its variable is unset, and without a key
+    variable, the SDK gets a fixed placeholder key. Clients passed in are
     borrowed and never closed; else the SDK builds its own.
     """
     options: dict[str, Any] = {
-        "api_key": read_api_key(ADAPTER_NAME, settings.api_key_env) or "no-key",
+        "api_key": key_or_placeholder(settings.api_key_env) or "no-key",
         "organization": settings.organization,
         "project": settings.project,
         "base_url": settings.base_url,

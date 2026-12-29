@@ -35,6 +35,7 @@ KEY_ENV = "NOOA_TEST_LITELLM_KEY"
 
 
 class _LiteLLMContract(LLMAdapterContract):
+    api_key_env = KEY_ENV
     # a too-large reply ceiling is a ConfigError here; OutputLimit comes only
     # from a reply cut off at the ceiling (the cut_off case)
     error_classes = tuple(cls for cls in HTTP_ERRORS if cls is not OutputLimit)

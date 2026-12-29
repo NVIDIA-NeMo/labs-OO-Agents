@@ -58,6 +58,7 @@ def _tool_configs(payload: Any) -> list[Any]:
 
 
 class TestGoogleGenAIContract(LLMAdapterContract):
+    api_key_env = KEY_ENV
     supports_reasoning_replay = True
     # a too-large reply ceiling is a ConfigError; OutputLimit comes from a cut-off reply
     error_classes = tuple(cls for cls in HTTP_ERRORS if cls is not OutputLimit)

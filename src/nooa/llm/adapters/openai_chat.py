@@ -86,6 +86,7 @@ from nooa.llm.adapters._shared import (
     invalid_output,
     json_instruction,
     keep_last_breakpoints,
+    key_or_placeholder,
     merge_fields,
     new_call_id,
     plain_call_id,
@@ -324,7 +325,8 @@ def connection_options() -> dict[str, Any]:
 class OpenAIChatAdapter(LLMAdapterBase):
     """Adapter for the OpenAI Chat Completions API; see the module docstring.
 
-    Building it reads the API key and checks the capabilities: what this
+    Building it checks the capabilities (a missing API key fails the first
+    request, not the build): what this
     adapter can't serve (media other than images, audio, video and PDFs, audio
     other than WAV and MP3, audio or PDF links, media output other than images
     and the audio the settings turn on) is a ``ConfigError``. ``http_client`` and
@@ -359,7 +361,7 @@ class OpenAIChatAdapter(LLMAdapterBase):
             check_extra_fields(ADAPTER_NAME, "extra_body", fields.extra_body or {}, _OWNED_FIELDS)
         # without a key variable the SDK still needs some key: a fixed placeholder
         options: dict[str, Any] = {
-            "api_key": read_api_key(ADAPTER_NAME, settings.api_key_env) or "no-key",
+            "api_key": key_or_placeholder(settings.api_key_env) or "no-key",
             "organization": settings.organization,
             "project": settings.project,
             "base_url": settings.base_url,
@@ -381,10 +383,12 @@ class OpenAIChatAdapter(LLMAdapterBase):
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
+        read_api_key(ADAPTER_NAME, self.settings.api_key_env)  # a missing key fails here
         return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
+        read_api_key(ADAPTER_NAME, self.settings.api_key_env)  # a missing key fails here
         return await self._rejected.asend(request, self._acalibrating(self._asend_once))
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
