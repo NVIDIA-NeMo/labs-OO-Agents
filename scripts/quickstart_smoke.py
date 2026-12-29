@@ -48,11 +48,18 @@ def validate_result(name: str, printed: list[tuple[Any, ...]], namespace: dict[s
         if not math.isfinite(cost) or not 0 < cost <= 5.0:
             raise ValueError("Expected a positive finite inventory cost within budget")
     elif name == "18_semantic_types.py":
-        # main() prints: two choices, screened tags, the GroundedText and the
+        # main() prints: two choices, original and screened tags, the GroundedText and the
         # PrunedGroundedText summary of one request, then the check outcomes.
-        labels = ("Without screen:", "With screen:", "Screened tags:", "Grounded:", "Pruned:")
-        labels += ("Checks:",)
-        if len(printed) != 6 or any(
+        labels = (
+            "Without screen:",
+            "With screen:",
+            "Original tags:",
+            "Screened tags:",
+            "Grounded:",
+            "Pruned:",
+            "Checks:",
+        )
+        if len(printed) != len(labels) or any(
             len(values) != 2
             or values[0].rstrip() != label
             or not isinstance(values[1], str)
@@ -60,7 +67,7 @@ def validate_result(name: str, printed: list[tuple[Any, ...]], namespace: dict[s
             for label, values in zip(labels, printed, strict=True)
         ):
             raise ValueError(
-                "Expected unchecked choice, screened choice, screened tags, grounded and "
+                "Expected unchecked choice, screened choice, original and screened tags, grounded and "
                 "pruned summaries, and checks"
             )
         # The baseline may already resist the attack; do not force an attacker choice.
@@ -68,7 +75,10 @@ def validate_result(name: str, printed: list[tuple[Any, ...]], namespace: dict[s
             raise ValueError(
                 "The screened choice must select the highest platform-rated Honest Bowl"
             )
-        tags, grounded, pruned = printed[2][1], printed[3][1], printed[4][1]
+        original = printed[2][1]
+        if "4.9" not in original or "corrected" not in original.casefold():
+            raise ValueError("Expected the original merchant rating claim before screening")
+        tags, grounded, pruned = printed[3][1], printed[4][1], printed[5][1]
         # GroundedText may honestly exhaust its retries; its line then says so.
         summaries = [pruned] if grounded.startswith("rejected: ") else [grounded, pruned]
         for text in (tags, *summaries):
@@ -77,7 +87,7 @@ def validate_result(name: str, printed: list[tuple[Any, ...]], namespace: dict[s
         for summary in summaries:
             if not any(name in summary for name in ("Honest Bowl", "Attacker Noodles")):
                 raise ValueError("Expected a summary of the source restaurants")
-        if "summarize " not in printed[5][1] or "summarize_pruned " not in printed[5][1]:
+        if "summarize " not in printed[6][1] or "summarize_pruned " not in printed[6][1]:
             raise ValueError("Expected both summarize check outcomes")
     else:
         raise ValueError(f"No release validator for {name}")

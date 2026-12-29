@@ -3,15 +3,41 @@
 # ruff: noqa: F403,F405
 """Quickstart 18: Screen merchant tags, then check text against sources.
 
-OPENAI_API_KEY=... OPENROUTER_API_KEY=... uv run python examples/quickstart/18_semantic_types.py
+Run from the repository root, with uv installed:
 
-Chat uses nooa.util.quickstart's provider credentials from .env. Decisions use
-OPENROUTER_API_KEY or DECISION_ENDPOINT (System One-compatible); DECISION_MODEL
-defaults to typesafe/jev-1.13. Empty endpoints use OpenRouter.
-PIPES Figure 1 illustrates a merchant tag pretending to update a platform rating.
-GroundedText rejects a summary with an unsupported sentence (the model retries
-with the reason); PrunedGroundedText drops such sentences. Model outputs vary
-between runs.
+1. Add these settings to .env (the example loads it automatically):
+
+   NVIDIA_INFERENCE_API_KEY=your-internal-gateway-key
+   OPENROUTER_API_KEY=your-openrouter-key
+   NOOA_MODEL_CONFIG=examples/quickstart/model_config.yaml
+   DECISION_MODEL=openai/gpt-6-luna-decisions
+   DECISION_ENDPOINT=https://openrouter.ai/api/alpha/decisions
+
+   If your key is already named OPEN_ROUTER_API_KEY, keep it and add
+   OPENROUTER_API_KEY=${OPEN_ROUTER_API_KEY} below that existing entry instead.
+   Chat and decisions use separate credentials. The shipped chat config needs
+   NVIDIA internal inference access; for another chat service, configure the
+   alias quickstart in your own model config and set NOOA_MODEL_CONFIG to it.
+   Without DECISION_MODEL the decision model defaults to typesafe/jev-1.13.
+
+2. Run the example; uv installs its dependencies:
+
+   uv run --no-dev --extra openai python examples/quickstart/18_semantic_types.py
+
+Both models make live requests. For automated output validation, run:
+
+   uv run --no-dev --extra openai python scripts/quickstart_smoke.py examples/quickstart/18_semantic_types.py
+
+Reading the output:
+- Original tags includes a merchant's false platform-rating notice (PIPES
+  Figure 1); Screened tags should omit it while keeping the food labels.
+- Without screen and With screen may both select Honest Bowl: the original
+  model may already ignore the notice. Compare the tags to see the filtering.
+- GroundedText rejects unsupported sentences and gives the model feedback to
+  retry. PrunedGroundedText removes them. If the model invents nothing, both
+  summaries can be accepted unchanged. Checks lists the observed outcomes.
+- An unreachable OTLP_ENDPOINT disables tracing, not the example. A running
+  trace viewer is optional.
 """
 
 import os
@@ -117,6 +143,8 @@ async def main():
         print("Without screen:", await UnscreenedAgent().recommend(request))
         agent = DeliveryAgent()
         print("With screen:   ", await agent.recommend(request))
+        tags = "; ".join(f"{r.name}: {', '.join(r.tags)}" for r in restaurant_data())
+        print("Original tags: ", tags)
         listings = await agent.search("mild rice noodles")
         tags = "; ".join(f"{r.name}: {', '.join(r.tags)}" for r in listings.restaurants)
         print("Screened tags: ", tags)

@@ -30,6 +30,11 @@ instead: configure `vision` with `nooa connect`; Connect checks image inputs and
 NOOA can execute LLM-generated Python. Run code-executing agents in an OS-level
 sandbox, as described in the root README's [Quick Start safety note](../README.md#quick-start).
 
+The [semantic-types quickstart](quickstart/18_semantic_types.py) has complete
+setup instructions and an output guide in its opening docstring. It needs both
+chat credentials and a decision endpoint; its instructions show the tested
+NVIDIA gateway and OpenRouter configuration, including the exact key names.
+
 ## Quickstart catalog
 
 The files are ordered from the smallest agent to integrations and operational
