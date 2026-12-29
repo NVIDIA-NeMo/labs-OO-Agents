@@ -8,6 +8,8 @@ the cell output is recorded before an exhaustion error is raised, and the
 output's value is the accepted (validated) value or nothing when rejected.
 """
 
+import asyncio
+
 import pytest
 from pydantic import BaseModel
 
@@ -131,3 +133,72 @@ async def test_mismatching_return_is_an_ordinary_cell_value(strategy_type):
     assert r1.result.result_status == ResultStatus.COMPLETE
     assert o1.value == "not a pick"
     _assert_accepted(r2, o2, Pick(n=4))
+
+
+class Opaque:
+    """A value that neither serializes nor renders: str() and repr() raise."""
+
+    def __init__(self, n):
+        self.n = n
+
+    def __eq__(self, other):
+        return isinstance(other, Opaque) and other.n == self.n
+
+    __hash__ = None
+
+    def __str__(self):
+        raise RuntimeError("no str")
+
+    def __repr__(self):
+        raise RuntimeError("no repr")
+
+
+@pytest.mark.parametrize("strategy_type", STRATEGIES)
+@pytest.mark.parametrize("form", FORMS)
+async def test_unrenderable_value_still_completes(strategy_type, form):
+    # The completion marker is observability only: a value it cannot render
+    # must not turn an accepted completion into a failure.
+    class Maker(Agent):
+        @strategy(strategy_type())
+        async def make(self) -> Opaque:
+            """Make an opaque value."""
+            ...
+
+    code = form.format("Opaque(7)")
+    agent = Maker(llm=fake_llm(*_replies(strategy_type, [_cell(code)])))
+    assert await agent.make() == Opaque(7)
+    [marker] = [
+        e
+        for e in agent.event_manager.values()
+        if isinstance(e, ToolCallEvent) and e.name == "return_result"
+    ]
+    assert marker.arguments["result"] == "<unserializable Opaque>"
+
+
+def _cancel(agent, result, call):
+    raise asyncio.CancelledError
+
+
+@pytest.mark.parametrize("strategy_type", STRATEGIES)
+@pytest.mark.parametrize("form", FORMS)
+async def test_cancel_in_postcondition_keeps_the_cell_output(strategy_type, form):
+    class Picker(Agent):
+        @strategy(strategy_type(config=CodeActConfig(postconditions=[_cancel])))
+        async def pick(self) -> Pick:
+            """Pick an even number."""
+            ...
+
+    code = "print('working on it')\n" + form.format("Pick(n=4)")
+    agent = Picker(llm=fake_llm(*_replies(strategy_type, [_cell(code)])))
+    with pytest.raises(asyncio.CancelledError):
+        await agent.pick()
+    [(receipt, output)] = _cells(agent)
+    assert receipt.result.content == codeact._EXECUTE_PYTHON_RECEIPT
+    outputs = [
+        e
+        for e in agent.event_manager.values()
+        if isinstance(e, PythonOutput) and e.tool_call_id == receipt.tool_call_id
+    ]
+    assert outputs == [output]
+    assert output.execution_status == ResultStatus.CANCELLED
+    assert "working on it" in output.stdout

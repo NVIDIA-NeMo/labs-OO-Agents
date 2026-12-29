@@ -2356,6 +2356,28 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         except GenerationError as error:  # record the cell's output, then raise
             validated, validation_error, exhausted = None, str(error), error
+        except asyncio.CancelledError:
+            # A cancel while the value is checked (a postcondition) ends the
+            # call: the cell ran, so its output is kept, as for a cell cancelled
+            # while it runs (``_record_cancelled_cell``). The cell ran to its
+            # end, so its output is the whole result; the receipt is not
+            # rewritten. ``_execute_code`` has returned, so it records nothing.
+            try:
+                runtime.event_manager.add(
+                    PythonOutput(
+                        tool_call_id=tool_call.id,
+                        execution_count=execution_count,
+                        stdout=result.stdout,
+                        stderr=result.stderr,
+                        execution_status=ResultStatus.CANCELLED,
+                        images=result.images,
+                    )
+                )
+            except Exception:
+                logger.exception(
+                    "Could not record cancelled cell %s; re-raising the cancel", tool_call.id
+                )
+            raise
 
         if validation_error is not None:
             runtime.event_manager.update(
@@ -2397,8 +2419,12 @@ Standard Python builtins and agent instance (`self`) are available."""
             get_harness_metrics().explicit_return_completed()
         # Record a trace-only completion marker so the final answer appears in
         # the trajectory. Both CodeAct variants omit it from provider replay:
-        # it was not an LLM call.
-        self._emit_synthetic_inline_return(runtime, validated)
+        # it was not an LLM call. The value is already accepted: a marker that
+        # cannot be recorded must not fail the call.
+        try:
+            self._emit_synthetic_inline_return(runtime, validated)
+        except Exception:
+            logger.warning("[CODEACT] Could not record the completion marker", exc_info=True)
         logger.info(f"[CODEACT] Task completed via {label} in a cell")
         return ("TASK_COMPLETE", validated)
 
@@ -2741,7 +2767,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 "[CODEACT] Failed to JSON-coerce inline return value; falling back to str() repr",
                 exc_info=True,
             )
-            serialized_value = str(value)
+            serialized_value = self._marker_text(value)
         runtime.event_manager.add(
             ToolCallEvent(
                 tool_call_id=tool_call_id,
@@ -2758,6 +2784,14 @@ Standard Python builtins and agent instance (`self`) are available."""
                 },
             )
         )
+
+    @staticmethod
+    def _marker_text(value: Any) -> str:
+        """``str(value)``, or ``<unserializable TypeName>`` when ``str()`` raises."""
+        try:
+            return str(value)
+        except Exception:  # noqa: BLE001
+            return f"<unserializable {type(value).__name__}>"
 
     def _jsonable(self, value: Any) -> Any:
         """JSON-coerce a Python value for the synthetic-return ``arguments``.
