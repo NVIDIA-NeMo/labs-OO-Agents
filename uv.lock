@@ -1814,7 +1814,7 @@ source = { editable = "packages/nooa-atom" }
 dependencies = [
     { name = "agent-client-protocol" },
     { name = "click" },
-    { name = "nooa", extra = ["anthropic", "litellm", "mcp", "openai"] },
+    { name = "nooa", extra = ["anthropic", "gemini", "litellm", "mcp", "openai"] },
     { name = "nooa-cli" },
     { name = "pydantic" },
     { name = "pyyaml" },
@@ -1872,7 +1872,7 @@ requires-dist = [
     { name = "iniconfig", marker = "extra == 'benchmark'", specifier = "==2.3.1" },
     { name = "kiwisolver", marker = "extra == 'benchmark'", specifier = "==1.5.1" },
     { name = "matplotlib", marker = "extra == 'benchmark'", specifier = "==3.11.2" },
-    { name = "nooa", extras = ["anthropic", "litellm", "mcp", "openai"], editable = "." },
+    { name = "nooa", extras = ["anthropic", "gemini", "litellm", "mcp", "openai"], editable = "." },
     { name = "nooa-bench", marker = "extra == 'benchmark'", editable = "packages/nooa-bench" },
     { name = "nooa-cli", editable = "packages/nooa-cli" },
     { name = "numpy", marker = "extra == 'benchmark'", specifier = "==2.5.4" },
@@ -1924,7 +1924,7 @@ name = "nooa-cli"
 source = { editable = "packages/nooa-cli" }
 dependencies = [
     { name = "click" },
-    { name = "nooa", extra = ["anthropic", "litellm", "openai"] },
+    { name = "nooa", extra = ["anthropic", "gemini", "litellm", "openai"] },
     { name = "prompt-toolkit" },
     { name = "pyyaml" },
 ]
@@ -1949,7 +1949,7 @@ datascience = [
 [package.metadata]
 requires-dist = [
     { name = "click", specifier = ">=8.2.1" },
-    { name = "nooa", extras = ["anthropic", "litellm", "openai"], editable = "." },
+    { name = "nooa", extras = ["anthropic", "gemini", "litellm", "openai"], editable = "." },
     { name = "numpy", marker = "extra == 'datascience'", specifier = ">=1.24.0" },
     { name = "pandas", marker = "extra == 'datascience'", specifier = ">=2.0.0" },
     { name = "plotly", marker = "extra == 'datascience'", specifier = ">=5.0.0" },
