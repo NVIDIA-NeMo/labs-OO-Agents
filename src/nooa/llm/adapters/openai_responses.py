@@ -98,6 +98,7 @@ from nooa.llm.adapters._shared import (
     merge_fields,
     plain_call_id,
     read_api_key,
+    refuse_https_downgrade,
     request_fields,
     retry_after,
     should_not_retry,
@@ -574,7 +575,8 @@ def _sdk_clients(
     SDK retries are off: the ``LLM`` class is the only retry owner. The API
     key is read here; a missing key raises ``ConfigError``. Without a key
     variable the SDK gets a fixed placeholder key. Clients passed in are
-    borrowed and never closed; else the SDK builds its own.
+    borrowed and never closed; else the adapter builds the SDK's default
+    clients, which refuse a redirect from https to http.
     """
     options: dict[str, Any] = {
         "api_key": read_api_key(ADAPTER_NAME, settings.api_key_env) or "no-key",
@@ -585,6 +587,11 @@ def _sdk_clients(
         "default_headers": settings.default_headers or None,
     }
     options["timeout"] = settings.timeout
+    # The SDK's own clients would follow a redirect from https to http with every header.
+    if http_client is None:
+        http_client = refuse_https_downgrade(openai.DefaultAsyncHttpxClient())
+    if sync_http_client is None:
+        sync_http_client = refuse_https_downgrade(openai.DefaultHttpxClient())
     return (
         openai.AsyncOpenAI(**options, http_client=http_client),
         openai.OpenAI(**options, http_client=sync_http_client),
@@ -598,8 +605,8 @@ def connection_options() -> dict[str, Any]:
     whoever builds the pair closes it.
     """
     return {
-        "http_client": openai.DefaultAsyncHttpxClient(),
-        "sync_http_client": openai.DefaultHttpxClient(),
+        "http_client": refuse_https_downgrade(openai.DefaultAsyncHttpxClient()),
+        "sync_http_client": refuse_https_downgrade(openai.DefaultHttpxClient()),
     }
 
 

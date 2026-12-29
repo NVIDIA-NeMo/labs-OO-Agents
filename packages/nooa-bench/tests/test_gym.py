@@ -655,6 +655,30 @@ def test_recording_client_keeps_openai_explicit_cache_off():
     assert '"prompt_cache_options": {"mode": "explicit"}' in explicit
 
 
+@pytest.mark.parametrize("status", [302, 307])
+async def test_recording_client_does_not_follow_a_redirect(status):
+    """Gym's payload headers never follow a redirect, for example to plain http (#853)."""
+    seen: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("x-api-key")))
+        return httpx.Response(status, headers={"location": "http://other.test/v1/responses"})
+
+    client = _RecordingClient(
+        "gym-policy",
+        base_url="https://model.test/v1",
+        max_policy_calls=None,
+        records=[],
+        headers={"X-API-Key": "secret"},
+        max_retries=0,
+    )
+    client._http._transport = httpx.MockTransport(handler)
+    client._http._mounts = {}  # no proxy from the environment
+    with pytest.raises(Exception, match=f"HTTP {status}"):
+        await client.acall(LLMRequest(turns=[Input(parts=["hi"])]))
+    assert seen == [("https://model.test/v1/responses", "secret")]
+
+
 async def test_run_gym_episode_policy_budget_is_a_gradable_stop():
     log: list[dict] = []
     server, task, port = await _serve(_responses_app(log))

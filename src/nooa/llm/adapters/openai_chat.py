@@ -90,6 +90,7 @@ from nooa.llm.adapters._shared import (
     new_call_id,
     plain_call_id,
     read_api_key,
+    refuse_https_downgrade,
     request_fields,
     retry_after,
     should_not_retry,
@@ -316,8 +317,8 @@ def connection_options() -> dict[str, Any]:
     whoever builds the pair closes it.
     """
     return {
-        "http_client": openai.DefaultAsyncHttpxClient(),
-        "sync_http_client": openai.DefaultHttpxClient(),
+        "http_client": refuse_https_downgrade(openai.DefaultAsyncHttpxClient()),
+        "sync_http_client": refuse_https_downgrade(openai.DefaultHttpxClient()),
     }
 
 
@@ -372,6 +373,11 @@ class OpenAIChatAdapter(LLMAdapterBase):
         self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens = settings.max_output_tokens
         self._prompt_cache_key = settings.prompt_cache_key or uuid.uuid4().hex
+        # The SDK's own clients would follow a redirect from https to http with every header.
+        if http_client is None:
+            http_client = refuse_https_downgrade(openai.DefaultAsyncHttpxClient())
+        if sync_http_client is None:
+            sync_http_client = refuse_https_downgrade(openai.DefaultHttpxClient())
         self._client = openai.AsyncOpenAI(**options, http_client=http_client)
         self._sync_client = openai.OpenAI(**options, http_client=sync_http_client)
 

@@ -63,6 +63,7 @@ from nooa.llm.adapters._shared import (
     json_instruction,
     merge_fields,
     read_api_key,
+    refuse_https_downgrade,
     request_fields,
     retry_after,
     should_not_retry,
@@ -268,8 +269,8 @@ def connection_options() -> dict[str, Any]:
     whoever builds the pair closes it.
     """
     return {
-        "http_client": anthropic.DefaultAsyncHttpxClient(),
-        "sync_http_client": anthropic.DefaultHttpxClient(),
+        "http_client": refuse_https_downgrade(anthropic.DefaultAsyncHttpxClient()),
+        "sync_http_client": refuse_https_downgrade(anthropic.DefaultHttpxClient()),
     }
 
 
@@ -320,6 +321,11 @@ class AnthropicMessagesAdapter(LLMAdapterBase):
         self.capabilities = capabilities
         self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens: int = ceiling
+        # The SDK's own clients would follow a redirect from https to http with every header.
+        if http_client is None:
+            http_client = refuse_https_downgrade(anthropic.DefaultAsyncHttpxClient())
+        if sync_http_client is None:
+            sync_http_client = refuse_https_downgrade(anthropic.DefaultHttpxClient())
         self._client = anthropic.AsyncAnthropic(**options, http_client=http_client)
         self._sync_client = anthropic.Anthropic(**options, http_client=sync_http_client)
 
