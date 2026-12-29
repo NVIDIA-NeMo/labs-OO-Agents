@@ -16,15 +16,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _release_channels(agent: Any, skill: Any) -> None:
-    """Remove the channels *skill* registered on *agent*, if the agent has skill channels."""
-    remove_owned = getattr(getattr(agent, "queue_manager", None), "remove_owned", None)
-    if not callable(remove_owned):
-        return
-    try:
-        remove_owned(skill)
-    except Exception:
-        logger.warning("Failed to remove the channels of skill %r", skill, exc_info=True)
+class _AsyncDetachRefused(RuntimeError):
+    """A reload inside a running event loop cannot wait for the old instance's async detach()."""
 
 
 def _loop_running() -> bool:
@@ -54,7 +47,6 @@ class LibraryManager:
         # agent.stats, agent.utils, ... are now set as self.stats, self.utils
 
         mgr.reload()              # reload every installed library
-        await mgr.areload()       # the same, awaiting an async detach()
 
         LibraryManager.discover(path)  # list library names without loading
     """
@@ -91,21 +83,6 @@ class LibraryManager:
         lib_dir = self._libs_path / lib_name
         return self._attach(lib_dir, lib_name)
 
-    async def _areload(self, lib_name: str) -> "Skill":
-        """Like ``_reload``, but awaits an async ``detach()`` of the previous instance."""
-        attached, previous = self._load(self._libs_path / lib_name, lib_name)
-        if previous is not None:
-            try:
-                result = previous.detach()
-                if inspect.isawaitable(result):
-                    await result
-            except Exception:
-                logger.warning(
-                    "Library %s: detaching the previous instance failed", lib_name, exc_info=True
-                )
-            _release_channels(self._agent, previous)
-        return self._install(lib_name, attached, previous)
-
     def _import_module(self, lib_dir: Path) -> Any:
         """Cache-bust and (re-)import a library package from disk."""
         lib_name = lib_dir.name
@@ -126,26 +103,33 @@ class LibraryManager:
         so the agent accesses it via ``self.<lib_name>``. On a reload, the
         previous instance is detached first and its channels are removed, as
         ``SkillRegistry`` does; if the new instance's ``attach()`` fails, the
-        previous one is attached again. An async ``detach()`` cannot finish
-        here while an event loop runs, so that case raises: use ``areload()``.
+        previous one is attached again. An async ``detach()`` runs to completion
+        when no event loop is running; inside a running loop it cannot finish
+        before the swap, so the reload is refused and the previous instance
+        stays attached (a plain ``detach()`` has already run the part before
+        it returned its awaitable).
         """
-        from nooa.skill_registry import _finish_detach
+        from nooa.skill_registry import _finish_detach, _release_channels
 
         attached, previous = self._load(lib_dir, lib_name)
         if previous is not None:
-            if inspect.iscoroutinefunction(previous.detach) and _loop_running():
-                raise RuntimeError(
-                    f"Library {lib_name!r} has an async detach(), which cannot finish "
-                    "inside a running event loop; reload it with `await manager.areload()`"
-                )
             try:
                 result = previous.detach()
-                if inspect.isawaitable(result):
-                    _finish_detach(result)  # runs it to completion when no loop runs
             except Exception:
                 logger.warning(
                     "Library %s: detaching the previous instance failed", lib_name, exc_info=True
                 )
+                result = None
+            if inspect.isawaitable(result):
+                if _loop_running():
+                    # Scheduling it would let it finish after the swap, and undo a restore.
+                    if inspect.iscoroutine(result):
+                        result.close()
+                    raise _AsyncDetachRefused(
+                        f"Library {lib_name!r} was not reloaded: its detach() is async and "
+                        "cannot finish inside a running event loop"
+                    )
+                _finish_detach(result)  # no loop runs: this runs it to completion
             _release_channels(self._agent, previous)
         return self._install(lib_name, attached, previous)
 
@@ -173,6 +157,8 @@ class LibraryManager:
 
     def _install(self, lib_name: str, attached: "Skill", previous: "Skill | None") -> "Skill":
         """Attach *attached* in place of the retired *previous*; put it back if attach fails."""
+        from nooa.skill_registry import _release_channels
+
         setattr(self._agent, lib_name, attached)
         try:
             attached.attach(self._agent)
@@ -201,20 +187,22 @@ class LibraryManager:
         return attached
 
     def reload(self) -> None:
-        """Reload all installed libraries from disk."""
+        """Reload all installed libraries from disk.
+
+        A library whose async ``detach()`` cannot finish (inside a running
+        event loop) is left as it is; after the others are reloaded, the
+        first such refusal is raised.
+        """
+        refused: _AsyncDetachRefused | None = None
         for lib_name in self._installed:
             try:
                 self._reload(lib_name)
+            except _AsyncDetachRefused as exc:
+                refused = refused or exc
             except Exception:
                 logger.warning("Reload failed for %s", lib_name, exc_info=True)
-
-    async def areload(self) -> None:
-        """Reload all installed libraries, awaiting any async ``detach()``."""
-        for lib_name in self._installed:
-            try:
-                await self._areload(lib_name)
-            except Exception:
-                logger.warning("Reload failed for %s", lib_name, exc_info=True)
+        if refused is not None:
+            raise refused
 
     @staticmethod
     def discover(path: Path) -> list[str]:
