@@ -247,12 +247,15 @@ LIVE_NAMES_LINE = (
 # descriptions 3,136 -> 3,198.
 # Raised to 3,310 for the helper-docstring sentence (2026-11-30, user decision):
 # Atom lost helper contracts across summaries (w32q1, hl1); descriptions -> 3,273.
-TOOL_DESCRIPTION_CHAR_LIMIT = 3_310
+# Raised to 3,340 for the task-parameter rule (#745, 2026-12-26): python_cell says
+# parameter names cannot be reassigned; descriptions 3,273 -> 3,331.
+TOOL_DESCRIPTION_CHAR_LIMIT = 3_340
 TOOL_SCHEMA_JSON_CHAR_LIMIT = 100
 # Raised to 3,350 with the description limit (2026-10-31; JSON 3,087 -> 3,331).
 # Raised to 3,450 with it (2026-11-03; JSON 3,331 -> 3,395).
 # Raised to 3,530 with it (2026-11-30; JSON -> 3,471).
-TOOL_PAYLOAD_JSON_CHAR_LIMIT = 3_530
+# Raised to 3,540 with it (2026-12-26; JSON -> 3,531).
+TOOL_PAYLOAD_JSON_CHAR_LIMIT = 3_540
 
 
 @pytest.fixture(autouse=True)
