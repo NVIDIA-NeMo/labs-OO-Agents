@@ -26,7 +26,10 @@ from typing import Any
 from nooa.llm.capabilities import Capabilities
 from nooa.llm.connect._types import Check, Endpoint, Finding, Preference, Question
 from nooa.llm.connect.plugins import _common, _litellm
-from nooa.llm.connect.plugins.openai_responses import ENCRYPTED, encrypted_reasoning_check
+from nooa.llm.connect.plugins.openai_responses import (
+    encrypted_reasoning_checks,
+    encrypted_reasoning_failure,
+)
 from nooa.llm.errors import ModelError
 
 __all__ = ["LiteLLMResponsesConnect"]
@@ -71,24 +74,12 @@ class LiteLLMResponsesConnect:
             *_common.media_checks(_common.kinds_to_check(facts, _SENDABLE)),
             *reasoning,
         ]
-        reasons = [
-            (level, check)
-            for level, check in zip(levels, reasoning, strict=True)
-            if level not in ("none", "minimal")
-        ]
-        if reasons and settings.get("store") is not True:
-            checks.append(encrypted_reasoning_check(*reasons[0]))
+        checks.extend(encrypted_reasoning_checks(reasoning, settings))
         return checks
 
     def failure(self, check: Check, exc: ModelError) -> Finding | None:
-        if check.name == ENCRYPTED:
-            return Finding(
-                "failed",
-                detail=f"the endpoint refused earlier encrypted reasoning ({type(exc).__name__}: "
-                f"{exc.message}); with store: false multi-turn reasoning may fail, "
-                "consider store: true",
-            )
-        return _litellm.failure(check, exc)
+        finding = encrypted_reasoning_failure(check, exc)
+        return finding if finding is not None else _litellm.failure(check, exc)
 
     def preferences(
         self,
