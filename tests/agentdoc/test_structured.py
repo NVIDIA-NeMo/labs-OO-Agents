@@ -488,6 +488,44 @@ class TestFormatType:
         assert "str" in result
         assert "int" in result
 
+    def test_format_literal_keeps_string_quotes(self):
+        """A string value keeps its quotes: bare, the model would read it as a name."""
+        from typing import Literal
+
+        from nooa.agentdoc._structured import format_type
+
+        assert format_type(Literal["asc", "desc"]) == "Literal['asc', 'desc']"
+        assert format_type(Literal["it's"]) == 'Literal["it\'s"]'
+        assert format_type(Literal["asc"] | None) == "Literal['asc'] | None"
+        assert format_type(list[Literal["asc", "desc"]]) == "list[Literal['asc', 'desc']]"
+
+    def test_format_literal_other_values(self):
+        """Values that are not strings are written as Python writes them."""
+        import enum
+        from typing import Literal
+
+        from nooa.agentdoc._structured import format_type
+
+        class Color(enum.Enum):
+            RED = 1
+
+        class Side(enum.StrEnum):
+            HOME = "home"
+
+        assert format_type(Literal[1, 2]) == "Literal[1, 2]"
+        assert format_type(Literal[True, None]) == "Literal[True, None]"
+        assert format_type(Literal[b"x"]) == "Literal[b'x']"
+        assert format_type(Literal[Color.RED]) == "Literal[Color.RED]"
+        assert format_type(Literal[Side.HOME]) == "Literal[Side.HOME]"
+
+    def test_signature_shows_literal_values_quoted(self):
+        """The signature a model reads names the accepted strings as strings."""
+        from typing import Literal
+
+        def order(direction: Literal["asc", "desc"] = "asc") -> None: ...
+
+        assert "direction: Literal['asc', 'desc']" in doc(order)
+
 
 class TestTypedDictAnnotatedDescriptions:
     def test_optional_field_with_annotated_description(self):

@@ -33,7 +33,7 @@ def test_the_list_keeps_items_and_progress_and_an_item_keeps_its_content():
         "def complete(self, todo: Todo | str | None = None) -> None",
         "id: str",
         "title: str",
-        "status: Literal[open, done]",
+        "status: Literal['open', 'done']",
         "description: str",
         "comments: list[str]",
     ):
