@@ -511,6 +511,34 @@ def test_journal_only_file_is_imported(
     assert "1 imported, 0 skipped" in result.output
 
 
+def test_import_reports_unsupported_journal_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    trace_file = tmp_path / "future.nooa.jsonl"
+    trace_file.write_text(
+        json.dumps(
+            {
+                "nooaJournal": {
+                    "format": "nooa.message_journal",
+                    "version": 99,
+                    "type": "manifest",
+                }
+            }
+        )
+        + "\n"
+    )
+    _patch_viewer_preflight(monkeypatch)
+
+    result = CliRunner().invoke(
+        import_traces.command,
+        [str(trace_file), "--batch-id", "batch-1"],
+    )
+
+    assert result.exit_code != 0
+    assert "Unsupported journal version 99" in result.output
+
+
 def test_import_exits_nonzero_and_prints_cleanup_on_batch_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

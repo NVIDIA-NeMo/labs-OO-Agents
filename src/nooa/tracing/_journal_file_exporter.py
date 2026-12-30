@@ -22,6 +22,14 @@ from typing import TYPE_CHECKING, Any
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
+from nooa.tracing._journal_codec import (
+    JOURNAL_ENVELOPE_KEY,
+    JOURNAL_FORMAT,
+    JOURNAL_VERSION,
+    build_blocks_envelope,
+    build_call_envelope,
+    build_manifest_envelope,
+)
 from nooa.tracing._otlp_serialize import build_resource_spans
 
 if TYPE_CHECKING:
@@ -29,9 +37,13 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-JOURNAL_ENVELOPE_KEY = "nooaJournal"
-JOURNAL_FORMAT = "nooa.message_journal"
-JOURNAL_VERSION = 1
+__all__ = [
+    "JOURNAL_ENVELOPE_KEY",
+    "JOURNAL_FORMAT",
+    "JOURNAL_VERSION",
+    "JournalFileExporter",
+    "JournalFileWriter",
+]
 
 
 class JournalFileWriter:
@@ -59,14 +71,7 @@ class JournalFileWriter:
             path.parent.mkdir(parents=True, exist_ok=True)
             if path not in self._initialized_files:
                 if not path.exists() or path.stat().st_size == 0:
-                    manifest = {
-                        JOURNAL_ENVELOPE_KEY: {
-                            "format": JOURNAL_FORMAT,
-                            "version": JOURNAL_VERSION,
-                            "type": "manifest",
-                            "session_id": session_id or "",
-                        }
-                    }
+                    manifest = build_manifest_envelope(session_id)
                     with open(path, "a", encoding="utf-8") as fh:
                         fh.write(json.dumps(manifest, separators=(",", ":")) + "\n")
                 self._initialized_files.add(path)
@@ -75,32 +80,10 @@ class JournalFileWriter:
 
     def append_blocks(self, session_id: str, blocks: list[dict[str, str]]) -> None:
         if blocks:
-            self.append(
-                session_id,
-                {
-                    JOURNAL_ENVELOPE_KEY: {
-                        "format": JOURNAL_FORMAT,
-                        "version": JOURNAL_VERSION,
-                        "type": "blocks",
-                        "session_id": session_id,
-                        "blocks": blocks,
-                    }
-                },
-            )
+            self.append(session_id, build_blocks_envelope(session_id, blocks))
 
     def append_call(self, session_id: str, call: dict[str, Any]) -> None:
-        self.append(
-            session_id,
-            {
-                JOURNAL_ENVELOPE_KEY: {
-                    "format": JOURNAL_FORMAT,
-                    "version": JOURNAL_VERSION,
-                    "type": "call",
-                    "session_id": session_id,
-                    "call": call,
-                }
-            },
-        )
+        self.append(session_id, build_call_envelope(session_id, call))
 
 
 class JournalFileExporter(SpanExporter):

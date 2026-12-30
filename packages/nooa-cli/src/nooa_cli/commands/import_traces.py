@@ -271,7 +271,11 @@ def command(
                     file_errors.append(f"{file.name}:{line_num}: invalid JSON: {error.msg}")
                     continue
 
-                journal_record = get_journal_record(body)
+                try:
+                    journal_record = get_journal_record(body)
+                except ValueError as error:
+                    file_errors.append(f"{file.name}:{line_num}: {error}")
+                    continue
                 if journal_record is not None:
                     if not post_journal_record(endpoint, journal_record, session_id):
                         file_errors.append(f"{file.name}:{line_num}: failed to post journal record")

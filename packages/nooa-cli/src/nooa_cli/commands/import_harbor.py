@@ -356,7 +356,11 @@ def _import_trace_file(
                 body = json.loads(raw_line)
             except json.JSONDecodeError:
                 continue
-            journal_record = get_journal_record(body)
+            try:
+                journal_record = get_journal_record(body)
+            except ValueError as error:
+                errors.append(f"{jsonl_path.name}:{line_num}: {error}")
+                continue
             if journal_record is not None:
                 session_id = str(resource_attrs["session.id"])
                 if not post_journal_record(endpoint, journal_record, session_id):
