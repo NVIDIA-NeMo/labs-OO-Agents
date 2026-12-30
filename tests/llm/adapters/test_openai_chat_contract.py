@@ -30,6 +30,7 @@ KEY_ENV = "NOOA_TEST_OPENAI_CHAT_KEY"
 
 
 class TestOpenAIChatContract(LLMAdapterContract):
+    api_key_env = KEY_ENV
     # OpenAI returns no reasoning to send back, but compatible servers do (here
     # OpenRouter's reasoning_details), and the adapter sends their fields back
     supports_reasoning_replay = True

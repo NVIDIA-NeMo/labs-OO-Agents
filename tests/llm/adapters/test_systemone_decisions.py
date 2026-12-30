@@ -178,10 +178,18 @@ def test_no_key_variable_sends_a_placeholder_key():
     assert seen[0].headers["authorization"] == "Bearer no-key"
 
 
-def test_unset_key_variable_is_a_config_error(monkeypatch):
+def test_unset_key_variable_fails_the_first_request(monkeypatch):
     monkeypatch.delenv("DECISION_TEST_KEY", raising=False)
+    seen = []
+    handler = lambda request: seen.append(request) or ok()(request)  # noqa: E731
+    one = adapter(handler, api_key_env="DECISION_TEST_KEY")  # builds without the key
+    request = DecisionRequest(state="s", questions={"result": BooleanQuestion("?")})
     with pytest.raises(ConfigError, match="DECISION_TEST_KEY"):
-        adapter(ok(), api_key_env="DECISION_TEST_KEY")
+        one.send(request)
+    assert seen == []
+    monkeypatch.setenv("DECISION_TEST_KEY", "set-after-the-build")
+    one.send(request)
+    assert seen[0].headers["authorization"] == "Bearer set-after-the-build"
 
 
 def test_timeout_is_sent_per_request():

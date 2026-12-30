@@ -37,7 +37,14 @@ An entry has three parts:
 
 Never put an API key in this file. `api_key_env` names the environment
 variable that holds it; use `api_key_env: null` for a local server that takes
-no key.
+no key. The key is read when a request is sent, not when the entry loads: an
+entry loads with the variable unset, a request then fails with a
+`ConfigError` that names the variable, and a key set after the load works
+from the next request on, without loading again. The SDK adapters
+(`openai_chat`, `openai_responses`, `anthropic_messages`, `google_genai`)
+build their SDK client at the first request that finds the key, before that
+request is sent, and keep it. A later change to the variable does not reach
+that client: load the model again to use a changed key.
 
 ## Adapters
 
@@ -188,14 +195,12 @@ one with `model_name:` or `client_type:` and no `adapter:`) fails the same
 way: set the model up again with `nooa connect`, or add `adapter:` and
 rename its keys by hand.
 
-To check a file without any request, load it directly; a dummy key is
-enough, because nothing is sent:
+To check a file without any request, load it directly; the key variable
+need not be set, because loading sends nothing:
 
 ```python
-import os
 from nooa.llm import load_llm
 
-os.environ.setdefault("MY_MODEL_KEY", "unused")
 llm = load_llm("my-model", config="model_config.yaml")
 print("Entry loads; the endpoint and the key have not been tested.")
 ```

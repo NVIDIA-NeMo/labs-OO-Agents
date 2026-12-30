@@ -154,10 +154,11 @@ def test_settings_are_frozen_and_closed() -> None:
     assert settings.api_key_env is None  # LiteLLM's own key lookup
 
 
-def test_missing_key_is_config(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_key_fails_the_first_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(KEY_ENV)
+    target = LiteLLMChatAdapter(LiteLLMChatSettings(model=OPENAI, api_key_env=KEY_ENV), ALL_MEDIA)
     with pytest.raises(ModelError) as caught:
-        LiteLLMChatAdapter(LiteLLMChatSettings(model=OPENAI, api_key_env=KEY_ENV), ALL_MEDIA)
+        target.send(request())  # fails before LiteLLM is called
     assert type(caught.value) is ConfigError
     assert KEY_ENV in caught.value.message
 

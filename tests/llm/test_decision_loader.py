@@ -9,6 +9,7 @@ import asyncio
 import httpx
 import pytest
 
+from nooa.decisions.requests import BooleanQuestion, DecisionRequest
 from nooa.llm import (
     LLM,
     ConcurrencyLimiter,
@@ -215,11 +216,14 @@ def test_llm_load_settings_are_not_decision_settings(key):
         load(JEV, **{key: "high" if key != "max_output_tokens" else 10})
 
 
-def test_unset_key_variable_fails_at_load(monkeypatch):
+def test_unset_key_variable_fails_the_first_decision_not_the_load(monkeypatch):
     monkeypatch.delenv("JEV_TEST_KEY", raising=False)
-    with pytest.raises(ConfigError, match="JEV_TEST_KEY") as info:
-        load({**JEV, "api_key_env": "JEV_TEST_KEY"})
-    assert info.value.message.startswith("model 'jev':")
+    model = load({**JEV, "api_key_env": "JEV_TEST_KEY"})
+    request = DecisionRequest(state="s", questions={"result": BooleanQuestion("?")})
+    with pytest.raises(ModelError) as info:
+        model.decide(request)
+    assert type(info.value) is ConfigError  # not retried, not changed
+    assert "JEV_TEST_KEY" in info.value.message
 
 
 # ---- one loader per kind ----

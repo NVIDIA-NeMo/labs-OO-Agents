@@ -13,6 +13,8 @@ import pytest
 
 pytest.importorskip("google.genai", reason="needs the gemini extra")
 
+from google.genai import models as genai_models
+
 from nooa.llm import (
     LLM,
     AuthError,
@@ -170,10 +172,11 @@ def test_extra_body_may_not_set_a_field_the_adapter_sets() -> None:
         make([], extra_body={"contents": []})
 
 
-def test_missing_api_key_is_a_config_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_api_key_fails_the_first_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(KEY_ENV)
+    adapter, _ = make([])
     with pytest.raises(ConfigError, match=KEY_ENV):
-        make([])
+        adapter.send(LLMRequest(turns=[ask("Hi.")]))
     with pytest.raises(ConfigError, match="needs an API key"):
         make([], api_key_env=None)
 
@@ -231,6 +234,21 @@ def test_vertex_gateway_with_a_static_access_token() -> None:
     assert request.headers["authorization"] == "Bearer test-hub-token"
     assert request.headers["x-team"] == "nooa"
     assert "x-goog-api-key" not in request.headers
+
+
+def test_missing_access_token_fails_the_first_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(TOKEN_ENV)
+    adapter, replay = make(
+        [reply()],
+        vertexai=True,
+        project="p",
+        location="global",
+        api_key_env=None,
+        access_token_env=TOKEN_ENV,
+    )
+    with pytest.raises(ConfigError, match=TOKEN_ENV):
+        adapter.send(LLMRequest(turns=[ask("Hi.")]))
+    assert replay.requests == []
 
 
 def test_vertex_without_key_needs_project_and_location() -> None:
@@ -730,10 +748,11 @@ async def test_aiohttp_transport_failures_are_retryable(
     }
     adapter = GoogleGenAIAdapter(GoogleGenAISettings(model=MODEL, api_key_env=KEY_ENV), CAPS)
 
-    async def fail(**_: Any) -> Any:
+    async def fail(*_: Any, **__: Any) -> Any:
         raise errors[error]()
 
-    monkeypatch.setattr(adapter._client.aio.models, "generate_content", fail)
+    # the SDK client is built at the first request: patch its class
+    monkeypatch.setattr(genai_models.AsyncModels, "generate_content", fail)
     with pytest.raises(expected) as caught:
         await adapter.asend(LLMRequest(turns=[ask("x")]))
     assert type(caught.value) is expected

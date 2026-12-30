@@ -34,6 +34,7 @@ KEY_ENV = "NOOA_TEST_ANTHROPIC_KEY"
 
 
 class TestAnthropicMessagesContract(LLMAdapterContract):
+    api_key_env = KEY_ENV
     supports_reasoning_replay = True
     must_not_tool_choice = {"type": "none"}
     # a too-large reply ceiling is a ConfigError here; OutputLimit comes only
