@@ -60,6 +60,11 @@ First [connect a model](model-connect.md). Then:
 2. [Tracing](concepts/tracing.md)
 3. [Safety](concepts/safety.md)
 
+### Evaluate an agent on a benchmark
+
+1. [Run a NOOA agent in NeMo Gym](gym.md)
+2. [Tracing](concepts/tracing.md), to read what a rollout did
+
 ### Scale beyond one agent
 
 1. [Multi-agent systems](concepts/multi-agent-systems.md)
@@ -86,6 +91,7 @@ First [connect a model](model-connect.md). Then:
 | [Multi-agent systems](concepts/multi-agent-systems.md) | When should I use another agent, and what state does it share? |
 | [LLM admission control](concepts/llm-admission-control.md) | How can one process or application bound concurrent outbound LLM calls? |
 | [Tracing](concepts/tracing.md) | How do I inspect the complete Python and LLM call tree? |
+| [Run a NOOA agent in NeMo Gym](gym.md) | How does my agent take part in a Gym benchmark, and how do I read what comes back? |
 | [Safety](concepts/safety.md) | What security boundary does NOOA provide, and what must the deployment provide? |
 | [Workspace trust](workspace-trust.md) | Which folders may run their own code in Atom and `nooa-acp`, and how do I trust one? |
 | [Snapshot model](snapshot-model.md) | How does NOOA cut large values and output, and say what it left out and where the rest is? |

@@ -23,6 +23,7 @@ These are instructions *for coding agents about the framework* — not `nooa.Ski
 | [`nooa-capturing-traces`](nooa-capturing-traces/SKILL.md) | Capturing traces: auto-tracing, `enable_tracing` + exporters (jsonl/otlp/langfuse/journal), `@no_trace`, span model, env vars |
 | [`nooa-trace-viewer`](nooa-trace-viewer/SKILL.md) | Running and using the trace viewer (`nooa start-dev`): UI, import/export, REST API |
 | [`nooa-trace-explorer`](nooa-trace-explorer/SKILL.md) | Programmatic trace analysis: `trace-explorer` CLI, `TraceExplorer` library, thin client, experiment-level debugging |
+| [`nooa-gym`](nooa-gym/SKILL.md) | Running a NOOA agent in a NeMo Gym benchmark: what the agent class needs, checking it with NOOA's worker, selecting agent and commits in Gym, Atom's benchmark policy, stop reasons, debugging a rollout |
 
 All content was verified against `src/nooa` at the time of writing; where the skills contradict older docs (e.g. `SkillManager`, `from agentdoc import ...`, `enable_tracing(trace_dir=...)`, "private methods aren't traced"), the skills reflect the code.
 
