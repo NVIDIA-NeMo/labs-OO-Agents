@@ -232,14 +232,14 @@ class TestNemoRelayMiddlewareWithoutNemoRelay:
     def test_install_nemo_relay_raises_import_error(self, monkeypatch):
         import nooa.nemo_relay_middleware as nm
 
-        monkeypatch.setattr(nm, "_HAS_NEMO_RELAY", False)
+        monkeypatch.setitem(sys.modules, "nemo_relay", None)
         with pytest.raises(ImportError, match="nemo_relay"):
             nm.install_nemo_relay(MagicMock())
 
     async def test_nemo_relay_scope_raises_import_error(self, monkeypatch):
         import nooa.nemo_relay_middleware as nm
 
-        monkeypatch.setattr(nm, "_HAS_NEMO_RELAY", False)
+        monkeypatch.setitem(sys.modules, "nemo_relay", None)
         with pytest.raises(ImportError, match="nemo_relay"):
             async with nm.nemo_relay_scope(MagicMock(), "test"):
                 pass
@@ -247,10 +247,6 @@ class TestNemoRelayMiddlewareWithoutNemoRelay:
 
 class TestNemoRelayMiddlewareWithFakeNemoRelay:
     """Tests with nemo_relay mocked in sys.modules."""
-
-    def test_has_nemo_relay_true_when_patched(self):
-        with _nemo_relay_patched() as (nm, _fake):
-            assert nm._HAS_NEMO_RELAY is True
 
     def test_install_nemo_relay_registers_middleware(self):
         with _nemo_relay_patched() as (nm, _fake):
