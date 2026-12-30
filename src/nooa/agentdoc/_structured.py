@@ -1794,6 +1794,7 @@ def format_type(type_hint: Any) -> str:
 
     Special handling:
     - Annotated[T, metadata...]: Extracts just the type T, ignoring metadata
+    - Literal[...]: Shows each value as Python writes it, so a string keeps its quotes
     """
     if type_hint is None:
         return "None"
@@ -1817,6 +1818,15 @@ def format_type(type_hint: Any) -> str:
                 return format_type(args[0])
             # Fallback if no args (shouldn't happen)
             return "Any"
+
+        # Literal's arguments are values, not types: a string keeps its quotes
+        # (bare, it would read as a name) and an enum member is shown by name.
+        if origin is typing.Literal:
+            values = [
+                f"{type(a).__name__}.{a.name}" if isinstance(a, enum.Enum) else repr(a)
+                for a in args
+            ]
+            return f"Literal[{', '.join(values)}]"
 
         # Special handling for UnionType (Python 3.10+ X | Y syntax)
         # This includes types.UnionType from runtime unions

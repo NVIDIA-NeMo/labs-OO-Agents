@@ -47,7 +47,7 @@ class User(BaseModel):
 
     name: str  # Full legal name
     age: int = 0  # Age in years [≥0, ≤150]
-    role: Literal[admin, guest] = 'guest'
+    role: Literal['admin', 'guest'] = 'guest'
     priority: Priority = <Priority.LOW: 1>
     address: Address = Address(street='1 Main St', city='Anytown')  # A postal address.
 
@@ -69,7 +69,7 @@ Note what the renderer did: `Field(description=...)` became the `# comment`; Pyd
 1. **Describe fields where the schema lives**: `Field(description=...)`, `Annotated[str, "plain string"]`, or `Annotated[str, spec(description=...)]` all render as the trailing `# comment` (priority: Annotated string > `spec` > Pydantic Field). A parameter's `Annotated` description is also auto-synthesized into the method's `Args:` section when the docstring lacks one.
 2. **Give every class and public method a docstring.** Only the class's *own* docstring renders (inherited ones are dropped). A method with no docstring renders a bare `...` body — indistinguishable from a generation method.
 3. **Define referenced types at module level** so they can be discovered and expanded under `## Referenced Types` (shown once, deduped, first-line docstrings). Collapse a heavy type with `@spec(expand=False)` on the class — it stays a one-liner. `__agentdoc_skip__ = True` keeps a type out of Referenced Types entirely (this is how `Skill` avoids self-documenting).
-4. **Constrain with types, not prose**: `Literal["a", "b"]`, `ge=/le=`, enums — they render compactly and validate. (`Literal` renders unquoted: `Literal[admin, guest]`.)
+4. **Constrain with types, not prose**: `Literal["a", "b"]`, `ge=/le=`, enums — they render compactly and validate. (`Literal` renders its values as Python writes them: `Literal['admin', 'guest']`.)
 5. **Keep defaults short** — long signature defaults render truncated (`first27chars...`; only reprs starting with `<` collapse to `...`); class-valued defaults render as `ClassName` / `ClassName()` markers.
 6. **Cap noisy fields per-field**: `Annotated[list, spec(max_length=20)]`, `spec(max_string=200)`, `spec(max_depth=2)` bound how that field's *values* render everywhere (doc, pprint, prefill).
 7. **Hide plumbing** so the signal survives: secrets, caches, wiring (below). Everything visible costs tokens in *every* prompt.
@@ -151,7 +151,7 @@ dict(len=100, items={0: 0, 1: 1, ..., 99: 99})
 
 - **`__init__`-declared fields require real source files.** They're discovered by AST-parsing `inspect.getsource`, which fails silently for classes defined in a REPL/`exec` — fields vanish from docs. Keep documented classes in modules.
 - `doc()` on a class defined with no docstring and no annotations renders nearly nothing — the renderer can only surface what you declare.
-- `format_type` strips quotes and module paths (`Literal[admin]`, `X | Y`) — cosmetic, don't parse doc output.
+- `format_type` strips module paths and writes unions as `X | Y` — cosmetic, don't parse doc output.
 - Field-count/method-count overflow renders `...` / `# ... +N more methods` under `max_length` — raise it or split the class.
 - Pydantic BaseModel's framework methods (`model_dump`, ...) are blocklisted from docs automatically.
 

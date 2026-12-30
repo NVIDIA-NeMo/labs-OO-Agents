@@ -288,7 +288,7 @@ class TestModuleLevelFunctionSignatures:
         data = await build_prompt_data(agent.run)
         ec = TestExecutionContextRendering._extract_execution_context(data.system_prompt)
         # Full async signature + return type, not a bare name.
-        assert "async def classify_item(text: str) -> Literal[a, b]:" in ec
+        assert "async def classify_item(text: str) -> Literal['a', 'b']:" in ec
         # Docstring carried through.
         assert "Classify the item." in ec
 
