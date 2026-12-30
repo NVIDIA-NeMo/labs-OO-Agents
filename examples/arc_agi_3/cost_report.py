@@ -5,7 +5,10 @@
     python3 examples/arc_agi_3/cost_report.py [run_dir ...] \
         [--price-in 1.25] [--price-cached 0.125] [--price-out 10.0]   # $/Mtok
 
-Sums llm.token_count.* attributes over every LLM span in <run>/traces/*.jsonl.
+Sums llm.token_count.* attributes over every LLM span in <run>/traces/*.jsonl:
+NOOA's ``llm_call`` spans, or the LiteLLM spans of a run recorded before the
+example moved to ``nooa.llm``. A run that has both recorded each call twice, so
+only the LiteLLM spans count there.
 Prices default to 0 (report tokens only) — pass your gateway's rates for $.
 Runs recorded before trace wiring (the FT09 batch) have no traces.
 """
@@ -16,14 +19,19 @@ import argparse
 import json
 from pathlib import Path
 
-LLM_SPANS = {"aresponses", "responses", "acompletion", "completion"}
+LITELLM_SPANS = {"aresponses", "responses", "acompletion", "completion"}
+LLM_CALL_SPAN = "llm_call"
+
+
+def _no_tokens() -> dict:
+    return {"calls": 0, "prompt": 0, "cache_read": 0, "completion": 0, "reasoning": 0}
 
 
 def run_tokens(run_dir: Path) -> dict | None:
     files = sorted(run_dir.glob("traces/*.jsonl"))
     if not files:
         return None
-    tot = {"calls": 0, "prompt": 0, "cache_read": 0, "completion": 0, "reasoning": 0}
+    litellm, llm_call = _no_tokens(), _no_tokens()
     for path in files:
         for line in path.open():
             try:
@@ -33,8 +41,10 @@ def run_tokens(run_dir: Path) -> dict | None:
             for rs in doc.get("resourceSpans", []):
                 for ss in rs.get("scopeSpans", []):
                     for sp in ss.get("spans", []):
-                        if sp.get("name") not in LLM_SPANS:
+                        name = sp.get("name")
+                        if name != LLM_CALL_SPAN and name not in LITELLM_SPANS:
                             continue
+                        tot = llm_call if name == LLM_CALL_SPAN else litellm
                         attrs = {
                             a["key"]: list(a["value"].values())[0] for a in sp.get("attributes", [])
                         }
@@ -50,7 +60,7 @@ def run_tokens(run_dir: Path) -> dict | None:
                         tot["reasoning"] += int(
                             attrs.get("llm.token_count.completion_details.reasoning", 0) or 0
                         )
-    return tot
+    return litellm if litellm["calls"] else llm_call
 
 
 def main() -> None:
