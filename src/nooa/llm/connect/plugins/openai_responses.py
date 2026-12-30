@@ -44,8 +44,8 @@ def _encrypted(response: LLMResponse) -> bool:
     )
 
 
-def encrypted_reasoning_check(first: Check) -> Check:
-    """Two calls at ``first.reasoning_level``: the reply's encrypted reasoning goes back in the second.
+def _encrypted_reasoning_check(first: Check) -> Check:
+    """Two calls at the selected check's level: the reply's encrypted reasoning goes back in the second.
 
     ``first`` is the level's own check, whose request and trial it reuses.
     Without encrypted content in the first reply the check fails: later
@@ -84,29 +84,6 @@ def encrypted_reasoning_check(first: Check) -> Check:
         needs=(first.name,),
         follow_up=follow_up,
     )
-
-
-def encrypted_reasoning_checks(
-    reasoning: Sequence[Check], settings: Mapping[str, Any]
-) -> list[Check]:
-    """Follow up the first level that can carry reasoning, unless the server stores it."""
-    if settings.get("store") is not True:
-        for check in reasoning:
-            if check.reasoning_level not in (None, "none", "minimal"):
-                return [encrypted_reasoning_check(check)]
-    return []
-
-
-def encrypted_reasoning_failure(check: Check, exc: ModelError) -> Finding | None:
-    """Explain a refused encrypted-reasoning follow-up, leaving other failures to the caller."""
-    if check.name == ENCRYPTED:
-        return Finding(
-            "failed",
-            detail=f"the endpoint refused earlier encrypted reasoning ({type(exc).__name__}: "
-            f"{exc.message}); with store: false multi-turn reasoning may fail, "
-            "consider store: true",
-        )
-    return None
 
 
 class OpenAIResponsesConnect:
@@ -148,11 +125,22 @@ class OpenAIResponsesConnect:
             *_common.media_checks(_common.kinds_to_check(facts, _SENDABLE)),
             *reasoning,
         ]
-        checks.extend(encrypted_reasoning_checks(reasoning, settings))
+        if settings.get("store") is not True:
+            for check in reasoning:
+                if check.reasoning_level not in (None, "none", "minimal"):
+                    checks.append(_encrypted_reasoning_check(check))
+                    break
         return checks
 
     def failure(self, check: Check, exc: ModelError) -> Finding | None:
-        return encrypted_reasoning_failure(check, exc)
+        if check.name == ENCRYPTED:
+            return Finding(
+                "failed",
+                detail=f"the endpoint refused earlier encrypted reasoning ({type(exc).__name__}: "
+                f"{exc.message}); with store: false multi-turn reasoning may fail, "
+                "consider store: true",
+            )
+        return None
 
     def preferences(
         self,

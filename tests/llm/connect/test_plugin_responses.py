@@ -1,15 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Shared Responses follow-up behavior, without provider SDKs or network calls."""
+"""Both independent Responses plugins, without provider SDKs or network calls."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
-from nooa.llm.connect import Endpoint, ModelFacts
+from nooa.llm.connect import Endpoint, Finding, ModelFacts
+from nooa.llm.connect.plugins import _common
 from nooa.llm.connect.plugins.litellm_responses import LiteLLMResponsesConnect
-from nooa.llm.connect.plugins.openai_responses import ENCRYPTED, OpenAIResponsesConnect
+from nooa.llm.connect.plugins.openai_responses import OpenAIResponsesConnect
 from nooa.llm.errors import BadRequest, ConfigError
+from nooa.llm.types import Input, LLMRequest, LLMResponse, Output, Reasoning, Text
+
+ENCRYPTED = "reasoning:encrypted"
 
 
 @pytest.fixture(
@@ -83,21 +89,63 @@ def test_other_failures_keep_the_adapter_specific_handling(plugin):
     assert plugin.failure(checks[0], ConfigError("reasoning_effort is unsupported")) is None
 
 
-def test_shared_selection_uses_the_check_level_and_handles_no_candidates():
-    from dataclasses import replace
-
-    from nooa.llm.connect.plugins import _common
-    from nooa.llm.connect.plugins.openai_responses import encrypted_reasoning_checks
-
+@pytest.mark.parametrize("levels", [[], [None]])
+def test_no_eligible_check_means_no_follow_up(plugin, monkeypatch, levels):
     [low] = _common.reasoning_level_checks(["low"])
-    assert encrypted_reasoning_checks([], {}) == []
-    assert encrypted_reasoning_checks([replace(low, reasoning_level=None)], {}) == []
-    # Names and positions need not mirror the metadata's level list.
-    selected = replace(low, name="custom-reasoning-check", reasoning_level="high")
-    [encrypted] = encrypted_reasoning_checks(
-        [replace(low, reasoning_level=None), selected, low], {}
+    monkeypatch.setattr(
+        _common,
+        "reasoning_level_checks",
+        lambda _: [replace(low, reasoning_level=level) for level in levels],
     )
+    checks = plugin.checks(Endpoint(model="m"), {}, {})
+    assert all(c.name != ENCRYPTED for c in checks)
+
+
+def test_selection_uses_the_check_level_and_name(plugin, monkeypatch):
+    [low] = _common.reasoning_level_checks(["low"])
+    selected = replace(low, name="custom-reasoning-check", reasoning_level="high")
+    monkeypatch.setattr(
+        _common,
+        "reasoning_level_checks",
+        lambda _: [replace(low, reasoning_level=None), selected, low],
+    )
+    checks = plugin.checks(Endpoint(model="m"), {}, {})
+    [encrypted] = [c for c in checks if c.name == ENCRYPTED]
     assert encrypted.reasoning_level == "high"
     assert encrypted.needs == (selected.name,)
     assert encrypted.request is selected.request
     assert encrypted.trial is selected.trial
+
+
+@pytest.mark.parametrize("native", [None, {}, {"encrypted_content": ""}])
+def test_follow_up_requires_encrypted_content(plugin, native):
+    check = next(c for c in plugin.checks(Endpoint(model="m"), {}, {}) if c.name == ENCRYPTED)
+    response = LLMResponse(
+        model_name="m", output=Output(parts=(Reasoning(native=native), Text(text="391")))
+    )
+    assert check.follow_up is not None
+    result = check.follow_up(response)
+    assert isinstance(result, Finding)
+    assert result.status == "failed"
+    assert "no encrypted reasoning" in result.detail
+
+
+def test_follow_up_replays_encrypted_output_and_judges_second_answer(plugin):
+    check = next(c for c in plugin.checks(Endpoint(model="m"), {}, {}) if c.name == ENCRYPTED)
+    response = LLMResponse(
+        model_name="m",
+        output=Output(parts=(Reasoning(native={"encrypted_content": "opaque"}), Text(text="391"))),
+    )
+    assert isinstance(check.request, LLMRequest)
+    assert check.follow_up is not None
+    request = check.follow_up(response)
+    assert isinstance(request, LLMRequest)
+    assert request.turns == (
+        *check.request.turns,
+        response.output,
+        Input(parts=("Add 1 to that number. Reply with the number only.",)),
+    )
+    second = LLMResponse(model_name="m", output=Output(parts=(Text(text="392"),)))
+    assert check.judge(second).status == "passed"
+    unexpected = LLMResponse(model_name="m", output=Output(parts=(Text(text="unknown"),)))
+    assert check.judge(unexpected).status == "unclear"
