@@ -429,10 +429,10 @@ class GoogleGenAIAdapter(LLMAdapterBase):
 
         An unset variable raises ``ConfigError``: it fails the request, not the load.
         """
-        api_key = read_api_key(ADAPTER_NAME, self.settings.api_key_env)
-        token = read_api_key(ADAPTER_NAME, self.settings.access_token_env)
         if self._client is not None:
             return
+        api_key = read_api_key(ADAPTER_NAME, self.settings.api_key_env)
+        token = read_api_key(ADAPTER_NAME, self.settings.access_token_env)
         options = dict(self._options)
         if api_key is not None:
             options["api_key"] = api_key

@@ -384,22 +384,31 @@ class OpenAIChatAdapter(LLMAdapterBase):
 
     def send(self, request: LLMRequest) -> LLMResponse:
         """Send ``request``; a refused attachment is left out and the call made once more."""
-        # a missing key fails here; without a key variable the SDK gets a placeholder
-        key = read_api_key(ADAPTER_NAME, self.settings.api_key_env) or "no-key"
-        if self._sync_client is None:
-            self._sync_client = openai.OpenAI(
-                api_key=key, **self._options, http_client=self._sync_http_client
-            )
+        self._build_sync_client()
         return self._rejected.send(request, self._calibrating(self._send_once))
 
     async def asend(self, request: LLMRequest) -> LLMResponse:
         """Async twin of ``send``."""
-        key = read_api_key(ADAPTER_NAME, self.settings.api_key_env) or "no-key"
+        self._build_client()
+        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
+
+    def _build_sync_client(self) -> None:
+        """Build the sync SDK client at the first request; an unset key variable raises ``ConfigError``."""
+        if self._sync_client is None:
+            self._sync_client = openai.OpenAI(
+                api_key=self._key(), **self._options, http_client=self._sync_http_client
+            )
+
+    def _build_client(self) -> None:
+        """Async twin of ``_build_sync_client``."""
         if self._client is None:
             self._client = openai.AsyncOpenAI(
-                api_key=key, **self._options, http_client=self._http_client
+                api_key=self._key(), **self._options, http_client=self._http_client
             )
-        return await self._rejected.asend(request, self._acalibrating(self._asend_once))
+
+    def _key(self) -> str:
+        """The API key; without a key variable the SDK gets a placeholder."""
+        return read_api_key(ADAPTER_NAME, self.settings.api_key_env) or "no-key"
 
     def _send_once(self, request: LLMRequest) -> LLMResponse:
         """Send ``request`` as one Chat Completions call."""
