@@ -244,6 +244,10 @@ async def run() -> None:
     import shutil
 
     llm = build_llm(reasoning_effort=args.reasoning_effort)
+    # Per-game LLM calls and tokens for run_multi's summary.json (llm_usage.py).
+    from llm_usage import USAGE_FILE, count_llm_usage
+
+    count_llm_usage(llm, run_dir / USAGE_FILE)
     effort_ladder = parse_effort_ladder(args.effort_ladder, args.reasoning_effort)
     agent_cls = MemArcSolverAgent if args.variant == "memory" else MdArcSolverAgent
     # The agent process never receives the real game id — only the opaque alias
