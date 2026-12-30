@@ -633,22 +633,27 @@ def image_error(text: str) -> type[MediaLimit] | type[MediaRejected] | None:
 # (max 5)", "too many images: 101 > 100", "at most 5 images", "image limit is 5", "exceeds the maximum of 5
 # images" and "Exceeded maximum number of images (50) allowed". The number
 # captured is the limit, unless a size unit follows it (_SIZE_UNIT: "image
-# limit is 5 MB" is not a count).
+# limit is 5 MB" is not a count). A count may group its thousands ("1,000");
+# a decimal number ("4.5 MB") is never one.
+_COUNT = r"(\d{1,3}(?:,\d{3})+|\d+)(?![.,]?\d)"
 _MEDIA_LIMIT_PHRASES = (
-    re.compile(r"too many images\b.{0,40}?\b(?:max(?:imum)?|limit)\D{0,12}(\d+)"),
-    re.compile(r"too many images\b\D{0,12}\d+\s*>\s*(\d+)"),  # "too many images: 101 > 100"
+    re.compile(r"too many images\b.{0,40}?\b(?:max(?:imum)?|limit)\D{0,12}" + _COUNT),
+    # "too many images: 101 > 100"
+    re.compile(r"too many images\b\D{0,12}\d[\d,]*\s*>\s*" + _COUNT),
     re.compile(
         r"\b(?:at most|maximum of|max(?:imum)?(?: number of)?|up to|no more than|limit of)"
-        r"\s*:?\s*(\d+)\s*(?:images?|image inputs?|image_url)\b"
+        r"\s*:?\s*" + _COUNT + r"\s*(?:images?|image inputs?|image_url)\b"
     ),
     re.compile(
         r"\b(?:images?|image inputs?) (?:per request |count |number )?"
-        r"(?:limit|maximum|max)\s*(?:is|of|=|:)?\s*(\d+)\b"
+        r"(?:limit|maximum|max)\s*(?:is|of|=|:)?\s*" + _COUNT + r"\b"
     ),
-    re.compile(r"\bexceeds? the (?:maximum|max|limit) of (\d+) images?\b"),
-    re.compile(r"\bmax(?:imum)?(?:\s+number\s+of)?\s+images?\s*\(\s*(\d+)\s*\)"),
+    re.compile(r"\bexceeds? the (?:maximum|max|limit) of " + _COUNT + r" images?\b"),
+    re.compile(r"\bmax(?:imum)?(?:\s+number\s+of)?\s+images?\s*\(\s*" + _COUNT + r"\s*\)"),
 )
-_SIZE_UNIT = re.compile(r"\s*(?:[kmgt]i?b|bytes?|px|pixels?|tokens?)\b")
+_SIZE_UNIT = re.compile(
+    r"\s*(?:[kmgt]i?b|(?:kilo|mega|giga)?bytes?|px|mp|(?:mega|million\s+)?pixels?|tokens?)\b"
+)
 
 
 def stated_media_limit(*texts: str | None) -> int | None:
@@ -657,7 +662,7 @@ def stated_media_limit(*texts: str | None) -> int | None:
     For ``MediaLimit.limit``. No API reports the limit in a structured
     field, so this is generic phrase matching over the provider's error
     texts (the message, the body's error message): ``"Too many images: 7
-    (max 5)"`` gives 5, ``"image limit is 5 MB"`` (a size) gives ``None``.
+    (max 5)"`` gives 5, ``"image limit is 4.5 MB"`` (a size) gives ``None``.
     The first text that states a count wins.
     """
     for text in texts:
@@ -667,7 +672,7 @@ def stated_media_limit(*texts: str | None) -> int | None:
         for pattern in _MEDIA_LIMIT_PHRASES:
             for match in pattern.finditer(lowered):
                 if not _SIZE_UNIT.match(lowered, match.end(1)):
-                    return int(match.group(1))
+                    return int(match.group(1).replace(",", ""))
     return None
 
 
