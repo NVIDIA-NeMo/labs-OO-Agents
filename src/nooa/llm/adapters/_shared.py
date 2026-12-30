@@ -32,13 +32,17 @@ masked in later requests and retried once without them (``RejectedMedia``,
 with ``httpx`` directly: the error for a failed status
 (``raise_for_http_status``) or a failure without a response
 (``http_transport_failure``), the JSON body of a reply (``json_body``) and a
-number in a reply (``real_number``).
+number in a reply (``real_number``). For the SDKs' HTTP clients: a client
+that refuses a redirect from https to plain http (``refuse_https_downgrade``).
 """
 
 from __future__ import annotations
 
 import hashlib
+import importlib
+import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -102,6 +106,7 @@ __all__ = [
     "raise_for_http_status",
     "read_api_key",
     "real_number",
+    "refuse_https_downgrade",
     "request_fields",
     "retry_after",
     "should_not_retry",
@@ -112,6 +117,8 @@ __all__ = [
     "tool_schema",
     "usage_count",
 ]
+
+logger = logging.getLogger(__name__)
 
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -448,6 +455,47 @@ def usage_count(value: object) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
     return None
+
+
+# ---- HTTP clients ----
+
+
+def refuse_https_downgrade[C](client: C) -> C:
+    """Make ``client`` (an ``httpx`` or ``httpx2`` client) refuse a redirect from https to http.
+
+    The SDKs' default clients follow redirects with every request header except
+    ``Authorization``, and a 307 or 308 sends the body again, so a credential
+    header such as ``X-API-Key``, or the prompt, would go out in clear text. The
+    redirect response then raises ``UnsupportedProtocol`` of the client's own
+    package, before the redirect is followed. Other redirects are still
+    followed. Returns ``client``.
+    """
+
+    def check(response: Any) -> None:
+        if not response.has_redirect_location or response.request.url.scheme != "https":
+            return
+        http = importlib.import_module(type(response).__module__.partition(".")[0])
+        try:
+            target = response.request.url.join(response.headers["location"])
+        except http.InvalidURL:
+            return  # the client refuses a malformed location itself
+        if target.scheme != "https":
+            # The SDKs report this as a bare connection error, so say what happened here.
+            netloc = target.netloc.decode("ascii")
+            message = f"Refusing redirect from https to {target.scheme}://{netloc}"
+            logger.warning(message)
+            raise http.UnsupportedProtocol(message, request=response.request)
+
+    async def acheck(response: Any) -> None:
+        check(response)
+
+    hooks = client.event_hooks  # type: ignore[attr-defined]
+    hook = acheck if inspect.iscoroutinefunction(getattr(client, "send", None)) else check
+    client.event_hooks = {  # type: ignore[attr-defined]
+        "request": list(hooks["request"]),
+        "response": [*hooks["response"], hook],
+    }
+    return client
 
 
 # ---- errors ----
