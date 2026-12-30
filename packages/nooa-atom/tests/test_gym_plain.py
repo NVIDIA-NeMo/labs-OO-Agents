@@ -82,6 +82,23 @@ async def test_plain_harness_runs_one_episode(tmp_path):
         await harness.solve("twice")
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_workbook_pivots_are_available_only_when_enabled(tmp_path, enabled):
+    code = (
+        "backend = await self.workbook_pivots.probe()\n"
+        "assert isinstance(backend['available'], bool)\n"
+        if enabled
+        else "assert not hasattr(self, 'workbook_pivots')\n"
+    )
+    target = repr(str(tmp_path / "hello.txt"))
+    llm = CellLLM([cell(code + FINISH.replace("'hello.txt'", target))])
+    harness = atom_harness(llm, workdir=tmp_path, workbook_pivots=enabled)
+    result = await harness.solve("write hello.txt")
+    assert result.report == "done"
+    prompt = repr(llm.calls[0].messages)
+    assert ("requires native Excel PivotTables" in prompt) == enabled
+
+
 async def test_plain_harness_traces_the_root_session_under_the_harness_call(tmp_path):
     """The root's turn, generation and LLM-call spans join the harness's trace and session."""
     pytest.importorskip("opentelemetry.sdk.trace")
