@@ -118,12 +118,13 @@ def test_settings_defaults_and_schema() -> None:
         OpenAIChatSettings(model="gpt-4.1", temperature=3)
 
 
-def test_missing_api_key_is_a_config_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_api_key_fails_the_first_request(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NOOA_TEST_UNSET_KEY", raising=False)
+    adapter = OpenAIChatAdapter(
+        OpenAIChatSettings(model=MODEL, api_key_env="NOOA_TEST_UNSET_KEY"), Capabilities()
+    )
     with pytest.raises(ModelError) as caught:
-        OpenAIChatAdapter(
-            OpenAIChatSettings(model=MODEL, api_key_env="NOOA_TEST_UNSET_KEY"), Capabilities()
-        )
+        adapter.send(ask("Hi."))
     assert type(caught.value) is ConfigError
     assert "NOOA_TEST_UNSET_KEY" in str(caught.value)
 
@@ -1071,10 +1072,11 @@ def test_a_bug_in_the_mapping_is_not_a_bad_request(monkeypatch: pytest.MonkeyPat
 def test_other_exceptions_are_not_mapped(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter, _ = make()
 
-    def broken(**_: Any) -> Any:
+    def broken(*_: Any, **__: Any) -> Any:
         raise RuntimeError("a bug")
 
-    monkeypatch.setattr(adapter._sync_client.chat.completions, "create", broken)
+    # the SDK client is built at the first request: patch its class
+    monkeypatch.setattr(openai.resources.chat.completions.Completions, "create", broken)
     with pytest.raises(RuntimeError, match="a bug"):
         adapter.send(ask("Q"))
 
@@ -1642,9 +1644,9 @@ def test_the_timeout_defaults_to_600_seconds(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("OPENAI_API_KEY", "k")
     settings = OpenAIChatSettings(model="m")
     assert settings.timeout == 600.0
-    assert OpenAIChatAdapter(settings, Capabilities())._client.timeout == 600.0
+    assert OpenAIChatAdapter(settings, Capabilities())._options["timeout"] == 600.0
     custom = OpenAIChatSettings(model="m", timeout=30)
-    assert OpenAIChatAdapter(custom, Capabilities())._client.timeout == 30
+    assert OpenAIChatAdapter(custom, Capabilities())._options["timeout"] == 30
 
 
 # ---- generated images (OpenRouter's message.images) ----

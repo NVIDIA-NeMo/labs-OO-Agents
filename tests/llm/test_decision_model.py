@@ -497,3 +497,23 @@ def test_a_decision_model_is_a_decision_client_for_the_runtime():
     from nooa.decisions.resolution import is_decision_model
 
     assert is_decision_model(model(Scripted(ANSWER)))
+
+
+def test_a_native_decision_reply_is_counted_in_the_active_counters(run):
+    from nooa.llm import counting_usage
+
+    answer = replace(ANSWER, usage={"input_tokens": 120, "output_tokens": 0, "total_tokens": 120})
+    with counting_usage() as outer:
+        run(model(Scripted(answer)), request())
+        with counting_usage() as inner:
+            run(model(Scripted(answer)), request())
+    assert inner.as_dict() == {"input_tokens": 120, "output_tokens": 0}
+    assert outer.as_dict() == {"input_tokens": 240, "output_tokens": 0}
+
+
+def test_a_native_decision_reply_without_token_counts_makes_the_totals_unknown(run):
+    from nooa.llm import counting_usage
+
+    with counting_usage() as usage:
+        run(model(Scripted(replace(ANSWER, usage={"cost": 0}))), request())
+    assert usage.as_dict() == {"input_tokens": None, "output_tokens": None}

@@ -1250,9 +1250,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
                 )
 
             async def dispatch(call: Any) -> Any:
-                from nooa.runtime.token_usage import acall_counting
-
-                call.response = await acall_counting(call.client, call.request)
+                call.response = await call.client.acall(call.request)
                 return call
 
             stack = getattr(ctx.runtime, "_generation_id_stack", None) or [""]

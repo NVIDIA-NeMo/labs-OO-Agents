@@ -86,6 +86,12 @@ replays ``tool_call``. An adapter sets ``must_not_tool_choice`` to the
 ``tool_choice`` value its API takes for "the model must not call a tool"; an
 API that puts that choice elsewhere also overrides ``wire_tool_choices``.
 
+An adapter that reads an API key sets ``api_key_env`` to the variable its
+``make_adapter`` settings name: the adapter must build with it unset, fail
+the first request with ``ConfigError`` naming it (through ``LLM``, which
+neither retries nor changes that failure), and send nothing; once the
+variable is set, the next request goes out without loading again.
+
 Every case runs once through ``asend`` and once through ``send``. The
 replay-scope cases run the adapter inside ``LLM``, because tagging outputs
 with their scope and leaving out another scope's provider data are the
@@ -489,6 +495,9 @@ class LLMAdapterContract:
     capabilities: ClassVar[Capabilities] = FULL_CAPABILITIES
     """Capabilities to build the adapter with; tests needing more than they offer are skipped."""
 
+    api_key_env: ClassVar[str | None] = None
+    """The API key variable the adapters of ``make_adapter`` read; ``None``: they read none."""
+
     def make_adapter(self, case: str, capabilities: Capabilities) -> LLMAdapter:
         """An adapter on a fake transport replaying ``case``; keep its recorder on ``self``."""
         raise NotImplementedError
@@ -579,6 +588,28 @@ class LLMAdapterContract:
             f"{type(failure).__name__} is not one of the ModelError subclasses"
         )
         return failure
+
+    # ---- the API key ----
+
+    async def test_missing_api_key_fails_at_the_first_request(
+        self, mode: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if self.api_key_env is None:
+            pytest.skip("the adapter reads no API key variable")
+        monkeypatch.delenv(self.api_key_env, raising=False)
+        adapter = self._adapter("text_reply")  # builds without the key
+        request = case_requests("text_reply")[0]
+        llm = LLM(adapter, model="m")
+        call = llm.acall(request) if mode == "async" else _sync(llm.call, request)
+        with pytest.raises(ConfigError) as caught:
+            await call
+        assert type(caught.value) is ConfigError, "the LLM class changed the failure"
+        assert self.api_key_env in caught.value.message
+        assert self.wire_requests() == [], "a request went out without the key"
+        monkeypatch.setenv(self.api_key_env, "sk-set-after-load")  # no reload
+        call = llm.acall(request) if mode == "async" else _sync(llm.call, request)
+        await call
+        assert len(self.wire_requests()) == 1, "the key set after the load was not used"
 
     # ---- answers ----
 

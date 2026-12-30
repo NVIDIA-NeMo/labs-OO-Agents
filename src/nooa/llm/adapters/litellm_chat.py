@@ -353,8 +353,9 @@ class LiteLLMChatSettings(StandardSettings, LiteLLMChatRequestFields):
 class LiteLLMChatAdapter(LLMAdapterBase):
     """Adapter for any model LiteLLM routes (see the module docstring).
 
-    The API key is read once, here, when ``api_key_env`` is set. A missing key
-    raises ``ConfigError``, and so do capabilities this adapter can't serve
+    The API key is read for each request, when ``api_key_env`` is set; a
+    missing key fails the request with ``ConfigError``. Building it raises
+    ``ConfigError`` for capabilities this adapter can't serve
     (audio or PDFs as links, audio input other than WAV or MP3 or the
     ``audio/*`` wildcard, video output, or media output the settings don't ask
     for).
@@ -367,7 +368,6 @@ class LiteLLMChatAdapter(LLMAdapterBase):
         check_standard_settings(ADAPTER_NAME, settings, capabilities)
         settings = effective_settings(ADAPTER_NAME, settings)
         _check_capabilities(capabilities, settings)
-        self._api_key = read_api_key(ADAPTER_NAME, settings.api_key_env)
         self.settings = settings
         self.capabilities = capabilities
         self._rejected = RejectedMedia()  # the attachments this model refused
@@ -463,7 +463,8 @@ class LiteLLMChatAdapter(LLMAdapterBase):
                 "reasoning_effort": None if level in settings.reasoning_settings else level,
                 "max_tokens": settings.max_output_tokens,
                 "prompt_cache_key": self._cache_key(request),
-                "api_key": self._api_key,
+                # read for each request: a model loads without its key
+                "api_key": read_api_key(ADAPTER_NAME, settings.api_key_env),
             },
         )
         for key, value in settings.litellm_params.items():

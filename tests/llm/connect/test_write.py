@@ -390,7 +390,7 @@ def test_a_preference_listed_twice_is_refused():
         asyncio.run(check_entry("chat", CHAT, [Preference("top_p", None)] * 2))
 
 
-def test_an_unset_key_variable_is_checked_with_a_temporary_placeholder(monkeypatch):
+def test_an_unset_key_variable_does_not_stop_the_check(monkeypatch):
     monkeypatch.delenv("NOOA_TEST_UNSET_KEY", raising=False)
     entry = {**CHAT, "api_key_env": "NOOA_TEST_UNSET_KEY"}
     before = dict(os.environ)

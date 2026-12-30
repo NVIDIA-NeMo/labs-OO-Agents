@@ -121,6 +121,8 @@ async def test_sdk_adapters_own_clients_refuse_the_downgrade(http, make, monkeyp
     monkeypatch.setenv("OPENAI_API_KEY", "test")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     adapter = make()
+    adapter._build_client()
+    adapter._build_sync_client()
     for sdk in (adapter._client, adapter._sync_client):
         seen: list = []
         client = _route(sdk._client, http, seen, "http://other.test/v1/next")

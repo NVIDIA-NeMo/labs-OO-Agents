@@ -151,7 +151,6 @@ class SystemOneDecisionsAdapter:
         _check_capabilities(capabilities, images)
         self.settings = settings
         self.capabilities = capabilities
-        self._api_key = read_api_key(_NAME, settings.api_key_env)
         self._http_client = http_client
         self._sync_http_client = sync_http_client
 
@@ -197,7 +196,9 @@ class SystemOneDecisionsAdapter:
                 name: _question_payload(question) for name, question in request.questions.items()
             },
         }
-        headers = {"Authorization": f"Bearer {self._api_key or 'no-key'}"}
+        # the key is read for each request: a model loads without it
+        key = read_api_key(_NAME, self.settings.api_key_env)
+        headers = {"Authorization": f"Bearer {key or 'no-key'}"}
         timeout = self.settings.timeout
         if not request.attachments:
             return {"json": payload, "headers": headers, "timeout": timeout}

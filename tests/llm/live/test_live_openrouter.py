@@ -613,13 +613,19 @@ def _reasoning_sender(llm: LLM, adapter: str) -> tuple[Any, str, tuple[str, ...]
 
         return litellm, "acompletion", ("reasoning_effort",)
 
-    client = llm._adapter._client
+    # the SDK client is built at the first request: the SDK classes are patched
     if adapter == "openai-chat":
-        return client.chat.completions, "create", ("reasoning_effort",)
+        from openai.resources.chat.completions import AsyncCompletions
+
+        return AsyncCompletions, "create", ("reasoning_effort",)
     if adapter == "openai-responses":
-        return client.responses, "create", ("reasoning", "effort")
+        from openai.resources.responses import AsyncResponses
+
+        return AsyncResponses, "create", ("reasoning", "effort")
     assert adapter == "anthropic-messages"
-    return client.messages, "create", ("output_config", "effort")
+    from anthropic.resources.messages import AsyncMessages
+
+    return AsyncMessages, "create", ("output_config", "effort")
 
 
 @pytest.mark.parametrize(
@@ -634,7 +640,8 @@ async def test_reasoning_level_changes_the_request(
         config = {"live": entry(adapter, MODELS[name], capabilities=capabilities, **settings)}
         llm = load_llm("live", config=config, reasoning_level=level, max_output_tokens=8192)
         target, method, field = _reasoning_sender(llm, adapter)
-        with patch.object(target, method, wraps=getattr(target, method)) as send:
+        original = getattr(target, method)
+        with patch.object(target, method, autospec=True, side_effect=original) as send:
             response = await call(llm, LLMRequest(turns=[Input(parts=[PUZZLE])]))
         assert send.await_args_list
         for attempt in send.await_args_list:

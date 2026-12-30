@@ -30,6 +30,7 @@ KEY_ENV = "NOOA_TEST_OPENAI_RESPONSES_KEY"
 
 
 class TestOpenAIResponsesContract(LLMAdapterContract):
+    api_key_env = KEY_ENV
     supports_reasoning_replay = True  # reasoning items go back with their encrypted content
     # a too-large reply ceiling is a ConfigError here; OutputLimit comes only
     # from a reply cut off at the ceiling (the cut_off case)
