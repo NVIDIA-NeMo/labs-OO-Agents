@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 
 class ScoringWeights(BaseModel, frozen=True):
@@ -45,6 +45,9 @@ class SpontaneousConfig(BaseModel, frozen=True):
     enabled: bool = True
     # which query strategies to derive the per-turn query from (composable)
     query_strategies: tuple[str, ...] = ("last_message",)
+    working_state_query_char_budget: int = Field(
+        default=4000, ge=1, description="Maximum characters in a working-state recall query"
+    )
     recent_events_n: int = 5  # window for the 'recent_events' strategy
     inject_cadence: Literal["self_gated", "per_task", "every_turn"] = "self_gated"
     context_block_key: str = "recalled_memories"
