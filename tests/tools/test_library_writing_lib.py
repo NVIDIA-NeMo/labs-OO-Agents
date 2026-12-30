@@ -268,6 +268,228 @@ def test_library_manager_reload_all(tmp_path: Path):
     assert sys.modules["lm_all_b"].add(0, 0) == 20
 
 
+def _skill_source(
+    version: int,
+    *,
+    fail: bool = False,
+    async_detach: bool = False,
+    returns_coroutine: bool = False,
+    returns_task: bool = False,
+) -> str:
+    """A library whose Skill records attach/detach on the agent's ``events`` list.
+
+    ``async_detach`` makes ``detach()`` an ``async def``; ``returns_coroutine``
+    makes it a plain ``def`` that returns a coroutine doing the work;
+    ``returns_task`` makes it return that work already scheduled as a task.
+    """
+    raise_line = "        raise RuntimeError('broken attach')\n" if fail else ""
+    detach = "    async def detach(self):\n" if async_detach else "    def detach(self):\n"
+    if returns_coroutine:
+        detach += "        return self._finish_detach()\n\n    async def _finish_detach(self):\n"
+    if returns_task:
+        detach += (
+            "        import asyncio\n"
+            "        return asyncio.get_running_loop().create_task(self._finish_detach())\n\n"
+            "    async def _finish_detach(self):\n"
+        )
+    return (
+        # Vary the size too: a same-size rewrite within a second reuses the stale .pyc.
+        f"# {'v' * version}\n"
+        "from nooa.skill import Skill\n\n"
+        "class Lib(Skill):\n"
+        f'    """Library v{version}."""\n\n'
+        "    def attach(self, agent):\n"
+        "        super().attach(agent)\n"
+        f"        agent.events.append(('attach', {version}))\n"
+        f"{raise_line}\n"
+        f"{detach}"
+        f"        self._agent.events.append(('detach', {version}))\n"
+        "        Skill.detach(self)\n"
+    )
+
+
+class _FakeQueueManager:
+    """Records which skills had their channels removed."""
+
+    def __init__(self) -> None:
+        self.removed: list[object] = []
+
+    def remove_owned(self, owner: object) -> None:
+        self.removed.append(owner)
+
+
+def _install_versioned(
+    tmp_path: Path, lib_name: str, **detach: bool
+) -> tuple[_FakeAgent, LibraryManager, Path]:
+    lib_dir = _make_lib_dir(tmp_path, lib_name, _skill_source(1, **detach))
+    agent = _make_agent()
+    agent.events = []
+    agent.queue_manager = _FakeQueueManager()
+    mgr = LibraryManager.install(agent, libs_dir=tmp_path)
+    return agent, mgr, lib_dir
+
+
+def test_library_manager_reload_detaches_the_previous_instance(tmp_path: Path):
+    """A reload retires the old instance: detach() runs and its channels are removed."""
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_detach")
+    old = agent.lm_detach
+
+    (lib_dir / "lm_detach.py").write_text(_skill_source(2))
+    mgr.reload()
+
+    assert agent.lm_detach is not old
+    assert agent.events == [("attach", 1), ("detach", 1), ("attach", 2)]
+    assert agent.queue_manager.removed == [old]
+    assert old._agent is None
+
+
+def test_library_manager_failed_reload_restores_the_previous_instance(tmp_path: Path):
+    """If the new attach() raises, its channels go and the old instance is attached again."""
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_restore")
+    old = agent.lm_restore
+
+    (lib_dir / "lm_restore.py").write_text(_skill_source(2, fail=True))
+    with pytest.raises(RuntimeError, match="broken attach"):
+        mgr._reload("lm_restore")
+
+    assert agent.lm_restore is old
+    assert old._agent is agent
+    assert agent.events == [("attach", 1), ("detach", 1), ("attach", 2), ("attach", 1)]
+    failed = agent.queue_manager.removed[1]
+    assert agent.queue_manager.removed == [old, failed]
+    assert failed is not old
+
+
+@pytest.mark.asyncio
+async def test_library_manager_refuses_an_async_detach_in_a_running_loop(tmp_path: Path):
+    """An async def detach() cannot finish before the swap here: refuse before it runs."""
+    import asyncio
+
+    agent, mgr, lib_dir = _install_versioned(tmp_path, "lm_refuse", async_detach=True)
+    old = agent.lm_refuse
+
+    (lib_dir / "lm_refuse.py").write_text(_skill_source(2, async_detach=True))
+    with pytest.raises(RuntimeError, match="detach\\(\\) is async"):
+        mgr.reload()
+    await asyncio.sleep(0)
+
+    assert agent.lm_refuse is old
+    assert old._agent is agent
+    assert agent.events == [("attach", 1)]
+    assert agent.queue_manager.removed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "detach", [{"returns_coroutine": True}, {"returns_task": True}], ids=["coroutine", "task"]
+)
+async def test_library_manager_started_detach_is_never_undone_by_a_restore(
+    tmp_path: Path, detach: dict[str, bool]
+):
+    """A plain detach() returned started work: the swap goes on, and a failed attach
+    does not put the previous instance back for that work to undo."""
+    import asyncio
+
+    lib_name = "lm_started_" + next(iter(detach))
+    agent, mgr, lib_dir = _install_versioned(tmp_path, lib_name, **detach)
+    old = getattr(agent, lib_name)
+
+    (lib_dir / f"{lib_name}.py").write_text(_skill_source(2, fail=True, **detach))
+    with pytest.raises(RuntimeError, match="broken attach"):
+        mgr._reload(lib_name)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)  # the scheduled detach runs
+
+    assert getattr(agent, lib_name) is not old
+    assert old._agent is None
+    assert agent.events == [("attach", 1), ("attach", 2), ("detach", 1)]
+    assert agent.queue_manager.removed[0] is old
+
+
+@pytest.mark.parametrize(
+    "detach", [{"async_detach": True}, {"returns_coroutine": True}], ids=["async-def", "returns"]
+)
+def test_library_manager_runs_an_async_detach_without_a_loop(
+    tmp_path: Path, detach: dict[str, bool]
+):
+    lib_name = "lm_arun_" + next(iter(detach))
+    agent, mgr, lib_dir = _install_versioned(tmp_path, lib_name, **detach)
+    old = getattr(agent, lib_name)
+
+    (lib_dir / f"{lib_name}.py").write_text(_skill_source(2, **detach))
+    mgr.reload()
+
+    assert agent.events == [("attach", 1), ("detach", 1), ("attach", 2)]
+    assert agent.queue_manager.removed == [old]
+    assert old._agent is None
+
+
+def test_library_manager_a_failing_async_detach_still_retires_without_a_loop(tmp_path: Path):
+    """An async detach() that raises is logged, as a sync one is; the reload goes on."""
+    failing = _skill_source(1, async_detach=True).replace(
+        "    async def detach(self):\n",
+        "    async def detach(self):\n        raise RuntimeError('broken detach')\n",
+    )
+    lib_dir = _make_lib_dir(tmp_path, "lm_afail", failing)
+    agent = _make_agent()
+    agent.events = []
+    agent.queue_manager = _FakeQueueManager()
+    mgr = LibraryManager.install(agent, libs_dir=tmp_path)
+    old = agent.lm_afail
+
+    (lib_dir / "lm_afail.py").write_text(_skill_source(2))
+    mgr._reload("lm_afail")
+
+    assert agent.lm_afail is not old
+    assert agent.events == [("attach", 1), ("attach", 2)]
+    assert agent.queue_manager.removed == [old]
+
+
+@pytest.mark.asyncio
+async def test_skill_writing_reports_a_refused_reload(tmp_path: Path):
+    """Without a registry, SkillWriting.reload() reports the refusal instead of raising."""
+    agent = _make_agent()
+    agent.events = []
+    libs = SkillWriting(agent, path=tmp_path)
+    _make_lib_dir(tmp_path, "rl_async", _skill_source(1, async_detach=True))
+    assert "OK" in await libs.reload("rl_async")
+    old = agent.rl_async
+
+    (tmp_path / "rl_async" / "rl_async.py").write_text(_skill_source(2, async_detach=True))
+    result = await libs.reload("rl_async")
+
+    assert "was not reloaded: its detach() is async" in result
+    assert agent.rl_async is old
+
+
+def test_library_manager_reload_removes_a_dropped_channel(tmp_path: Path):
+    """A channel the new version no longer registers is removed with the old instance."""
+    from nooa.runtime.channels import QueueManager
+
+    def source(channel: str) -> str:
+        return (
+            f"# {channel}\n"
+            "from nooa.skill import Skill\n\n"
+            "class Lib(Skill):\n"
+            "    def attach(self, agent):\n"
+            "        super().attach(agent)\n"
+            f"        self.register_channel({channel!r}, description='events')\n"
+        )
+
+    lib_dir = _make_lib_dir(tmp_path, "lm_channels", source("old_name"))
+    agent = _make_agent()
+    agent.queue_manager = QueueManager()
+    mgr = LibraryManager.install(agent, libs_dir=tmp_path)
+    assert set(agent.queue_manager.channels()) == {"old_name"}
+
+    (lib_dir / "lm_channels.py").write_text(source("new_name_longer"))
+    mgr.reload()
+
+    channels = agent.queue_manager.channels()
+    assert set(channels) == {"new_name_longer"}
+    assert channels["new_name_longer"].owner is agent.lm_channels
+
+
 # ---------------------------------------------------------------------------
 # SkillWriting.create
 # ---------------------------------------------------------------------------

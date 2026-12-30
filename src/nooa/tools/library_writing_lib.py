@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from nooa.library_manager import LibraryManager
+from nooa.library_manager import LibraryManager, _AsyncDetachRefused
 from nooa.skill import Skill
 from nooa.skill_registry import _RESERVED_ATTRS
 
@@ -470,6 +470,8 @@ class SkillWriting(Skill):
             sys.path.insert(0, entry)
         try:
             mgr._reload(lib_name)
+        except _AsyncDetachRefused as exc:
+            return str(exc)
         finally:
             if added and entry in sys.path:
                 sys.path.remove(entry)

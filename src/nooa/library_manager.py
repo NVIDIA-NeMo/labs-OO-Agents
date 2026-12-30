@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """LibraryManager — scan, load, and hot-reload persistent agent libraries."""
 
+import asyncio
 import importlib
+import inspect
 import logging
 import sys
 from pathlib import Path
@@ -12,6 +14,18 @@ if TYPE_CHECKING:
     from nooa.skill import Skill
 
 logger = logging.getLogger(__name__)
+
+
+class _AsyncDetachRefused(RuntimeError):
+    """A reload inside a running event loop cannot wait for the old instance's async detach()."""
+
+
+def _loop_running() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 class LibraryManager:
@@ -86,8 +100,57 @@ class LibraryManager:
         3. Fall back to ``Skill(module, name=lib_name)`` if none found.
 
         The Skill (or fallback wrapper) is set as ``agent.<lib_name>``
-        so the agent accesses it via ``self.<lib_name>``.
+        so the agent accesses it via ``self.<lib_name>``. On a reload, the
+        previous instance is detached first and its channels are removed, as
+        ``SkillRegistry`` does; if the new instance's ``attach()`` fails, the
+        previous one is attached again. An async ``detach()`` runs to completion
+        when no event loop is running. Inside a running loop it cannot finish
+        before the swap: an ``async def detach()`` makes the reload refuse
+        before anything runs, and the previous instance stays attached; a plain
+        ``detach()`` that returns an awaitable has already started, so the swap
+        goes on, the awaitable finishes in the background, and a failed new
+        ``attach()`` does not put the previous instance back.
         """
+        from nooa.skill_registry import _finish_detach, _release_channels
+
+        attached, previous = self._load(lib_dir, lib_name)
+        restore = previous
+        if previous is not None:
+            loop_running = _loop_running()
+            if loop_running and inspect.iscoroutinefunction(previous.detach):
+                # Nothing of it has run yet: refuse, and the previous instance stays intact.
+                raise _AsyncDetachRefused(
+                    f"Library {lib_name!r} was not reloaded: its detach() is async and "
+                    "cannot finish inside a running event loop"
+                )
+            try:
+                result = previous.detach()
+            except Exception:
+                logger.warning(
+                    "Library %s: detaching the previous instance failed", lib_name, exc_info=True
+                )
+                result = None
+            if inspect.isawaitable(result):
+                if loop_running:
+                    # A plain detach() returned work it has already started (or prepared):
+                    # it can be neither undone nor awaited here. Let it finish, and do not
+                    # put the previous instance back on failure, where it would undo that.
+                    _finish_detach(result)
+                    restore = None
+                else:
+                    try:
+                        _finish_detach(result)  # no loop runs: this runs it to completion
+                    except Exception:
+                        logger.warning(
+                            "Library %s: detaching the previous instance failed",
+                            lib_name,
+                            exc_info=True,
+                        )
+            _release_channels(self._agent, previous)
+        return self._install(lib_name, attached, restore)
+
+    def _load(self, lib_dir: Path, lib_name: str) -> "tuple[Skill, Skill | None]":
+        """Import the library; return its new Skill and the instance it would replace."""
         from nooa.skill import Skill
         from nooa.skill_registry import skill_from_module
 
@@ -103,8 +166,32 @@ class LibraryManager:
             logger.info("Library %s: no Skill export, using Skill(module) fallback", lib_name)
 
         attached._source_dir = lib_dir
+        previous = getattr(self._agent, lib_name, None)
+        if not (isinstance(previous, Skill) and previous._agent is self._agent):
+            previous = None
+        return attached, previous
+
+    def _install(self, lib_name: str, attached: "Skill", previous: "Skill | None") -> "Skill":
+        """Attach *attached* in place of the retired *previous*; put it back if attach fails."""
+        from nooa.skill_registry import _release_channels
+
         setattr(self._agent, lib_name, attached)
-        attached.attach(self._agent)
+        try:
+            attached.attach(self._agent)
+        except Exception:
+            # The failed instance may have registered channels before raising.
+            _release_channels(self._agent, attached)
+            if previous is not None:
+                setattr(self._agent, lib_name, previous)
+                try:
+                    previous.attach(self._agent)
+                except Exception:
+                    logger.warning(
+                        "Library %s: attaching the previous instance again failed",
+                        lib_name,
+                        exc_info=True,
+                    )
+            raise
         # Hot-reload slash commands: if the host's CommandRegistry is reachable,
         # re-discover @slash_command methods so new commands are immediately available.
         registry = getattr(self._agent, "_command_registry", None)
@@ -116,12 +203,22 @@ class LibraryManager:
         return attached
 
     def reload(self) -> None:
-        """Reload all installed libraries from disk."""
+        """Reload all installed libraries from disk.
+
+        A library whose async ``detach()`` cannot finish (inside a running
+        event loop) is left as it is; after the others are reloaded, the
+        first such refusal is raised.
+        """
+        refused: _AsyncDetachRefused | None = None
         for lib_name in self._installed:
             try:
                 self._reload(lib_name)
+            except _AsyncDetachRefused as exc:
+                refused = refused or exc
             except Exception:
                 logger.warning("Reload failed for %s", lib_name, exc_info=True)
+        if refused is not None:
+            raise refused
 
     @staticmethod
     def discover(path: Path) -> list[str]:
