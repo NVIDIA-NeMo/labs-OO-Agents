@@ -361,12 +361,13 @@ line_6 = "sixth"
             if key.startswith("Cell In["):
                 del linecache.cache[key]
 
-        # Execute code in Cell In[1]
-        code1 = "x = 1\ny = 2"
+        # Each cell leaves a function behind: a cell's source stays in linecache
+        # only while code compiled from it is alive (a cell that leaves nothing
+        # keeps no source once it ends).
+        code1 = "x = 1\ndef f1():\n    return x"
         await test_agent.runtime.execute_code(code1, execution_count=1, wrap_in_function=True)
 
-        # Execute code in Cell In[2]
-        code2 = "a = 10\nb = 20\nc = 30"
+        code2 = "a = 10\nb = 20\ndef f2():\n    return a + b"
         await test_agent.runtime.execute_code(code2, execution_count=2, wrap_in_function=True)
 
         # Verify each has its own entry (keyed by cell and owning namespace)
@@ -375,8 +376,13 @@ line_6 = "sixth"
             assert len(keys) == 1, f"{prefix} should be in linecache once: {keys}"
             return linecache.cache[keys[0]][2]
 
-        assert entry("Cell In[1] [ns:") == ["x = 1\n", "y = 2"]
-        assert entry("Cell In[2] [ns:") == ["a = 10\n", "b = 20\n", "c = 30"]
+        assert entry("Cell In[1] [ns:") == ["x = 1\n", "def f1():\n", "    return x"]
+        assert entry("Cell In[2] [ns:") == [
+            "a = 10\n",
+            "b = 20\n",
+            "def f2():\n",
+            "    return a + b",
+        ]
 
 
 class TestExactTraceScenario:
