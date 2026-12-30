@@ -359,6 +359,8 @@ try:
 
         def __init__(self, inner: SpanProcessor) -> None:
             self._inner = inner
+            self._shutdown_lock = threading.Lock()
+            self._shutdown_started = False
 
         @property
         def inner(self) -> SpanProcessor:
@@ -415,6 +417,12 @@ try:
                 )
 
         def shutdown(self) -> None:
+            # Cleanup can arrive through nested replacement, rollback or SDK
+            # shutdown. A partial failure must not repeat a registration release.
+            with self._shutdown_lock:
+                if self._shutdown_started:
+                    return
+                self._shutdown_started = True
             self._inner.shutdown()
 
         def force_flush(self, timeout_millis: int = 30000) -> bool:

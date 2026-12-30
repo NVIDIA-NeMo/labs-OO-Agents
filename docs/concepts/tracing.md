@@ -86,6 +86,43 @@ in separate files, `nooa import-traces` imports `<session>.jsonl` and then
 skips `<session>.nooa.jsonl` because the session already exists, so the
 journal is lost.
 
+## Reconfigure exporters
+
+An explicit `enable_tracing(exporters=[...])` call on an enabled provider prepares
+the complete processor set before changing the destinations. Preparation failure
+leaves the previous destinations active and attempts to release rejected
+candidates. Pass distinct fresh exporter instances; reusing an active instance
+is rejected before cleanup. A concurrent processor-list change during preparation
+also rejects the switch, preserving that registration.
+
+After successful preparation, public provider hooks register the new processors
+one at a time while the old destinations remain active. Only after registration
+finishes are the old processors removed and retired. A registration error detaches
+this call's new processors; other changes made by provider hooks retain their
+normal semantics. Each replacement retires only the processors it actually
+detaches, so nested replacements cannot share cleanup ownership. Cleanup paths
+forward at most one shutdown attempt per wrapped processor,
+including after an exception; failed cleanup remains best-effort. This guard is
+not a join or drain barrier for concurrent callers. Other processor
+registrations are preserved. This retains normal SDK registration-hook behavior;
+it is not an atomic live cutover or a new drain or durability guarantee. Finish
+or join trace-producing work before reconfiguring, flushing or inspecting files. The SDK
+can acknowledge a flush while another thread is still in a synchronous export.
+
+Portable-journal completion hooks select one writer snapshot and replay each
+call's input and output blocks through per-writer deduplication before writing
+its completion. A later writer starts with the next completion; it cannot receive
+a call without the corresponding prerequisites. A failed writer is logged and
+skipped independently, so healthy writers still receive their completions.
+Failed writes remain best-effort and do not promise later recovery of that call.
+Retaining inputs for completion-time replay applies only to portable files.
+An HTTP viewer joining during a call keeps the existing pre-call input boundary;
+it does not receive saved input bodies from before it joined.
+Construction of a journal-file exporter already registers its
+message writer; it can receive records before a later tracing configuration call.
+Cleanup unregisters a rejected candidate but does not retract records already
+written.
+
 ## What appears in a trace
 
 All agent methods are traced by default, including regular Python methods and

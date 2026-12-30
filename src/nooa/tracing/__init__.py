@@ -299,8 +299,12 @@ def enable_tracing(
     """Configure tracing with one or more exporters.
 
     **Reconfigure behaviour:** When called with explicit *exporters* on an
-    already-enabled provider, the old exporter processors are shut down and
-    **replaced** by the new ones.  The ``SessionSpanProcessor`` and
+    already-enabled provider, the complete replacement is prepared before
+    registering new processors through the provider's public hooks. The old
+    destinations remain active until registration finishes, then are retired.
+    Preparation failure preserves the existing destinations. Pass distinct
+    fresh exporter instances; active instances are rejected before shutdown.
+    The ``SessionSpanProcessor`` and
     instrumentation hooks are preserved.  This lets the auto-probe set up a
     default exporter at import time which is then cleanly replaced when the
     eval pipeline (or user code) specifies the real target.
@@ -515,6 +519,35 @@ def attach_trace_context(captured: Any, attributes: dict[str, Any] | None = None
     register_hooks_in_current_context()
 
 
+def _prepare_exporters(exporters: list[SpanExporter], prepared: list[Any]) -> None:
+    """Build complete processor sets before changing provider ownership."""
+    from nooa.tracing._secret_scrubber import SecretScrubSpanProcessor
+
+    for exp in exporters:
+        if isinstance(exp, _LOCAL_EXPORTER_TYPES) or getattr(exp, "synchronous", False):
+            inner = SimpleSpanProcessor(exp)
+        else:
+            inner = BatchSpanProcessor(exp, schedule_delay_millis=1000, max_queue_size=8192)
+        prepared.append(SecretScrubSpanProcessor(inner))
+
+
+def _processor_exporter(processor: Any) -> SpanExporter | None:
+    return getattr(getattr(processor, "inner", processor), "span_exporter", None)
+
+
+def _release_prepared(
+    provider: TracerProvider, exporters: list[SpanExporter], prepared: list[Any]
+) -> None:
+    """Clean only uncommitted candidates; never shut down a live destination."""
+    multi = provider._active_span_processor
+    active = {id(_processor_exporter(proc)) for proc in getattr(multi, "_span_processors", ())}
+    staged = {id(_processor_exporter(proc)): proc for proc in prepared}
+    for key, exporter in {id(exp): exp for exp in exporters}.items():
+        if key not in active:
+            with contextlib.suppress(Exception):
+                staged.get(key, exporter).shutdown()
+
+
 def _add_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
     """Attach span processors for each exporter to *provider*.
 
@@ -525,44 +558,67 @@ def _add_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> N
     All processors are wrapped with ``SecretScrubSpanProcessor`` to redact
     API keys, tokens, and other secrets from span attributes before export.
     """
-    from nooa.tracing._secret_scrubber import SecretScrubSpanProcessor
-
-    for exp in exporters:
-        if isinstance(exp, _LOCAL_EXPORTER_TYPES) or getattr(exp, "synchronous", False):
-            inner = SimpleSpanProcessor(exp)
-        else:
-            inner = BatchSpanProcessor(
-                exp,
-                schedule_delay_millis=1000,
-                max_queue_size=8192,
-            )
-        provider.add_span_processor(SecretScrubSpanProcessor(inner))
+    prepared: list[Any] = []
+    try:
+        # Candidate properties and constructors may call tracing themselves.
+        # Evaluate them outside the SDK processor-list lock.
+        _prepare_exporters(exporters, prepared)
+        for processor in prepared:
+            provider.add_span_processor(processor)
+    except BaseException:
+        _release_prepared(provider, exporters, prepared)
+        raise
 
 
 def _replace_exporters(provider: TracerProvider, exporters: list[SpanExporter]) -> None:
-    """Replace all exporter processors on *provider*, keeping SessionSpanProcessor.
+    """Prepare all replacements, register them, then retire old processors.
 
-    Shuts down the old exporter processors (flushing pending spans), then
-    installs new ones for the given *exporters*.
+    Failed preparation preserves the existing destinations. Use distinct fresh
+    exporter instances; active instances are rejected before any shutdown.
+    Public provider registration hooks retain their normal incremental behavior.
     """
     multi = provider._active_span_processor
-    old_processors = list(getattr(multi, "_span_processors", []))
-
-    # Partition: keep SessionSpanProcessors, shut down the rest
-    keep: list = []
-    for proc in old_processors:
-        if isinstance(proc, SessionSpanProcessor):
-            keep.append(proc)
-        else:
-            with contextlib.suppress(Exception):
-                proc.shutdown()
-
-    # Replace the processor list (SessionSpanProcessor stays)
+    original = getattr(multi, "_span_processors", ())
+    old = tuple(original)
+    active = {id(_processor_exporter(proc)) for proc in old}
+    prepared: list[Any] = []
+    try:
+        if any(id(exp) in active for exp in exporters):
+            raise ValueError("Pass fresh exporter instances when replacing tracing destinations")
+        if len({id(exp) for exp in exporters}) != len(exporters):
+            raise ValueError("Pass a distinct exporter instance for each destination")
+        _prepare_exporters(exporters, prepared)
+        with getattr(multi, "_lock", contextlib.nullcontext()):
+            if multi._span_processors is not original:
+                raise RuntimeError(
+                    "Span processors changed during preparation; retry with fresh exporters"
+                )
+        # Hooks may perform tracing or acquire the SDK lock themselves. Keep
+        # the old processors active until every registration has returned.
+        for processor in prepared:
+            provider.add_span_processor(processor)
+    except BaseException:
+        prepared_ids = {id(processor) for processor in prepared}
+        with getattr(multi, "_lock", contextlib.nullcontext()):
+            multi._span_processors = tuple(
+                processor
+                for processor in multi._span_processors
+                if id(processor) not in prepared_ids
+            )
+        _release_prepared(provider, exporters, prepared)
+        raise
+    retired_ids = {id(proc) for proc in old if not isinstance(proc, SessionSpanProcessor)}
     with getattr(multi, "_lock", contextlib.nullcontext()):
-        multi._span_processors = tuple(keep)
-
-    # Add new exporter processors
-    _add_exporters(provider, exporters)
+        # Preserve processors registered concurrently or by a provider hook.
+        retiring = tuple(proc for proc in multi._span_processors if id(proc) in retired_ids)
+        multi._span_processors = tuple(
+            proc for proc in multi._span_processors if id(proc) not in retired_ids
+        )
+    # Detachment confers cleanup ownership. A nested replacement may already
+    # have removed and retired an original processor before our hooks return.
+    for processor in retiring:
+        with contextlib.suppress(Exception):
+            processor.shutdown()
 
 
 def _default_exporters() -> list[SpanExporter] | None:
