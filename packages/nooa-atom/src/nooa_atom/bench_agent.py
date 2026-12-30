@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 from typing import Any, ClassVar
 
+from nooa.events import SummaryFailed
 from nooa_atom.hosts.headless import DEFAULT_MAX_TURNS, UNATTENDED_TURN_METHODS, TaskRun, run_task
 from nooa_atom.session.loader import ATOM_AGENT
 from nooa_atom.session.options import SessionOptions
@@ -110,6 +111,11 @@ class AtomBenchAgent:
             "session_id": outcome.session_id,
             "turns": outcome.turns,
             "usage": outcome.usage.with_attributed().model_dump(),
+            "compaction_failures": [
+                event.record_fields()
+                for event in outcome.events
+                if isinstance(event, SummaryFailed)
+            ],
         }
 
 
