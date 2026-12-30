@@ -9,12 +9,13 @@ the prompt) would otherwise reach the http server in clear text.
 
 from __future__ import annotations
 
+import importlib
+
 import httpx
 import httpx2
 import pytest
 
 from nooa.llm import Capabilities
-from nooa.llm.adapters import anthropic_messages, openai_chat, openai_responses
 from nooa.llm.adapters._shared import refuse_https_downgrade
 
 START = "https://model.test/v1/responses"
@@ -86,7 +87,14 @@ def test_the_check_keeps_the_clients_own_hooks():
     assert len(client.event_hooks["response"]) == 2
 
 
+def _adapter_module(name: str, sdk: str):
+    """The adapter module ``name``; the test is skipped when its optional ``sdk`` is missing."""
+    pytest.importorskip(sdk)
+    return importlib.import_module(f"nooa.llm.adapters.{name}")
+
+
 def _openai_chat():
+    openai_chat = _adapter_module("openai_chat", "openai")
     return openai_chat.OpenAIChatAdapter(
         openai_chat.OpenAIChatSettings(model="m", base_url="https://model.test/v1"),
         Capabilities(),
@@ -94,6 +102,7 @@ def _openai_chat():
 
 
 def _openai_responses():
+    openai_responses = _adapter_module("openai_responses", "openai")
     return openai_responses.OpenAIResponsesAdapter(
         openai_responses.OpenAIResponsesSettings(model="m", base_url="https://model.test/v1"),
         Capabilities(),
@@ -101,6 +110,7 @@ def _openai_responses():
 
 
 def _anthropic():
+    anthropic_messages = _adapter_module("anthropic_messages", "anthropic")
     return anthropic_messages.AnthropicMessagesAdapter(
         anthropic_messages.AnthropicMessagesSettings(
             model="m", base_url="https://model.test", max_output_tokens=16
@@ -132,15 +142,15 @@ async def test_sdk_adapters_own_clients_refuse_the_downgrade(http, make, monkeyp
 
 
 @pytest.mark.parametrize(
-    ("http", "module"),
+    ("http", "name", "sdk"),
     [
-        pytest.param(httpx, openai_chat, id="openai-chat"),
-        pytest.param(httpx, openai_responses, id="openai-responses"),
-        pytest.param(httpx2, anthropic_messages, id="anthropic-messages"),
+        pytest.param(httpx, "openai_chat", "openai", id="openai-chat"),
+        pytest.param(httpx, "openai_responses", "openai", id="openai-responses"),
+        pytest.param(httpx2, "anthropic_messages", "anthropic", id="anthropic-messages"),
     ],
 )
-async def test_shared_connections_refuse_the_downgrade(http, module):
-    options = module.connection_options()
+async def test_shared_connections_refuse_the_downgrade(http, name, sdk):
+    options = _adapter_module(name, sdk).connection_options()
     for client in options.values():
         seen: list = []
         _route(client, http, seen, "http://other.test/v1/next")
