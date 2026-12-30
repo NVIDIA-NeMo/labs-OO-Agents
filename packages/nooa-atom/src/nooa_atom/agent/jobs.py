@@ -638,11 +638,14 @@ class JobsApi(Skill):
 
     @hidden
     async def _shell_context(self) -> tuple[str, dict[str, str]]:
-        """The agent shell's directory and exported environment, cheaply.
+        """The agent shell's directory and exported environment.
 
-        Reads them from the running agent shell session when it is idle
-        (``BashSession.snapshot_cwd_env``); otherwise falls back to the
-        shell's tracked directory and this process's ``os.environ``.
+        Reads them from the running agent shell session
+        (``BashSession.snapshot_cwd_env``), which waits up to 5 s for a running
+        command and first ends a command a cancelled call left behind (which
+        can take several more seconds). Falls back to the shell's tracked
+        directory and this process's ``os.environ`` when bash has not started,
+        stays busy, needs a restart to recover, or the capture fails.
         """
         session = getattr(getattr(self._agent, "shell", None), "session", None)
         snapshot = getattr(session, "snapshot_cwd_env", None)
@@ -1003,7 +1006,9 @@ class JobsApi(Skill):
         """Run a shell command in the background, in its own bash process.
 
         Like ``Shell().run`` (same ``stdin``; ``cwd`` is relative to the
-        workspace) but returns at once and has no timeout unless given.
+        workspace) but returns once the job starts and has no timeout unless
+        given. Starting can take a few seconds while the agent shell finishes
+        a command; ``timeout`` counts only from the start.
         ``cd``/``export`` in ``cmd`` do not outlast it. When
         it ends, a ``JobUpdate`` with ``done=True`` arrives in
         ``notification["jobs"]`` with ``returncode`` (124 on timeout),
@@ -1043,6 +1048,9 @@ class JobsApi(Skill):
         throttle = _throttle(items, seconds)
         self._check_free(name, replace)  # fail before the await, stopping nothing
         context = await self._shell_context()
+        # Again: a child or job may have taken the name during the await, and
+        # opening the log below truncates it.
+        self._check_free(name, replace)
         log = None
         if log_path is not None:
             base = Path(context[0]) if cwd is None else (Path(context[0]) / Path(cwd)).resolve()
