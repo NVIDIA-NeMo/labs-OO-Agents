@@ -165,8 +165,6 @@ def _add_tracing_header(
     return nemo_relay.LLMRequestInterceptOutcome(updated, annotated)
 
 
-# Use global registrations so rules also apply to nested and concurrent calls.
-# Same-task methods retain scope-local rules; child tasks do not inherit them.
 nemo_relay.intercepts.register_llm_request(
     "add-tracing-header",
     1,
