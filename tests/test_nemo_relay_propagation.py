@@ -192,7 +192,7 @@ async def test_failed_call_restores_ambient_stack(relay_events, failure):
     assert {event["parent_uuid"] for event in events} == {str(request.uuid)}
 
 
-@pytest.mark.parametrize("failure_point", ["push", "capture"])
+@pytest.mark.parametrize("failure_point", ["push", "fork"])
 async def test_setup_failure_restores_ambient_stack(relay_events, monkeypatch, failure_point):
     agent = Agent(llm=fake_llm())
     root = str(uuid4())
@@ -204,10 +204,8 @@ async def test_setup_failure_restores_ambient_stack(relay_events, monkeypatch, f
             raise RuntimeError("setup failed")
         return push(name, *args, **kwargs)
 
-    def fail_capture():
-        if relay.scope.get_handle().name == "request":
-            raise RuntimeError("setup failed")
-        return capture()
+    def fail_fork():
+        raise RuntimeError("setup failed")
 
     async def body(ctx):
         ctx.result = 42
@@ -218,7 +216,7 @@ async def test_setup_failure_restores_ambient_stack(relay_events, monkeypatch, f
             if failure_point == "push":
                 patch.setattr(relay.scope, "push", fail_push)
             else:
-                patch.setattr(relay, "capture_propagation_context", fail_capture)
+                patch.setattr(relay, "fork_scope_stack", fail_fork)
             with pytest.raises(RuntimeError, match="setup failed"):
                 await _call(agent, "failed", body)
         assert relay.scope.get_handle().uuid == request.uuid
@@ -333,10 +331,9 @@ async def test_scope_local_delivery_at_task_boundary(relay_events, child_task):
     assert len(events) == 2  # Global exporters see both start and end in either case.
     assert {event["propagation_root_uuid"] for event in events} == {root}
     assert {event["parent_uuid"] for event in events} == {str(parent.uuid)}
-    assert (stacks["method"] is stacks["parent"]) is not child_task
-    if not child_task:
-        local_functions = [event for event in local_events if event["category"] == "function"]
-        assert len(local_functions) == 2
+    assert stacks["method"] is not stacks["parent"]
+    local_functions = [event for event in local_events if event["category"] == "function"]
+    assert len(local_functions) == 2
 
 
 async def test_nested_method_keeps_scope_local_tool_guardrail(relay_events):
@@ -418,3 +415,89 @@ async def test_same_task_failure_keeps_parent_locals(relay_events, failure):
     ]
     assert {event["parent_uuid"] for event in functions} == {str(request.uuid)}
     assert {event["propagation_root_uuid"] for event in functions} == {root}
+
+
+@pytest.mark.parametrize("child_task", [False, True])
+async def test_ambient_local_rules_and_subscribers_cross_managed_entries(relay_events, child_task):
+    from nooa.events import ExecutionResult
+    from nooa.nemo_relay_middleware import nemo_relay_tool_middleware
+    from nooa.runtime.middleware import ExecutePythonContext
+
+    agent = Agent(llm=fake_llm())
+    local_events, checked = [], []
+
+    def allow(name, args):
+        checked.append(name)
+        return None
+
+    async def execute(ctx):
+        ctx.result = ExecutionResult(returned_value="SECRET")
+        return ctx
+
+    async def body(ctx):
+        await nemo_relay_tool_middleware(ExecutePythonContext(code="value"), execute)
+        return ctx
+
+    with relay.scope.scope("ambient-policy", relay.ScopeType.Agent) as ambient:
+        relay.scope_local.register_subscriber(ambient, "ambient-observer", local_events.append)
+        relay.scope_local.register_tool_conditional_execution(ambient, "ambient-allow", 1, allow)
+        relay.scope_local.register_tool_sanitize_response(
+            ambient, "ambient-redact", 1, lambda name, result: "REDACTED"
+        )
+        async with nemo_relay_scope(agent, "managed-root"):
+            if child_task:
+                await asyncio.create_task(_call(agent, "inherited", body))
+            else:
+                await _call(agent, "inherited", body)
+        assert relay.scope.get_handle().uuid == ambient.uuid
+        await relay.subscribers.flush_async()
+    assert checked == ["execute_python"]
+    ends = [
+        event
+        for event in local_events
+        if event.category == "tool" and event.scope_category == "end"
+    ]
+    assert len(ends) == 1 and ends[0].data == "REDACTED"
+
+
+async def test_child_local_registration_does_not_change_parent_or_sibling(relay_events):
+    from nooa.events import ExecutionResult
+    from nooa.nemo_relay_middleware import nemo_relay_tool_middleware
+    from nooa.runtime.middleware import ExecutePythonContext
+
+    agent = Agent(llm=fake_llm())
+    registered, sibling_finished = asyncio.Event(), asyncio.Event()
+    executed = []
+
+    async def execute(ctx):
+        executed.append(ctx.code)
+        ctx.result = ExecutionResult(returned_value=42)
+        return ctx
+
+    async with nemo_relay_scope(agent, "shared-parent") as parent:
+
+        async def first(ctx):
+            relay.scope_local.register_tool_conditional_execution(
+                parent, "child-only-deny", 1, lambda name, args: "child policy"
+            )
+            registered.set()
+            await sibling_finished.wait()
+            with pytest.raises(Exception, match="child policy"):
+                await nemo_relay_tool_middleware(ExecutePythonContext(code="denied"), execute)
+            return ctx
+
+        async def sibling(ctx):
+            await nemo_relay_tool_middleware(ExecutePythonContext(code="sibling"), execute)
+            sibling_finished.set()
+            return ctx
+
+        first_task = asyncio.create_task(_call(agent, "first", first))
+        try:
+            await registered.wait()
+            await _call(agent, "sibling", sibling)
+            await first_task
+            await nemo_relay_tool_middleware(ExecutePythonContext(code="parent"), execute)
+        finally:
+            sibling_finished.set()
+            await asyncio.gather(first_task, return_exceptions=True)
+    assert executed == ["sibling", "parent"]

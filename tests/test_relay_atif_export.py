@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""ATIF normalization must use sanitized values and explicit provider IDs."""
+"""ATIF formatting bounds sanitized displays and preserves native structure."""
 
+import copy
 import json
 from typing import Any, cast
 
@@ -11,112 +12,82 @@ from nooa._relay_atif import _normalize_atif, export_nemo_relay_atif
 from nooa._relay_telemetry import inspection_snapshot
 
 
-def _step(identifier, content: Any = "answer"):
-    return {
-        "source": "agent",
-        "message": "legacy JSON",
-        "extra": {
-            "llm_response": {
-                "message": {
-                    "content": content,
-                    "reasoning_content": "redacted reasoning",
-                    "tool_calls": [
-                        {
-                            "id": identifier,
-                            "function": {
-                                "name": "execute_python",
-                                "arguments": '{"code":"print(1)"}',
-                            },
-                        }
-                    ],
-                }
-            }
-        },
-    }
-
-
-@pytest.mark.parametrize("chat_completion", [False, True])
-def test_unique_provider_id_repairs_concurrent_ownership_and_caps_results(chat_completion):
-    first, second = _step("first"), _step("second")
-    if chat_completion:
-        for step in (first, second):
-            response = step["extra"]["llm_response"]
-            response["choices"] = [{"message": response.pop("message")}]
-    second["tool_calls"] = [{"tool_call_id": "first", "function_name": "execute_python"}]
-    second["observation"] = {
-        "results": [
+def test_display_formatting_preserves_native_structure_and_unknown_fields():
+    raw = {
+        "schema_version": "ATIF-v1.7",
+        "unknown": {"keep": 1},
+        "steps": [
             {
-                "source_call_id": "first",
+                "step_id": 1,
+                "message": "native answer",
+                "reasoning_content": "native reasoning",
+                "tool_calls": [
+                    {"tool_call_id": "same", "arguments": "malformed"},
+                    {"tool_call_id": "same"},
+                ],
                 "extra": {
-                    "tool_result": {"text": "x" * 5000},
-                    "event_uuid": "event-1",
-                    "tool_result_annotation": {"is_error": True},
+                    "llm_response": {"parts": [{"kind": "text", "text": "different"}]},
+                    "tool_invocations": [{"invocation_id": "same"}],
+                    "tool_ancestry": [{"function_id": "event"}],
+                    "unknown": 42,
                 },
-            }
+            },
+            {
+                "step_id": 2,
+                "observation": {
+                    "unknown": "keep",
+                    "results": [
+                        {
+                            "source_call_id": "same",
+                            "content": "x" * 6000,
+                            "unknown": [1, 2],
+                            "extra": {
+                                "event_uuid": "event",
+                                "unknown": 42,
+                                "tool_result": {
+                                    "is_error": True,
+                                    "schema": "nemo.relay.tool_result@1",
+                                },
+                            },
+                        },
+                        {
+                            "source_call_id": "same",
+                            "content": None,
+                            "extra": {"tool_result": "PRIVATE"},
+                        },
+                        {"source_call_id": "unmatched", "extra": {"unknown": 12}},
+                    ],
+                },
+            },
+        ],
+    }
+    original = copy.deepcopy(raw)
+    result = _normalize_atif(raw)
+    assert result["unknown"] == original["unknown"]
+    assert result["steps"][0] == original["steps"][0]
+    observation = result["steps"][1]["observation"]
+    assert observation["unknown"] == "keep"
+    results = observation["results"]
+    assert [item["source_call_id"] for item in results] == ["same", "same", "unmatched"]
+    assert len(results[0]["content"]) < 5000
+    assert results[0]["unknown"] == [1, 2]
+    assert results[0]["extra"]["unknown"] == 42
+    assert results[0]["extra"]["event_uuid"] == "event"
+    assert results[0]["extra"]["is_error"] is True
+    assert "tool_result" not in results[0]["extra"]
+    assert results[1:] == original["steps"][1]["observation"]["results"][1:]
+
+
+def test_optional_null_fields_and_missing_observations_remain_untouched():
+    raw = {
+        "steps": [
+            {"tool_calls": None, "observation": None},
+            {"extra": {"tool_ancestry": None}, "observation": {"results": None}},
+            {"observation": {"results": [{"content": None}, {}]}},
         ]
     }
-    second["extra"]["tool_invocations"] = [{"invocation_id": "first"}]
-    second["extra"]["tool_ancestry"] = [{"function_id": "event-1"}]
-    result = _normalize_atif({"steps": [first, second]})
-    assert result["steps"][0]["message"] == "answer"
-    assert first["reasoning_content"] == "redacted reasoning"
-    response = first["extra"]["llm_response"]
-    message = response["choices"][0]["message"] if chat_completion else response["message"]
-    assert "reasoning_content" not in message
-    observation = first["observation"]["results"][0]
-    assert observation["source_call_id"] == "first"
-    assert len(observation["content"]) < 4200
-    assert "tool_result" not in observation["extra"]
-    assert observation["extra"]["is_error"] is True
-    assert first["extra"]["tool_invocations"] == [{"invocation_id": "first"}]
-    assert first["extra"]["tool_ancestry"] == [{"function_id": "event-1"}]
-    assert "tool_invocations" not in second["extra"]
-    assert "tool_ancestry" not in second["extra"]
-    assert "observation" not in second
-    assert second["tool_calls"][0]["tool_call_id"] == "second"
-
-
-def test_ambiguous_ids_stay_put_and_absent_results_are_not_reconstructed():
-    first, second = _step("duplicate"), _step("duplicate")
-    second["observation"] = {"results": [{"source_call_id": "duplicate", "content": "safe"}]}
-    result = _normalize_atif({"steps": [first, second]})
-    assert "observation" not in result["steps"][0]
-    assert result["steps"][1]["observation"]["results"][0]["content"] == "safe"
+    assert _normalize_atif(copy.deepcopy(raw)) == raw
     assert _normalize_atif({"steps": []}) == {"steps": []}
-
-
-@pytest.mark.parametrize(
-    "arguments", ["{malformed", "[1]", "null", "123", '{"x":NaN}', '{"x":1e400}', '{"x":-1e400}']
-)
-def test_invalid_provider_arguments_remain_evidence_in_valid_atif_object(arguments):
-    step = _step("bad-arguments")
-    step["extra"]["llm_response"]["message"]["tool_calls"][0]["function"]["arguments"] = arguments
-    _normalize_atif({"steps": [step]})
-    call = step["tool_calls"][0]
-    assert call["arguments"] == {}
-    assert call["extra"]["raw_arguments"] == arguments
-    json.dumps(step, allow_nan=False)
-
-
-def test_nontext_content_and_removed_content_do_not_leave_stale_json():
-    block = [{"type": "text", "text": "safe"}]
-    first, second = _step("first", block), _step("second")
-    del second["extra"]["llm_response"]["message"]["content"]
-    _normalize_atif({"steps": [first, second]})
-    assert json.loads(first["message"]) == block
-    assert second["message"] == ""
-
-
-def test_optional_null_fields_and_unidentified_calls_are_preserved():
-    step = {
-        "extra": {"llm_response": None, "tool_ancestry": None},
-        "tool_calls": [{"function_name": "first"}, {"function_name": "second"}],
-        "observation": None,
-    }
-    _normalize_atif({"steps": [step]})
-    assert [call["function_name"] for call in step["tool_calls"]] == ["first", "second"]
-    assert "observation" not in step
-    _normalize_atif({"steps": [{"tool_calls": None, "observation": {"results": None}}]})
 
 
 def test_snapshot_inspection_keeps_small_legacy_shapes_and_caller_objects():
@@ -178,18 +149,18 @@ def test_snapshot_inspection_supports_structured_values_and_native_json_limits()
     assert data["values"]["time"]["iso"] == "2026-01-01T00:00:00"
 
 
-def test_explicit_null_result_is_empty_and_preview_metadata_reports_cuts():
+def test_null_display_stays_null_and_existing_large_display_reports_cuts():
     step = {
         "observation": {
             "results": [
-                {"extra": {"tool_result": None}},
-                {"extra": {"tool_result": list(range(100_000))}},
+                {"content": None, "extra": {"tool_result": None}},
+                {"content": "x" * 10000, "extra": {"tool_result": list(range(100_000))}},
             ]
         }
     }
     _normalize_atif({"steps": [step]})
     empty, large = step["observation"]["results"]
-    assert empty["content"] == ""
+    assert empty["content"] is None
     assert large["extra"]["nooa.output.preview.incomplete"] is True
     assert large["extra"]["nooa.output.preview.paths"]
     data, metadata = inspection_snapshot(10**100_000)
@@ -217,10 +188,11 @@ def test_export_keeps_original_incomplete_report_when_display_fits():
         "observation": {
             "results": [
                 {
+                    "content": json.dumps(data),
                     "extra": {
                         "tool_result": data,
                         "tool_result_annotation": {"is_error": False, **metadata},
-                    }
+                    },
                 }
             ]
         }
@@ -303,7 +275,7 @@ async def test_real_relay_export_preserves_late_redaction():
 
 
 @pytest.mark.asyncio
-async def test_native_interleaved_calls_are_attributed_to_their_issuing_model_steps():
+async def test_native_interleaved_export_preserves_ownership_and_metadata():
     relay = pytest.importorskip("nemo_relay")
     from nooa import Agent
     from nooa.events import ExecutionResult
@@ -349,16 +321,30 @@ async def test_native_interleaved_calls_are_attributed_to_their_issuing_model_st
                 await nemo_relay_tool_middleware(
                     ExecutePythonContext(code="pass", params={"tool_call_id": identity}), execute
                 )
+        await relay.subscribers.flush_async()
+        native = json.loads(exporter.export_json())
+        assert any((step.get("observation") or {}).get("results") for step in native["steps"])
         trajectory = await export_nemo_relay_atif(exporter)
-        steps = [step for step in trajectory["steps"] if step.get("extra", {}).get("llm_response")]
-        assert len(steps) == 2
-        for step in steps:
-            identity = step["message"]
-            assert [call["tool_call_id"] for call in step["tool_calls"]] == [identity]
-            observations = step["observation"]["results"]
-            assert len(observations) == 1
-            assert observations[0]["source_call_id"] == identity
-            assert observations[0]["content"] == f"output-{identity}"
+        assert len(trajectory["steps"]) == len(native["steps"])
+        for before, after in zip(native["steps"], trajectory["steps"], strict=True):
+            assert {key: value for key, value in before.items() if key != "observation"} == {
+                key: value for key, value in after.items() if key != "observation"
+            }
+            original_results = (before.get("observation") or {}).get("results", [])
+            formatted_results = (after.get("observation") or {}).get("results", [])
+            assert len(original_results) == len(formatted_results)
+            for original, formatted in zip(original_results, formatted_results, strict=True):
+                assert {
+                    key: value for key, value in original.items() if key not in {"content", "extra"}
+                } == {
+                    key: value
+                    for key, value in formatted.items()
+                    if key not in {"content", "extra"}
+                }
+                for key, value in original.get("extra", {}).items():
+                    if key != "tool_result":
+                        assert formatted["extra"][key] == value
+                assert formatted["content"] == original["content"]
     finally:
         await relay.subscribers.flush_async()
         exporter.deregister("interleaved-native")
@@ -376,7 +362,10 @@ def test_reformatting_preserves_prior_incomplete_reports(value, annotation):
     extra = {"tool_result": value}
     if annotation is not None:
         extra["tool_result_annotation"] = annotation
-    observation = {"extra": extra}
+    observation = {
+        "content": json.dumps(value) if isinstance(value, dict) else value,
+        "extra": extra,
+    }
     trajectory = {"steps": [{"observation": {"results": [observation]}}]}
     _normalize_atif(trajectory)
     original = {

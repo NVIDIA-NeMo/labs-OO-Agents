@@ -9,7 +9,6 @@ from uuid import uuid4
 import pytest
 
 from nooa import Agent
-from nooa._relay_atif import _provider_calls
 from nooa._relay_telemetry import inspection_snapshot
 from nooa.events import ExecutionResult
 from nooa.llm.testing import fake_llm
@@ -28,14 +27,6 @@ def test_unicode_key_collision_is_reported_as_incomplete():
     assert attributes["nooa.output.preview.incomplete"] is True
     assert value != {"\\ud800": 2}
     assert inspection_snapshot({"first": 1, "second": 2})[0] == {"first": 1, "second": 2}
-
-
-def test_finite_argument_numbers_keep_their_values():
-    calls = _provider_calls(
-        {"tool_calls": [{"id": "finite", "function": {"name": "tool", "arguments": '{"x":1e300}'}}]}
-    )
-    assert calls[0]["arguments"] == {"x": 1e300}
-    json.dumps(calls, allow_nan=False)
 
 
 async def test_tool_redaction_cannot_leave_private_keys_in_annotations():
@@ -62,18 +53,9 @@ async def test_tool_redaction_cannot_leave_private_keys_in_annotations():
         relay.subscribers.deregister(name)
 
 
-async def test_scheduled_child_keeps_the_parent_context_when_native_stack_changes(monkeypatch):
+async def test_managed_nested_scope_does_not_mutate_scheduled_child_parent():
     agent = ReviewAgent()
-    captured = []
-    create = relay.create_scope_stack_from_propagation
-
-    def observe(context):
-        captured.append(context)
-        return create(context)
-
     async with middleware.nemo_relay_scope(agent, "scheduled-parent") as parent:
-        expected = relay.capture_propagation_context()
-        monkeypatch.setattr(relay, "create_scope_stack_from_propagation", observe)
 
         async def body(ctx):
             assert relay.scope.get_handle().parent_uuid == parent.uuid
@@ -85,15 +67,12 @@ async def test_scheduled_child_keeps_the_parent_context_when_native_stack_change
             )
         )
         try:
-            with relay.scope.scope("later-native-scope", relay.ScopeType.Function) as later:
+            async with middleware.nemo_relay_scope(agent, "later-managed-scope") as later:
                 await task
                 assert relay.scope.get_handle().uuid == later.uuid
         finally:
             await asyncio.gather(task, return_exceptions=True)
-        assert len(captured) == 1
-        assert captured[0].parent_uuid == str(parent.uuid)
-        assert captured[0].root_uuid == expected.root_uuid
-        assert captured[0].traceparent == expected.traceparent
+        assert relay.scope.get_handle().uuid == parent.uuid
 
 
 @pytest.mark.parametrize("succeeds", [False, True])

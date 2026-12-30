@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Codec and optional dependency checks for the typed LLM boundary."""
 
+import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -40,7 +41,7 @@ def test_complete_response_roundtrip_keeps_opaque_parts_and_live_values():
 @pytest.fixture()
 def _no_nemo_relay(monkeypatch):
     """Simulate nemo_relay not being installed."""
-    monkeypatch.setattr(nm, "_HAS_NEMO_RELAY", False)
+    monkeypatch.setitem(sys.modules, "nemo_relay", None)
 
 
 class TestImportErrorWhenMissing:

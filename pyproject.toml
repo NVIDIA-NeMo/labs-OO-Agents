@@ -77,7 +77,7 @@ nooa-atom = { workspace = true }
 [tool.uv]
 # Extra index URLs to search for packages (in addition to PyPI)
 # Ignore packages uploaded less than 7 days ago to mitigate supply-chain attacks
-exclude-newer = "2026-11-24T00:00:00Z"
+exclude-newer = "2026-12-23T00:00:00Z"
 # Newer LiteLLM/OpenInference releases export opaque provider reasoning state
 # in OTLP spans. Hold them until NOOA is adapted. nooa.mcp supports mcp 2.x
 # only (httpx2 transport, MCPError, float read timeouts).
@@ -196,10 +196,10 @@ mcp = [
 # export).
 # See src/nooa/nemo_relay_middleware.py and examples/quickstart/15_nemo_relay.py.
 #
-# Uses 0.11's public scope propagation, canonical ToolExecutionResult and
-# asynchronous subscriber flushing. Keep future minor migrations explicit.
+# Uses 1.x public scope forks, canonical ToolExecutionResult and asynchronous
+# subscriber flushing. Keep major migrations explicit.
 nemo-relay = [
-    "nemo-relay>=0.11.2,<0.12",
+    "nemo-relay>=1.0.1,<2",
 ]
 
 # CLI ships as a separate package: `uv add nooa-cli`.

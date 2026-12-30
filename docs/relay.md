@@ -11,6 +11,26 @@ async with nemo_relay_scope(agent, "research"):
     result = await agent.research(topic)
 ```
 
+## Relay 1.x design choices
+
+The integration targets `nemo-relay>=1.0.1,<2`. These choices use the released
+Python SDK's behavior and keep NOOA's existing hooks and typed codecs.
+
+| Decision | Why |
+| --- | --- |
+| Fork the native stack at every run and method entry | `fork_scope_stack()` retains ancestor identities and local registrations while isolating later stack changes. Propagation-only reconstruction loses local rules and subscribers. |
+| Keep operation-local `LocalValues` and `_nooa_context` | Relay's execution context is copied JSON with a 16 KiB limit, not storage for live cyclic objects, media or a selected callback's Python context. |
+| Keep bounded callback cleanup | Cancelling the native Python awaitable can return while the callback is still awaiting its `finally` cleanup. References must survive that cleanup until it finishes or the grace period expires. |
+| Leave execution context and stage controls application-owned | No concrete consumer needs an automatic duplicate metadata channel or default stage suppression. Relay's native options remain available. |
+| Keep canonical response JSON authoritative | Observability annotations are derived views, not a second editable answer. Normalized PII editing cannot safely rewrite this custom Python response codec. |
+| Build native response annotations directly | Preserve ordered reasoning, known usage and cache-write counts without inventing a provider format or treating unknown costs as zero. Relay's codec still normalizes tool arguments for observability. |
+
+Applications configuring Relay plugins should also review the
+[1.0 migration guide](https://github.com/NVIDIA/NeMo-Relay/blob/1.0.1/docs/about-nemo-relay/migration-guides.mdx).
+Response and tool caching moved from `adaptive` into the external
+`nvidia.response_cache` plugin; NeMo Guardrails also uses an external plugin.
+Use compatible plugin versions. NOOA installs neither plugin by default.
+
 ## Responsibility boundary
 
 NOOA owns the agent, Python namespace, event history, context view and loaded
@@ -87,6 +107,13 @@ completed context without a preview. Selecting that result selects its context;
 a synthetic result omitting it uses the input context. The entire history,
 agent and runtime are not serialized as inspection data.
 
+These payloads are not durable cache records. Cross-operation caches must store
+a JSON-portable replacement, omit `_nooa_context` and omit or replace every
+`python_ref`, including `parsed`, `raw_response` and media references. Request
+model/tool references also vary between operations; cache authors must choose
+their own stable keys. NOOA provides no automatic cache serialization or Python
+state replay.
+
 ## Lifecycle and observability
 
 Cancellation cleanup is bounded. An operation closing invalidates its reference
@@ -97,19 +124,55 @@ event sanitizers must cover raw data and derived
 `category_profile.annotated_response` when both exist. Sanitize-response guardrails
 affect observability; execution intercepts select the actual NOOA result.
 
-`await export_nemo_relay_atif(exporter)` flushes events and formats sanitized ATIF.
-It correlates uniquely identified provider calls and their observations, without
-inferring ownership for missing/repeated IDs or host-generated prefills. Native
-`exporter.export_json()` retains native placement. Schema validity alone does not
-prove correct ownership. Snapshot reports in tool payloads and annotations retain
-root-relative paths; a second display preview does not erase original cuts.
+Normalized PII redaction is unsupported for the custom Python response codec.
+When requested, Relay's native fail-closed behavior omits the affected
+observability payload; it does not sanitize or replace the actual NOOA result.
+Use supported raw JSON redaction or scope-event sanitizers for canonical data,
+and cover derived annotations too when they are present. The adapter adds no
+second redaction editor. Applications own their execution context and enabled
+Relay stages.
 
-Same-task nested NOOA calls preserve their active stack. Task boundaries retain
-saved NOOA trace parentage, without promising inheritance of every scope-local
-registration. A native Relay scope B opened within a method applies to calls
-awaited in that task. A child scheduled while B is active instead receives saved
-NOOA propagation: its parent can be the NOOA method rather than B, and B's local
-registrations need not follow it. Register workflow-wide policies globally.
+`await export_nemo_relay_atif(exporter)` flushes events and formats sanitized ATIF
+for display. Relay owns call IDs, call/observation placement, invocation metadata
+and ancestry. NOOA preserves that structure: it does not infer ownership,
+reparent observations, reconstruct calls or deduplicate records. Formatting only
+bounds readable tool results and retains existing snapshot cut reports.
+
+Relay 1.0.1's native exporter can misattribute interleaved tool calls and lose
+observations when IDs collide. The NOOA formatter does not repair those upstream
+limitations or recover observations absent from native export. Concurrent ATIF
+is useful for inspection, but schema validity does not establish correct
+ownership or complete observations. Use sequential executions when evaluating
+call/result linkage. The formatter preserves native reasoning and usage.
+
+## Scope forks and task entry
+
+Every managed root and traced async method binds a native `fork_scope_stack()` before
+pushing its own scope, including same-task nested calls. Forks preserve ancestor
+scope identities, local guardrails, redactors and subscribers without emitting
+duplicate ancestor lifecycle events. Each branch's stack and registration
+membership can then change independently. Callback objects retain their shared
+state; a fork does not clone application objects.
+
+The snapshot is taken at **NOOA entry**, not when an asyncio task is scheduled.
+A native scope pushed onto an inherited stack before the child enters NOOA can
+therefore be visible to the child. Applications needing creation-time membership
+can capture their own native fork before scheduling:
+
+```python
+import asyncio
+import nemo_relay
+
+nemo_relay.get_scope_stack()
+with nemo_relay.use_scope_stack(nemo_relay.fork_scope_stack()):
+    task = asyncio.create_task(agent.research(topic))
+result = await task
+```
+
+Use a fresh fork for each concurrent operation and keep inherited ancestor scopes
+open until its work finishes. NOOA installs no task factory or scheduling hook.
+`fork_asyncio_context()` is a different native API: it reconstructs propagation
+parentage and does not transfer local registrations.
 
 ## Preview configuration and verification
 
@@ -121,4 +184,4 @@ registrations need not follow it. Register workflow-wide policies globally.
 Native tests cover selected outcomes, provider continuation, reference identity,
 replacement and release, concurrent scopes and cancellation. The opt-in test in
 `tests/integration/test_nemo_relay_live.py` exercises real CodeAct/Predict calls,
-cyclic values, replacement, error recovery, cache bypass and ATIF ownership.
+cyclic values, replacement, error recovery, cache bypass, sequential ATIF call/result linkage and preservation of native concurrent ATIF structure.

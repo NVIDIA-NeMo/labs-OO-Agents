@@ -42,7 +42,6 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -78,40 +77,13 @@ if TYPE_CHECKING:
         LLMCallNext,
     )
 
-try:
-    import nemo_relay  # type: ignore[import]
-    from nemo_relay import LLMRequest  # type: ignore[import]
-
-    _HAS_NEMO_RELAY = True
-except ImportError:
-    _HAS_NEMO_RELAY = False
-    nemo_relay = None  # type: ignore[assignment]
-    LLMRequest = None  # type: ignore[assignment,misc]
-
-
-@dataclass(frozen=True)
-class _ScopeState:
-    handle: Any
-    owner: asyncio.Task[Any] | None
-    propagation: Any
-
-
-_relay_context: ContextVar[_ScopeState | None] = ContextVar("_nooa_relay_context", default=None)
-
 
 @contextmanager
 def _relay_stack() -> Iterator[None]:
-    assert nemo_relay is not None
-    state = _relay_context.get()
-    if state is not None and state.owner is asyncio.current_task():
-        yield
-        return
-    propagation = (
-        state.propagation if state is not None else nemo_relay.capture_propagation_context()
-    )
-    binding = nemo_relay.use_scope_stack(
-        nemo_relay.create_scope_stack_from_propagation(propagation)
-    )
+    """Fork active scope membership and local registrations at entry."""
+    relay = _require_relay()
+    relay.get_scope_stack()
+    binding = relay.use_scope_stack(relay.fork_scope_stack())
     binding.__enter__()
     try:
         yield
@@ -119,23 +91,16 @@ def _relay_stack() -> Iterator[None]:
         try:
             binding.__exit__(None, None, None)
         except Exception:
-            _logger.warning(
-                "NeMo Relay stack binding exit failed for parent %s",
-                state.handle.uuid if state else None,
-            )
+            _logger.warning("NeMo Relay stack binding exit failed")
 
 
 @contextmanager
-def _method_scope(name: str, scope_type: Any, parent: Any = None) -> Iterator[Any]:
+def _method_scope(name: str, scope_type: Any) -> Iterator[Any]:
     """Balance a scope without replacing the operation's outcome on pop failure."""
-    assert nemo_relay is not None
-    handle = nemo_relay.scope.push(name, scope_type, handle=parent)
+    relay = _require_relay()
+    handle = relay.scope.push(name, scope_type)
     status = "OK"
-    token = None
     try:
-        token = _relay_context.set(
-            _ScopeState(handle, asyncio.current_task(), nemo_relay.capture_propagation_context())
-        )
         yield handle
     except asyncio.CancelledError:
         status = "UNSET"
@@ -144,10 +109,8 @@ def _method_scope(name: str, scope_type: Any, parent: Any = None) -> Iterator[An
         status = "ERROR"
         raise
     finally:
-        if token is not None:
-            _relay_context.reset(token)
         try:
-            nemo_relay.scope.pop(handle, metadata={"otel.status_code": status})
+            relay.scope.pop(handle, metadata={"otel.status_code": status})
         except Exception:
             _logger.warning("NeMo Relay pop failed for %s (%s)", name, handle.uuid)
 
@@ -158,9 +121,12 @@ _INSTALL_MSG = (
 )
 
 
-def _require_relay() -> None:
-    if not _HAS_NEMO_RELAY:
-        raise ImportError(_INSTALL_MSG)
+def _require_relay() -> Any:
+    try:
+        import nemo_relay  # type: ignore[import]
+    except ImportError as exc:
+        raise ImportError(_INSTALL_MSG) from exc
+    return nemo_relay
 
 
 def _extract_model_name(ctx: Any) -> str:
@@ -180,9 +146,7 @@ async def nemo_relay_llm_middleware(ctx: LLMCallContext, nxt: LLMCallNext) -> LL
     Conversation parts include opaque provider continuation data. Live Python
     parameters/results use operation-local references. See ``docs/relay.md``.
     """
-    _require_relay()
-    assert nemo_relay is not None
-    relay = nemo_relay
+    relay = _require_relay()
     with LocalValues() as values:
         model = _extract_model_name(ctx)
         content: dict[str, Any] = {
@@ -225,9 +189,7 @@ async def nemo_relay_tool_middleware(
     ctx: ExecutePythonContext, nxt: ExecutePythonNext
 ) -> ExecutePythonContext:
     """Translate a Python cell through Relay, preserving live values by reference."""
-    _require_relay()
-    assert nemo_relay is not None
-    relay = nemo_relay
+    relay = _require_relay()
     with LocalValues() as values:
 
         async def execute(request):
@@ -271,15 +233,6 @@ async def nemo_relay_tool_middleware(
         return selected
 
 
-def _ambient_handle() -> Any:
-    """Return the current top-of-stack scope handle, or ``None`` if unavailable."""
-    try:
-        return nemo_relay.scope.get_handle()  # type: ignore[union-attr]
-    except Exception:
-        _logger.debug("nemo_relay: scope.get_handle() failed", exc_info=True)
-        return None
-
-
 async def nemo_relay_agent_call_middleware(
     ctx: AgentCallContext,
     nxt: AgentCallNext,
@@ -290,26 +243,15 @@ async def nemo_relay_agent_call_middleware(
     before the method executes and pops it after, giving ATIF per-method
     granularity.
 
-    Same-task calls reuse the managed stack, preserving ancestor scope-local
-    guardrails, redactors and subscribers. Calls dispatched to child tasks get
-    independent stacks with the caller's propagation root and parent identity.
-    Scope-local registrations do not cross that task boundary; register shared
-    policies and application-wide telemetry exporters globally.
+    Each entry forks the active scope stack, inheriting identities and local
+    registrations while isolating membership changes from its parent and siblings.
+    The snapshot is taken at entry, not when an asyncio task is scheduled.
     """
-    _require_relay()
-    assert nemo_relay is not None
+    relay = _require_relay()
 
-    state = _relay_context.get()
-    parent = (
-        state.handle
-        if state is not None and state.owner is not asyncio.current_task()
-        else _ambient_handle()
-    )
     with (
         _relay_stack(),
-        _method_scope(
-            f"{type(ctx.agent).__name__}.{ctx.method_name}", nemo_relay.ScopeType.Function, parent
-        ),
+        _method_scope(f"{type(ctx.agent).__name__}.{ctx.method_name}", relay.ScopeType.Function),
     ):
         return await nxt(ctx)
 
@@ -387,12 +329,10 @@ async def nemo_relay_scope(
         agent: The Agent instance whose event_manager will get middleware.
         scope_name: Human-readable name for the NeMo Relay scope.
 
-    The outermost managed scope adopts ambient propagation on an isolated stack;
-    ambient scope-local registrations stay on the ambient stack.
-    Nested scopes and methods in the same task retain scope-local registrations.
-    Child tasks isolate their stacks and preserve trace roots and parent links,
-    but do not inherit ancestor scope-local rules or subscribers. Register
-    application-wide telemetry exporters and shared policies globally.
+    Each managed entry forks the active native stack, inheriting parent scopes
+    and scope-local registrations. Nested calls and child tasks isolate membership
+    changes. Membership is captured at entry; applications requiring a snapshot
+    when scheduling a task can explicitly bind a native fork before scheduling.
 
     Yields:
         The NeMo Relay scope handle (has ``.uuid`` for ATIF correlation).
@@ -400,15 +340,15 @@ async def nemo_relay_scope(
     Raises:
         ImportError: If ``nemo_relay`` is not installed.
     """
-    _require_relay()
+    relay = _require_relay()
 
     uninstall = install_nemo_relay(agent.event_manager)
     try:
         with (
             _relay_stack(),
-            _method_scope(  # type: ignore[union-attr]
+            _method_scope(
                 scope_name,
-                nemo_relay.ScopeType.Agent,  # type: ignore[union-attr]
+                relay.ScopeType.Agent,
             ) as handle,
         ):
             yield handle

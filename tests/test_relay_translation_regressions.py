@@ -14,6 +14,7 @@ from nooa._relay_codec import (
     LocalValues,
     NooaCodec,
     decode_request,
+    decode_response,
     encode_request,
     encode_response,
 )
@@ -234,3 +235,120 @@ async def test_tool_snapshot_cut_metadata_survives_native_annotation():
         assert "readable-" in end["data"]["content"]
     finally:
         relay.subscribers.deregister(name)
+
+
+@pytest.mark.parametrize("written", [None, 0, 3])
+def test_v1_annotation_retains_reasoning_cache_write_counts_and_unknown_duration(written):
+    from nooa.llm.types import Reasoning
+
+    original = LLMResponse(
+        output=Output(parts=(Reasoning(text="visible reasoning"), Text(text="answer"))),
+        model_name="synthetic",
+        usage=LLMUsage(
+            input_tokens=10,
+            output_tokens=5,
+            cached_input_tokens=2,
+            cache_write_input_tokens=written,
+            cost_usd=0,
+        ),
+    )
+    with LocalValues() as values:
+        annotated = NooaCodec().decode_response(encode_response(original, values))
+    assert annotated.reasoning_parts == [{"type": "text", "text": "visible reasoning"}]
+    assert annotated.usage["cost"]["total"] == 0
+    if written is None:
+        assert "cache_write_tokens" not in annotated.usage
+        assert "uncached_input_tokens" not in annotated.usage
+    else:
+        assert annotated.usage["cache_write_tokens"] == [{"count": written}]
+        assert annotated.usage["uncached_input_tokens"] == 10 - 2 - written
+
+
+@pytest.mark.parametrize("arguments", ['{"x":1}', "{malformed", "[1]", "null"])
+@pytest.mark.parametrize(
+    "usage",
+    [
+        None,
+        LLMUsage(),
+        LLMUsage(input_tokens=0, output_tokens=0, cost_usd=0),
+        LLMUsage(
+            input_tokens=10,
+            output_tokens=5,
+            cached_input_tokens=2,
+            cache_write_input_tokens=3,
+            cost_usd=1.25,
+        ),
+    ],
+)
+def test_direct_v1_codec_keeps_typed_meaning_without_provider_reencoding(arguments, usage):
+    import json
+
+    from nooa.llm.types import Reasoning, ToolCall
+
+    original = LLMResponse(
+        model_name="nooa-model",
+        usage=usage,
+        output=Output(
+            parts=(
+                Text(text="first", native={"opaque": "PRIVATE_NATIVE"}),
+                Reasoning(text="one", native={"signature": "PRIVATE_SIGNATURE"}),
+                Text(text="second"),
+                Reasoning(text="two"),
+                ToolCall(id="c1", name="work", arguments=arguments),
+            ),
+            replay_scope="PRIVATE_SCOPE",
+        ),
+    )
+    with LocalValues() as values:
+        wire = encode_response(original, values)
+        annotated = NooaCodec().decode_response(wire)
+        assert decode_response(wire, values) == original
+    # Compare the useful common fields against the formerly used builtin codec.
+    baseline = relay.codecs.OpenAIChatCodec().decode_response(
+        {
+            "model": original.model_name,
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "firstsecond",
+                        "tool_calls": [
+                            {
+                                "id": "c1",
+                                "type": "function",
+                                "function": {"name": "work", "arguments": arguments},
+                            }
+                        ],
+                    }
+                }
+            ],
+        }
+    )
+    assert annotated.message == baseline.message == "firstsecond"
+    assert annotated.model == baseline.model == "nooa-model"
+    assert annotated.tool_calls[0]["id"] == baseline.tool_calls[0]["id"] == "c1"
+    assert annotated.tool_calls[0]["name"] == baseline.tool_calls[0]["name"] == "work"
+    # Relay owns normalized arguments; the authoritative wire remains exact.
+    assert annotated.tool_calls == baseline.tool_calls
+    assert annotated.reasoning_parts == [
+        {"type": "text", "text": "one"},
+        {"type": "text", "text": "two"},
+    ]
+    assert annotated.finish_reason is None
+    assert annotated.api_specific is None
+    assert "PRIVATE" not in json.dumps(
+        {
+            "message": annotated.message,
+            "calls": annotated.tool_calls,
+            "reasoning": annotated.reasoning_parts,
+            "extra": annotated.extra,
+        }
+    )
+    if usage is None:
+        assert annotated.usage is None
+    elif usage.input_tokens is None:
+        assert annotated.usage == {}
+    else:
+        assert annotated.usage["prompt_tokens"] == usage.input_tokens
+        assert annotated.usage["completion_tokens"] == usage.output_tokens
+        assert annotated.usage["cost"]["total"] == usage.cost_usd

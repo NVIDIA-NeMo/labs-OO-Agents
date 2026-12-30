@@ -53,13 +53,14 @@ def test_export_preserves_sanitized_root_snapshot_report():
         "observation": {
             "results": [
                 {
+                    "content": "sanitized",
                     "extra": {
                         "tool_result": {
                             "schema": "nemo.relay.tool_result@1",
                             "content": "sanitized",
                             **report,
                         }
-                    }
+                    },
                 }
             ]
         }
@@ -100,3 +101,52 @@ def test_atif_string_preview_includes_omission_within_budget(budget):
             assert text == "…"
     finally:
         _current_truncation_config_var.reset(token)
+
+
+@pytest.mark.parametrize("budget", [4, 80, 160])
+@pytest.mark.parametrize(
+    "text",
+    ["readable-" * 2000, "é🐍" * 2000, "\udcff" * 2000],
+    ids=["ascii", "unicode", "surrogate"],
+)
+async def test_native_tool_content_honors_final_budget_and_preserves_live_text(budget, text):
+    relay = pytest.importorskip("nemo_relay")
+    from uuid import uuid4
+
+    from nooa.events import ExecutionResult
+    from nooa.nemo_relay_middleware import nemo_relay_tool_middleware
+    from nooa.runtime.middleware import ExecutePythonContext
+
+    events = []
+    name = uuid4().hex
+    relay.subscribers.register(name, lambda event: events.append(event.to_dict()))
+    token = _current_truncation_config_var.set(TruncationConfig(relay_tool_preview_chars=budget))
+
+    async def downstream(ctx):
+        return ctx.model_copy(update={"result": ExecutionResult(returned_value=text)})
+
+    try:
+        with relay.use_scope_stack(relay.create_scope_stack()):
+            result = await nemo_relay_tool_middleware(
+                ExecutePythonContext(code="value"), downstream
+            )
+        await relay.subscribers.flush_async()
+        end = next(
+            event
+            for event in events
+            if event.get("category") == "tool" and event.get("scope_category") == "end"
+        )
+        assert result.result.returned_value == text
+        if "\udcff" in text:
+            assert result.result.returned_value is text
+        content = end["data"]["content"]
+        assert len(content) <= budget
+        content.encode("utf-8")
+        assert end["data"]["nooa.output.preview.incomplete"] is True
+        assert end["data"]["nooa.output.preview.paths"] == [""]
+        assert end["data"]["nooa.output.preview.reasons"]
+        if budget >= 80:
+            assert "full output not kept" in content
+    finally:
+        _current_truncation_config_var.reset(token)
+        relay.subscribers.deregister(name)

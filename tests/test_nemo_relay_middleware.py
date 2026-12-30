@@ -1353,74 +1353,71 @@ class TestConcurrentAgentCallScopes:
 
     @pytest.mark.asyncio
     async def test_overlapping_agent_calls_keep_stack_balanced(self):
-        """Siblings that finish out of order still pop cleanly."""
+        """Siblings finish in non-LIFO order without changing the parent stack."""
         import asyncio
 
-        async def one(method_name: str, delay: float):
-            ctx = AgentCallContext(agent=None, method_name=method_name)
+        entered = {name: asyncio.Event() for name in ("first", "second")}
+        first_finished = asyncio.Event()
+        stacks = {}
 
-            async def body(c):
-                await asyncio.sleep(delay)
-                c.result = method_name
-                return c
+        async def one(name):
+            async def body(ctx):
+                stacks[name] = nemo_relay.get_scope_stack()
+                own = nemo_relay.scope.get_handle()
+                entered[name].set()
+                await entered["second" if name == "first" else "first"].wait()
+                if name == "second":
+                    await first_finished.wait()
+                assert nemo_relay.scope.get_handle().uuid == own.uuid
+                ctx.result = name
+                return ctx
 
-            await nemo_relay_agent_call_middleware(ctx, body)
+            result = await nemo_relay_agent_call_middleware(
+                AgentCallContext(agent=None, method_name=name), body
+            )
+            if name == "first":
+                first_finished.set()
+            return result.result
 
         with nemo_relay.scope.scope("concurrent-root", nemo_relay.ScopeType.Agent) as root:
-            import nooa.nemo_relay_middleware as nm
-
-            token = nm._relay_context.set(
-                nm._ScopeState(
-                    root, asyncio.current_task(), nemo_relay.capture_propagation_context()
-                )
-            )
-            try:
-                # "first" finishes before "second", so a shared stack would pop
-                # out of order and raise.
-                await asyncio.gather(one("first", 0.01), one("second", 0.05))
-                # The root must still be on top; otherwise the surrounding
-                # scope.scope() would raise on exit.
-                assert nemo_relay.scope.get_handle().uuid == root.uuid
-            finally:
-                nm._relay_context.reset(token)
+            original_stack = nemo_relay.get_scope_stack()
+            results = await asyncio.wait_for(asyncio.gather(one("first"), one("second")), 5)
+            assert results == ["first", "second"]
+            assert nemo_relay.get_scope_stack() is original_stack
+            assert nemo_relay.scope.get_handle().uuid == root.uuid
+            assert stacks["first"] is not stacks["second"]
+            assert all(stack is not original_stack for stack in stacks.values())
 
     @pytest.mark.asyncio
     async def test_overlapping_siblings_share_the_same_parent(self):
-        """Isolation must not detach siblings into separate roots."""
+        """Public native handles retain the common parent in separate stacks."""
         import asyncio
 
-        handles: list = []
+        handles, stacks = {}, {}
+        both_entered = asyncio.Event()
 
-        async def one(method_name: str, delay: float):
-            ctx = AgentCallContext(agent=None, method_name=method_name)
+        async def one(name):
+            async def body(ctx):
+                handles[name] = nemo_relay.scope.get_handle()
+                stacks[name] = nemo_relay.get_scope_stack()
+                if len(handles) == 2:
+                    both_entered.set()
+                await both_entered.wait()
+                assert nemo_relay.scope.get_handle().uuid == handles[name].uuid
+                return ctx
 
-            async def body(c):
-                import nooa.nemo_relay_middleware as nm
-
-                handles.append(nm._relay_context.get().handle)
-                await asyncio.sleep(delay)
-                c.result = method_name
-                return c
-
-            await nemo_relay_agent_call_middleware(ctx, body)
+            return await nemo_relay_agent_call_middleware(
+                AgentCallContext(agent=None, method_name=name), body
+            )
 
         with nemo_relay.scope.scope("parent-root", nemo_relay.ScopeType.Agent) as root:
-            import nooa.nemo_relay_middleware as nm
-
-            token = nm._relay_context.set(
-                nm._ScopeState(
-                    root, asyncio.current_task(), nemo_relay.capture_propagation_context()
-                )
-            )
-            try:
-                await asyncio.gather(one("left", 0.01), one("right", 0.03))
-            finally:
-                nm._relay_context.reset(token)
-
-        assert len(handles) == 2
-        # Both siblings parent off the shared root, not off each other.
-        assert {str(h.parent_uuid) for h in handles} == {str(root.uuid)}
-        assert handles[0].uuid != handles[1].uuid
+            original_stack = nemo_relay.get_scope_stack()
+            await asyncio.wait_for(asyncio.gather(one("left"), one("right")), 5)
+            assert nemo_relay.scope.get_handle().uuid == root.uuid
+            assert nemo_relay.get_scope_stack() is original_stack
+        assert {str(handle.parent_uuid) for handle in handles.values()} == {str(root.uuid)}
+        assert handles["left"].uuid != handles["right"].uuid
+        assert stacks["left"] is not stacks["right"]
 
     @pytest.mark.asyncio
     async def test_sequential_nesting_still_unwinds(self):

@@ -219,56 +219,74 @@ def decode_response(data, values):
 
 
 class NooaCodec:
-    """Derive native Relay observations from the typed response's public parts."""
+    """Derive native observations directly from NOOA's typed public fields."""
 
     def decode_response(self, response):
-        data = response
-        parts = data["output"]["parts"]
-        message: dict[str, Any] = {
-            "role": "assistant",
-            "content": "".join(part["text"] for part in parts if part.get("kind") == "text"),
-        }
-        reasoning = "".join(part["text"] for part in parts if part.get("kind") == "reasoning")
-        if reasoning:
-            message["reasoning_content"] = reasoning
+        import nemo_relay as relay  # type: ignore[import]
+
+        parts = response["output"]["parts"]
         calls = [
             {
                 "id": part["id"],
                 "type": "function",
-                "function": {"name": part["name"], "arguments": part["arguments"]},
+                "function": {
+                    "name": part["name"],
+                    "arguments": part["arguments"],
+                },
             }
             for part in parts
             if part.get("kind") == "tool_call"
         ]
-        if calls:
-            message["tool_calls"] = calls
-        completion = {
-            "model": data["model_name"],
-            "choices": [
-                {"index": 0, "finish_reason": "tool_calls" if calls else "stop", "message": message}
-            ],
-        }
-        usage = data.get("usage")
+        # Let Relay own JSON/free-form function-argument normalization. Its
+        # normalized call schema differs from NOOA's exact argument string.
+        call_response: Any = {"choices": [{"message": {"tool_calls": calls}}]}
+        normalized_calls = (
+            relay.codecs.OpenAIChatCodec().decode_response(call_response).tool_calls
+            if calls
+            else None
+        )
+        usage = response.get("usage")
+        normalized_usage = None
         if usage is not None:
-            counts = {
-                "prompt_tokens": usage.get("input_tokens"),
-                "completion_tokens": usage.get("output_tokens"),
-                "cache_creation_input_tokens": usage.get("cache_write_input_tokens"),
+            normalized_usage = {
+                target: usage[source]
+                for source, target in (
+                    ("input_tokens", "prompt_tokens"),
+                    ("output_tokens", "completion_tokens"),
+                    ("cached_input_tokens", "cache_read_tokens"),
+                )
+                if usage.get(source) is not None
             }
-            if usage.get("input_tokens") is not None and usage.get("output_tokens") is not None:
-                counts["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
-            if usage.get("cached_input_tokens") is not None:
-                counts["prompt_tokens_details"] = {"cached_tokens": usage["cached_input_tokens"]}
-            if usage.get("reasoning_tokens") is not None:
-                counts["completion_tokens_details"] = {
-                    "reasoning_tokens": usage["reasoning_tokens"]
+            written = usage.get("cache_write_input_tokens")
+            if written is not None:
+                # NOOA reports the count, not the provider's cache duration.
+                normalized_usage["cache_write_tokens"] = [{"count": written}]
+            input_tokens, output_tokens = usage.get("input_tokens"), usage.get("output_tokens")
+            if input_tokens is not None and output_tokens is not None:
+                normalized_usage["total_tokens"] = input_tokens + output_tokens
+            cached = usage.get("cached_input_tokens")
+            if input_tokens is not None and cached is not None and written is not None:
+                uncached = input_tokens - cached - written
+                if uncached >= 0:
+                    normalized_usage["uncached_input_tokens"] = uncached
+            cost = usage.get("cost_usd")
+            if cost is not None:
+                normalized_usage["cost"] = {
+                    "currency": "USD",
+                    "source": "provider_reported",
+                    "total": cost,
                 }
-            if usage.get("cost_usd") is not None:
-                counts["cost_usd"] = usage["cost_usd"]
-            completion["usage"] = {key: value for key, value in counts.items() if value is not None}
-        import nemo_relay as relay  # type: ignore[import]
-
-        return relay.codecs.OpenAIChatCodec().decode_response(completion)
+        return relay.AnnotatedLLMResponse(
+            model=response["model_name"],
+            message="".join(part["text"] for part in parts if part.get("kind") == "text"),
+            tool_calls=normalized_calls,
+            reasoning_parts=[
+                {"type": "text", "text": part["text"]}
+                for part in parts
+                if part.get("kind") == "reasoning"
+            ],
+            usage=normalized_usage,
+        )
 
 
 def encode_execution(result, values):
@@ -328,6 +346,23 @@ def tool_payload(result, values):
     limits = Limits(max_chars=effective(TruncationConfig).relay_tool_preview_chars)
     snapshot = capture(visible, limits)
     _, attributes = render_trace(snapshot, direction="output", max_chars=limits.max_chars)
+    rendered = (
+        render_output(snapshot, max_chars=limits.max_chars)
+        if isinstance(snapshot, Text)
+        else render_python(snapshot)
+    )
+    # Escape only the bounded rendering, then apply the shared text renderer
+    # again: native Unicode escaping and omission notices consume space too.
+    final_snapshot = capture(_bridge_json(rendered), limits)
+    _, final_attributes = render_trace(
+        final_snapshot, direction="output", max_chars=limits.max_chars
+    )
+    if final_attributes["nooa.output.preview.incomplete"]:
+        attributes["nooa.output.preview.incomplete"] = True
+        attributes["nooa.output.preview.reasons"] = sorted(
+            set(attributes.get("nooa.output.preview.reasons", ()))
+            | set(final_attributes.get("nooa.output.preview.reasons", ()))
+        )
     # A later sanitizer may replace the value without seeing the annotation.
     # Paths must not retain private mapping keys from the original value.
     if attributes.get("nooa.output.preview.incomplete"):
@@ -335,9 +370,7 @@ def tool_payload(result, values):
     return {
         **_bridge_json(attributes),
         "schema": "nemo.relay.tool_result@1",
-        "content": _bridge_json(
-            render_output(snapshot) if isinstance(snapshot, Text) else render_python(snapshot)
-        ),
+        "content": render_output(final_snapshot, max_chars=limits.max_chars),
         "result": encode_execution(result, values),
         "is_error": not result.success,
     }

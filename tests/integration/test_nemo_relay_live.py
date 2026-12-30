@@ -29,7 +29,7 @@ with hidden:
     from dotenv import dotenv_values
 
     from nooa._relay_codec import LocalValues
-    from nooa.llm import LLMResponse, Output, ToolCall, close_llm_connections, load_llm
+    from nooa.llm import LLMResponse, LLMUsage, Output, ToolCall, close_llm_connections, load_llm
     from nooa.llm.testing import fake_llm
     from nooa.nemo_relay_middleware import nemo_relay_scope
 
@@ -151,6 +151,45 @@ async def test_live_relay_nested_concurrent_atif(tmp_path, monkeypatch):
         async with nemo_relay_scope(agent, "nooa-live") as root:
             results = await asyncio.gather(agent.workflow(21), agent.workflow(7))
             assert results == [42, 14]
+            # Observe one real sequential workflow separately: concurrency may
+            # expose upstream ATIF placement limitations, not a NOOA repair job.
+            await relay.subscribers.flush_async()
+            sequential = relay.AtifExporter(
+                session_id="nooa-relay-sequential",
+                agent_name="LiveRelayAgent",
+                agent_version="test",
+            )
+            sequential.register("nooa-live-sequential")
+            try:
+                assert await agent.double(3) == 6
+                await relay.subscribers.flush_async()
+                sequential_trajectory = json.loads(sequential.export_json())
+            finally:
+                sequential.deregister("nooa-live-sequential")
+            sequential_output = tmp_path / "relay-live-sequential-atif.json"
+            sequential_output.write_text(json.dumps(sequential_trajectory, indent=2))
+            print(f"Sequential live ATIF: {sequential_output}")
+            sequential_observations = []
+            for step in sequential_trajectory["steps"]:
+                calls = {call["tool_call_id"] for call in step.get("tool_calls", [])}
+                issued = {
+                    part["id"]
+                    for part in step.get("extra", {})
+                    .get("llm_response", {})
+                    .get("output", {})
+                    .get("parts", [])
+                    if part["kind"] == "tool_call"
+                }
+                assert issued <= calls
+                for observation in step.get("observation", {}).get("results", []):
+                    if observation.get("source_call_id") is not None:
+                        assert observation["source_call_id"] in calls
+                    sequential_observations.append(observation)
+            assert len(sequential_observations) >= 2
+            assert any(
+                "6" in str(observation.get("content", ""))
+                for observation in sequential_observations
+            )
             original = await agent.preserve_object()
             assert original is agent.existing_value
             assert original.cycle[0] is original.cycle
@@ -204,8 +243,9 @@ async def test_live_relay_nested_concurrent_atif(tmp_path, monkeypatch):
                         )
                     ),
                     model_name="relay-replacement",
+                    usage=LLMUsage(input_tokens=0, output_tokens=0, cost_usd=0),
                 )
-                return response.model_dump(mode="json", include={"output", "model_name"})
+                return response.model_dump(mode="json", include={"output", "model_name", "usage"})
 
             remove_count = agent.event_manager.intercept("llm_call", count_provider)
             relay.intercepts.register_llm_execution("live-cache", 1, cached_response)
@@ -219,7 +259,25 @@ async def test_live_relay_nested_concurrent_atif(tmp_path, monkeypatch):
         await relay.subscribers.flush_async()
         from nooa.nemo_relay_middleware import export_nemo_relay_atif
 
+        native_trajectory = json.loads(exporter.export_json())
         trajectory = await export_nemo_relay_atif(exporter)
+        assert len(trajectory["steps"]) == len(native_trajectory["steps"])
+        for native_step, formatted_step in zip(
+            native_trajectory["steps"], trajectory["steps"], strict=True
+        ):
+            assert formatted_step["step_id"] == native_step["step_id"]
+            assert formatted_step.get("tool_calls") == native_step.get("tool_calls")
+            native_results = native_step.get("observation", {}).get("results", [])
+            formatted_results = formatted_step.get("observation", {}).get("results", [])
+            assert [result.get("source_call_id") for result in formatted_results] == [
+                result.get("source_call_id") for result in native_results
+            ]
+            for field in ("invocation", "ancestry", "tool_invocations", "tool_ancestry"):
+                assert formatted_step.get("extra", {}).get(field) == native_step.get(
+                    "extra", {}
+                ).get(field)
+            assert formatted_step.get("reasoning_content") == native_step.get("reasoning_content")
+            assert formatted_step.get("metrics") == native_step.get("metrics")
         output = tmp_path / "relay-live-atif.json"
         output.write_text(json.dumps(trajectory, indent=2))
         print(f"Live ATIF: {output}")
@@ -234,35 +292,25 @@ async def test_live_relay_nested_concurrent_atif(tmp_path, monkeypatch):
         ]
         assert len(model_steps) >= 4
         assert all(s["model_name"] == s["extra"]["llm_response"]["model_name"] for s in model_steps)
-        assert all(s["metrics"]["prompt_tokens"] > 0 for s in model_steps)
+        assert all(
+            s["metrics"]["prompt_tokens"] > 0
+            for s in model_steps
+            if s["model_name"] != "relay-replacement"
+        )
         assert all(isinstance(s["message"], str) for s in model_steps)
         assert not any('"assistant_message"' in s["message"] for s in model_steps)
-        observations = []
-        provider_ids = {
-            call["id"]
+        observations = [
+            observation
             for step in steps
-            for call in step.get("extra", {})
-            .get("llm_response", {})
-            .get("output", {})
-            .get("parts", [])
-            if call["kind"] == "tool_call"
-        }
-        host_calls = []
-        for step in steps:
-            calls = {c["tool_call_id"] for c in step.get("tool_calls", [])}
-            if step.get("metrics"):
-                response = step["extra"]["llm_response"]
-                issued = {c["id"] for c in response["output"]["parts"] if c["kind"] == "tool_call"}
-                # Relay also exports host-generated cells with synthetic IDs.
-                # Only provider-issued IDs establish which model chose a call.
-                assert calls & provider_ids == issued
-                host_calls.extend(calls - provider_ids)
-            for observation in step.get("observation", {}).get("results", []):
-                assert observation["source_call_id"] in calls
-                assert isinstance(observation["content"], str)
-                observations.append(observation)
+            for observation in step.get("observation", {}).get("results", [])
+        ]
         assert len(observations) >= 4
-        print(f"ATIF host-generated cells (ownership is upstream-defined): {len(host_calls)}")
+        assert all(isinstance(observation.get("content", ""), str) for observation in observations)
+        zero_steps = [step for step in steps if step.get("model_name") == "relay-replacement"]
+        assert zero_steps
+        assert all(step["metrics"]["prompt_tokens"] == 0 for step in zero_steps)
+        assert all(step["metrics"]["completion_tokens"] == 0 for step in zero_steps)
+        assert all(step["metrics"]["cost_usd"] == 0 for step in zero_steps)
         assert trajectory["final_metrics"]["total_prompt_tokens"] == sum(
             s["metrics"].get("prompt_tokens", 0) for s in model_steps
         )
