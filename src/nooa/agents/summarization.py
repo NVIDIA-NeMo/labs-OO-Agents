@@ -1031,6 +1031,7 @@ class TokenBudgetSummarizer(SummarizationAgent):
     @no_trace
     async def _validate_summary_response(self, ctx: Any, nxt: Any) -> Any:
         from nooa.events import Task
+        from nooa.llm import InvalidOutput
 
         tasks = [event.id for event in self.event_manager.values() if isinstance(event, Task)]
         if not tasks:
@@ -1040,6 +1041,9 @@ class TokenBudgetSummarizer(SummarizationAgent):
             ctx = await nxt(ctx)
         except Exception as exc:
             self._dispatch_error = exc
+            if isinstance(exc, InvalidOutput) and exc.partial is not None:
+                # Predict may consume this exception while validating or retrying.
+                self._last_state_response = exc.partial
             raise
         active_ids = {event.id for event in self.event_manager.values()}
         if not all(task_id in active_ids for task_id in tasks):
