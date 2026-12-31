@@ -62,6 +62,7 @@ class RuntimeServices(Protocol):
         *,
         tools: list[Any] | None = None,
         output_model: type | None = None,
+        assistant_prefill: str | None = None,
     ) -> tuple[Any, str]:
         """Build the request from context + events, call the LLM.
 
@@ -76,6 +77,7 @@ class RuntimeServices(Protocol):
         Args:
             tools: Optional list of ``nooa.llm.Tool``.
             output_model: Optional Pydantic model for structured output.
+            assistant_prefill: Exact text of the cut-off assistant turn to resume.
 
         Returns:
             Tuple of (LLMResponse, event_id) where:

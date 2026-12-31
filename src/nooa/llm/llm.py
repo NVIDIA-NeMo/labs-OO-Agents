@@ -22,7 +22,7 @@ from nooa.llm._history import apply_history_rule
 from nooa.llm._retry import raise_as_failure, send_with_retries, send_with_retries_sync
 from nooa.llm.adapter import LLMAdapter
 from nooa.llm.capabilities import Capabilities
-from nooa.llm.errors import BadRequest, InvalidOutput, ModelError
+from nooa.llm.errors import BadRequest, InvalidOutput, ModelError, PrefillRejected
 from nooa.llm.estimate import Part
 from nooa.llm.limiter import Limiter
 from nooa.llm.types import LLMRequest, LLMResponse, LLMUsage, Text, ToolCall, Turn
@@ -264,6 +264,11 @@ class LLM:
 
     def _prepare(self, request: LLMRequest) -> LLMRequest:
         """Check the request, then apply the history rule to a copy of it."""
+        # Middleware may have switched models since the cut-off.
+        if request.assistant_prefill and not getattr(
+            self._adapter, "supports_assistant_prefill", False
+        ):
+            raise PrefillRejected("This model cannot continue an assistant message")
         capabilities = self.capabilities
         if request.tools and not capabilities.tools:
             names = ", ".join(tool.name for tool in request.tools)

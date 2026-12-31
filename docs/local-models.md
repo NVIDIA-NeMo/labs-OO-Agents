@@ -93,6 +93,21 @@ models:
 To switch thinking per load instead, list `[off, on]` as reasoning levels
 with `reasoning_settings`; see [reasoning levels](reasoning-levels.md#levels-that-need-other-settings).
 
+## Continuing a cut-off CodeAct reply
+
+Set `assistant_prefill: true` alongside `base_url` on an `openai-chat` entry
+only if you have verified that the server and chat template honor both
+`continue_final_message: true` and `add_generation_prompt: false`. Some
+servers silently ignore these fields. The default is off, even on localhost.
+Keep these flags out of `extra_body`, which applies to every request.
+
+CodeAct then resumes visible text in the same assistant message. Text-only
+callbacks receive the joined answer. Each response keeps its own usage in
+history. A cut-off tool call or reasoning alone still gets user feedback.
+If the server rejects prefill with HTTP 400 or 422, CodeAct retries with
+feedback and disables prefill for that adapter. Context overflow still
+uses normal context recovery.
+
 ## Use it
 
 ```python

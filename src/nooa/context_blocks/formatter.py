@@ -456,6 +456,21 @@ def _build_messages(
         if not projection:
             continue
         flush_blocks()
+        # Keep one event (and usage record) per provider reply. Only the
+        # conversation joins adjacent fragments of the same open turn.
+        if (
+            _is_llm_response(block.event)
+            and block.event.metadata.get("continues_previous")
+            and messages
+        ):
+            previous = messages[-1].replay_message
+            if (
+                _is_llm_response(previous)
+                and previous.finish_reason == "length"
+                and previous.generation_id == block.event.generation_id
+            ):
+                content = (messages.pop().content or "") + (projection[0].content or "")
+                projection[0] = projection[0].model_copy(update={"content": content})
         messages.extend(projection)
     flush_blocks()
     return messages

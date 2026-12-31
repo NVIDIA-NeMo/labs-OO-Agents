@@ -68,6 +68,7 @@ from nooa.events import (
     TextOnlyReply,
 )
 from nooa.llm import OutputLimit, Tool, ToolCall
+from nooa.llm.errors import ContinuableOutputLimit, PrefillRejected
 from nooa.llm_types import LLMResponse
 from nooa.runtime.execution_namespace import (
     ExecutionNamespace,
@@ -194,7 +195,9 @@ class TextOnlyResponseContext:
     """Input passed to a CodeAct text-only response handler.
 
     ``CodeActStrategy`` creates this context only when the model returns no
-    tool call. The original response has already been preserved in history.
+    tool call. After assistant prefill, both content fields hold the joined text.
+    After a continuation nudge, ``response.metadata["output_continued"]`` means
+    the text may be only a suffix. The original replies stay in history.
     """
 
     response: LLMResponse
@@ -244,7 +247,7 @@ type TextOnlyResponseHandler = Callable[
 def return_text_as_result(context: TextOnlyResponseContext) -> TextOnlyResponseAction:
     """Opt-in handler that validates non-empty text (or ``None``) as the result.
 
-    A reply that finishes text cut off at the output-token limit is only the
+    A reply after a user nudge to continue cut-off text is only the
     tail of the answer (the earlier parts are in history, not joined), so it is
     not accepted: the model is asked to return the whole answer with
     ``return_result`` instead (CONTINUED_TEXT_NOTE).
@@ -511,8 +514,8 @@ class CodeActSession:
     error_count: int = 0
     result_error_count: int = 0  # invalid return_result values (max_result_retries or max_retries)
     consecutive_text_only: int = 0
-    length_recoveries: int = 0  # Cut-off (OutputLimit) replies nudged so far
-    # A cut-off text-only reply is being continued; the reply that finishes it is
+    length_recoveries: int = 0  # Cut-off replies retried so far
+    # A user nudge asked for the rest of a text reply. The reply that finishes it is
     # marked output_continued for the text-only handler (all parts stay in history).
     length_text_continued: bool = False
     session_locals: dict[str, Any] = field(default_factory=dict)
@@ -1169,6 +1172,8 @@ Standard Python builtins and agent instance (`self`) are available."""
         parent_generation_id = runtime.get_parent_generation_id()
         turn_number = 0
 
+        # Only a successful assistant prefill makes the next reply a verbatim suffix.
+        prefix = ""
         # CodeAct loop
         while not session.is_exhausted():
             turn_number += 1
@@ -1188,13 +1193,21 @@ Standard Python builtins and agent instance (`self`) are available."""
 
                 response = None
                 event_id = None
+                can_prefill = False
                 try:
-                    # generate() rebuilds the conversation from event_manager each call,
-                    # so events added in prior iterations change what the LLM sees.
-                    response, event_id = await runtime.generate(
-                        tools=tools,
-                    )
+                    if prefix:
+                        try:
+                            response, event_id = await runtime.generate(
+                                tools=tools, assistant_prefill=prefix
+                            )
+                        except PrefillRejected:
+                            prefix = ""
+                            session.length_text_continued = True
+                            runtime.event_manager.add(Feedback(content=LENGTH_CONTINUATION_NUDGE))
+                    if response is None:
+                        response, event_id = await runtime.generate(tools=tools)
                 except OutputLimit as e:
+                    can_prefill = isinstance(e, ContinuableOutputLimit)
                     # The reply was cut off; the runtime keeps its partial text
                     # in history. Handled with the cut-off replies below.
                     response = _cut_off_reply(e)
@@ -1230,23 +1243,32 @@ Standard Python builtins and agent instance (`self`) are available."""
                     # executed: ask for it again in smaller steps. Cut-off text
                     # or reasoning stays in history and the model continues it.
                     cut_off_call = bool(response.tool_calls)
-                    if cut_off_call:
-                        session.length_text_continued = False
-                    elif response.content.strip():
-                        session.length_text_continued = True
                     if (
                         session.length_recoveries < MAX_LENGTH_RECOVERIES
                         and not session.is_exhausted()
                     ):
                         session.length_recoveries += 1
                         session.record_iteration()
+                        if can_prefill and not cut_off_call and response.content.strip():
+                            prefix += response.content
+                            continue
+                        if cut_off_call:
+                            session.length_text_continued = False
+                        elif prefix or response.content.strip():
+                            session.length_text_continued = True
+                        prefix = ""
                         nudge = OUTPUT_LIMIT_NUDGE if cut_off_call else LENGTH_CONTINUATION_NUDGE
                         runtime.event_manager.add(Feedback(content=nudge))
                         continue
                     turn_state.is_final = True
                     raise OutputTokensExhausted(OUTPUT_TOKENS_EXHAUSTED_MESSAGE)
 
-                # A plain-text reply that finishes cut-off text is marked, so the
+                if prefix:
+                    if not response.tool_calls:
+                        response = response.replace_text(prefix + response.content)
+                    prefix = ""
+
+                # A plain-text reply after a continuation nudge is marked, so the
                 # text-only handler knows the earlier parts are in history (they
                 # are not joined). A tool call moves on: the text stays in history.
                 if session.length_text_continued:
