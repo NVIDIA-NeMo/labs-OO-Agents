@@ -1063,6 +1063,7 @@ class ActorRuntime:
             )
 
         async def _core_llm(ctx: LLMCallContext) -> LLMCallContext:
+            nonlocal continued
             # Record the system prompt (for the ATIF exporter) from the request
             # after middleware: what is recorded is what is sent.
             _record_system_prompt(
@@ -1088,19 +1089,27 @@ class ActorRuntime:
             assert ctx.client is not None and sent is not None
             if assistant_prefill and ctx.request.assistant_prefill != assistant_prefill:
                 raise PrefillRejected("Middleware changed the requested assistant prefill")
-            ctx.response = await ctx.client.acall(ctx.request)
+            is_continuation = bool(ctx.request.assistant_prefill)
+            try:
+                ctx.response = await ctx.client.acall(ctx.request)
+            except OutputLimit:
+                continued = is_continuation
+                raise
+            continued = is_continuation
             return ctx
 
         has_mw = bool(em._middleware.get("llm_call"))
         ctx: LLMCallContext | None = None
         sent: LLMRequest | None = None  # the request as built, before middleware
+        continued = False  # True only once the continuation request reaches the LLM
 
         async def _rebuild() -> None:
             nonlocal built
             built = await build()
 
         async def _call() -> LLMCallContext:
-            nonlocal ctx, sent
+            nonlocal ctx, sent, continued
+            continued = False
             sent = _request_for(built)
             ctx = LLMCallContext(
                 request=sent,
@@ -1147,7 +1156,7 @@ class ActorRuntime:
                     )
                     cut_off.finish_reason = "length"
                     cut_off.model_name = llm.model or cut_off.model_name
-                    if assistant_prefill:
+                    if continued:
                         cut_off.metadata["continues_previous"] = True
                     em.add(cut_off)
                 elif isinstance(_exc, Refused) and _exc.partial is not None:
@@ -1188,7 +1197,7 @@ class ActorRuntime:
         response.model_name = llm.model or response.model_name
         response.generation_id = current_generation_id or ""
         response.dynamic_context = built.dynamic_context
-        if assistant_prefill:
+        if continued:
             response.metadata["continues_previous"] = True
         _notify_llm_call(response=response)
         # Token usage is counted by the LLM itself (see nooa.llm.UsageCounter).

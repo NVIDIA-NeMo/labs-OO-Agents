@@ -8,8 +8,20 @@ pytest.importorskip("openai")
 
 from nooa import Agent, return_text_as_result, strategy
 from nooa.events import Feedback, LLMResponse, TextOnlyReply
-from nooa.llm import LLM, Capabilities, ContextExceeded, counting_usage
+from nooa.llm import (
+    LLM,
+    Capabilities,
+    ContextExceeded,
+    Output,
+    OutputLimit,
+    Text,
+    counting_usage,
+)
+from nooa.llm import (
+    LLMResponse as CoreLLMResponse,
+)
 from nooa.llm.adapters.openai_chat import OpenAIChatAdapter, OpenAIChatSettings
+from nooa.llm.errors import PrefillRejected
 from nooa.strategies.codeact import (
     LENGTH_CONTINUATION_NUDGE,
     OUTPUT_LIMIT_NUDGE,
@@ -195,3 +207,117 @@ async def test_explicit_cache_keeps_the_open_turn_as_plain_text():
     )
     assert await agent.task() == "start  end"
     _prefill(replay.bodies[1], "start  ")
+
+
+async def test_short_circuited_middleware_response_is_not_marked_as_continuation():
+    agent, replay = _agent(
+        completion("part 1 ", finish_reason="length"),
+        completion("next"),
+        assistant_prefill=True,
+    )
+
+    async def short_circuit(ctx, nxt):
+        if ctx.request.assistant_prefill:
+            ctx.response = CoreLLMResponse(
+                output=Output(parts=(Text(text="synthetic"),)), model_name="local"
+            )
+            return ctx
+        return await nxt(ctx)
+
+    agent.event_manager.intercept("llm_call", short_circuit)
+    await agent.task()
+    responses = _events(agent, LLMResponse)
+    assert [r.content for r in responses] == ["part 1 ", "synthetic"]
+    assert "continues_previous" not in responses[1].metadata
+
+    assert await agent.task() == "next"
+    assert len(replay.bodies) == 2
+    assistant_texts = [
+        m["content"]
+        for m in replay.bodies[-1]["messages"]
+        if m["role"] == "assistant" and m.get("content")
+    ]
+    assert assistant_texts == ["part 1 ", "synthetic"]
+
+
+async def test_short_circuited_middleware_cutoff_is_not_marked_as_continuation():
+    agent, replay = _agent(
+        completion("part 1 ", finish_reason="length"),
+        completion(None, tool_calls=[_return_call()]),
+        assistant_prefill=True,
+    )
+
+    async def short_circuit_cutoff(ctx, nxt):
+        if ctx.request.assistant_prefill:
+            raise OutputLimit(
+                "synthetic cut-off",
+                partial=CoreLLMResponse(
+                    output=Output(parts=(Text(text="synthetic partial"),)), model_name="local"
+                ),
+            )
+        return await nxt(ctx)
+
+    agent.event_manager.intercept("llm_call", short_circuit_cutoff)
+    assert await agent.task() == "ok"
+    responses = _events(agent, LLMResponse)
+    assert [r.content for r in responses[:2]] == ["part 1 ", "synthetic partial"]
+    assert "continues_previous" not in responses[1].metadata
+    assert "continues_previous" not in responses[2].metadata
+    assistant_texts = [
+        m["content"]
+        for m in replay.bodies[-1]["messages"]
+        if m["role"] == "assistant" and m.get("content")
+    ]
+    assert assistant_texts == ["part 1 ", "synthetic partial"]
+
+
+async def test_passthrough_middleware_marks_continuation_and_cutoff():
+    agent, _ = _agent(
+        completion("A", finish_reason="length"),
+        completion("B", finish_reason="length"),
+        completion("C"),
+        assistant_prefill=True,
+    )
+
+    async def passthrough(ctx, nxt):
+        return await nxt(ctx)
+
+    agent.event_manager.intercept("llm_call", passthrough)
+    assert await agent.task() == "ABC"
+    responses = _events(agent, LLMResponse)
+    assert [r.content for r in responses] == ["A", "B", "C"]
+    assert "continues_previous" not in responses[0].metadata
+    assert responses[1].metadata.get("continues_previous") is True
+    assert responses[2].metadata.get("continues_previous") is True
+
+
+async def test_middleware_catching_prefill_rejected_is_not_marked_as_continuation():
+    agent, replay = _agent(
+        completion("part 1 ", finish_reason="length"),
+        error(400, "unexpected continue_final_message"),
+        completion("next"),
+        assistant_prefill=True,
+    )
+
+    async def catch_rejection(ctx, nxt):
+        try:
+            return await nxt(ctx)
+        except PrefillRejected:
+            ctx.response = CoreLLMResponse(
+                output=Output(parts=(Text(text="fallback"),)), model_name="local"
+            )
+            return ctx
+
+    agent.event_manager.intercept("llm_call", catch_rejection)
+    await agent.task()
+    responses = _events(agent, LLMResponse)
+    assert [r.content for r in responses] == ["part 1 ", "fallback"]
+    assert "continues_previous" not in responses[1].metadata
+
+    assert await agent.task() == "next"
+    assistant_texts = [
+        m["content"]
+        for m in replay.bodies[-1]["messages"]
+        if m["role"] == "assistant" and m.get("content")
+    ]
+    assert assistant_texts == ["part 1 ", "fallback"]

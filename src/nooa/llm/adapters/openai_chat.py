@@ -310,6 +310,8 @@ _OWNED_FIELDS = frozenset(
         "max_tokens",
         "stream",
         "stream_options",
+        "continue_final_message",
+        "add_generation_prompt",
     }
     - {"extra_body"}
 )
@@ -527,7 +529,9 @@ class OpenAIChatAdapter(LLMAdapterBase):
                 body["tool_choice"] = "none"
         wrapped = False
         if request.output_type is not None:
-            wrapped = self._structured_output(request.output_type, body)
+            wrapped = self._structured_output(
+                request.output_type, body, assistant_prefill=request.assistant_prefill
+            )
         header = settings.cache_key_header
         if header is not None and header.lower() not in {
             name.lower() for name in settings.default_headers
@@ -535,7 +539,13 @@ class OpenAIChatAdapter(LLMAdapterBase):
             body["extra_headers"] = {header: self._cache_key(request)}
         return body, wrapped
 
-    def _structured_output(self, output_type: type[BaseModel], body: dict[str, Any]) -> bool:
+    def _structured_output(
+        self,
+        output_type: type[BaseModel],
+        body: dict[str, Any],
+        *,
+        assistant_prefill: str | None = None,
+    ) -> bool:
         """Ask for ``output_type`` in ``body``; whether its schema is wrapped in an object."""
         schema = output_type.model_json_schema()
         response_format = self.settings.response_format
@@ -553,6 +563,10 @@ class OpenAIChatAdapter(LLMAdapterBase):
                 },
             }
             return wrapped is not None
+        if assistant_prefill:
+            raise PrefillRejected(
+                "Assistant prefill with structured output requires json_schema response_format"
+            )
         if response_format == "json_object":
             body["response_format"] = {"type": "json_object"}
         add_user_text(body["messages"], json_instruction(schema))
