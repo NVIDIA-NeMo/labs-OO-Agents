@@ -646,7 +646,7 @@ class OpenAIChatAdapter(LLMAdapterBase):
             # the LLM class removes the calls, and reports a reply of calls only.
             return response
         parse_text = (
-            f"{request.assistant_prefill}{content}" if request.assistant_prefill else content
+            f"{request.assistant_prefill}{content or ''}" if request.assistant_prefill else content
         )
         parsed = _parse(request.output_type, parse_text, response, wrapped=wrapped)
         return response.model_copy(update={"parsed": parsed})

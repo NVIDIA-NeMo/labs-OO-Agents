@@ -1545,6 +1545,18 @@ def test_assistant_prefill_with_json_schema_keeps_assistant_last() -> None:
     assert response.parsed == Answer(city="Paris", population=2102650)
 
 
+def test_assistant_prefill_with_json_schema_handles_empty_none_suffix() -> None:
+    adapter, _ = make(completion(None), assistant_prefill=True, response_format="json_schema")
+    request = LLMRequest(
+        turns=[Input(parts=["Q"]), Output(parts=(Text(text=ANSWER),))],
+        output_type=Answer,
+        assistant_prefill=ANSWER,
+    )
+    response = adapter.send(request)
+    assert response.output.parts == ()
+    assert response.parsed == Answer(city="Paris", population=2102650)
+
+
 def test_extra_body_fields_of_their_own_are_sent() -> None:
     adapter, replay = make(extra_body={"top_k": 5})
     adapter.send(LLMRequest(turns=[Input(parts=["Q"])], tools=[LOOKUP], tool_use="must_not"))
