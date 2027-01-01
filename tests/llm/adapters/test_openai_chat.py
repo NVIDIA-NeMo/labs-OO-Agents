@@ -1525,21 +1525,24 @@ def test_assistant_prefill_with_structured_output_rejects_non_json_schema(
 
 
 def test_assistant_prefill_with_json_schema_keeps_assistant_last() -> None:
-    adapter, replay = make(
-        completion(ANSWER), assistant_prefill=True, response_format="json_schema"
-    )
     prefix = '{"city": "Par'
+    suffix = 'is", "population": 2102650}'
+    adapter, replay = make(
+        completion(suffix), assistant_prefill=True, response_format="json_schema"
+    )
     request = LLMRequest(
         turns=[Input(parts=["Q"]), Output(parts=(Text(text=prefix),))],
         output_type=Answer,
         assistant_prefill=prefix,
     )
-    adapter.send(request)
+    response = adapter.send(request)
     [body] = replay.bodies
     assert body["response_format"]["type"] == "json_schema"
     assert body["continue_final_message"] is True
     assert body["add_generation_prompt"] is False
     assert body["messages"][-1] == {"role": "assistant", "content": prefix}
+    assert response.output.parts == (Text(text=suffix),)
+    assert response.parsed == Answer(city="Paris", population=2102650)
 
 
 def test_extra_body_fields_of_their_own_are_sent() -> None:

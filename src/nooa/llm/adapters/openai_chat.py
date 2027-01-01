@@ -645,7 +645,10 @@ class OpenAIChatAdapter(LLMAdapterBase):
             # A turn that calls tools is not the answer yet. With "must_not"
             # the LLM class removes the calls, and reports a reply of calls only.
             return response
-        parsed = _parse(request.output_type, content, response, wrapped=wrapped)
+        parse_text = (
+            f"{request.assistant_prefill}{content}" if request.assistant_prefill else content
+        )
+        parsed = _parse(request.output_type, parse_text, response, wrapped=wrapped)
         return response.model_copy(update={"parsed": parsed})
 
     def _audio_parts(self, audio: Any) -> list[OutputPart]:
