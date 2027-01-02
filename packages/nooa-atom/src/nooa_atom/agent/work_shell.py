@@ -61,12 +61,14 @@ import contextlib
 import contextvars
 import functools
 import importlib.metadata
+import io
 import itertools
 import logging
 import math
 import os
 import shlex
 import signal
+import sys
 import tempfile
 import weakref
 from collections.abc import Callable
@@ -311,12 +313,75 @@ def _close_fds(fds: set[int]) -> None:
             os.close(fds.pop())
 
 
+_FIFO_EVENTS_UNRELIABLE = sys.platform == "darwin"
+"""macOS: kqueue (asyncio's default selector there) and poll report neither a single write of
+more than 8,192 bytes to a FIFO nor its end of file, so a FIFO must be read without them."""
+_POLL_SECONDS = (0.001, 0.05)
+"""``_PolledFifo``: how long to wait after an empty read, first and at most."""
+
+
+class _PolledFifo(asyncio.ReadTransport):
+    """Feeds a non-blocking FIFO to a ``StreamReader`` by trying to read it on a short timer."""
+
+    def __init__(self, pipe: io.FileIO, reader: asyncio.StreamReader) -> None:
+        super().__init__(extra={"pipe": pipe})
+        self._pipe = pipe
+        self._reader = reader
+        self._may_read = asyncio.Event()
+        self._may_read.set()
+        reader.set_transport(self)  # it pauses us while it holds more than twice its limit
+        self._task = asyncio.create_task(self._read())
+        # Not a `finally` in `_read`: a task cancelled before its first step never enters it.
+        self._task.add_done_callback(self._finish)
+
+    async def _read(self) -> None:
+        first, longest = _POLL_SECONDS
+        delay = first
+        try:
+            while True:
+                await self._may_read.wait()
+                try:
+                    chunk = os.read(self._pipe.fileno(), _CHUNK_BYTES)
+                except BlockingIOError:
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, longest)
+                    continue
+                if not chunk:
+                    break
+                self._reader.feed_data(chunk)
+                delay = first
+                await asyncio.sleep(0)  # let the reader take it
+        except OSError:
+            pass
+
+    def _finish(self, _task: asyncio.Task[None]) -> None:
+        self._reader.feed_eof()
+        self._pipe.close()
+
+    def pause_reading(self) -> None:
+        self._may_read.clear()
+
+    def resume_reading(self) -> None:
+        self._may_read.set()
+
+    def is_reading(self) -> bool:
+        return self._may_read.is_set() and not self.is_closing()
+
+    def is_closing(self) -> bool:
+        return self._pipe.closed or self._task.done()
+
+    def close(self) -> None:
+        self._task.cancel()
+
+
 async def _open_fifo(path: Path) -> tuple[asyncio.StreamReader, asyncio.BaseTransport, int]:
     """A FIFO read through asyncio; our own write end keeps it from ending before bash opens it."""
     os.mkfifo(path, 0o600)
     read_fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     write_fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
     reader = asyncio.StreamReader(limit=2**20)
+    if _FIFO_EVENTS_UNRELIABLE:
+        return reader, _PolledFifo(os.fdopen(read_fd, "rb", 0), reader), write_fd
     loop = asyncio.get_running_loop()
     transport, _ = await loop.connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(read_fd, "rb", 0)
