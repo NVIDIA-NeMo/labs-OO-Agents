@@ -62,6 +62,7 @@ from nooa.llm.errors import ContextExceeded, InvalidOutput, OutputLimit, Refused
 from nooa.llm.estimate import DEFAULT_TOKENS_PER_CHAR, estimate_text_tokens
 from nooa.llm.types import LLMRequest, Text
 from nooa.llm_types import LLMResponse, LLMUsage
+from nooa.runtime._context_observation import _archive_token, observe_context
 from nooa.runtime.cell_deadline import run_with_deadline
 from nooa.runtime.context_vars import (
     _current_event_format_var,
@@ -1003,6 +1004,7 @@ class ActorRuntime:
                 record_estimate=True,
             )
 
+        request_archive = _archive_token(self.event_manager)
         built = await build()
         # A limit a recovery learned earlier in this session (e.g. images): keep
         # this request under it. Recoveries see the events the view selected.
@@ -1124,6 +1126,15 @@ class ActorRuntime:
             )
             return True
 
+        # One logical boundary, before middleware and recovery retries.
+        # Synchronous diagnostic export is not model-call time.
+        observe_context(
+            em,
+            "request",
+            archive_token=request_archive,
+            generation_id=current_generation_id or "",
+            turn_number=_llm_event_meta["turn_number"],
+        )
         with _gen_hm.timer("time_llm_call"):
             _llm_observation.start()
             em.add(LLMCallStart(**_llm_event_meta), record=False)
