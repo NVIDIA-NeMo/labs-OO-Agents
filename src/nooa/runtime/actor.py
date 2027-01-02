@@ -58,7 +58,7 @@ from nooa.events import (
     LLMCallStart,
     SystemPrompt,
 )
-from nooa.llm.errors import ContextExceeded, InvalidOutput, OutputLimit, Refused
+from nooa.llm.errors import ContextExceeded, InvalidOutput, OutputLimit, PrefillRejected, Refused
 from nooa.llm.estimate import DEFAULT_TOKENS_PER_CHAR, estimate_text_tokens
 from nooa.llm.types import LLMRequest, Text
 from nooa.llm_types import LLMResponse, LLMUsage
@@ -941,6 +941,7 @@ class ActorRuntime:
         *,
         tools: "Sequence[Tool] | None" = None,
         output_model: type | None = None,
+        assistant_prefill: str | None = None,
     ) -> tuple[Any, str]:
         """Build the request from context + events, call the LLM (RuntimeServices protocol).
 
@@ -956,6 +957,7 @@ class ActorRuntime:
         Args:
             tools: Tools the model may call (``nooa.llm.Tool``).
             output_model: Optional Pydantic model for structured output.
+            assistant_prefill: Exact text of the cut-off assistant turn to resume.
 
         Returns:
             Tuple of (LLMResponse, event_id) where:
@@ -1057,9 +1059,11 @@ class ActorRuntime:
                 tools=call_tools,
                 output_type=output_model,
                 cache_key=getattr(self.agent, "_conversation_key", None),
+                assistant_prefill=assistant_prefill,
             )
 
         async def _core_llm(ctx: LLMCallContext) -> LLMCallContext:
+            nonlocal continued
             # Record the system prompt (for the ATIF exporter) from the request
             # after middleware: what is recorded is what is sent.
             _record_system_prompt(
@@ -1083,19 +1087,29 @@ class ActorRuntime:
                     context_stats=built.stats,
                 )
             assert ctx.client is not None and sent is not None
-            ctx.response = await ctx.client.acall(ctx.request)
+            if assistant_prefill and ctx.request.assistant_prefill != assistant_prefill:
+                raise PrefillRejected("Middleware changed the requested assistant prefill")
+            is_continuation = bool(ctx.request.assistant_prefill)
+            try:
+                ctx.response = await ctx.client.acall(ctx.request)
+            except OutputLimit:
+                continued = is_continuation
+                raise
+            continued = is_continuation
             return ctx
 
         has_mw = bool(em._middleware.get("llm_call"))
         ctx: LLMCallContext | None = None
         sent: LLMRequest | None = None  # the request as built, before middleware
+        continued = False  # True only once the continuation request reaches the LLM
 
         async def _rebuild() -> None:
             nonlocal built
             built = await build()
 
         async def _call() -> LLMCallContext:
-            nonlocal ctx, sent
+            nonlocal ctx, sent, continued
+            continued = False
             sent = _request_for(built)
             ctx = LLMCallContext(
                 request=sent,
@@ -1142,6 +1156,8 @@ class ActorRuntime:
                     )
                     cut_off.finish_reason = "length"
                     cut_off.model_name = llm.model or cut_off.model_name
+                    if continued:
+                        cut_off.metadata["continues_previous"] = True
                     em.add(cut_off)
                 elif isinstance(_exc, Refused) and _exc.partial is not None:
                     # A refused reply was still paid for: store it as a normal
@@ -1167,6 +1183,7 @@ class ActorRuntime:
                     em.add(invalid)
                 raise
             _emit_llm_end(success=True)
+        assert ctx is not None
         result = ctx.response
         if result is None:
             raise RuntimeError(
@@ -1180,6 +1197,8 @@ class ActorRuntime:
         response.model_name = llm.model or response.model_name
         response.generation_id = current_generation_id or ""
         response.dynamic_context = built.dynamic_context
+        if continued:
+            response.metadata["continues_previous"] = True
         _notify_llm_call(response=response)
         # Token usage is counted by the LLM itself (see nooa.llm.UsageCounter).
         usage = response.usage

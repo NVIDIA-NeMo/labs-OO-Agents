@@ -58,11 +58,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 import uuid
 from collections.abc import Mapping
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, cast
 
 import httpx
 import openai
@@ -105,10 +106,12 @@ from nooa.llm.errors import (
     CallTimeout,
     ConfigError,
     ContextExceeded,
+    ContinuableOutputLimit,
     MediaLimit,
     MediaRejected,
     ModelError,
     OutputLimit,
+    PrefillRejected,
     RateLimited,
     Refused,
     Transient,
@@ -223,6 +226,10 @@ class OpenAIChatSettings(StandardSettings, ChatRequestFields):
 
     model: str = Field(min_length=1, description="Model name the server knows")
     base_url: str = Field(default=_DEFAULT_BASE_URL, min_length=1)
+    assistant_prefill: bool = Field(
+        default=False,
+        description="Enable only on servers that honor continue_final_message and add_generation_prompt",
+    )
     api_key_env: str | None = Field(
         default="OPENAI_API_KEY",
         description="Environment variable holding the API key; None for servers without keys",
@@ -303,6 +310,8 @@ _OWNED_FIELDS = frozenset(
         "max_tokens",
         "stream",
         "stream_options",
+        "continue_final_message",
+        "add_generation_prompt",
     }
     - {"extra_body"}
 )
@@ -369,6 +378,7 @@ class OpenAIChatAdapter(LLMAdapterBase):
         }
         self.settings = settings
         self.capabilities = capabilities
+        self.supports_assistant_prefill = settings.assistant_prefill
         self._rejected = RejectedMedia()  # the attachments this model refused
         self.max_output_tokens = settings.max_output_tokens
         self._prompt_cache_key = settings.prompt_cache_key or uuid.uuid4().hex
@@ -417,7 +427,7 @@ class OpenAIChatAdapter(LLMAdapterBase):
         try:
             completion = self._sync_client.chat.completions.create(**body)
         except (openai.OpenAIError, httpx.HTTPError) as exc:
-            raise _failure(exc, request) from exc
+            raise self._request_failure(exc, request) from exc
         except ValueError as exc:  # a reply body the SDK could not decode
             raise _invalid_reply(exc) from exc
         return self._response(request, completion, wrapped)
@@ -429,10 +439,28 @@ class OpenAIChatAdapter(LLMAdapterBase):
         try:
             completion = await self._client.chat.completions.create(**body)
         except (openai.OpenAIError, httpx.HTTPError) as exc:
-            raise _failure(exc, request) from exc
+            raise self._request_failure(exc, request) from exc
         except ValueError as exc:  # a reply body the SDK could not decode
             raise _invalid_reply(exc) from exc
         return self._response(request, completion, wrapped)
+
+    def _request_failure(
+        self, exc: openai.OpenAIError | httpx.HTTPError, request: LLMRequest
+    ) -> ModelError:
+        failure = _failure(exc, request)
+        if (
+            request.assistant_prefill
+            and isinstance(exc, openai.APIStatusError)
+            and exc.status_code in (400, 422)
+            and not isinstance(failure, ContextExceeded)
+        ):
+            self.supports_assistant_prefill = False
+            logging.getLogger(__name__).warning(
+                "Assistant prefill rejected (HTTP %d), disabling it for this adapter",
+                exc.status_code,
+            )
+            return PrefillRejected(str(failure))
+        return failure
 
     # ---- request ----
 
@@ -443,7 +471,17 @@ class OpenAIChatAdapter(LLMAdapterBase):
         options = settings.prompt_cache_options
         explicit_cache = options is not None and options.mode == "explicit"
         marks: list[dict[str, Any]] = []
-        for turn in request.turns:
+        turns = request.turns
+        if request.assistant_prefill:
+            # Move the open turn past trailing instructions and cache hints.
+            # A new input or an edited prefix requires normal feedback instead.
+            i = len(turns) - 1
+            while i >= 0 and isinstance(turns[i], (Instructions, CacheBoundary)):
+                i -= 1
+            if not self.supports_assistant_prefill or i < 0 or not isinstance(turns[i], Output):
+                raise PrefillRejected("No trailing assistant turn to continue")
+            turns = (*turns[:i], *turns[i + 1 :], turns[i])
+        for turn in turns:
             if isinstance(turn, Instructions):
                 messages.append({"role": settings.instruction_role, "content": turn.text})
             elif isinstance(turn, Input):
@@ -463,6 +501,18 @@ class OpenAIChatAdapter(LLMAdapterBase):
             "messages": messages,
             **request_fields(settings, ChatRequestFields),
         }
+        if request.assistant_prefill:
+            if (
+                not messages
+                or messages[-1]["role"] != "assistant"
+                or messages[-1].get("content") != request.assistant_prefill
+                or messages[-1].get("tool_calls")
+            ):
+                raise PrefillRejected("Expected the exact cut-off assistant text")
+            merge_fields(
+                body,
+                {"extra_body": {"continue_final_message": True, "add_generation_prompt": False}},
+            )
         level = settings.reasoning_level
         merge_fields(
             body,
@@ -479,7 +529,9 @@ class OpenAIChatAdapter(LLMAdapterBase):
                 body["tool_choice"] = "none"
         wrapped = False
         if request.output_type is not None:
-            wrapped = self._structured_output(request.output_type, body)
+            wrapped = self._structured_output(
+                request.output_type, body, assistant_prefill=request.assistant_prefill
+            )
         header = settings.cache_key_header
         if header is not None and header.lower() not in {
             name.lower() for name in settings.default_headers
@@ -487,7 +539,13 @@ class OpenAIChatAdapter(LLMAdapterBase):
             body["extra_headers"] = {header: self._cache_key(request)}
         return body, wrapped
 
-    def _structured_output(self, output_type: type[BaseModel], body: dict[str, Any]) -> bool:
+    def _structured_output(
+        self,
+        output_type: type[BaseModel],
+        body: dict[str, Any],
+        *,
+        assistant_prefill: str | None = None,
+    ) -> bool:
         """Ask for ``output_type`` in ``body``; whether its schema is wrapped in an object."""
         schema = output_type.model_json_schema()
         response_format = self.settings.response_format
@@ -505,6 +563,10 @@ class OpenAIChatAdapter(LLMAdapterBase):
                 },
             }
             return wrapped is not None
+        if assistant_prefill:
+            raise PrefillRejected(
+                "Assistant prefill with structured output requires json_schema response_format"
+            )
         if response_format == "json_object":
             body["response_format"] = {"type": "json_object"}
         add_user_text(body["messages"], json_instruction(schema))
@@ -556,7 +618,14 @@ class OpenAIChatAdapter(LLMAdapterBase):
             model_name=completion.model or self.settings.model,
         )
         if reason == "length":
-            raise OutputLimit(
+            limit = OutputLimit
+            if (
+                self.supports_assistant_prefill
+                and content
+                and not (message.tool_calls or images or message.audio)
+            ):
+                limit = ContinuableOutputLimit
+            raise limit(
                 f"{ADAPTER_NAME}: the reply was cut off at the reply ceiling", partial=response
             )
         if reason == "content_filter":
@@ -576,7 +645,10 @@ class OpenAIChatAdapter(LLMAdapterBase):
             # A turn that calls tools is not the answer yet. With "must_not"
             # the LLM class removes the calls, and reports a reply of calls only.
             return response
-        parsed = _parse(request.output_type, content, response, wrapped=wrapped)
+        parse_text = (
+            f"{request.assistant_prefill}{content or ''}" if request.assistant_prefill else content
+        )
+        parsed = _parse(request.output_type, parse_text, response, wrapped=wrapped)
         return response.model_copy(update={"parsed": parsed})
 
     def _audio_parts(self, audio: Any) -> list[OutputPart]:
@@ -757,12 +829,12 @@ def _assistant_message(turn: Output, now: float) -> dict[str, Any] | None:
                 "function": {"name": part.name, "arguments": part.arguments},
             }
             if isinstance(part.native, Mapping):
-                call = {**json_containers(part.native), **call}
+                call = {**cast(dict[str, Any], json_containers(part.native)), **call}
             calls.append(call)
     message: dict[str, Any] = {}
     for part in turn.parts:
         if isinstance(part, Reasoning) and isinstance(part.native, Mapping):
-            message.update(json_containers(part.native))
+            message.update(cast(dict[str, Any], json_containers(part.native)))
     if not text and not calls and audio_id is None and not message:
         return None  # it held only reasoning without the server's fields to send back
     message.update({"role": "assistant", "content": text or None})
@@ -796,7 +868,8 @@ def _mark_cache_breakpoint(messages: list[dict[str, Any]]) -> dict[str, Any] | N
     for message in reversed(messages):
         content = message.get("content")
         if isinstance(content, str) and content:
-            content = message["content"] = [{"type": "text", "text": content}]
+            text_part: dict[str, Any] = {"type": "text", "text": content}
+            content = message["content"] = [text_part]
         if not isinstance(content, list):
             continue
         for part in reversed(content):

@@ -387,6 +387,8 @@ class LLMRequest(BaseModel):
     tool_use: Literal["may", "must_not"] = "may"
     output_type: type[BaseModel] | None = None
     cache_key: str | None = Field(default=None, min_length=1)
+    # Exact visible prefix expected in history. Never infer continuation from role alone.
+    assistant_prefill: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def _check_tools(self) -> LLMRequest:

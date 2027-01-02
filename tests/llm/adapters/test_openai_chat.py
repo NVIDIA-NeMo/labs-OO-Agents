@@ -51,6 +51,7 @@ from nooa.llm.adapters.openai_chat import (
     _strict_schema,
     connection_options,
 )
+from nooa.llm.errors import PrefillRejected
 from nooa.media import Audio, File, Image, Video
 from tests.llm.adapters.openai_chat_test_helpers import (
     ERRORS,
@@ -258,7 +259,10 @@ def test_a_level_or_ceiling_the_model_does_not_have_fails_at_construction() -> N
             make(capabilities=caps, **settings)
 
 
-@pytest.mark.parametrize("field", ["model", "functions", "function_call"])
+@pytest.mark.parametrize(
+    "field",
+    ["model", "functions", "function_call", "continue_final_message", "add_generation_prompt"],
+)
 def test_extra_body_of_a_reasoning_level_cannot_set_a_field_the_adapter_sets(field: str) -> None:
     with pytest.raises(ConfigError, match=field):
         make(
@@ -1483,11 +1487,74 @@ def test_an_output_of_only_reasoning_with_native_data_goes_back() -> None:
 
 
 @pytest.mark.parametrize(
-    "field", ["model", "messages", "tool_choice", "functions", "function_call", "store", "stream"]
+    "field",
+    [
+        "model",
+        "messages",
+        "tool_choice",
+        "functions",
+        "function_call",
+        "store",
+        "stream",
+        "continue_final_message",
+        "add_generation_prompt",
+    ],
 )
 def test_extra_body_cannot_set_a_field_the_adapter_sets(field: str) -> None:
     with pytest.raises(ConfigError, match=f"extra_body can't set {field}"):
         make(extra_body={field: "x", "top_k": 5})
+
+
+@pytest.mark.parametrize("response_format", ["json_object", None])
+def test_assistant_prefill_with_structured_output_rejects_non_json_schema(
+    response_format: Literal["json_object"] | None,
+) -> None:
+    adapter, replay = make(
+        completion(ANSWER), assistant_prefill=True, response_format=response_format
+    )
+    prefix = '{"city": "Par'
+    request = LLMRequest(
+        turns=[Input(parts=["Q"]), Output(parts=(Text(text=prefix),))],
+        output_type=Answer,
+        assistant_prefill=prefix,
+    )
+    with pytest.raises(PrefillRejected, match="json_schema"):
+        adapter.send(request)
+    assert replay.bodies == []
+    assert adapter.supports_assistant_prefill is True
+
+
+def test_assistant_prefill_with_json_schema_keeps_assistant_last() -> None:
+    prefix = '{"city": "Par'
+    suffix = 'is", "population": 2102650}'
+    adapter, replay = make(
+        completion(suffix), assistant_prefill=True, response_format="json_schema"
+    )
+    request = LLMRequest(
+        turns=[Input(parts=["Q"]), Output(parts=(Text(text=prefix),))],
+        output_type=Answer,
+        assistant_prefill=prefix,
+    )
+    response = adapter.send(request)
+    [body] = replay.bodies
+    assert body["response_format"]["type"] == "json_schema"
+    assert body["continue_final_message"] is True
+    assert body["add_generation_prompt"] is False
+    assert body["messages"][-1] == {"role": "assistant", "content": prefix}
+    assert response.output.parts == (Text(text=suffix),)
+    assert response.parsed == Answer(city="Paris", population=2102650)
+
+
+def test_assistant_prefill_with_json_schema_handles_empty_none_suffix() -> None:
+    adapter, _ = make(completion(None), assistant_prefill=True, response_format="json_schema")
+    request = LLMRequest(
+        turns=[Input(parts=["Q"]), Output(parts=(Text(text=ANSWER),))],
+        output_type=Answer,
+        assistant_prefill=ANSWER,
+    )
+    response = adapter.send(request)
+    assert response.output.parts == ()
+    assert response.parsed == Answer(city="Paris", population=2102650)
 
 
 def test_extra_body_fields_of_their_own_are_sent() -> None:

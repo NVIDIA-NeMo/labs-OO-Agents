@@ -184,6 +184,10 @@ class OutputLimit(ModelError):
         return (_rebuild_with, (type(self), self.message, _state(self)))
 
 
+class ContinuableOutputLimit(OutputLimit):
+    """The adapter can resume this partial reply with assistant prefill."""
+
+
 class Refused(ModelError):
     """The provider declined to answer this content.
 
@@ -245,6 +249,10 @@ class InvalidOutput(ModelError):
 
 class BadRequest(ModelError):
     """The provider rejected the request, or the call failed in an unexpected way."""
+
+
+class PrefillRejected(BadRequest):
+    """The caller should retry with a normal user turn instead of assistant prefill."""
 
 
 class AuthError(ModelError):
