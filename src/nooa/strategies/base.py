@@ -8,7 +8,7 @@ RuntimeServices Protocol - what strategies can use from the runtime.
 
 import inspect
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from nooa.metaclass import AgentMeta
 
@@ -251,6 +251,13 @@ class GenerationStrategy(ABC, metaclass=AgentMeta):
         def analyze(self, data: str) -> dict:
             '''Analyze data.'''
     """
+
+    #: Whether this strategy finishes each result through
+    #: ``nooa.strategy_validation.finish_result`` (postconditions, then the
+    #: semantic return check). A method with a semantic return type
+    #: (``nooa.semantic.SemanticType``) needs such a strategy; any other raises
+    #: ``SemanticCheckConfigError`` when the two meet.
+    runs_postconditions: ClassVar[bool] = False
 
     @property
     def uses_decision_model(self) -> bool:

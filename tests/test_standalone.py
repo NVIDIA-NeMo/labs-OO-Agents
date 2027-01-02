@@ -253,6 +253,17 @@ async def classify(text: str) -> str:
         with pytest.raises(RuntimeError, match="No LLM for standalone function"):
             await fn("test")
 
+    @pytest.mark.asyncio
+    async def test_call_site_llm_without_parent_agent(self) -> None:
+        @strategy(PredictStrategy())
+        async def fn(x: str) -> str:
+            """Process {x}."""
+            ...
+
+        fake = fake_llm('{"value": "called"}')
+        assert await fn("test", llm=fake) == "called"
+        assert len(fake.requests) == 1
+
     def test_stacked_decorators_raise_valueerror(self) -> None:
         with pytest.raises(ValueError, match="Cannot stack multiple @strategy"):
 

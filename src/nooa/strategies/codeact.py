@@ -32,6 +32,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    ClassVar,
     Literal,
     get_args,
     get_origin,
@@ -95,7 +96,7 @@ from nooa.strategies.loop_guard import LoopGuard, action_fingerprint, mentions_r
 from nooa.strategies.template import TemplateStrategy
 from nooa.strategy_validation import (
     InvariantError,
-    run_postconditions,
+    finish_result,
     run_preconditions,
 )
 
@@ -677,6 +678,8 @@ class CodeActStrategy(CompositeStrategy):
             '''Summarize the text.'''
             ...
     """
+
+    runs_postconditions: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -1324,7 +1327,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                         # telemetry or passed to its string-only API.
                         result_preview = action.value if isinstance(action.value, str) else None
                         get_harness_metrics().stop_to_return_result(result_preview)
-                        validated, validation_error = self._handle_return_result(
+                        validated, validation_error = await self._handle_return_result(
                             runtime,
                             {"result": action.value},
                             return_type,
@@ -1642,6 +1645,22 @@ Standard Python builtins and agent instance (`self`) are available."""
         return _ToolCallsResult()
 
     @staticmethod
+    def _record_cancelled_tool_call(runtime: RuntimeServices, event_id: str) -> None:
+        """Give a cancelled tool call that has no result yet a CANCELLED result."""
+        manager = runtime.event_manager
+        event = manager.get(event_id)
+        if not isinstance(event, ToolCallEvent) or event.result is not None:
+            return  # History was cleared, or the call already has its receipt.
+        manager.update(
+            event_id,
+            result=ToolResult(
+                tool_call_id=event.tool_call_id,
+                content="Tool call cancelled.",
+                result_status=ResultStatus.CANCELLED,
+            ),
+        )
+
+    @staticmethod
     def _record_tool_call_failure(runtime: RuntimeServices, event_id: str, exc: Exception) -> None:
         """Record an escaping error without rewriting a visible cell receipt."""
         manager = runtime.event_manager
@@ -1953,6 +1972,15 @@ Standard Python builtins and agent instance (`self`) are available."""
             raise
         except GenerationError:
             raise  # The exhausted call already recorded its result.
+        except asyncio.CancelledError:
+            # A cancel before the call wrote any result (e.g. while a provider
+            # return_result awaits a postcondition) must not leave result=None,
+            # which breaks the next render. A cell's RUNNING receipt is kept.
+            try:
+                self._record_cancelled_tool_call(runtime, event.id)
+            except Exception:
+                logger.exception("Could not record cancelled tool call %s", tool_call.id)
+            raise
         except Exception as exc:
             try:
                 self._record_tool_call_failure(runtime, event.id, exc)
@@ -2013,7 +2041,7 @@ Standard Python builtins and agent instance (`self`) are available."""
                 args = alias
                 get_harness_metrics().return_result_tool_alias()
             try:
-                validated, error_msg = self._handle_return_result(
+                validated, error_msg = await self._handle_return_result(
                     runtime,
                     args,
                     return_type,
@@ -2257,7 +2285,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             # again: a validator that changes the value would apply twice.
             finish = ({"result": fit[0]}, "return")
         if finish is not None:
-            return self._finish_cell(
+            return await self._finish_cell(
                 runtime,
                 result,
                 code,
@@ -2320,7 +2348,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             return None
         return (validated,) if fits else None
 
-    def _finish_cell(
+    async def _finish_cell(
         self,
         runtime: RuntimeServices,
         result: Any,
@@ -2351,14 +2379,14 @@ Standard Python builtins and agent instance (`self`) are available."""
         args, label = finish
         exhausted: GenerationError | None = None
         try:
-            validated, validation_error = self._handle_return_result(
+            validated, validation_error = await self._handle_return_result(
                 runtime, args, return_type, session, call, prevalidated=label == "return"
             )
         except GenerationError as error:  # record the cell's output, then raise
             validated, validation_error, exhausted = None, str(error), error
         except asyncio.CancelledError:
-            # A cancel while the value is checked (a postcondition) ends the
-            # call: the cell ran, so its output is kept, as for a cell cancelled
+            # A cancel while the value is checked (an awaited postcondition or
+            # semantic return check) ends the call: the cell ran, so its output is kept, as for a cell cancelled
             # while it runs (``_record_cancelled_cell``). The cell ran to its
             # end, so its output is the whole result; the receipt is not
             # rewritten. ``_execute_code`` has returned, so it records nothing.
@@ -2470,7 +2498,7 @@ Standard Python builtins and agent instance (`self`) are available."""
             )
         )
 
-    def _handle_return_result(
+    async def _handle_return_result(
         self,
         runtime: RuntimeServices,
         args: dict[str, Any],
@@ -2536,8 +2564,10 @@ Standard Python builtins and agent instance (`self`) are available."""
                         f"Call return_result() with no arguments."
                     )
                     return (None, error_msg)
-                run_postconditions(runtime.agent, None, call, self.config.postconditions)
-                return (None, None)  # Success - return None
+                validated = await finish_result(
+                    runtime.agent, None, call, self.config.postconditions
+                )
+                return (validated, None)
 
             if prevalidated:
                 # A cell's `return x`: the value was validated to decide that
@@ -2635,12 +2665,15 @@ Standard Python builtins and agent instance (`self`) are available."""
                             f"then call return_result(variable) from within the code."
                         )
 
-            # Method-local postconditions: deterministic invariants declared on
-            # the strategy config that Pydantic return-type validation can't
-            # express (e.g. live agent state). An ``InvariantError`` is caught by
-            # the handler below and routed as model-correctable retry feedback;
-            # any other exception surfaces as an infrastructure error.
-            run_postconditions(runtime.agent, validated, call, self.config.postconditions)
+            # Method postconditions, then the semantic return check (always,
+            # last): sync or async, possibly LLM-backed checks Pydantic can't
+            # express. One may return a replacement value, which is then the
+            # value. An ``InvariantError`` is caught by the handler below and
+            # routed as model-correctable retry feedback; any other exception
+            # surfaces as an infrastructure error.
+            validated = await finish_result(
+                runtime.agent, validated, call, self.config.postconditions
+            )
 
             return (validated, None)
 

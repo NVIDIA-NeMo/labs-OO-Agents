@@ -159,10 +159,13 @@ class CodeActConfig(BaseModel):
     loop_guard: LoopGuardConfig | None = None
     restrictions: RestrictionsConfig = RestrictionsConfig()
 
-    # Method-local deterministic validators (see nooa.strategy_validation).
-    # ``preconditions`` run before generation (fail-fast); ``postconditions`` run
-    # after return-type validation and raise ``InvariantError`` for a
-    # model-correctable retry. Attach per-method via the strategy config, e.g.
+    # Method-local conditions (see nooa.strategy_validation). ``preconditions``
+    # run before generation (fail-fast). ``postconditions`` run after
+    # return-type validation; they may be async or LLM-backed, may return a
+    # replacement value, and raise ``InvariantError`` for a model-correctable
+    # retry. The semantic return check (``nooa.semantic.check_return_type``)
+    # always runs after them and cannot be configured away. Attach per-method
+    # via the strategy config, e.g.
     # ``@strategy(CodeActStrategy(config=CodeActConfig(postconditions=[fn])))``.
     preconditions: Sequence[MethodPrecondition] = ()
     postconditions: Sequence[MethodPostcondition] = ()
@@ -224,9 +227,9 @@ class PredictConfig(BaseModel):
     def _reject_sampling(cls, value: Any) -> Any:
         return _reject_sampling_keys("PredictConfig", value)
 
-    # Method-local deterministic validators (see nooa.strategy_validation);
-    # currently consumed by the CodeAct strategy (Predict wiring lands with the
-    # full validator MR, !444).
+    # Postconditions run after response validation, inside the Predict retry
+    # loop, followed by the semantic return check, which always runs.
+    # Preconditions are reserved here and are not consumed by Predict.
     preconditions: Sequence[MethodPrecondition] = ()
     postconditions: Sequence[MethodPostcondition] = ()
 

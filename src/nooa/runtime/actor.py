@@ -2393,6 +2393,10 @@ class ActorRuntime:
         from nooa.strategies import get_default_strategy
 
         strategy = call_strategy or decorator_strategy or get_default_strategy()
+        # A default or call-site strategy meets the method only here.
+        from nooa.semantic import require_semantic_support
+
+        require_semantic_support(strategy, base_method, at_call=True)
         uses_decision_model = bool(
             isinstance(strategy, GenerationStrategyABC) and strategy.uses_decision_model
         )

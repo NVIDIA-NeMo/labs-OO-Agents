@@ -31,7 +31,8 @@ Two layers of bounds:
    ``trace_code_preview_chars`` (code in trace previews),
    ``trace_event_text_chars`` (event text in trace span events),
    ``summary_failure_argument_chars`` and ``summary_failure_message_chars``
-   (tool arguments and exception/failure messages in ``SummaryFailed`` records);
+   (tool arguments and exception/failure messages in ``SummaryFailed`` records),
+   ``semantic_unit_chars`` (each sentence a ``GroundedText`` rejection quotes);
    in ``capture``: ``max_shell_output`` (shell command results).
 
 Read the config in force with ``nooa.config.effective(TruncationConfig)``, when
@@ -341,6 +342,14 @@ class TruncationConfig(BaseModel):
             )
         ),
     ] = 2_000
+    semantic_unit_chars: int = Field(
+        default=200,
+        gt=0,
+        description=(
+            "Most characters of each unsupported sentence a GroundedText rejection "
+            "quotes, excluding the cut notice"
+        ),
+    )
     capture: CaptureConfig = CaptureConfig()
     media_capture: MediaCaptureConfig = MediaCaptureConfig()
     # Generous: rendered every turn, especially PythonOutput.value (the LLM

@@ -121,6 +121,12 @@ def create_agent_method_wrapper(
     #   @no_trace @strategy  (no_trace outer — updates _tracing_enabled after creation)
     _tracing_enabled = [needs_tracing]
 
+    if needs_generation and strategy is not None:
+        # A semantic return type needs a strategy that runs its check.
+        from nooa.semantic import require_semantic_support
+
+        require_semantic_support(strategy, original_func)
+
     @wraps(original_func)
     async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         """Unified wrapper for agent methods."""
