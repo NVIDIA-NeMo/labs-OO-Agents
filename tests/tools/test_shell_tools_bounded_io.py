@@ -388,6 +388,9 @@ async def test_search_after_a_break_grep_does_not_count_has_no_matches(sh, tmp_p
 
     assert result.stdout.split() == ["2:target", "3:target"]
     assert result.matches is None
+    assert "No edit anchors: line 2 of module.py" in result.stderr
+    assert result.stderr_text.head == result.stderr  # terminal cards show the note too
+    assert "read()" in result.stderr
 
 
 @pytest.mark.skipif(

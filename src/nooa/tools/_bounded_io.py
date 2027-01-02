@@ -203,7 +203,9 @@ def read_specific_lines(
     return found
 
 
-def read_whole_file_checked(path: Path, max_bytes: int, *, hint: str, opener=None) -> str:
+def read_whole_file_checked(
+    path: Path, max_bytes: int, *, hint: str, newline: str | None = None, opener=None
+) -> str:
     """Read an entire file, refusing above ``max_bytes``.
 
     The file is opened once and read through that descriptor, at most
@@ -213,7 +215,8 @@ def read_whole_file_checked(path: Path, max_bytes: int, *, hint: str, opener=Non
     already shows to be too large is refused before any data is read.
 
     Decoding matches ``Path.read_text(encoding="utf-8")``: UTF-8 regardless of
-    locale, and universal newlines.
+    locale, and universal newlines unless ``newline`` says otherwise (as for
+    :func:`open`; ``""`` keeps ``\\r\\n`` and ``\\r`` as they are).
 
     Raises:
         FileTooLargeError: The file is larger than ``max_bytes``.
@@ -230,4 +233,4 @@ def read_whole_file_checked(path: Path, max_bytes: int, *, hint: str, opener=Non
         raise FileTooLargeError(
             path, len(data), max_bytes, hint, f"is over the {max_bytes:,}-byte limit"
         )
-    return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
+    return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", newline=newline).read()

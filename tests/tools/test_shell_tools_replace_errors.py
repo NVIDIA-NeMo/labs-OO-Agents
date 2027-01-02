@@ -101,7 +101,7 @@ async def test_ambiguous_replace_reports_nonoverlapping_character_positions(
     ["\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"],
 )
 async def test_ambiguous_replace_line_numbers_agree_with_read(shell, tmp_path, separator):
-    # read_text() normalizes CR and CRLF, as both read() and replace() always did.
+    # read() and replace() both locate text in the CR/CRLF-normalized form of the file.
     content = f"before{separator}λ hit{separator}β hit{separator}after{separator}"
     message = await ambiguous_error(shell, tmp_path, content, "hit")
     assert headers(message) == ["lines 2-2 (2:3-2:5)", "lines 3-3 (3:3-3:5)"]

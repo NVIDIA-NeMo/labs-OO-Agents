@@ -528,10 +528,18 @@ class ShellTools(Skill):
             if mpath not in file_cache:
                 resolved = (self.cwd / mpath).resolve()
                 try:
-                    lines = resolved.read_text(encoding="utf-8").splitlines(keepends=True)
-                    file_cache[mpath] = (resolved, lines)
+                    with open(resolved, encoding="utf-8", newline="") as stream:
+                        parts = stream.read().splitlines(keepends=True)
                 except (OSError, UnicodeDecodeError):
                     return None
+                # grep/rg end a line only at \n, a Match also at \f, a lone \r and
+                # others. From the first such break on, the line numbers differ.
+                same = next(
+                    (i for i, part in enumerate(parts[:-1]) if not part.endswith("\n")),
+                    len(parts),
+                )
+                lines = [p.replace("\r\n", "\n").replace("\r", "\n") for p in parts[:same]]
+                file_cache[mpath] = (resolved, lines)
             resolved, lines = file_cache[mpath]
             if not (1 <= line_no <= len(lines)):
                 return None

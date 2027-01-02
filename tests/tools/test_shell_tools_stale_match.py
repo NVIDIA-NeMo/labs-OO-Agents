@@ -101,9 +101,8 @@ async def test_valid_producers_and_line_endings(shell, tmp_path, producer, endin
         anchor = result.matches[0]
     assert anchor.text == "captured" + ("\n" if ending else "")
     result = await shell.replace(anchor, "replacement")
-    expected = b"replacement" + (b"\n" if ending else b"")
-    assert path.read_bytes() == expected  # existing write normalization is unchanged
-    assert result.new_text.encode() == expected
+    assert path.read_bytes() == b"replacement" + ending
+    assert result.new_text == "replacement" + ("\n" if ending else "")
 
 
 @pytest.mark.parametrize(

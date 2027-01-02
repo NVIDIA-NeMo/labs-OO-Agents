@@ -37,6 +37,7 @@ import math
 import re
 import shlex
 import time
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -68,7 +69,9 @@ class FileWrite:
 
     ``new_text`` is the text as it was actually written, after any
     normalization the write applied. Observers report from it so what they
-    record matches what landed on disk. It is deliberately left out of
+    record matches what landed on disk. The one difference is line endings:
+    ``replace()`` writes the file's own, while ``new_text`` keeps the ``\\n`` of
+    ``Match.text`` so the two can be compared. It is deliberately left out of
     ``__str__`` — the agent already knows the text it asked for.
     """
 
@@ -422,6 +425,44 @@ def _replace_diagnostic_excerpt(
         + text
         + (" ..." if right < end else "")
     )
+
+
+class _UncountedLineBreakError(ValueError):
+    """A search hit whose line number means another line in a Match."""
+
+
+def _normalize_newlines(raw: str) -> str:
+    """``raw`` as universal-newline reading returns it, the form ``Match.text`` uses."""
+    return raw.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _line_ending(raw: str) -> str | None:
+    """The most common line ending in ``raw`` (the first one on a tie), or None."""
+    endings = Counter(re.findall(r"\r\n|\r|\n", raw))
+    return endings.most_common(1)[0][0] if endings else None
+
+
+def _splice(raw: str, start: int, end: int, new: str) -> str:
+    """Replace ``[start, end)`` of the normalized text in ``raw``; keep the rest exactly.
+
+    The line breaks of ``new`` become those of the text it replaces, or of the
+    file when that text has none. In an LF file ``new`` is written as given.
+    """
+
+    def raw_offset(offset: int) -> int:
+        # Each \r\n before the offset is one character longer in raw.
+        pairs = 0
+        for pair in re.finditer("\r\n", raw):
+            if pair.start() - pairs >= offset:
+                break
+            pairs += 1
+        return offset + pairs
+
+    first, last = raw_offset(start), raw_offset(end)
+    ending = _line_ending(raw[first:last]) or _line_ending(raw) or "\n"
+    if ending != "\n":
+        new = new.replace("\r\n", "\n").replace("\n", ending)
+    return raw[:first] + new + raw[last:]
 
 
 @hidden
@@ -1042,7 +1083,8 @@ class ShellTools(Skill):
         anchor-dropping flag), the result also carries .matches — a list of
         Match objects you can pass straight to replace(). The printed output is
         always the exact bytes your command produced. If staged Match handles run
-        out, .matches is None and .stderr explains how to retry.
+        out, or a hit's line number means another line in a Match, .matches is
+        None and .stderr explains what to do.
 
         Args:
             command: Shell command to execute.
@@ -1074,6 +1116,10 @@ class ShellTools(Skill):
                 matches = await self._harvest_matches(command, stdout)
             except MatchPinLimitError as error:
                 diagnostic = f"No edit anchors: {error}, or narrow the search to fewer files."
+                stderr = f"{stderr}\n{diagnostic}" if stderr else diagnostic
+                err_text = self._noted(err_text, diagnostic)
+            except _UncountedLineBreakError as error:
+                diagnostic = f"No edit anchors: {error}"
                 stderr = f"{stderr}\n{diagnostic}" if stderr else diagnostic
                 err_text = self._noted(err_text, diagnostic)
 
@@ -1361,9 +1407,12 @@ class ShellTools(Skill):
             resolved, captured, lines = file_cache[mpath]
             line = lines.get(line_no)
             if line is None:
-                # Anchor points past the end of the file — same distrust of
-                # the rg output as before.
-                return None
+                raise _UncountedLineBreakError(
+                    f"line {line_no} of {mpath} is numbered differently by read(). The file has "
+                    "a line break that grep does not count, such as a form feed or a lone "
+                    "carriage return (or it changed during the search). Find the text with "
+                    "read() and pass that region to replace()."
+                )
             out.append(
                 Match(
                     mpath,
@@ -1540,6 +1589,10 @@ class ShellTools(Skill):
            new="" deletes. The read and write within this call check file identity;
            the path carries no identity from a previous Match.
 
+        Text outside the replaced region keeps its exact bytes, line endings
+        included. Write line breaks as \\n: they become those of the replaced text,
+        or of the file when that text has none.
+
         Both forms rebuild the file, so both are capped at ``max_file_bytes``
         (8 MiB by default) and raise above it instead of loading the file.
 
@@ -1573,11 +1626,16 @@ class ShellTools(Skill):
             resolved = Path(target.resolved_path)
             opener = target._checked_opener if target._file else None
             try:
-                content = read_whole_file_checked(
-                    resolved, self.max_file_bytes, hint=_REPLACE_OVERSIZE_HINT, opener=opener
+                raw = read_whole_file_checked(
+                    resolved,
+                    self.max_file_bytes,
+                    hint=_REPLACE_OVERSIZE_HINT,
+                    newline="",
+                    opener=opener,
                 )
             except FileNotFoundError:
                 raise StaleMatchError(target, None, "file no longer exists") from None
+            content = _normalize_newlines(raw)
             all_lines = content.splitlines(keepends=True)
             # Compare at the captured range only; never find/relocate matching text.
             # read(), search harvesting and Match slicing use this same normalized
@@ -1610,21 +1668,17 @@ class ShellTools(Skill):
                         target, current, "captured text no longer matches", hint=hint
                     )
 
-            before = all_lines[: target.start - 1]
-            after = all_lines[target.end :]
+            start = sum(map(len, all_lines[: target.start - 1]))
+            end = start + len(target.text)
             # Keep the file newline-terminated when the replaced region
             # reaches end-of-file and the original content ended with a
             # newline — otherwise the edit silently strips the final byte.
             reaches_end = target.end >= len(all_lines)
             ended_with_newline = content.endswith("\n")
-            if (
-                new_text
-                and not new_text.endswith("\n")
-                and (after or (reaches_end and ended_with_newline))
-            ):
+            if new_text and not new_text.endswith("\n") and (not reaches_end or ended_with_newline):
                 new_text += "\n"
-            new_content = "".join(before) + new_text + "".join(after)
-            with open(resolved, "w", encoding="utf-8", opener=opener) as stream:
+            new_content = _splice(raw, start, end, new_text)
+            with open(resolved, "w", encoding="utf-8", newline="", opener=opener) as stream:
                 stream.write(new_content)
 
             diff = f"--- a/{target.path}\n+++ b/{target.path}\n"
@@ -1645,12 +1699,14 @@ class ShellTools(Skill):
             old_text = old_or_new
             resolved = self._resolve_path(target)
             with select_file(resolved, self._directory, regular_only=True) as selected:
-                content = read_whole_file_checked(
+                raw = read_whole_file_checked(
                     resolved,
                     self.max_file_bytes,
                     hint=_REPLACE_OVERSIZE_HINT,
+                    newline="",
                     opener=selected.read_opener,
                 )
+                content = _normalize_newlines(raw)
 
                 count = content.count(old_text)
                 if count == 0:
@@ -1663,9 +1719,10 @@ class ShellTools(Skill):
                 if count > 1:
                     raise ValueError(_ambiguous_replace_message(target, content, old_text, count))
 
-                new_content = content.replace(old_text, new, 1)
+                start = content.index(old_text)
+                new_content = _splice(raw, start, start + len(old_text), new)
                 with open(
-                    resolved, "w", encoding="utf-8", opener=selected.checked_opener
+                    resolved, "w", encoding="utf-8", newline="", opener=selected.checked_opener
                 ) as stream:
                     stream.write(new_content)
 
