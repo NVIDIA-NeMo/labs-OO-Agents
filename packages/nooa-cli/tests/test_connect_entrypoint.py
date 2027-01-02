@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 
+import click
 import pytest
 from click.testing import CliRunner
 from nooa_cli.commands.connect import command
@@ -61,6 +62,37 @@ def test_help_lists_the_plugin_options_and_not_the_removed_ones():
     for option in REMOVED:
         assert option not in result.output, option
     assert "model_config.yaml" in result.output
+
+
+def test_connect_help_keeps_option_columns():
+    result = CliRunner().invoke(command, ["--help"], env={"COLUMNS": "80", "NO_COLOR": "1"})
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    options = [line for line in lines[lines.index("  Options:") + 1 :] if line]
+    assert all(line.startswith("    ") for line in options)
+    adapter = next(i for i, line in enumerate(options) if line.startswith("    --adapter "))
+    _, _, description = options[adapter].split(maxsplit=2)
+    column = options[adapter].index(description)
+    continuation = options[adapter + 1]
+    assert continuation.strip()
+    assert len(continuation) - len(continuation.lstrip()) == column
+
+
+@pytest.mark.parametrize("columns", [24, 40, 80])
+def test_connect_help_fits_terminal_width(columns):
+    result = CliRunner().invoke(command, ["--help"], env={"COLUMNS": str(columns), "NO_COLOR": "1"})
+    assert result.exit_code == 0, result.output
+    assert max(map(len, result.output.splitlines())) <= columns
+
+
+@pytest.mark.parametrize("no_color", [None, "1"])
+def test_connect_help_heading_color_respects_no_color(no_color):
+    result = CliRunner().invoke(command, ["--help"], color=True, env={"NO_COLOR": no_color})
+    assert result.exit_code == 0, result.output
+    if no_color:
+        assert "\x1b" not in result.output
+    else:
+        assert click.style("Options:", bold=True, fg="bright_cyan") in result.output
 
 
 @pytest.mark.parametrize(
