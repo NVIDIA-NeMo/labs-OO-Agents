@@ -44,8 +44,8 @@ def _encrypted(response: LLMResponse) -> bool:
     )
 
 
-def encrypted_reasoning_check(level: str, first: Check) -> Check:
-    """Two calls at ``level``: the reply's encrypted reasoning goes back in the second.
+def _encrypted_reasoning_check(first: Check) -> Check:
+    """Two calls at the selected check's level: the reply's encrypted reasoning goes back in the second.
 
     ``first`` is the level's own check, whose request and trial it reuses.
     Without encrypted content in the first reply the check fails: later
@@ -78,7 +78,7 @@ def encrypted_reasoning_check(level: str, first: Check) -> Check:
         first.request,
         judge,
         trial=first.trial,
-        reasoning_level=level,
+        reasoning_level=first.reasoning_level,
         reply_cap=first.reply_cap,
         token_estimate=2 * first.token_estimate,
         needs=(first.name,),
@@ -125,13 +125,11 @@ class OpenAIResponsesConnect:
             *_common.media_checks(_common.kinds_to_check(facts, _SENDABLE)),
             *reasoning,
         ]
-        reasons = [
-            (level, check)
-            for level, check in zip(levels, reasoning, strict=True)
-            if level not in ("none", "minimal")
-        ]
-        if reasons and settings.get("store") is not True:
-            checks.append(encrypted_reasoning_check(*reasons[0]))
+        if settings.get("store") is not True:
+            for check in reasoning:
+                if check.reasoning_level not in (None, "none", "minimal"):
+                    checks.append(_encrypted_reasoning_check(check))
+                    break
         return checks
 
     def failure(self, check: Check, exc: ModelError) -> Finding | None:

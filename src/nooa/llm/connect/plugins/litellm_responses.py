@@ -26,8 +26,8 @@ from typing import Any
 from nooa.llm.capabilities import Capabilities
 from nooa.llm.connect._types import Check, Endpoint, Finding, Preference, Question
 from nooa.llm.connect.plugins import _common, _litellm
-from nooa.llm.connect.plugins.openai_responses import ENCRYPTED, encrypted_reasoning_check
 from nooa.llm.errors import ModelError
+from nooa.llm.types import Input, LLMRequest, LLMResponse, Reasoning
 
 __all__ = ["LiteLLMResponsesConnect"]
 
@@ -36,6 +36,57 @@ _SENDABLE: Mapping[str, Sequence[str]] = {
     "image": _common.MEDIA_TYPES["image"],
     "pdf": _common.MEDIA_TYPES["pdf"],
 }
+
+ENCRYPTED = "reasoning:encrypted"
+
+
+def _encrypted(response: LLMResponse) -> bool:
+    return any(
+        isinstance(part, Reasoning) and bool((part.native or {}).get("encrypted_content"))
+        for part in response.output.parts
+    )
+
+
+def _encrypted_reasoning_check(first: Check) -> Check:
+    """Two calls at the selected check's level: the reply's encrypted reasoning goes back in the second.
+
+    ``first`` is the level's own check, whose request and trial it reuses.
+    Without encrypted content in the first reply the check fails: later
+    turns would go without the earlier reasoning.
+    """
+
+    def follow_up(response: LLMResponse) -> LLMRequest | Finding:
+        if not _encrypted(response):
+            return Finding(
+                "failed",
+                detail="the reply carried no encrypted reasoning, so with store: false "
+                "later turns go without it",
+            )
+        assert isinstance(first.request, LLMRequest)
+        return LLMRequest(
+            turns=(
+                *first.request.turns,
+                response.output,
+                Input(parts=("Add 1 to that number. Reply with the number only.",)),
+            )
+        )
+
+    def judge(response: LLMResponse) -> Finding:
+        if "392" in _common.reply_text(response):
+            return Finding("passed", detail="encrypted reasoning went back in the next turn")
+        return Finding("unclear", detail="the second reply was not the expected answer")
+
+    return Check(
+        ENCRYPTED,
+        first.request,
+        judge,
+        trial=first.trial,
+        reasoning_level=first.reasoning_level,
+        reply_cap=first.reply_cap,
+        token_estimate=2 * first.token_estimate,
+        needs=(first.name,),
+        follow_up=follow_up,
+    )
 
 
 class LiteLLMResponsesConnect:
@@ -71,13 +122,11 @@ class LiteLLMResponsesConnect:
             *_common.media_checks(_common.kinds_to_check(facts, _SENDABLE)),
             *reasoning,
         ]
-        reasons = [
-            (level, check)
-            for level, check in zip(levels, reasoning, strict=True)
-            if level not in ("none", "minimal")
-        ]
-        if reasons and settings.get("store") is not True:
-            checks.append(encrypted_reasoning_check(*reasons[0]))
+        if settings.get("store") is not True:
+            for check in reasoning:
+                if check.reasoning_level not in (None, "none", "minimal"):
+                    checks.append(_encrypted_reasoning_check(check))
+                    break
         return checks
 
     def failure(self, check: Check, exc: ModelError) -> Finding | None:
