@@ -234,12 +234,35 @@ def _release_channels(agent: Any, skill: Any) -> None:
         logger.warning("Failed to remove the channels of skill %r", skill, exc_info=True)
 
 
-def _attach_or_release(agent: Any, skill: Any) -> None:
-    """Attach *skill*; if ``attach()`` raises, remove the channels it registered first."""
+_NO_ATTR = object()
+
+
+def _own_attr(obj: Any, attr: str) -> Any:
+    """*obj*'s own instance value for *attr*, or ``_NO_ATTR``.
+
+    Not ``getattr``: a value found on the class (a method, a default) must come
+    back by deleting the instance value, not by being written onto the instance.
+    """
+    return getattr(obj, "__dict__", {}).get(attr, _NO_ATTR)
+
+
+def _attach_or_release(agent: Any, skill: Any, attr: str, previous: Any = _NO_ATTR) -> None:
+    """Attach *skill*, already set as ``agent.<attr>``; undo both if ``attach()`` raises.
+
+    On failure, remove the channels the skill registered and give ``agent.<attr>``
+    back its ``previous`` instance value (see ``_own_attr``), or delete it so the
+    class attribute, if any, shows again. The agent never keeps a skill the
+    registry does not list.
+    """
     try:
         skill.attach(agent)
     except BaseException:
         _release_channels(agent, skill)
+        if getattr(agent, attr, None) is skill:
+            if previous is _NO_ATTR:
+                delattr(agent, attr)
+            else:
+                setattr(agent, attr, previous)
         raise
 
 
@@ -681,8 +704,9 @@ class SkillRegistry(Skill):
                 if self._attr_taken(name):
                     self._note_name_conflict(name)
                     continue
+                previous = _own_attr(self._agent, attr_name)
                 setattr(self._agent, attr_name, skill)
-                _attach_or_release(self._agent, skill)
+                _attach_or_release(self._agent, skill, attr_name, previous)
                 self._loaded.add(name)
                 self._attr_map[name] = attr_name
                 self._load_order.append(name)
@@ -812,6 +836,8 @@ class SkillRegistry(Skill):
             and name not in self._loaded
             and getattr(self._agent, attr, skill) is not skill
         )
+        # A retired inactive owner is not put back if the new skill fails.
+        previous = _NO_ATTR if owner is not None else _own_attr(self._agent, attr)
         setattr(self._agent, attr, skill)
         if hasattr(skill, "attach"):
             if existing_agent is not None and existing_agent is not self._agent:
@@ -819,7 +845,7 @@ class SkillRegistry(Skill):
                     skill.detach()
                 _release_channels(existing_agent, skill)
             if existing_agent is not self._agent:
-                _attach_or_release(self._agent, skill)
+                _attach_or_release(self._agent, skill, attr, previous)
         newly_loaded = name not in self._loaded
         self._loaded.add(name)
         self._name_conflicts.pop(name, None)
