@@ -103,6 +103,8 @@ async def monitor(cmd: str):
     Yields each line (stripped) as it's written to stdout.
     Output is decoded as UTF-8 with undecodable bytes replaced, so a
     command that emits non-UTF-8 output does not terminate the stream.
+    A line longer than the pipe reader's limit (64 KiB) is yielded in
+    pieces, for the same reason.
     stderr is merged into stdout.  Uses ``start_new_session=True``
     for process-group isolation so multiple concurrent monitors
     (and the agent itself) don't contend for ptys or interfere
@@ -122,9 +124,28 @@ async def monitor(cmd: str):
     )
     assert proc.stdout is not None
     completed = False
+    # Pieces of a long line can end inside a character: decode incrementally.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    in_long_line = False
     try:
-        async for line in proc.stdout:
-            yield line.decode("utf-8", errors="replace").rstrip("\n")
+        while True:
+            try:
+                raw = await proc.stdout.readuntil(b"\n")
+            except asyncio.LimitOverrunError as e:
+                # ``async for line in proc.stdout`` raised ValueError here and
+                # ended the stream; pass the line on in pieces instead.
+                in_long_line = True
+                if piece := decoder.decode(await proc.stdout.readexactly(e.consumed)):
+                    yield piece
+                continue
+            except asyncio.IncompleteReadError as e:  # end of output
+                if tail := decoder.decode(e.partial, final=True):
+                    yield tail
+                break
+            line = decoder.decode(raw).rstrip("\n")
+            if line or not in_long_line:  # not the bare "\n" that ends a long line
+                yield line
+            in_long_line = False
         await proc.wait()
         completed = True
     finally:
