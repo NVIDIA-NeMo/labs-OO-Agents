@@ -875,18 +875,20 @@ class AtomACPAgent:
         for task in list(self._background):
             task.cancel()
         await asyncio.gather(*self._background, return_exceptions=True)
-        empty = [
-            (registry, session.id)
+        roots = [
+            (registry, session)
             for registry in self._registries.values()
             for session in registry.sessions.values()
-            if session.parent_id is None and _never_used(session.info)
+            if session.parent_id is None
         ]
         await _close_in_order(
             *(registry.close_all for registry in self._registries.values()),
             *(bridge.close for bridge in bridges),
         )
-        for registry, session_id in empty:
-            await _discard_empty(registry, session_id)
+        # Checked only now: closing ends a running turn, which counts as a reply.
+        for registry, session in roots:
+            if _never_used(session.info):
+                await _discard_empty(registry, session.id)
 
     # ---- prompt and cancel ---------------------------------------------
 
