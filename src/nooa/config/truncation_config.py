@@ -51,6 +51,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from nooa.snapshot import Limits
+
 
 class CaptureConfig(BaseModel):
     """Char budgets for raw text streams captured at execution time.
@@ -311,6 +313,19 @@ class TruncationConfig(BaseModel):
             )
         ),
     ] = 10_000
+    relay_tool_preview_chars: int = Field(
+        default=4096, ge=4, description="Relay tool result presentation budget."
+    )
+    relay_atif_preview_chars: int = Field(
+        default=4096, ge=4, description="ATIF observation presentation budget."
+    )
+    relay_demo_preview_chars: int = Field(
+        default=120, ge=4, description="Relay quickstart console preview budget."
+    )
+    relay_inspection_format: Limits = Field(
+        default_factory=Limits, description="Relay inspection snapshot capture limits."
+    )
+
     trace_event_text_chars: Annotated[
         int | None,
         Field(
@@ -360,6 +375,9 @@ class TruncationConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> "TruncationConfig":
+        from nooa.snapshot import capture
+
+        capture(None, self.relay_inspection_format)
         errors = []
         for name in ("max_context_tokens", "max_event_tokens"):
             v = getattr(self, name)

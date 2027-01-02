@@ -2274,7 +2274,7 @@ class TestNemoRelayMiddlewareAgentLlmPath:
 
             assert result == {}
 
-        # Reload AFTER patch.dict exits to restore _HAS_NEMO_RELAY = False
+        # Restore the middleware module after the fake SDK leaves sys.modules.
         importlib.reload(nm)
 
     def test_llm_model_extraction_from_agent(self):

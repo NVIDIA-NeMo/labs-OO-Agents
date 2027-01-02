@@ -8,7 +8,7 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-11-11T00:00:00Z"
+exclude-newer = "2026-12-23T00:00:00Z"
 
 [manifest]
 members = [
@@ -1565,17 +1565,17 @@ wheels = [
 
 [[package]]
 name = "nemo-relay"
-version = "0.9.4"
+version = "1.0.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/c3/aa/382e9dc67063efc30dedbc947362515e7376a3beb8925a344dc9245c40a1/nemo_relay-0.9.4.tar.gz", hash = "sha256:7fe6207b97375fe676f092e3af7cbed6acaf454d03a9837faed4c5cafaa28370", size = 1706674, upload-time = "2026-10-04T17:49:01.103Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/82/8b/6658be057093571ba393a24b5570f50e404a39067ee092e42f6fc9e5231d/nemo_relay-1.0.1.tar.gz", hash = "sha256:96cf1c53f4f0d6789db4ac9b66a3cab61ddc5043c34aafe0eceaaa19b2849cdd", size = 2662761, upload-time = "2026-12-22T20:31:23.236Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c6/6e/854a9b23f074c86f1ab7a8ddd9e07105e3f84d208bed2368d65acb4cf6c5/nemo_relay-0.9.4-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:93d9f8b56ec7fe59cf6d38dd1afc1b67106072129ed6299eb087f37e96253318", size = 10326631, upload-time = "2026-10-04T17:48:17.253Z" },
-    { url = "https://files.pythonhosted.org/packages/ce/8f/68d0bcde08683fc349199a8462a5230268feab57c5582e14bb4913c9eac2/nemo_relay-0.9.4-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:10e183930d09ab99a8396224dfebba802008a50894b14da6bccfd749211e3079", size = 9250165, upload-time = "2026-10-04T17:48:19.807Z" },
-    { url = "https://files.pythonhosted.org/packages/b1/15/2796fd8762889feb1d05644cd756fc65a39a681468d1dbdcef06a89f1b4b/nemo_relay-0.9.4-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:e3dba709bb1b3b20c56e2f970e2b869aaebef782e37dbc289a0f68e5bf98c152", size = 9857459, upload-time = "2026-10-04T17:48:22.013Z" },
-    { url = "https://files.pythonhosted.org/packages/a9/b2/76f9ce10c2ff704a8f60d4434698d3a0e9b3da88a4c58234ad3ed8a6be16/nemo_relay-0.9.4-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:77430b5ab6b950f446cbcd5c7a0a3803b4d1a503495568c250e169f8e4ddffc9", size = 11421987, upload-time = "2026-10-04T17:48:24.047Z" },
-    { url = "https://files.pythonhosted.org/packages/ea/7f/491df75259a3fb68782565c6043842c80f98129df65305025c06b6587c10/nemo_relay-0.9.4-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:d94e2d896cd2778929ea126e54d7eca347fdb63f62453f54408ced5cdfa9fbf6", size = 11891459, upload-time = "2026-10-04T17:48:38.554Z" },
-    { url = "https://files.pythonhosted.org/packages/01/a0/6d32f99f463c9d250d7e5b4f02487581c2d7ab277014fc09e41093dfa8c0/nemo_relay-0.9.4-cp311-abi3-win_amd64.whl", hash = "sha256:756028b2ab7217982232e415a8572da3e8ada0f4fd943839206233a34dff3425", size = 9826018, upload-time = "2026-10-04T17:48:40.545Z" },
-    { url = "https://files.pythonhosted.org/packages/cb/40/0ed6bd0eb977a19e020631b08d78bca02825fdef751b801d670973cec3ba/nemo_relay-0.9.4-cp311-abi3-win_arm64.whl", hash = "sha256:7013b70505939edd5c3178b2da9a1e58d56bd9b488ec41c1a944ec64c2788a60", size = 9402616, upload-time = "2026-10-04T17:48:42.545Z" },
+    { url = "https://files.pythonhosted.org/packages/0a/e5/1e4cc5e7b065423b84d212db533b807eed87140ef74fae2bfd1c90da964a/nemo_relay-1.0.1-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:844e1f2be420fcf2ff7b104f4f6d69e7ccacedd1761abb13c48ab74666ab2b66", size = 13817259, upload-time = "2026-12-22T20:30:38.849Z" },
+    { url = "https://files.pythonhosted.org/packages/34/5a/3c5f2ee2f67228b18716b8d7838df3b93ee8db17590021faf5c31d003d27/nemo_relay-1.0.1-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:90100c7475f0c4c1f3ba1037c1fa29d0600a4553b879830dfc7cdd79b31f24a1", size = 12189435, upload-time = "2026-12-22T20:30:42.359Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/6b/174a7b6963ccac1f1b24ee4f1092641e4870753e8c6b9613f5cf751874a4/nemo_relay-1.0.1-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:04eb3661df7ccf6e438a2d7b014fa2896bdf872262f77394cec5df1a0420ece8", size = 13004289, upload-time = "2026-12-22T20:30:44.982Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/e5/6423ac63f5fa9629082481de2c9cbe87e1b5e3cdb172acd8045953c8525e/nemo_relay-1.0.1-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:1c5194d421da9e8eedfb3bac25d12fdaeeee79ef0ac5ef6ddc134d0ef194d83f", size = 15163012, upload-time = "2026-12-22T20:30:47.899Z" },
+    { url = "https://files.pythonhosted.org/packages/21/13/c4638ea4f524934ff5c7292d8d45e2edfbacbd872637259fcec6751798e9/nemo_relay-1.0.1-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:4d1ce0eca58db925347a76113b7f961f5a38970c231e0fe3644fa107280530de", size = 15779111, upload-time = "2026-12-22T20:30:51.161Z" },
+    { url = "https://files.pythonhosted.org/packages/11/dc/92cfa3ec148b3a146ff0f1da103f6fdc963568ad14911cf26fe75bd317a3/nemo_relay-1.0.1-cp311-abi3-win_amd64.whl", hash = "sha256:db83e4871c111db3b2715ee36398b42757e9460571cf1adb247180772021274f", size = 12768229, upload-time = "2026-12-22T20:30:53.829Z" },
+    { url = "https://files.pythonhosted.org/packages/52/39/a77a29babd31f6de240a99a8dd24e90c079c3f3f998cd441a3cbd270413c/nemo_relay-1.0.1-cp311-abi3-win_arm64.whl", hash = "sha256:4e1051bbd59fd0d796102ba1a0b733de6c627af4788d76a3c54d8f699c0a1879", size = 12220043, upload-time = "2026-12-22T20:30:56.654Z" },
 ]
 
 [[package]]
@@ -1720,7 +1720,7 @@ requires-dist = [
     { name = "httpx2", marker = "extra == 'mcp'", specifier = ">=2.10" },
     { name = "litellm", marker = "extra == 'litellm'", specifier = ">=1.100.4,!=1.101.0rc2,!=1.101.0,!=1.101.1,!=1.101.2,!=1.102.0rc2,!=1.102.0,!=1.102.1,!=1.103.0rc1,!=1.103.0,!=1.104.0rc1,!=1.106.0.dev2,!=1.106.0.dev3,!=1.106.0rc1,!=1.106.0rc2,!=1.106.0rc3,!=1.106.0rc4,!=1.106.0,!=1.106.1,!=1.106.2,!=1.106.3,!=1.106.4,!=1.106.5,!=1.106.6,!=1.106.7,!=1.107.0.dev1,!=1.107.0.dev2,!=1.107.0.dev3,!=1.107.0rc1,!=1.107.0rc2,!=1.107.0rc3,!=1.108.0rc1,!=1.108.0,!=1.108.1" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.3,<2.4" },
-    { name = "nemo-relay", marker = "extra == 'nemo-relay'", specifier = ">=0.9.3,<0.10" },
+    { name = "nemo-relay", marker = "extra == 'nemo-relay'", specifier = ">=1.0.1,<2" },
     { name = "nooa-acp", marker = "extra == 'acp'", editable = "packages/nooa-acp" },
     { name = "nooa-atom", marker = "extra == 'atom'", editable = "packages/nooa-atom" },
     { name = "nooa-bench", marker = "extra == 'bench'", editable = "packages/nooa-bench" },

@@ -21,6 +21,7 @@ from __future__ import annotations
 import datetime
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, cast
 
 from nooa.snapshot._codec import (
@@ -45,6 +46,7 @@ from nooa.snapshot._model import (
     Text,
     Unavailable,
 )
+from nooa.snapshot._text import cut
 
 __all__ = [
     "PythonRenderer",
@@ -711,7 +713,9 @@ render_python = _RenderPython()
 """The process-wide ``render_python`` function with its hook registry (see ``_RenderPython``)."""
 
 
-def render_output(snapshot: Snapshot, *, note: str | None = None) -> str:
+def render_output(
+    snapshot: Snapshot, *, note: str | None = None, max_chars: int | None = None
+) -> str:
     """``snapshot`` as the model sees command output: ``HEAD``, one notice line, ``TAIL``.
 
     A complete ``Text`` is its content. A cut ``Text`` is its head, a line
@@ -730,8 +734,19 @@ def render_output(snapshot: Snapshot, *, note: str | None = None) -> str:
 
     Bytes are decoded as UTF-8 with replacement. Other nodes use
     ``render_python``'s generic notation without hooks, with nested ``Text``
-    in the output notation. No length limit: it prints what the node kept.
-    Raises ``TypeError`` when ``snapshot`` is not a snapshot node.
+    in the output notation. By default there is no length limit: it prints
+    what the node kept.
+
+    ``max_chars`` (keyword-only, default ``None``): an optional positive
+    character budget for a top-level ``Text``, including its notice and
+    line breaks. Further cuts retain the original length, unit and overflow
+    location. If even the notice cannot fit, returns ``"…"``; callers using
+    this compact fallback must also retain ``render_trace`` metadata to say
+    what was cut and where the whole output is. Structured snapshots use
+    ``render_json`` for bounded rendering instead.
+
+    Raises ``ValueError`` for a non-positive budget, and ``TypeError`` when
+    ``snapshot`` is not a snapshot node or a budget is given for a non-Text.
 
     >>> from nooa.snapshot import Overflow, Text, render_output
     >>> text = Text(head="ab", tail="yz", length=10, unit="chars", reason="max_length",
@@ -745,7 +760,36 @@ def render_output(snapshot: Snapshot, *, note: str | None = None) -> str:
     ab
     [... 8 chars omitted; full output not kept] Print less.
     """
-    return _OutputNotation(note).render(snapshot)
+    if max_chars is None:
+        return _OutputNotation(note).render(snapshot)
+    if max_chars < 1:
+        raise ValueError("render_output max_chars must be at least 1")
+    if not isinstance(snapshot, Text):
+        raise TypeError("render_output max_chars requires a Text snapshot")
+    rendered = _output_text(snapshot, note)
+    if len(rendered) <= max_chars:
+        return rendered
+    # A notice omitting everything has the largest possible count, so it
+    # reserves enough space without repeatedly rendering or cutting.
+    empty = b"" if snapshot.unit == "bytes" else ""
+    reason = snapshot.reason or "max_length"
+    notice = _output_text(replace(snapshot, head=empty, tail=empty, reason=reason), note)
+    if len(notice) > max_chars:
+        return "…"
+    available = max(0, max_chars - len(notice) - 2)
+    kept = len(snapshot.head) + len(snapshot.tail)
+    head_units = available * len(snapshot.head) // kept if kept else 0
+    head = cut(snapshot.head, head=head_units, tail=0)
+    tail = cut(snapshot.tail, head=0, tail=available - head_units)
+    return _output_text(
+        replace(
+            snapshot,
+            head=head.head,
+            tail=tail.head if tail.complete else tail.tail,
+            reason=reason,
+        ),
+        note,
+    )
 
 
 # --- JSON notation (trace previews) ---------------------------------------------------

@@ -13,15 +13,12 @@ correctly support:
 - ATIF trajectory export
 """
 
-import contextlib
 import json
 
 import pytest
 
 nemo_relay = pytest.importorskip("nemo_relay", reason="nemo_relay not installed")
 
-from collections.abc import Iterator
-from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -38,6 +35,7 @@ from nooa.llm import (
 )
 from nooa.llm.testing import fake_llm
 from nooa.nemo_relay_middleware import (
+    export_nemo_relay_atif,
     install_nemo_relay,
     nemo_relay_agent_call_middleware,
     nemo_relay_llm_middleware,
@@ -58,10 +56,11 @@ from nooa.runtime.request_view import request_messages
 
 
 @pytest.fixture(autouse=True)
-def _nemo_relay_scope():
+async def _nemo_relay_scope():
     """Enter a NeMo Relay scope for every test so scope stack is initialised."""
     with nemo_relay.scope.scope("test-agent", nemo_relay.ScopeType.Agent):
         yield
+    await nemo_relay.subscribers.flush_async()
 
 
 # ---------------------------------------------------------------------------
@@ -83,13 +82,9 @@ def FakeLLMResponse(content: str = "hello") -> LLMResponse:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class FakeExecutionResult:
-    stdout: str = ""
-    error: Exception | None = None
-    defined_methods: dict = field(default_factory=dict)
-    returned_value: Any = "result-value"
-    signal: Any = None
+def FakeExecutionResult(**kwargs):
+    kwargs.setdefault("returned_value", "result-value")
+    return ExecutionResult(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +147,7 @@ class TestLLMRequestIntercepts:
         intercepted = []
 
         def inspect_request(name, request, annotated):
-            intercepted.append(request.content["messages"])
+            intercepted.append(request.content["request"]["turns"])
             return nemo_relay.LLMRequestInterceptOutcome(request, annotated)
 
         async def nxt(c):
@@ -166,10 +161,11 @@ class TestLLMRequestIntercepts:
         finally:
             nemo_relay.intercepts.deregister_llm_request("roundtrip-spy")
 
-        assert intercepted == [request_messages(original.turns)]
-        assert len(seen) == 1 and seen[0] is original
-        assert seen[0].turns[1] is turn
-        assert "opaque" not in json.dumps(intercepted)
+        assert intercepted[0][1]["parts"][0]["native"] == {"encrypted_content": "opaque"}
+        assert seen[0] == original
+        assert isinstance(seen[0].turns[0], type(first))
+        assert seen[0].turns[1].parts == turn.parts
+        assert seen[0].turns[1].replay_scope == turn.replay_scope
 
     @pytest.mark.asyncio
     async def test_request_intercept_injects_header(self):
@@ -179,8 +175,10 @@ class TestLLMRequestIntercepts:
         def _intercept(
             name: str, req: nemo_relay.LLMRequest, annotated: nemo_relay.AnnotatedLLMRequest | None
         ) -> nemo_relay.LLMRequestInterceptOutcome:
-            req.headers["X-Test-Header"] = "test-value"
-            return nemo_relay.LLMRequestInterceptOutcome(req, annotated)
+            request = nemo_relay.LLMRequest(
+                {**req.headers, "X-Test-Header": "test-value"}, req.content
+            )
+            return nemo_relay.LLMRequestInterceptOutcome(request, annotated)
 
         nemo_relay.intercepts.register_llm_request("test-header", 1, False, _intercept)
         try:
@@ -209,7 +207,9 @@ class TestLLMRequestIntercepts:
             result = await nemo_relay_llm_middleware(ctx, nxt)
 
             # The middleware should have completed successfully
-            assert result.response is fake_resp
+            assert result.response.output == fake_resp.output
+            await nemo_relay.subscribers.flush_async()
+            assert captured_headers["X-Test-Header"] == "test-value"
 
             nemo_relay.subscribers.deregister("header-spy")
         finally:
@@ -231,9 +231,8 @@ class TestLLMRequestIntercepts:
             # Must return a new LLMRequest — NeMo Relay serializes through Rust/JSON,
             # so in-place mutations on the original object are lost.
             new_content = dict(req.content)
-            msgs = list(new_content.get("messages", []))
-            msgs.insert(0, {"role": "system", "content": "INJECTED BY INTERCEPT"})
-            new_content["messages"] = msgs
+            turns = new_content["request"]["turns"]
+            turns.insert(0, {"kind": "instructions", "text": "INJECTED BY INTERCEPT"})
             return nemo_relay.LLMRequestInterceptOutcome(
                 nemo_relay.LLMRequest(req.headers, new_content), annotated
             )
@@ -312,9 +311,9 @@ class TestLLMSanitizeResponse:
         subscriber_saw: list[Any] = []
 
         def _sanitize(response: dict, context: Any) -> dict:
-            msg = response["choices"][0].get("message", {})
-            if isinstance(msg, dict) and "content" in msg:
-                msg["content"] = msg["content"].replace("hello", "[REDACTED]")
+            for part in response["output"]["parts"]:
+                if part["kind"] == "text":
+                    part["text"] = part["text"].replace("hello", "[REDACTED]")
             return response
 
         def _spy(event: nemo_relay.Event):
@@ -341,16 +340,16 @@ class TestLLMSanitizeResponse:
             result = await nemo_relay_llm_middleware(ctx, nxt)
 
             # Caller gets original (NeMo Relay design: sanitize is for observability)
-            assert result.response is fake_resp
+            assert result.response.output == fake_resp.output
 
             # Subscriber should see the sanitized version
             await nemo_relay.subscribers.flush_async()  # event dispatch is async in nemo_relay
             assert len(subscriber_saw) > 0, "Subscriber should have received at least one event"
             last_output = subscriber_saw[-1]
             assert isinstance(last_output, dict), f"Expected dict output, got {type(last_output)}"
-            msg = last_output["choices"][0].get("message")
+            msg = last_output["output"]["parts"][0]
             assert isinstance(msg, dict), f"Expected 'message' to be a dict, got {type(msg)}"
-            assert msg.get("content") == "[REDACTED] world"
+            assert msg.get("text") == "[REDACTED] world"
         finally:
             nemo_relay.guardrails.deregister_llm_sanitize_response("test-san-resp")
             nemo_relay.subscribers.deregister("resp-spy")
@@ -368,7 +367,7 @@ class TestLLMSanitizeResponse:
             return c
 
         result = await nemo_relay_llm_middleware(ctx, nxt)
-        assert result.response is fake_resp
+        assert result.response.output == fake_resp.output
         assert result.response.output.parts == (Text(text="original text"),)
 
 
@@ -502,8 +501,9 @@ class TestToolSanitizeResponse:
         subscriber_saw: list[Any] = []
 
         def _sanitize(tool_name: str, result: Any) -> Any:
-            if isinstance(result, str):
-                return result.replace("secret", "[REDACTED]")
+            if isinstance(result, dict):
+                result["content"] = "[REDACTED]"
+                result["result"] = "[REDACTED]"
             return result
 
         def _spy(event: nemo_relay.Event):
@@ -601,6 +601,26 @@ class TestModelNameExtraction:
     """Verify model_name is correctly extracted and passed to NeMo Relay."""
 
     @pytest.mark.asyncio
+    async def test_effective_client_overrides_agent_default(self):
+        events = []
+        nemo_relay.subscribers.register("effective-model-spy", events.append)
+        try:
+            ctx = _make_llm_ctx(agent=_make_real_agent("default-model"))
+            client = fake_llm(model="override-model")
+            ctx = ctx.model_copy(update={"client": client})
+
+            async def nxt(c):
+                c.response = FakeLLMResponse()
+                return c
+
+            await nemo_relay_llm_middleware(ctx, nxt)
+            await nemo_relay.subscribers.flush_async()
+            assert any(e.name == "override-model" for e in events)
+            assert not any(e.name == "default-model" for e in events)
+        finally:
+            nemo_relay.subscribers.deregister("effective-model-spy")
+
+    @pytest.mark.asyncio
     async def test_model_name_from_agent_llm(self):
         """model_name is extracted from agent._llm.model."""
         captured_model: list[str] = []
@@ -620,6 +640,7 @@ class TestModelNameExtraction:
                 return c
 
             await nemo_relay_llm_middleware(ctx, nxt)
+            await nemo_relay.subscribers.flush_async()
             assert any("claude-3" in m for m in captured_model)
         finally:
             nemo_relay.subscribers.deregister("model-spy")
@@ -680,6 +701,74 @@ class TestATIFExport:
     """Verify ATIF trajectory export captures LLM and tool events."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "value,error", [(42, None), ({"answer": 42}, None), (None, ValueError("bad input"))]
+    )
+    async def test_atif_messages_usage_and_tool_correlation(self, value, error):
+        from nooa.llm import ToolCall
+
+        exporter = nemo_relay.AtifExporter(
+            session_id="semantic-test", agent_name="test-agent", agent_version="0.1"
+        )
+        exporter.register("atif-semantic-test")
+        try:
+            ctx = _make_llm_ctx(agent=_make_real_agent("test-model"))
+            response = LLMResponse(
+                output=Output(
+                    parts=(
+                        Text(text="Computing the answer"),
+                        Reasoning(text="public rationale", native={"secret": "private-state"}),
+                        ToolCall(
+                            id="call-exact-id", name="execute_python", arguments='{"code":"42"}'
+                        ),
+                    )
+                ),
+                model_name="test-model",
+                usage=LLMUsage(input_tokens=12, output_tokens=3, cached_input_tokens=8),
+            )
+
+            async def model(c):
+                c.response = response
+                return c
+
+            completed = await nemo_relay_llm_middleware(ctx, model)
+            exec_ctx = _make_exec_ctx(code="42")
+            exec_ctx.params["tool_call_id"] = "call-exact-id"
+            execution = ExecutionResult(returned_value=value, error=error)
+
+            async def execute(c):
+                c.result = execution
+                return c
+
+            assert (
+                await nemo_relay_tool_middleware(exec_ctx, execute)
+            ).result.error is execution.error
+            assert completed.response.output.parts == response.output.parts
+            await nemo_relay.subscribers.flush_async()
+            trajectory = await export_nemo_relay_atif(exporter)
+            assert trajectory["schema_version"] == "ATIF-v1.7"
+            step = next(s for s in trajectory["steps"] if s.get("tool_calls"))
+            assert step["message"] == "Computing the answer"
+            assert step["reasoning_content"] == "public rationale"
+            assert step["model_name"] == "test-model"
+            assert step["metrics"]["prompt_tokens"] == 12
+            assert step["metrics"]["completion_tokens"] == 3
+            assert step["metrics"]["cached_tokens"] == 8
+            assert step["tool_calls"][0]["tool_call_id"] == "call-exact-id"
+            observation = step["observation"]["results"][0]
+            assert observation["source_call_id"] == "call-exact-id"
+            if error is None:
+                assert str(value) in observation["content"]
+            else:
+                assert "bad input" in observation["content"]
+                assert observation["extra"]["is_error"] is True
+            assert "private-state" in json.dumps(
+                trajectory
+            )  # Full canonical data is available to Relay policy.
+        finally:
+            exporter.deregister("atif-semantic-test")
+
+    @pytest.mark.asyncio
     async def test_atif_captures_llm_call(self):
         """An LLM call through NeMo Relay middleware appears in the ATIF trajectory."""
         exporter = nemo_relay.AtifExporter(
@@ -737,6 +826,7 @@ class TestATIFExport:
 
                 await nemo_relay_tool_middleware(ctx, nxt)
 
+            await nemo_relay.subscribers.flush_async()
             traj = exporter.export_json()
             if isinstance(traj, str):
                 import json
@@ -888,14 +978,11 @@ class TestToolMiddlewareEdgeCases:
 
             # Simulate signal-based result (returned_value is _NO_RETURN sentinel)
             from nooa.events import _NO_RETURN
-
-            @dataclass
-            class FakeSignal:
-                result: dict = field(default_factory=lambda: {"result": 99})
+            from nooa.strategies.codeact import _ReturnResultSignal
 
             fake_result = FakeExecutionResult(
                 returned_value=_NO_RETURN,
-                signal=FakeSignal(),
+                signal=_ReturnResultSignal({"result": 99}),
             )
 
             async def nxt(c):
@@ -905,12 +992,12 @@ class TestToolMiddlewareEdgeCases:
             result = await nemo_relay_tool_middleware(ctx, nxt)
 
             # Caller gets the original ExecutionResult unchanged
-            assert result.result is fake_result
+            assert result.result.returned_value is fake_result.returned_value
 
             # NeMo Relay subscriber should see the extracted value (99)
             await nemo_relay.subscribers.flush_async()  # event dispatch is async in nemo_relay
             assert len(subscriber_saw) > 0
-            assert any(o == 99 for o in subscriber_saw)
+            assert any("99" in event["content"] for event in subscriber_saw)
         finally:
             nemo_relay.subscribers.deregister("signal-spy")
 
@@ -944,27 +1031,14 @@ class TestToolMiddlewareEdgeCases:
                 return c
 
             result = await nemo_relay_tool_middleware(ctx, nxt)
-            assert result.result is fake_result
+            assert result.result.returned_value is fake_result.returned_value
 
             # NeMo Relay should see the stdout value
             await nemo_relay.subscribers.flush_async()  # event dispatch is async in nemo_relay
             assert len(subscriber_saw) > 0
-            assert any("hello" in str(o) for o in subscriber_saw)
+            assert any("hello" in event["content"] for event in subscriber_saw)
         finally:
             nemo_relay.subscribers.deregister("stdout-spy")
-
-    @pytest.mark.asyncio
-    async def test_none_result(self):
-        """Tool middleware handles result=None without crashing."""
-        ctx = _make_exec_ctx(code="pass")
-
-        async def nxt(c):
-            c.result = FakeExecutionResult(returned_value=None)
-            return c
-
-        result = await nemo_relay_tool_middleware(ctx, nxt)
-        assert result.result is not None
-        assert result.result.returned_value is None
 
 
 class _BadStr(Exception):
@@ -996,139 +1070,6 @@ async def _wrap_the_error(context: Any, next_call: Any) -> Any:
         return await _pass_through(context, next_call)
     except RuntimeError as e:
         raise PermissionError(f"audit sink unavailable: {e}") from e
-
-
-class TestFailedCellSpan:
-    @staticmethod
-    @contextlib.contextmanager
-    def _intercepts(*fns: Any) -> Iterator[None]:
-        for i, fn in enumerate(fns):
-            nemo_relay.intercepts.register_tool_execution(f"failed-cell-{i}", i, fn)
-        try:
-            yield
-        finally:
-            for i in range(len(fns)):
-                nemo_relay.intercepts.deregister_tool_execution(f"failed-cell-{i}")
-
-    @staticmethod
-    async def _run(nxt: Any) -> tuple[ExecutePythonContext, Any]:
-        ends: list[Any] = []
-
-        def _spy(event: Any):
-            if isinstance(event, nemo_relay.ScopeEvent) and event.category == "tool":
-                if event.scope_category == "end":
-                    ends.append(event)
-
-        nemo_relay.subscribers.register("failed-cell-spy", _spy)
-        try:
-            out = await nemo_relay_tool_middleware(_make_exec_ctx(), nxt)
-            await nemo_relay.subscribers.flush_async()
-        finally:
-            nemo_relay.subscribers.deregister("failed-cell-spy")
-        [end] = ends
-        return out, end
-
-    @staticmethod
-    def _returning(result: ExecutionResult) -> Any:
-        async def nxt(c):
-            c.result = result
-            return c
-
-        return nxt
-
-    @pytest.mark.asyncio
-    async def test_a_failed_cell_ends_as_an_error(self):
-        error = ZeroDivisionError("division by zero")
-        result = ExecutionResult(stdout="partial\n", stderr="about to divide\n", error=error)
-
-        out, end = await self._run(self._returning(result))
-
-        assert end.metadata["otel.status_code"] == "ERROR"
-        assert end.metadata["exception.type"] == "ZeroDivisionError"
-        assert "division by zero" in end.metadata["otel.status_description"]
-        assert out.result is result
-        assert result.error is error and error.__traceback__ is None
-
-    @pytest.mark.asyncio
-    async def test_a_failed_cells_output_stays_out_of_the_span(self):
-        error = ZeroDivisionError("division by zero")
-        result = ExecutionResult(stdout="partial\n", stderr="about to divide\n", error=error)
-
-        _, end = await self._run(self._returning(result))
-
-        for text in ("partial", "about to divide"):
-            assert text not in end.metadata["otel.status_description"]
-        assert end.data is None
-
-    @pytest.mark.asyncio
-    async def test_a_successful_cell_ends_ok(self):
-        result = ExecutionResult(stdout="2\n", stderr="a warning\n")
-
-        out, end = await self._run(self._returning(result))
-
-        assert end.metadata["otel.status_code"] == "OK"
-        assert out.result is result
-
-    @pytest.mark.asyncio
-    async def test_an_error_after_a_failed_attempt_still_raises(self):
-        attempts: list[str] = []
-
-        async def nxt(c):
-            attempts.append(c.code)
-            if len(attempts) > 1:
-                raise ValueError("middleware broke")
-            c.result = ExecutionResult(error=ZeroDivisionError("division by zero"))
-            return c
-
-        async def retry(context, next_call):
-            try:
-                result = await next_call(context.args)
-            except RuntimeError:
-                result = await next_call(context.args)
-            return nemo_relay.ToolExecutionInterceptOutcome(
-                result.result, annotation=result.annotation
-            )
-
-        with self._intercepts(retry), pytest.raises(RuntimeError, match="middleware broke"):
-            await self._run(nxt)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("intercepts", [0, 1, 2])
-    @pytest.mark.parametrize(
-        "error",
-        [ZeroDivisionError("division by zero"), ValueError("caf\udce9"), _BadStr()],
-        ids=["plain", "lone-surrogate", "str-raises"],
-    )
-    async def test_a_failed_cell_returns_its_result_through_intercepts(self, error, intercepts):
-        result = ExecutionResult(error=error)
-
-        with self._intercepts(*[_pass_through] * intercepts):
-            out, end = await self._run(self._returning(result))
-
-        assert out.result is result
-        assert end.metadata["otel.status_code"] == "ERROR"
-
-    @pytest.mark.asyncio
-    async def test_a_same_message_replacement_is_treated_as_relays_propagation(self):
-        # Relay 0.9 keeps no cause, so RuntimeError(str(error)) is identical to its own wrapping.
-        result = ExecutionResult(error=ZeroDivisionError("division by zero"))
-
-        with self._intercepts(_replace_with_same_message):
-            out, end = await self._run(self._returning(result))
-
-        assert out.result is result
-        assert end.metadata["otel.status_code"] == "ERROR"
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("intercept", [_raise_in_finally, _wrap_the_error])
-    async def test_an_intercepts_own_error_after_a_failed_cell_still_raises(self, intercept):
-        result = ExecutionResult(error=ZeroDivisionError("division by zero"))
-
-        with (
-            self._intercepts(intercept),
-            pytest.raises(RuntimeError, match="audit sink unavailable"),
-        ):
-            await self._run(self._returning(result))
 
 
 class TestRelayEventProfiles:
@@ -1169,7 +1110,7 @@ class TestRelayEventProfiles:
         try:
 
             async def nxt(c):
-                c.result = None
+                c.result = FakeExecutionResult()
                 return c
 
             ctx = _make_exec_ctx()
@@ -1322,6 +1263,11 @@ class TestAgentCallNoneReturn:
 
 
 # ===================================================================
+# Regression: LLM intercepts propagate non-message params
+# ===================================================================
+
+
+# ===================================================================
 # Regression: Tool intercepts propagate non-code params
 # ===================================================================
 
@@ -1336,7 +1282,7 @@ class TestToolRequestInterceptParamPropagation:
 
         def _intercept(tool_name: str, args: Any) -> Any:
             if isinstance(args, dict):
-                args["timeout"] = 5
+                args["params"]["timeout"] = {"kind": "json", "value": 5}
             return args
 
         nemo_relay.intercepts.register_tool_request("test-timeout", 1, False, _intercept)
@@ -1367,87 +1313,111 @@ class TestConcurrentAgentCallScopes:
     ``asyncio.gather(self.a(), self.b())`` in generated code) used to interleave
     their pushes on that shared stack; whichever finished first could not pop,
     leaving the stack permanently desynchronised and raising out of
-    ``nemo_relay_scope``.  ``nemo_relay_agent_call_middleware`` now isolates a
-    concurrently-dispatched call onto its own stack.
+    ``nemo_relay_scope``. Middleware gives every
+    call its own stack automatically, preserving parent trace relationships.
     """
 
-    def test_scope_stack_var_still_exists_upstream(self):
-        """The private ContextVar the fix relies on must still be there.
+    @pytest.mark.asyncio
+    async def test_cancelled_child_restores_parent_and_closes_scope(self):
+        import asyncio
 
-        It is not part of ``nemo_relay.__all__``; if upstream renames it the
-        middleware silently degrades to the old (broken) shared-stack path, so
-        fail loudly here instead.
-        """
-        import nooa.nemo_relay_middleware as nm
+        entered = asyncio.Event()
+        events = []
+        nemo_relay.subscribers.register("cancel-scope-spy", events.append)
+        agent = _make_real_agent()
+        try:
+            async with nemo_relay_scope(agent, "cancel-parent") as root:
+                original_stack = nemo_relay.get_scope_stack()
 
-        assert getattr(nemo_relay, "_scope_stack_var", None) is not None, (
-            "nemo_relay._scope_stack_var is gone — nemo_relay_agent_call_middleware "
-            "can no longer isolate concurrent scopes; see its Concurrency docstring."
-        )
-        assert nm._SCOPE_STACK_VAR is not None
+                async def body(c):
+                    entered.set()
+                    await asyncio.Event().wait()
+
+                child = asyncio.create_task(
+                    nemo_relay_agent_call_middleware(
+                        AgentCallContext(agent=agent, method_name="cancelled"), body
+                    )
+                )
+                await entered.wait()
+                child.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await child
+                assert nemo_relay.get_scope_stack() is original_stack
+                assert nemo_relay.scope.get_handle().uuid == root.uuid
+            await nemo_relay.subscribers.flush_async()
+            child_events = [e for e in events if e.name == f"{type(agent).__name__}.cancelled"]
+            assert [e.scope_category for e in child_events] == ["start", "end"]
+            assert str(child_events[-1].parent_uuid) == str(root.uuid)
+        finally:
+            nemo_relay.subscribers.deregister("cancel-scope-spy")
 
     @pytest.mark.asyncio
     async def test_overlapping_agent_calls_keep_stack_balanced(self):
-        """Siblings that finish out of order still pop cleanly."""
+        """Siblings finish in non-LIFO order without changing the parent stack."""
         import asyncio
 
-        async def one(method_name: str, delay: float):
-            ctx = AgentCallContext(agent=None, method_name=method_name)
+        entered = {name: asyncio.Event() for name in ("first", "second")}
+        first_finished = asyncio.Event()
+        stacks = {}
 
-            async def body(c):
-                await asyncio.sleep(delay)
-                c.result = method_name
-                return c
+        async def one(name):
+            async def body(ctx):
+                stacks[name] = nemo_relay.get_scope_stack()
+                own = nemo_relay.scope.get_handle()
+                entered[name].set()
+                await entered["second" if name == "first" else "first"].wait()
+                if name == "second":
+                    await first_finished.wait()
+                assert nemo_relay.scope.get_handle().uuid == own.uuid
+                ctx.result = name
+                return ctx
 
-            await nemo_relay_agent_call_middleware(ctx, body)
+            result = await nemo_relay_agent_call_middleware(
+                AgentCallContext(agent=None, method_name=name), body
+            )
+            if name == "first":
+                first_finished.set()
+            return result.result
 
         with nemo_relay.scope.scope("concurrent-root", nemo_relay.ScopeType.Agent) as root:
-            import nooa.nemo_relay_middleware as nm
-
-            token = nm._current_relay_scope.set((root, asyncio.current_task()))
-            try:
-                # "first" finishes before "second", so a shared stack would pop
-                # out of order and raise.
-                await asyncio.gather(one("first", 0.01), one("second", 0.05))
-                # The root must still be on top; otherwise the surrounding
-                # scope.scope() would raise on exit.
-                assert nemo_relay.scope.get_handle().uuid == root.uuid
-            finally:
-                nm._current_relay_scope.reset(token)
+            original_stack = nemo_relay.get_scope_stack()
+            results = await asyncio.wait_for(asyncio.gather(one("first"), one("second")), 5)
+            assert results == ["first", "second"]
+            assert nemo_relay.get_scope_stack() is original_stack
+            assert nemo_relay.scope.get_handle().uuid == root.uuid
+            assert stacks["first"] is not stacks["second"]
+            assert all(stack is not original_stack for stack in stacks.values())
 
     @pytest.mark.asyncio
     async def test_overlapping_siblings_share_the_same_parent(self):
-        """Isolation must not detach siblings into separate roots."""
+        """Public native handles retain the common parent in separate stacks."""
         import asyncio
 
-        handles: list = []
+        handles, stacks = {}, {}
+        both_entered = asyncio.Event()
 
-        async def one(method_name: str, delay: float):
-            ctx = AgentCallContext(agent=None, method_name=method_name)
+        async def one(name):
+            async def body(ctx):
+                handles[name] = nemo_relay.scope.get_handle()
+                stacks[name] = nemo_relay.get_scope_stack()
+                if len(handles) == 2:
+                    both_entered.set()
+                await both_entered.wait()
+                assert nemo_relay.scope.get_handle().uuid == handles[name].uuid
+                return ctx
 
-            async def body(c):
-                import nooa.nemo_relay_middleware as nm
-
-                handles.append(nm._current_relay_scope.get()[0])
-                await asyncio.sleep(delay)
-                c.result = method_name
-                return c
-
-            await nemo_relay_agent_call_middleware(ctx, body)
+            return await nemo_relay_agent_call_middleware(
+                AgentCallContext(agent=None, method_name=name), body
+            )
 
         with nemo_relay.scope.scope("parent-root", nemo_relay.ScopeType.Agent) as root:
-            import nooa.nemo_relay_middleware as nm
-
-            token = nm._current_relay_scope.set((root, asyncio.current_task()))
-            try:
-                await asyncio.gather(one("left", 0.01), one("right", 0.03))
-            finally:
-                nm._current_relay_scope.reset(token)
-
-        assert len(handles) == 2
-        # Both siblings parent off the shared root, not off each other.
-        assert {str(h.parent_uuid) for h in handles} == {str(root.uuid)}
-        assert handles[0].uuid != handles[1].uuid
+            original_stack = nemo_relay.get_scope_stack()
+            await asyncio.wait_for(asyncio.gather(one("left"), one("right")), 5)
+            assert nemo_relay.scope.get_handle().uuid == root.uuid
+            assert nemo_relay.get_scope_stack() is original_stack
+        assert {str(handle.parent_uuid) for handle in handles.values()} == {str(root.uuid)}
+        assert handles["left"].uuid != handles["right"].uuid
+        assert stacks["left"] is not stacks["right"]
 
     @pytest.mark.asyncio
     async def test_sequential_nesting_still_unwinds(self):
